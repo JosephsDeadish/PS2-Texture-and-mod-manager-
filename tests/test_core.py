@@ -3460,6 +3460,7 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
                     _pcsx2_chooser=MagicMock(),
                     _tex_chooser=MagicMock(),
                     _pnach_chooser=MagicMock(),
+                    _cheats_chooser=MagicMock(),
                     _covers_chooser=MagicMock(),
                     _memcards_chooser=MagicMock(),
                     _partial_tex_chooser=MagicMock(),
@@ -3480,6 +3481,7 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
                     (fake._pcsx2_chooser, valid_paths["pcsx2"]),
                     (fake._tex_chooser, valid_paths["textures"]),
                     (fake._pnach_chooser, valid_paths["pnach"]),
+                    (fake._cheats_chooser, valid_paths["pnach"]),
                     (fake._covers_chooser, valid_paths["covers"]),
                     (fake._memcards_chooser, valid_paths["memcards"]),
                     (fake._partial_tex_chooser, valid_paths["partial"]),
@@ -3520,6 +3522,7 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
                 _pcsx2_chooser=MagicMock(),
                 _tex_chooser=MagicMock(),
                 _pnach_chooser=MagicMock(),
+                _cheats_chooser=MagicMock(),
                 _covers_chooser=MagicMock(),
                 _memcards_chooser=MagicMock(),
                 _partial_tex_chooser=MagicMock(),
@@ -3539,6 +3542,7 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
                 (fake._pcsx2_chooser, "/definitely/not/a/real/folder"),
                 (fake._tex_chooser, ""),
                 (fake._pnach_chooser, ""),
+                (fake._cheats_chooser, ""),
                 (fake._covers_chooser, ""),
                 (fake._memcards_chooser, ""),
                 (fake._partial_tex_chooser, ""),
@@ -3631,7 +3635,7 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
                 self.assertIsNot(candidate, original)
                 self.assertEqual(original.pnach_path, "")
                 self.assertEqual(candidate.pnach_path, tmp)
-                self.assertEqual(candidate.cheats_path, tmp)
+                self.assertEqual(candidate.cheats_path, "")
                 self.assertEqual(candidate.ui_state, original.ui_state)
             with patch.object(module, "save_config", side_effect=persist) as save:
                 with patch.object(module.QMessageBox, "information") as modal:
@@ -3646,6 +3650,28 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
         panel._save_btn.setEnabled.assert_called_with(False)
         panel._revert_btn.setEnabled.assert_called_with(False)
         panel._feedback_lbl.setText.assert_called_with("Settings saved ✅")
+
+    def test_settings_preserves_distinct_cheat_and_pnach_paths(self):
+        module = self._import_settings_panel()
+        panel = self._make_settings_panel(module)
+        with tempfile.TemporaryDirectory() as tmp:
+            pnach = Path(tmp) / "pnach"
+            cheats = Path(tmp) / "cheats"
+            pnach.mkdir()
+            cheats.mkdir()
+            panel.config.pnach_path = str(pnach)
+            panel.config.cheats_path = str(cheats)
+            panel._pnach_chooser.get_path.return_value = str(pnach)
+            panel._cheats_chooser.get_path.return_value = str(cheats)
+            panel._updates_check.isChecked.return_value = not panel.config.check_updates_on_start
+            with patch.object(module, "save_config") as save:
+                panel._save()
+            self.assertEqual(save.call_args.args[0].pnach_path, str(pnach))
+            self.assertEqual(save.call_args.args[0].cheats_path, str(cheats))
+            self.assertEqual(panel.config.cheats_path, str(cheats))
+            panel.reload_config(panel.config)
+            panel._pnach_chooser.set_path.assert_called_with(str(pnach))
+            panel._cheats_chooser.set_path.assert_called_with(str(cheats))
 
     def test_settings_failed_save_preserves_shared_config_and_retryable_draft(self):
         module = self._import_settings_panel()
@@ -3870,6 +3896,7 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
                 _pcsx2_chooser=MagicMock(),
                 _tex_chooser=MagicMock(),
                 _pnach_chooser=MagicMock(),
+                _cheats_chooser=MagicMock(),
                 _covers_chooser=MagicMock(),
                 _memcards_chooser=MagicMock(),
                 _partial_tex_chooser=MagicMock(),
@@ -3879,6 +3906,7 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
                 detected = {
                     "textures_path": f"{tmpdir}/textures",
                     "pnach_path": f"{tmpdir}/cheats",
+                    "cheats_path": f"{tmpdir}/cheats_ws",
                     "cover_art_path": f"{tmpdir}/covers",
                     "memcards_path": f"{tmpdir}/memcards",
                     "partial_textures_path": f"{tmpdir}/textures",
@@ -3892,6 +3920,7 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
         self.assertTrue(any("Could not recognize any PCSX2 subfolders" in msg for msg in logs.output))
         fake._tex_chooser.set_path.assert_called_once_with(detected["textures_path"])
         fake._pnach_chooser.set_path.assert_called_once_with(detected["pnach_path"])
+        fake._cheats_chooser.set_path.assert_called_once_with(detected["cheats_path"])
         fake._covers_chooser.set_path.assert_called_once_with(detected["cover_art_path"])
         fake._memcards_chooser.set_path.assert_called_once_with(detected["memcards_path"])
         fake._partial_tex_chooser.set_path.assert_called_once_with(detected["partial_textures_path"])

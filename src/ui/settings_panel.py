@@ -36,7 +36,8 @@ class _GameLibraryScanResult(QObject):
 _PATH_FIELDS = (
     ("_pcsx2_chooser", "pcsx2_path", "PCSX2 Config Dir"),
     ("_tex_chooser", "textures_path", "Textures Folder"),
-    ("_pnach_chooser", "pnach_path", "PNACH / Cheats Folder"),
+    ("_pnach_chooser", "pnach_path", "PNACH Folder"),
+    ("_cheats_chooser", "cheats_path", "Cheats Folder"),
     ("_covers_chooser", "cover_art_path", "Cover Art Folder"),
     ("_memcards_chooser", "memcards_path", "Memory Cards Folder"),
     ("_partial_tex_chooser", "partial_textures_path", "Partial Textures Folder"),
@@ -104,9 +105,16 @@ class SettingsPanel(BasePanel):
         self._tex_chooser.set_path(self.config.textures_path)
         layout.addWidget(self._tex_chooser)
 
-        self._pnach_chooser = PathChooser("PNACH / Cheats Folder:")
+        self._pnach_chooser = PathChooser("PNACH Folder:")
         self._pnach_chooser.set_path(self.config.pnach_path)
         layout.addWidget(self._pnach_chooser)
+
+        self._cheats_chooser = PathChooser("Cheats Folder:")
+        self._cheats_chooser.set_path(self.config.cheats_path)
+        self._cheats_chooser.setToolTip(
+            "Destination for cheat mods. It may be the same folder as PNACH patches."
+        )
+        layout.addWidget(self._cheats_chooser)
 
         self._covers_chooser = PathChooser("Cover Art Folder:")
         self._covers_chooser.set_path(self.config.cover_art_path)
@@ -345,7 +353,6 @@ class SettingsPanel(BasePanel):
             for chooser, key, _label in _PATH_FIELDS
         }
         values.update(
-            cheats_path=values["pnach_path"],
             show_conflict_warnings=self._conflicts_check.isChecked(),
             check_updates_on_start=self._updates_check.isChecked(),
             theme=self._theme_combo.currentData() or "dark",
@@ -619,6 +626,7 @@ class SettingsPanel(BasePanel):
             )
         self._tex_chooser.set_path(paths.get("textures_path", ""))
         self._pnach_chooser.set_path(paths.get("pnach_path", ""))
+        self._cheats_chooser.set_path(paths.get("cheats_path", ""))
         self._covers_chooser.set_path(paths.get("cover_art_path", ""))
         self._memcards_chooser.set_path(paths.get("memcards_path", ""))
         self._partial_tex_chooser.set_path(paths.get("partial_textures_path", ""))
