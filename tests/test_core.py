@@ -2328,6 +2328,50 @@ class TestMemoryCardWrite(unittest.TestCase):
         result = import_raw_save(save_file, card_path, save_name)
         self.assertIsInstance(result, bool)
 
+    def test_import_raw_save_rejects_source_card_and_preserves_bytes(self):
+        from src.core.memory_card import MemoryCardError, import_raw_save
+
+        card = Path(self._make_card("SelfImport.ps2"))
+        with card.open("r+b") as output:
+            output.seek(8192)
+            output.write(b"SELF-IMPORT-SAVE")
+        original = card.read_bytes()
+
+        with self.assertRaisesRegex(MemoryCardError, "same file"):
+            import_raw_save(str(card), str(card), "SELF-IMPORT-SAVE")
+
+        self.assertEqual(card.read_bytes(), original)
+
+    def test_import_raw_save_rejects_hard_link_alias(self):
+        from src.core.memory_card import MemoryCardError, import_raw_save
+
+        card = Path(self._make_card("Card.ps2"))
+        alias = Path(self.tmpdir) / "CardAlias.ps2"
+        try:
+            os.link(card, alias)
+        except OSError as exc:
+            self.skipTest(f"Hard links are unavailable: {exc}")
+        original = card.read_bytes()
+
+        with self.assertRaisesRegex(MemoryCardError, "same file"):
+            import_raw_save(str(alias), str(card), "ANY-SAVE")
+
+        self.assertEqual(card.read_bytes(), original)
+
+    def test_copy_save_between_same_card_is_rejected_without_changes(self):
+        from src.core.memory_card import MemoryCardError, copy_save_between_cards
+
+        card = Path(self._make_card("SameCard.ps2"))
+        original = card.read_bytes()
+
+        with self.assertRaisesRegex(MemoryCardError, "same file"):
+            copy_save_between_cards(
+                str(card), "ANY-SAVE", str(card), str(Path(self.tmpdir) / "temp")
+            )
+
+        self.assertEqual(card.read_bytes(), original)
+        self.assertFalse((Path(self.tmpdir) / "temp").exists())
+
     def test_import_raw_save_invalid_card_raises(self):
         from src.core.memory_card import import_raw_save, MemoryCardError
         # Non-memcard file

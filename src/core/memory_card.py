@@ -271,6 +271,14 @@ def import_raw_save(src_path: str, memcard_path: str, save_name: str) -> bool:
         logger.warning("Memory card not found: %s", memcard_path)
         raise MemoryCardError(f"Memory card not found: {memcard_path}")
 
+    try:
+        if src.samefile(mc):
+            raise MemoryCardError(
+                "Source and destination are the same file (or aliases of it)."
+            )
+    except OSError as exc:
+        raise MemoryCardError(f"Could not verify source and destination files: {exc}") from exc
+
     if not is_valid_memcard(memcard_path):
         logger.warning("Destination is not a valid PS2 memory card image: %s", memcard_path)
         raise MemoryCardError("Destination is not a valid PS2 memory card image")
@@ -334,6 +342,19 @@ def copy_save_between_cards(
     Raises :class:`MemoryCardError` on any failure.
     """
     import tempfile, shutil
+
+    source = Path(src_card)
+    destination = Path(dest_card)
+    if source.is_file() and destination.is_file():
+        try:
+            if source.samefile(destination):
+                raise MemoryCardError(
+                    "Source and destination cards are the same file (or aliases of it)."
+                )
+        except OSError as exc:
+            raise MemoryCardError(
+                f"Could not verify source and destination cards: {exc}"
+            ) from exc
 
     tmp = Path(temp_dir)
     try:
