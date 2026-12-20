@@ -3130,6 +3130,9 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
         panel._save_btn = MagicMock()
         panel._revert_btn = MagicMock()
         panel._game_lib_count_lbl = MagicMock()
+        panel._game_lib_scan_btn = MagicMock()
+        panel._game_lib_scan_generation = 0
+        panel._game_lib_scan_active = None
         panel.settings_saved = MagicMock()
         panel.emit_status = MagicMock()
         panel._saved_values = panel._draft_values()
@@ -3143,6 +3146,8 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
         pyqt_pkg.__path__ = []  # type: ignore[attr-defined]
         qtcore = types.ModuleType("PyQt6.QtCore")
         qtcore.pyqtSignal = lambda *args, **kwargs: type("Signal", (), {})()
+        qtcore.pyqtSlot = lambda *args, **kwargs: lambda method: method
+        qtcore.QObject = type("QObject", (), {})
         qtcore.Qt = types.SimpleNamespace()
         qtcore.QTimer = type("QTimer", (), {})
         qtwidgets = types.ModuleType("PyQt6.QtWidgets")
@@ -3476,19 +3481,103 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
         save.assert_not_called()
 
     def test_settings_panel_missing_game_library_logs_and_shows_fallback(self):
-        import sys
         from types import SimpleNamespace
 
-        with self._stub_ui_modules():
-            sys.modules.pop("src.ui.settings_panel", None)
-            from src.ui.settings_panel import SettingsPanel
+        module = self._import_settings_panel()
+        fake = SimpleNamespace(
+            _game_lib_chooser=MagicMock(),
+            _game_lib_count_lbl=MagicMock(),
+            _game_lib_scan_btn=MagicMock(),
+            _game_lib_scan_generation=0,
+            _game_lib_scan_active=None,
+        )
+        fake._game_lib_chooser.get_path.return_value = "/missing/games"
+        fake._on_game_lib_scan_finished = lambda *args: None
 
-            fake = SimpleNamespace(_game_lib_count_lbl=MagicMock())
-            with self.assertLogs("src.ui.settings_panel", level="WARNING") as logs:
-                SettingsPanel._update_game_lib_label(fake, "/definitely/not/a/real/folder")
+        with patch.object(module, "_GameLibraryScanResult") as relay_factory:
+            relay = relay_factory.return_value
+            with patch("threading.Thread") as thread_factory:
+                with patch(
+                    "src.core.game_library.scan_library",
+                    side_effect=FileNotFoundError("missing folder"),
+                ):
+                    with self.assertLogs("src.ui.settings_panel", level="WARNING") as logs:
+                        module.SettingsPanel._scan_game_library(fake)
+                        thread_factory.call_args.kwargs["target"]()
 
-        fake._game_lib_count_lbl.setText.assert_called_once_with("  Folder not found")
-        self.assertTrue(any("Game library folder not found" in msg for msg in logs.output))
+            relay.finished.emit.assert_called_once_with(
+                fake._game_lib_scan_generation, "/missing/games", [], "missing_folder"
+            )
+            module.SettingsPanel._on_game_lib_scan_finished(
+                fake, fake._game_lib_scan_generation, "/missing/games", [], "missing_folder"
+            )
+
+        fake._game_lib_count_lbl.setText.assert_called_with("  Folder not found")
+        self.assertTrue(any("Could not scan game library" in msg for msg in logs.output))
+
+    def test_settings_game_library_scan_runs_in_worker_and_updates_count(self):
+        from types import SimpleNamespace
+
+        module = self._import_settings_panel()
+        fake = SimpleNamespace(
+            _game_lib_chooser=MagicMock(),
+            _game_lib_count_lbl=MagicMock(),
+            _game_lib_scan_btn=MagicMock(),
+            _game_lib_scan_generation=0,
+            _game_lib_scan_active=None,
+        )
+        fake._game_lib_chooser.get_path.return_value = "/games"
+        fake._on_game_lib_scan_finished = lambda *args: None
+        games = [SimpleNamespace(serial="SLUS-20062"), SimpleNamespace(serial="")]
+
+        with patch.object(module, "_GameLibraryScanResult") as relay_factory:
+            relay = relay_factory.return_value
+            with patch("threading.Thread") as thread_factory:
+                with patch("src.core.game_library.scan_library", return_value=games) as scan:
+                    module.SettingsPanel._scan_game_library(fake)
+                    scan.assert_not_called()
+                    fake._game_lib_scan_btn.setEnabled.assert_called_once_with(False)
+                    fake._game_lib_count_lbl.setText.assert_called_once_with(
+                        "  Scanning disc images…"
+                    )
+
+                    thread_factory.call_args.kwargs["target"]()
+                    scan.assert_called_once_with("/games", strict=True)
+                    relay.finished.emit.assert_called_once_with(
+                        fake._game_lib_scan_generation, "/games", games, ""
+                    )
+
+            module.SettingsPanel._on_game_lib_scan_finished(
+                fake, fake._game_lib_scan_generation, "/games", games, ""
+            )
+
+        fake._game_lib_scan_btn.setEnabled.assert_called_with(True)
+        fake._game_lib_count_lbl.setText.assert_called_with(
+            "  2 disc image(s)  —  1 with detected serial"
+        )
+
+    def test_settings_game_library_scan_ignores_result_after_folder_change(self):
+        from types import SimpleNamespace
+
+        module = self._import_settings_panel()
+        fake = SimpleNamespace(
+            _game_lib_chooser=MagicMock(),
+            _game_lib_count_lbl=MagicMock(),
+            _game_lib_scan_btn=MagicMock(),
+            _game_lib_scan_generation=1,
+            _game_lib_scan_active=(1, "/old"),
+        )
+        fake._game_lib_chooser.get_path.return_value = "/new"
+
+        module.SettingsPanel._on_game_lib_changed(fake, "/new")
+        module.SettingsPanel._on_game_lib_scan_finished(
+            fake, 1, "/old", [SimpleNamespace(serial="SLUS-20062")], ""
+        )
+
+        fake._game_lib_count_lbl.setText.assert_called_once_with(
+            "  Folder selected — click Scan Library to count disc images."
+        )
+        fake._game_lib_scan_btn.setEnabled.assert_called_once_with(True)
 
     def test_settings_panel_auto_detect_missing_path_preserves_existing_values(self):
         import sys

@@ -3,7 +3,7 @@
 import logging
 from dataclasses import replace
 from pathlib import Path
-from PyQt6.QtCore import pyqtSignal, Qt, QTimer
+from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot, Qt, QTimer
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -27,6 +27,11 @@ from src.ui.url_helpers import open_external_url
 from src.ui.theme import THEME_KEYS, apply_theme
 
 logger = logging.getLogger(__name__)
+
+
+class _GameLibraryScanResult(QObject):
+    finished = pyqtSignal(int, str, object, str)
+
 
 _PATH_FIELDS = (
     ("_pcsx2_chooser", "pcsx2_path", "PCSX2 Config Dir"),
@@ -65,6 +70,8 @@ class SettingsPanel(BasePanel):
         super().__init__("⚙️  Settings", f"Configure {APP_NAME}", parent=parent)
         self.config = config
         self._syncing = False
+        self._game_lib_scan_generation = 0
+        self._game_lib_scan_active = None
         self._validation_timer = QTimer(self)
         self._validation_timer.setSingleShot(True)
         self._validation_timer.setInterval(200)
@@ -140,6 +147,7 @@ class SettingsPanel(BasePanel):
         scan_btn = QPushButton("🔍 Scan Library")
         scan_btn.setToolTip("Scan the folder for disc images and detect game serials")
         scan_btn.clicked.connect(self._scan_game_library)
+        self._game_lib_scan_btn = scan_btn
         scan_row.addWidget(scan_btn)
         self._game_lib_count_lbl = QLabel("")
         self._game_lib_count_lbl.setStyleSheet("color: #7070a0; font-size: 12px;")
@@ -439,6 +447,7 @@ class SettingsPanel(BasePanel):
         self.theme_changed.emit(theme_key)
 
     def _on_game_lib_changed(self, path: str):
+        self._game_lib_scan_generation += 1
         self._game_lib_count_lbl.setText(
             "  Folder selected — click Scan Library to count disc images."
             if path else "  No folder selected"
@@ -449,19 +458,58 @@ class SettingsPanel(BasePanel):
         if not path:
             self._game_lib_count_lbl.setText("  No folder selected")
             return
-        self._update_game_lib_label(path)
-
-    def _update_game_lib_label(self, path: str):
-        from src.core.game_library import scan_library
-        if path and not Path(path).is_dir():
-            logger.warning("Game library folder not found: %s", path)
-            self._game_lib_count_lbl.setText("  Folder not found")
+        if self._game_lib_scan_active is not None:
             return
+        self._game_lib_scan_generation += 1
+        generation = self._game_lib_scan_generation
+        self._game_lib_scan_active = (generation, path)
+        self._game_lib_scan_btn.setEnabled(False)
+        self._game_lib_count_lbl.setText("  Scanning disc images…")
+
+        import threading
+        from src.core.game_library import scan_library
+
+        result = _GameLibraryScanResult()
+        result.finished.connect(self._on_game_lib_scan_finished)
+
+        def run():
+            games, error = [], ""
+            try:
+                games = scan_library(path, strict=True)
+            except Exception as exc:
+                logger.warning("Could not scan game library %s: %s", path, exc)
+                error = (
+                    "missing_folder" if isinstance(exc, FileNotFoundError)
+                    else str(exc) or type(exc).__name__
+                )
+            result.finished.emit(generation, path, games, error)
+            result.deleteLater()
+
         try:
-            games = scan_library(path)
-        except Exception as exc:
-            logger.warning("Could not scan game library %s: %s", path, exc)
+            threading.Thread(target=run, daemon=True).start()
+        except RuntimeError as exc:
+            logger.warning("Could not start game library scan: %s", exc)
+            self._game_lib_scan_active = None
+            self._game_lib_scan_btn.setEnabled(True)
+            result.deleteLater()
             self._game_lib_count_lbl.setText("  Could not scan that folder")
+
+    @pyqtSlot(int, str, object, str)
+    def _on_game_lib_scan_finished(self, generation, path, games, error):
+        if self._game_lib_scan_active != (generation, path):
+            return
+        self._game_lib_scan_active = None
+        self._game_lib_scan_btn.setEnabled(True)
+        if (
+            generation != self._game_lib_scan_generation
+            or path != self._game_lib_chooser.get_path()
+        ):
+            return
+        if error:
+            self._game_lib_count_lbl.setText(
+                "  Folder not found" if error == "missing_folder"
+                else "  Could not scan that folder"
+            )
             return
         identified = sum(1 for g in games if g.serial)
         if games:
