@@ -2,6 +2,7 @@
 
 import os
 import logging
+from dataclasses import replace
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, Qt, pyqtSignal, pyqtSlot
@@ -30,6 +31,12 @@ from src.ui.widgets import PathChooser
 
 logger = logging.getLogger(__name__)
 
+_SETUP_FIELDS = (
+    "pcsx2_path", "textures_path", "pnach_path", "cover_art_path",
+    "memcards_path", "cheats_path", "partial_textures_path",
+    "mods_storage_path", "game_library_path",
+)
+
 
 class _SetupLibraryScanResult(QObject):
     finished = pyqtSignal(int, str, object, str)
@@ -48,7 +55,8 @@ class SetupWizard(QDialog):
     def __init__(self, config: AppConfig, parent=None):
         # Use Qt.WindowType.Window so the wizard shows in the taskbar (issue #1)
         super().__init__(parent, Qt.WindowType.Window)
-        self.config = config
+        self._original_config = config
+        self.config = replace(config)
         self.setWindowTitle(f"{APP_NAME} — Setup")
         self.setMinimumSize(680, 520)
         self.setModal(True)
@@ -259,7 +267,7 @@ class SetupWizard(QDialog):
         layout.addWidget(_h("Automatic Folder Creation"))
         layout.addWidget(_p(
             f"Let {APP_NAME} create any missing PCSX2 sub-folders\n"
-            "(textures/, covers/, cheats/, memcards/, etc.) right now."
+            "(textures/, covers/, cheats/, memcards/, etc.) when you finish setup."
         ))
 
         self._auto_create_dirs_check = QCheckBox(
@@ -536,10 +544,7 @@ class SetupWizard(QDialog):
             self.config.game_library_path = self._game_lib_chooser.get_path()
 
     def _run_automatic_setup(self):
-        """
-        If the user checked 'Create missing PCSX2 folders', scaffold the
-        standard PCSX2 directory tree now.  Updates the Done-page summary.
-        """
+        """Update the Done-page summary with the selected setup actions."""
         summary_lines = []
 
         if (
@@ -547,18 +552,7 @@ class SetupWizard(QDialog):
             and self._auto_create_dirs_check.isChecked()
             and self.config.pcsx2_path
         ):
-            try:
-                from src.core.pcsx2_layout import create_pcsx2_directories
-                created = create_pcsx2_directories(self.config.pcsx2_path)
-                if created:
-                    summary_lines.append(
-                        f"📁 Created {len(created)} missing PCSX2 folder(s)."
-                    )
-                else:
-                    summary_lines.append("📁 All PCSX2 folders already exist.")
-            except Exception as exc:
-                logger.warning("Could not create PCSX2 folders during setup: %s", exc)
-                summary_lines.append(f"⚠️  Could not create folders: {exc}")
+            summary_lines.append("📁 Missing PCSX2 folders will be created on Finish.")
 
         if self.config.pcsx2_path:
             summary_lines.append(f"📂 PCSX2: {self.config.pcsx2_path}")
@@ -577,7 +571,8 @@ class SetupWizard(QDialog):
         missing = [
             label for label, path in (
                 ("Textures", self.config.textures_path),
-                ("PNACH / Cheats", self.config.pnach_path),
+                ("PNACH", self.config.pnach_path),
+                ("Cheats", self.config.cheats_path),
                 ("Cover Art", self.config.cover_art_path),
                 ("Memory Cards", self.config.memcards_path),
             ) if not path
@@ -598,25 +593,47 @@ class SetupWizard(QDialog):
 
     def _finish(self):
         self._collect_current_page()
-        self.config.first_run = False
+        values = {key: getattr(self.config, key) for key in _SETUP_FIELDS}
+        values["first_run"] = False
+        candidate = replace(self._original_config, **values)
         try:
-            save_config(self.config)
+            save_config(candidate)
         except Exception as exc:
             logger.warning("Could not save setup wizard configuration: %s", exc)
             QMessageBox.critical(self, "Error", f"Could not save configuration: {exc}")
             return
-        self.setup_complete.emit(self.config)
+        for key, value in values.items():
+            setattr(self._original_config, key, value)
+        if (
+            hasattr(self, "_auto_create_dirs_check")
+            and self._auto_create_dirs_check.isChecked()
+            and candidate.pcsx2_path
+        ):
+            try:
+                from src.core.pcsx2_layout import create_pcsx2_directories
+                create_pcsx2_directories(candidate.pcsx2_path)
+            except Exception as exc:
+                logger.warning("Could not create PCSX2 folders during setup: %s", exc)
+                QMessageBox.warning(
+                    self, "Folder Creation Failed",
+                    f"Settings were saved, but PCSX2 folders could not all be created: {exc}",
+                )
+        self.setup_complete.emit(self._original_config)
         self.accept()
 
     def _skip(self):
-        self.config.first_run = False
+        if not self._original_config.first_run:
+            self.reject()
+            return
+        candidate = replace(self._original_config, first_run=False)
         try:
-            save_config(self.config)
+            save_config(candidate)
         except Exception as exc:
             logger.warning("Could not save skipped setup configuration: %s", exc)
             QMessageBox.critical(self, "Error", f"Could not save configuration: {exc}")
             return
-        self.setup_complete.emit(self.config)
+        self._original_config.first_run = False
+        self.setup_complete.emit(self._original_config)
         self.reject()
 
     # ------------------------------------------------------------------

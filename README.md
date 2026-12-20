@@ -188,6 +188,7 @@
 
 ### ⚙️ Settings & Setup Wizard
 - Guided setup wizard on first launch
+- Setup changes become active only after a successful Finish; closing or skipping discards the wizard's path edits. Optional folder creation also waits until settings are saved
 - Auto-detection of PCSX2 config sub-folders
 - All paths configurable individually
 - Setup completion lists unconfigured destinations and explains which features need Settings before use

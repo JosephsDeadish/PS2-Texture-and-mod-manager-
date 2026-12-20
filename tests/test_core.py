@@ -4190,6 +4190,7 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
 
             fake = SimpleNamespace(
                 config=AppConfig(),
+                _original_config=AppConfig(),
                 _collect_current_page=MagicMock(),
                 setup_complete=MagicMock(),
                 accept=MagicMock(),
@@ -4206,6 +4207,7 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
         fake._collect_current_page.assert_called_once()
         fake.setup_complete.emit.assert_not_called()
         fake.accept.assert_not_called()
+        self.assertTrue(fake._original_config.first_run)
 
     def test_setup_wizard_skip_failure_logs_and_blocks_close(self):
         import sys
@@ -4217,6 +4219,7 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
 
             fake = SimpleNamespace(
                 config=AppConfig(),
+                _original_config=AppConfig(),
                 setup_complete=MagicMock(),
                 accept=MagicMock(),
                 reject=MagicMock(),
@@ -4231,6 +4234,123 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
         critical.assert_called_once()
         fake.setup_complete.emit.assert_not_called()
         fake.reject.assert_not_called()
+        self.assertTrue(fake._original_config.first_run)
+
+    def test_setup_wizard_finish_saves_draft_before_updating_active_config(self):
+        with self._stub_ui_modules():
+            sys.modules.pop("src.ui.setup_wizard", None)
+            from src.ui.setup_wizard import SetupWizard
+
+            active = AppConfig(pcsx2_path="/old", favorite_authors=["Current"])
+            draft = AppConfig(pcsx2_path="/new", favorite_authors=["Stale"])
+            fake = SimpleNamespace(
+                config=draft, _original_config=active,
+                _collect_current_page=MagicMock(), setup_complete=MagicMock(),
+                accept=MagicMock(),
+            )
+
+            def save(candidate):
+                self.assertEqual(active.pcsx2_path, "/old")
+                self.assertTrue(active.first_run)
+                self.assertEqual(candidate.pcsx2_path, "/new")
+                self.assertEqual(candidate.favorite_authors, ["Current"])
+                self.assertFalse(candidate.first_run)
+
+            with patch("src.ui.setup_wizard.save_config", side_effect=save):
+                SetupWizard._finish(fake)
+            self.assertEqual(active.pcsx2_path, "/new")
+            self.assertFalse(active.first_run)
+            fake.setup_complete.emit.assert_called_once_with(active)
+            fake.accept.assert_called_once()
+
+    def test_setup_creates_folders_only_after_successful_save(self):
+        with self._stub_ui_modules():
+            sys.modules.pop("src.ui.setup_wizard", None)
+            from src.ui.setup_wizard import SetupWizard
+
+            active = AppConfig()
+            fake = SimpleNamespace(
+                config=AppConfig(pcsx2_path="/pcsx2"), _original_config=active,
+                _collect_current_page=MagicMock(), setup_complete=MagicMock(),
+                accept=MagicMock(), _done_summary=MagicMock(),
+                _auto_create_dirs_check=MagicMock(),
+            )
+            fake._auto_create_dirs_check.isChecked.return_value = True
+            with patch("src.core.pcsx2_layout.create_pcsx2_directories") as create:
+                SetupWizard._run_automatic_setup(fake)
+                create.assert_not_called()
+                self.assertIn("on Finish", fake._done_summary.setText.call_args.args[0])
+                with patch("src.ui.setup_wizard.save_config", side_effect=OSError("denied")):
+                    with patch("src.ui.setup_wizard.QMessageBox.critical"):
+                        with self.assertLogs("src.ui.setup_wizard", level="WARNING"):
+                            SetupWizard._finish(fake)
+                create.assert_not_called()
+                self.assertEqual(active.pcsx2_path, "")
+                with patch("src.ui.setup_wizard.save_config"):
+                    SetupWizard._finish(fake)
+                create.assert_called_once_with("/pcsx2")
+
+    def test_setup_reports_folder_failure_after_saving_settings(self):
+        with self._stub_ui_modules():
+            sys.modules.pop("src.ui.setup_wizard", None)
+            from src.ui.setup_wizard import SetupWizard
+
+            active = AppConfig()
+            fake = SimpleNamespace(
+                config=AppConfig(pcsx2_path="/pcsx2"), _original_config=active,
+                _collect_current_page=MagicMock(), setup_complete=MagicMock(),
+                accept=MagicMock(), _auto_create_dirs_check=MagicMock(),
+            )
+            fake._auto_create_dirs_check.isChecked.return_value = True
+            with patch("src.ui.setup_wizard.save_config"), \
+                    patch("src.core.pcsx2_layout.create_pcsx2_directories", side_effect=OSError("denied")), \
+                    patch("src.ui.setup_wizard.QMessageBox.warning") as warning:
+                with self.assertLogs("src.ui.setup_wizard", level="WARNING"):
+                    SetupWizard._finish(fake)
+            self.assertEqual(active.pcsx2_path, "/pcsx2")
+            self.assertIn("Settings were saved", warning.call_args.args[2])
+            fake.setup_complete.emit.assert_called_once_with(active)
+            fake.accept.assert_called_once()
+
+    def test_setup_wizard_skip_discards_draft_and_preserves_active_paths(self):
+        with self._stub_ui_modules():
+            sys.modules.pop("src.ui.setup_wizard", None)
+            from src.ui.setup_wizard import SetupWizard
+
+            active = AppConfig(pcsx2_path="/old", partial_textures_path="/old/partial")
+            draft = AppConfig(pcsx2_path="/new", partial_textures_path="/new/partial")
+            fake = SimpleNamespace(
+                config=draft, _original_config=active,
+                setup_complete=MagicMock(), reject=MagicMock(),
+            )
+            with patch("src.ui.setup_wizard.save_config") as save:
+                SetupWizard._skip(fake)
+            candidate = save.call_args.args[0]
+            self.assertEqual(candidate.pcsx2_path, "/old")
+            self.assertEqual(candidate.partial_textures_path, "/old/partial")
+            self.assertFalse(candidate.first_run)
+            self.assertEqual(active.pcsx2_path, "/old")
+            self.assertEqual(active.partial_textures_path, "/old/partial")
+            self.assertFalse(active.first_run)
+            fake.setup_complete.emit.assert_called_once_with(active)
+            fake.reject.assert_called_once()
+
+    def test_skipping_rerun_does_not_reload_or_save_settings(self):
+        with self._stub_ui_modules():
+            sys.modules.pop("src.ui.setup_wizard", None)
+            from src.ui.setup_wizard import SetupWizard
+
+            active = AppConfig(first_run=False, pcsx2_path="/old")
+            fake = SimpleNamespace(
+                config=AppConfig(pcsx2_path="/new"), _original_config=active,
+                setup_complete=MagicMock(), reject=MagicMock(),
+            )
+            with patch("src.ui.setup_wizard.save_config") as save:
+                SetupWizard._skip(fake)
+            save.assert_not_called()
+            fake.setup_complete.emit.assert_not_called()
+            fake.reject.assert_called_once()
+            self.assertEqual(active.pcsx2_path, "/old")
 
     def test_setup_wizard_auto_detect_failure_shows_status(self):
         import sys
@@ -4359,6 +4479,7 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
                     config = AppConfig(
                         textures_path="/textures" if complete else "",
                         pnach_path="/cheats" if complete else "",
+                        cheats_path="/cheats" if complete else "",
                         cover_art_path="/covers" if complete else "",
                         memcards_path="/memcards" if complete else "",
                         mods_storage_path="/mods",
@@ -4380,6 +4501,21 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
                         self.assertIn("Settings", summary)
                         self.assertIn("browse and import", summary)
                         self.assertNotIn("deploy automatically", summary)
+
+    def test_setup_summary_reports_missing_cheats_separately(self):
+        with self._stub_ui_modules():
+            sys.modules.pop("src.ui.setup_wizard", None)
+            from src.ui.setup_wizard import SetupWizard
+
+            fake = SimpleNamespace(
+                config=AppConfig(textures_path="/textures", pnach_path="/patches",
+                                 cover_art_path="/covers", memcards_path="/cards"),
+                _done_summary=MagicMock(), _scan_game_library=MagicMock(),
+            )
+            SetupWizard._run_automatic_setup(fake)
+            summary = fake._done_summary.setText.call_args.args[0]
+            self.assertIn("Not configured: Cheats.", summary)
+            self.assertNotIn("deploy automatically", summary)
 
 
 class TestWidgetsLogging(unittest.TestCase):
