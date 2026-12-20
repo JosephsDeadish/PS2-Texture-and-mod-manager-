@@ -916,14 +916,34 @@ class ModPanel(BasePanel):
     def _on_priority_up(self, mod_id: str):
         mod = self.db.get(mod_id)
         if mod:
-            self.manager.set_priority(mod_id, mod.priority + 1)
-            self._invalidate_issue_state_cache()
-            self._apply_filter()
+            self._change_priority(mod_id, mod.priority + 1)
 
     def _on_priority_down(self, mod_id: str):
         mod = self.db.get(mod_id)
         if mod and mod.priority > 0:
-            self.manager.set_priority(mod_id, mod.priority - 1)
+            self._change_priority(mod_id, mod.priority - 1)
+
+    def _change_priority(self, mod_id: str, priority: int):
+        try:
+            _count, warnings = self.manager.set_priority(mod_id, priority, self.config)
+        except Exception as exc:
+            logger.warning("Could not change mod priority for %s: %s", mod_id, exc)
+            QMessageBox.warning(
+                self, "Priority Update Incomplete",
+                f"Could not finish updating priority: {exc}\n\n"
+                "The priority may have been saved, but installed files may not match. "
+                "Check the mod and PCSX2 folders before continuing.",
+            )
+        else:
+            if warnings:
+                QMessageBox.warning(
+                    self, "Priority Deployment Warnings",
+                    "The priority was saved, but deployment needs attention:\n\n"
+                    + "\n".join(warnings),
+                )
+            else:
+                self.emit_status("Priority updated and deployment reconciled.")
+        finally:
             self._invalidate_issue_state_cache()
             self._apply_filter()
 

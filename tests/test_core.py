@@ -4868,6 +4868,39 @@ class TestModPanelBatchActions(unittest.TestCase):
             self.panel.db.get(mid).enabled = enabled
         return len(states), []
 
+    def test_priority_controls_reconcile_deployment_with_current_config(self):
+        from types import MethodType
+
+        p = self.panel
+        p._change_priority = MethodType(self.module.ModPanel._change_priority, p)
+        p.manager.set_priority.return_value = (1, [])
+        self.module.ModPanel._on_priority_up(p, "b")
+        p.manager.set_priority.assert_called_once_with("b", self.mods[1].priority + 1, p.config)
+        p.manager.set_priority.reset_mock()
+        self.mods[1].priority = 2
+        self.module.ModPanel._on_priority_down(p, "b")
+        p.manager.set_priority.assert_called_once_with("b", 1, p.config)
+        self.assertIn("deployment reconciled", p.emit_status.call_args.args[0])
+
+    def test_priority_deployment_warning_and_exception_are_visible(self):
+        p = self.panel
+        for result in ((0, ["Target unavailable"]), OSError("disk full")):
+            with self.subTest(result=result), patch.object(
+                self.module.QMessageBox, "warning", create=True,
+            ) as warning:
+                p.manager.set_priority.reset_mock(side_effect=True, return_value=True)
+                if isinstance(result, Exception):
+                    p.manager.set_priority.side_effect = result
+                    with self.assertLogs("src.ui.mod_panel", level="WARNING"):
+                        self.module.ModPanel._change_priority(p, "b", 3)
+                else:
+                    p.manager.set_priority.return_value = result
+                    self.module.ModPanel._change_priority(p, "b", 3)
+                warning.assert_called_once()
+                self.assertIn(str(result if isinstance(result, Exception) else result[1][0]),
+                              warning.call_args.args[2])
+                p.manager.set_priority.assert_called_once_with("b", 3, p.config)
+
     def test_enable_shown_composes_search_author_status_and_library_filters(self):
         p = self.panel
         p._search.text.return_value = "name:Alpha"
@@ -5507,6 +5540,23 @@ class TestManagedConflictDeployment(unittest.TestCase):
             self.assertTrue((self.target / "unique2.png").exists())
         self.assertEqual(self.db.update.call_count, 2)
         self.db.save.assert_not_called()
+
+    def test_priority_control_updates_installed_winner(self):
+        from types import MethodType, SimpleNamespace
+
+        module = TestModPanelEmptyState()._import_mod_panel()
+        self.manager.set_priority("0", 0, self.config)
+        self.assertEqual((self.target / "shared.png").read_text(), "pack2")
+        panel = SimpleNamespace(
+            db=self.db, manager=self.manager, config=self.config,
+            emit_status=MagicMock(), _invalidate_issue_state_cache=MagicMock(),
+            _apply_filter=MagicMock(),
+        )
+        panel._change_priority = MethodType(module.ModPanel._change_priority, panel)
+        self.mods[0].priority = 2
+        module.ModPanel._on_priority_up(panel, "0")
+        self.assertEqual(self.mods[0].priority, 3)
+        self.assertEqual((self.target / "shared.png").read_text(), "pack0")
 
     def test_single_file_texture_sources_follow_highest_priority(self):
         for mod in self.mods:
