@@ -4209,6 +4209,25 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
         fake.accept.assert_not_called()
         self.assertTrue(fake._original_config.first_run)
 
+    def test_setup_wizard_edits_do_not_mutate_active_config(self):
+        with self._stub_ui_modules():
+            sys.modules.pop("src.ui.setup_wizard", None)
+            import src.ui.setup_wizard as module
+
+            active = AppConfig(pcsx2_path="/old", partial_textures_path="/old/partial")
+            with patch.object(module.Qt, "WindowType", SimpleNamespace(Window=1), create=True), \
+                    patch.object(module.QDialog, "__init__", return_value=None), \
+                    patch.object(module.SetupWizard, "setWindowTitle", create=True), \
+                    patch.object(module.SetupWizard, "setMinimumSize", create=True), \
+                    patch.object(module.SetupWizard, "setModal", create=True), \
+                    patch.object(module.SetupWizard, "_build_ui"):
+                wizard = module.SetupWizard(active)
+            self.assertIsNot(wizard.config, active)
+            wizard.config.pcsx2_path = "/new"
+            wizard.config.partial_textures_path = "/new/partial"
+            self.assertEqual(active.pcsx2_path, "/old")
+            self.assertEqual(active.partial_textures_path, "/old/partial")
+
     def test_setup_wizard_skip_failure_logs_and_blocks_close(self):
         import sys
         from types import SimpleNamespace
