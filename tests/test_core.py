@@ -21479,6 +21479,27 @@ class TestBackupManager(unittest.TestCase):
         self.assertFalse((pnach_dir / "legacy.pnach").exists())
         self.assertFalse((cheats_dir / "legacy.pnach").exists())
 
+    def test_backup_with_missing_duplicate_destination_restores_existing_folder(self):
+        import zipfile
+        from src.core.backup_manager import create_backup, restore_backup
+
+        pnach_dir = Path(self.tmpdir) / "first" / "mods"
+        cheats_dir = Path(self.tmpdir) / "second" / "mods"
+        pnach_dir.mkdir(parents=True)
+        pnach_file = pnach_dir / "saved.pnach"
+        pnach_file.write_text("patch data")
+        self.cfg.pnach_path = str(pnach_dir)
+        self.cfg.cheats_path = str(cheats_dir)
+
+        entry = create_backup(self.cfg)
+        with zipfile.ZipFile(entry.path) as archive:
+            self.assertIn("mods__pnach_path/saved.pnach", archive.namelist())
+        pnach_file.unlink()
+
+        self.assertEqual(restore_backup(entry, self.cfg), 1)
+        self.assertEqual(pnach_file.read_text(), "patch data")
+        self.assertFalse(cheats_dir.exists())
+
     def test_create_backup_size_bytes(self):
         """size_bytes should be > 0 when files are present."""
         from src.core.backup_manager import create_backup

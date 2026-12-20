@@ -136,8 +136,6 @@ def _configured_archive_roots(config) -> List[tuple[Path, str]]:
         if raw:
             p = Path(raw)
             try:
-                if not p.exists():
-                    continue
                 identity = p.resolve()
             except OSError as exc:
                 logger.warning("Could not resolve backup folder %s: %s", p, exc)
