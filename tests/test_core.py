@@ -21012,7 +21012,7 @@ class TestCustomCardBuilder(unittest.TestCase):
         data = json.loads((Path(self.tmpdir) / "my_cards.json").read_text())
         self.assertEqual(len(data), 2)
 
-    def test_save_entry_logs_and_recovers_from_corrupt_catalogue(self):
+    def test_save_entry_preserves_corrupt_catalogue(self):
         from src.core.custom_card_builder import build_entry, save_entry
 
         bad_catalogue = Path(self.tmpdir) / "my_cards.json"
@@ -21023,12 +21023,34 @@ class TestCustomCardBuilder(unittest.TestCase):
         )
 
         with self.assertLogs("src.core.custom_card_builder", level="WARNING") as logs:
-            path = save_entry(entry, user_catalogue_dir=Path(self.tmpdir))
+            with self.assertRaisesRegex(ValueError, "original file was not changed"):
+                save_entry(entry, user_catalogue_dir=Path(self.tmpdir))
 
-        self.assertEqual(path, bad_catalogue)
-        data = json.loads(bad_catalogue.read_text())
-        self.assertEqual(len(data), 1)
+        self.assertEqual(bad_catalogue.read_text(), "{not valid json")
         self.assertTrue(any("Failed to load custom card catalogue" in msg for msg in logs.output))
+
+    def test_save_entry_preserves_non_array_catalogue(self):
+        from src.core.custom_card_builder import save_entry
+
+        path = Path(self.tmpdir) / "my_cards.json"
+        path.write_text('{"existing": true}', encoding="utf-8")
+        with self.assertLogs("src.core.custom_card_builder", level="WARNING"):
+            with self.assertRaisesRegex(ValueError, "original file was not changed"):
+                save_entry({"id": "new"}, user_catalogue_dir=Path(self.tmpdir))
+        self.assertEqual(path.read_text(encoding="utf-8"), '{"existing": true}')
+
+    def test_save_entry_replace_failure_keeps_original_and_cleans_temp(self):
+        from src.core.custom_card_builder import save_entry
+
+        path = Path(self.tmpdir) / "my_cards.json"
+        original = '[{"id": "existing"}]'
+        path.write_text(original, encoding="utf-8")
+        with patch("src.core.custom_card_builder.os.replace", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                save_entry({"id": "new"}, user_catalogue_dir=Path(self.tmpdir))
+        self.assertEqual(path.read_text(encoding="utf-8"), original)
+        self.assertEqual(list(Path(self.tmpdir).glob("*.tmp")), [])
+        self.assertEqual(list(Path(self.tmpdir).glob(".*.tmp")), [])
 
     def test_save_entry_duplicate_id_gets_new_id(self):
         from src.core.custom_card_builder import build_entry, save_entry
