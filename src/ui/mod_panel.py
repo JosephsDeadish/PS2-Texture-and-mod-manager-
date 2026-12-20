@@ -878,23 +878,9 @@ class ModPanel(BasePanel):
             if newly_enabled_id not in ids_in_conflict:
                 continue
 
-            others = [m for m in mods if m.id != newly_enabled_id]
-            other_names = ", ".join(f"'{m.name}'" for m in others)
-            reply = QMessageBox.warning(
-                self,
-                "Multiple Cover Arts for Same Game",
-                f"<b>{serial}</b> already has cover art enabled:<br>{other_names}<br><br>"
-                "PCSX2 can only use one cover art per game. "
-                "Would you like to automatically disable the other(s)?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes,
-            )
-            if reply == QMessageBox.StandardButton.Yes:
-                for m in others:
-                    self.manager.set_enabled(m.id, False)
-                self.emit_status(
-                    f"Disabled {len(others)} duplicate cover art(s) for {serial}"
-                )
+            others = {m.id: False for m in mods if m.id != newly_enabled_id}
+            if others:
+                self._run_batch(others, f"Disable duplicate cover art for {serial}")
 
     def _on_remove(self, mod_id: str):
         mod = self.db.get(mod_id)

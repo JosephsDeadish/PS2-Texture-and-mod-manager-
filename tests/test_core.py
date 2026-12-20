@@ -4901,6 +4901,35 @@ class TestModPanelBatchActions(unittest.TestCase):
                               warning.call_args.args[2])
                 p.manager.set_priority.assert_called_once_with("b", 3, p.config)
 
+    def test_duplicate_cover_resolution_reconciles_using_confirmed_batch(self):
+        p = self.panel
+        p.mod_type = ModType.COVER_ART
+        p.config.cover_art_path = "/pcsx2/covers"
+        for mod in self.mods[:2]:
+            mod.mod_type = ModType.COVER_ART
+            mod.enabled = True
+        p.manager.detect_cover_art_conflicts.return_value = [
+            ("SLUS-20062", self.mods[:2]),
+        ]
+        p._check_cover_art_duplicates("a")
+        p._confirm_batch.assert_called_once()
+        p.manager.set_enabled_many.assert_called_once_with({"b": False}, p.config)
+        self.assertTrue(self.mods[0].enabled)
+        self.assertFalse(self.mods[1].enabled)
+
+    def test_cancel_duplicate_cover_resolution_leaves_other_cover_enabled(self):
+        p = self.panel
+        p.mod_type = ModType.COVER_ART
+        self.mods[0].mod_type = self.mods[1].mod_type = ModType.COVER_ART
+        self.mods[0].enabled = self.mods[1].enabled = True
+        p.manager.detect_cover_art_conflicts.return_value = [
+            ("SLUS-20062", self.mods[:2]),
+        ]
+        p._confirm_batch.return_value = False
+        p._check_cover_art_duplicates("a")
+        p.manager.set_enabled_many.assert_not_called()
+        self.assertTrue(self.mods[1].enabled)
+
     def test_enable_shown_composes_search_author_status_and_library_filters(self):
         p = self.panel
         p._search.text.return_value = "name:Alpha"
