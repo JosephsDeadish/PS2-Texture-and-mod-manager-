@@ -24,7 +24,7 @@
 
 ### 🎨 Texture Pack Manager
 - Import HD texture replacement packs (ZIP, 7z, folder)
-- **Multi-part archive support** — packs split across `_Part1.zip`, `_Part2.zip` … (or 7-zip volumes) are extracted automatically; the import dialog detects sibling parts and warns about numbered gaps. Named-part imports stop if a numbered gap is detected; a missing final part cannot be inferred from filenames alone.
+- **Multi-part archive support** — packs split across `_Part1.zip`, `_Part2.zip` … (or 7-zip volumes) are extracted automatically; the import dialog detects sibling parts and warns about numbered gaps. Complete split ZIPs can use an installed 7-Zip executable; without it, reassemble the volumes manually. Missing named-part tails cannot be inferred from filenames alone.
 - **Auto folder normalization** — packs that ship with a `replacement/` folder (common in Patreon releases) are automatically placed into the correct `textures/<SERIAL>/replacements/` layout when a Game ID is provided
 - **Import readiness** — inline source, Game ID, and source-URL guidance enables Import only when ready; scrollable fields keep the action buttons visible on smaller screens
 - Enable/disable individual packs without deleting them

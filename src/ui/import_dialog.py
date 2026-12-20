@@ -511,15 +511,23 @@ class ImportModDialog(QDialog):
 
             if is_zip_split_archive(path):
                 parts = find_multipart_parts(path)
+                is_complete, _, missing = check_multipart_completeness(path)
                 self._multipart_hint.setStyleSheet(
                     "background: #1a0800; color: #e09040; border: 1px solid #604020;"
                     "border-radius: 4px; padding: 6px 8px; font-size: 11px;"
                 )
-                self._multipart_hint.setText(
-                    f"📦  Split ZIP volumes detected — {len(parts)} part(s) found.\n"
-                    "This format can't be extracted automatically. Reassemble it with "
-                    "an archive utility, then import the resulting archive or folder."
-                )
+                if is_complete:
+                    self._multipart_hint.setText(
+                        f"📦  Complete split ZIP detected — {len(parts)} part(s) found.\n"
+                        "Extraction uses 7-Zip if it is installed; otherwise reassemble the "
+                        "volumes with an archive utility before importing."
+                    )
+                else:
+                    self._multipart_hint.setText(
+                        f"⚠  Incomplete split ZIP — {len(parts)} part(s) found; "
+                        f"at least {missing} part(s) missing.\n"
+                        "Place every .zNN volume and the final .zip in the same folder."
+                    )
                 self._multipart_hint.show()
                 return
 

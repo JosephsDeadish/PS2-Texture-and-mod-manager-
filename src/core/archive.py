@@ -21,7 +21,11 @@ Usage:
 """
 
 import logging
+import os
 import re as _re
+import shutil
+import subprocess
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -72,13 +76,34 @@ def is_multipart_archive(path: str) -> bool:
     return bool(
         _NAMED_PART_RE.match(name)
         or _7Z_MULTI_RE.match(name)
-        or _ZIP_SPLIT_RE.match(name)
+        or is_zip_split_archive(path)
     )
 
 
 def is_zip_split_archive(path: str) -> bool:
     """Return True if *path* is a volume of a split ZIP archive."""
-    return bool(_ZIP_SPLIT_RE.match(Path(path).name))
+    parsed = _ZIP_SPLIT_RE.match(Path(path).name)
+    if parsed:
+        return True
+    p = Path(path)
+    if p.suffix.lower() != ".zip":
+        return False
+    return bool(_zip_split_candidates(p.parent, p.stem))
+
+
+def _zip_split_candidates(parent: Path, base: str) -> List[Tuple[int, str]]:
+    try:
+        candidates = []
+        for item in parent.iterdir():
+            if not item.is_file():
+                continue
+            parsed = _ZIP_SPLIT_RE.match(item.name)
+            if parsed and parsed.group("base").casefold() == base.casefold():
+                candidates.append((int(parsed.group("num")), str(item)))
+        return sorted(candidates)
+    except OSError as exc:
+        logger.warning("Could not inspect split ZIP volumes in %s: %s", parent, exc)
+        return []
 
 
 def _parse_multipart(path: str) -> Optional[Tuple]:
@@ -115,8 +140,15 @@ def find_multipart_parts(path: str) -> List[str]:
     """
     parsed = _parse_multipart(path)
     if parsed is None:
-        return []
-    parent, base, _num, kind = parsed
+        p = Path(path)
+        if p.suffix.lower() != ".zip":
+            return []
+        candidates = _zip_split_candidates(p.parent, p.stem)
+        if not candidates:
+            return []
+        parent, base, kind = p.parent, p.stem, "zip_split"
+    else:
+        parent, base, _num, kind = parsed
 
     found: List[Tuple[int, str]] = []
     final = None
@@ -214,17 +246,21 @@ def extract_archive(source_path: str, dest_dir: str) -> List[str]:
 
     # ── Multi-part archives ──────────────────────────────────────────────────
     if is_multipart_archive(source_path):
+        if is_zip_split_archive(source_path):
+            complete, parts, missing = check_multipart_completeness(source_path)
+            final_zip = next(
+                (Path(part) for part in parts if Path(part).suffix.lower() == ".zip"),
+                None,
+            )
+            if not complete or final_zip is None:
+                raise ArchiveError(
+                    f"Split ZIP archive is incomplete ({missing} missing part(s) detected). "
+                    "Ensure all .zNN volumes and the final .zip file are in the same folder."
+                )
+            return _extract_split_zip(final_zip, dest)
+
         parsed = _parse_multipart(source_path)
         kind = parsed[3] if parsed else ""
-
-        if kind == "zip_split":
-            raise ArchiveError(
-                "Split ZIP volumes (.z01 / .z02 / …) are not natively supported.\n"
-                "Please combine all parts manually:\n"
-                "  • On Windows: open the .z01 file with 7-Zip and extract.\n"
-                "  • On Linux/macOS: run  cat *.z0* *.zip | bsdtar -xf -\n"
-                "Then import the resulting folder using ➕ Import."
-            )
 
         if kind == "7z_multi":
             # py7zr finds sibling volumes automatically from the first-part path
@@ -262,6 +298,75 @@ def extract_archive(source_path: str, dest_dir: str) -> List[str]:
         return _extract_rar(src, dest)
     else:
         raise ArchiveError(f"Unsupported archive format: {ext!r}")
+
+
+def _extract_split_zip(src: Path, dest: Path) -> List[str]:
+    """Extract a complete split ZIP through an installed 7-Zip executable."""
+    executable = next(
+        (candidate for name in ("7z", "7zz", "7za", "7z.exe")
+         if (candidate := shutil.which(name))),
+        None,
+    )
+    if not executable:
+        raise ArchiveError(
+            "Extracting split ZIP volumes requires 7-Zip (7z/7zz/7za) on PATH. "
+            "Install 7-Zip or reassemble the archive manually."
+        )
+
+    extracted: List[str] = []
+    with tempfile.TemporaryDirectory(prefix="ps2mod_split_zip_") as staging:
+        try:
+            with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as log_file:
+                result = subprocess.run(
+                    [executable, "x", "-y", "-snl-", "-snh-", f"-o{staging}", str(src)],
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    timeout=300,
+                    check=False,
+                )
+                log_file.seek(0, os.SEEK_END)
+                log_file.seek(max(0, log_file.tell() - 4000))
+                output = log_file.read().strip()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ArchiveError(f"7-Zip could not extract split ZIP: {exc}") from exc
+        if result.returncode:
+            detail = output or "unknown extraction error"
+            raise ArchiveError(f"7-Zip could not extract split ZIP: {detail}")
+
+        staging_root = Path(staging).resolve()
+        destination_root = dest.resolve()
+        staged_files = []
+        for item in Path(staging).rglob("*"):
+            if item.is_symlink():
+                raise ArchiveError(f"Split ZIP contains a symbolic link: {item.relative_to(staging)}")
+            try:
+                item.resolve().relative_to(staging_root)
+            except ValueError as exc:
+                raise ArchiveError(f"Split ZIP contains an unsafe path: {item}") from exc
+            if item.is_file():
+                staged_files.append(item)
+
+        for item in staged_files:
+            relative = item.relative_to(staging)
+            destination = dest / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                destination.resolve().relative_to(destination_root)
+            except ValueError as exc:
+                raise ArchiveError(f"Destination path escapes target folder: {relative}") from exc
+            fd, temporary = tempfile.mkstemp(dir=destination.parent, suffix=".tmp")
+            os.close(fd)
+            try:
+                shutil.copy2(item, temporary)
+                os.replace(temporary, destination)
+            except OSError as exc:
+                try:
+                    Path(temporary).unlink(missing_ok=True)
+                except OSError as cleanup_exc:
+                    logger.warning("Could not remove temporary extracted file %s: %s", temporary, cleanup_exc)
+                raise ArchiveError(f"Could not write extracted file {relative}: {exc}") from exc
+            extracted.append(relative.as_posix())
+    return extracted
 
 
 # ---------------------------------------------------------------------------

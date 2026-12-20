@@ -1833,6 +1833,40 @@ class TestMultipartArchive(unittest.TestCase):
             extract_archive(first, str(dest))
         self.assertEqual(list(dest.iterdir()), [])
 
+    def test_extract_split_zip_uses_7zip_in_staging(self):
+        from types import SimpleNamespace
+        import src.core.archive as archive
+
+        volume = Path(self.tmpdir) / "Split.z01"
+        final = Path(self.tmpdir) / "Split.zip"
+        volume.write_bytes(b"volume")
+        final.write_bytes(b"final")
+        destination = Path(self.tmpdir) / "out"
+
+        def fake_extract(command, **kwargs):
+            staging = Path(next(arg[2:] for arg in command if arg.startswith("-o")))
+            extracted = staging / "game" / "cover.png"
+            extracted.parent.mkdir(parents=True)
+            extracted.write_bytes(b"cover")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with patch.object(archive.shutil, "which", return_value="/usr/bin/7z"), patch.object(
+            archive.subprocess, "run", side_effect=fake_extract,
+        ) as run:
+            files = archive.extract_archive(str(volume), str(destination))
+        self.assertEqual(files, ["game/cover.png"])
+        self.assertEqual((destination / "game" / "cover.png").read_bytes(), b"cover")
+        self.assertEqual(run.call_args.args[0][-1], str(final))
+
+    def test_incomplete_split_zip_is_rejected_before_starting_7zip(self):
+        from src.core.archive import ArchiveError, extract_archive
+        volume = Path(self.tmpdir) / "Split.z01"
+        volume.write_bytes(b"volume")
+        with patch("src.core.archive.subprocess.run") as run:
+            with self.assertRaisesRegex(ArchiveError, "incomplete"):
+                extract_archive(str(volume), str(Path(self.tmpdir) / "out"))
+        run.assert_not_called()
+
     def test_is_archive_recognises_named_parts(self):
         from src.core.archive import is_archive
         self.assertTrue(is_archive("Pack_Part1.zip"))
@@ -2779,7 +2813,7 @@ class TestImportDialogLogging(unittest.TestCase):
         fake._multipart_hint.setText.assert_called()
         fake._multipart_hint.show.assert_called()
 
-    def test_split_zip_warning_does_not_claim_automatic_extraction(self):
+    def test_split_zip_warning_explains_optional_7zip_support(self):
         with self._import_dialog_module() as (module, _):
             fake = type("FakeDialog", (), {})()
             fake._multipart_hint = MagicMock()
@@ -2792,8 +2826,8 @@ class TestImportDialogLogging(unittest.TestCase):
                 )
 
         message = fake._multipart_hint.setText.call_args.args[0]
-        self.assertIn("can't be extracted automatically", message)
-        self.assertNotIn("extracted together", message)
+        self.assertIn("7-Zip if it is installed", message)
+        self.assertIn("reassemble", message)
         fake._multipart_hint.show.assert_called_once()
 
     def test_auto_detect_game_id_failure_shows_manual_entry_hint(self):
