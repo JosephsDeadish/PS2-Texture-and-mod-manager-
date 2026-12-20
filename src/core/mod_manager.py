@@ -21,6 +21,25 @@ from src.models.mod import ConflictInfo, ModInfo, ModStatus, ModType
 
 logger = logging.getLogger(__name__)
 
+def _preserve_corrupt_database(path: Path) -> Path:
+    suffix = 0
+    while True:
+        extra = "" if suffix == 0 else f".{suffix}"
+        backup = path.with_name(f"{path.name}.recovery{extra}")
+        try:
+            with path.open("rb") as source, backup.open("xb") as destination:
+                shutil.copyfileobj(source, destination)
+            logger.warning("Preserved incomplete mod database as %s", backup)
+            return backup
+        except FileExistsError:
+            suffix += 1
+        except OSError:
+            try:
+                backup.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
 
 # ---------------------------------------------------------------------------
 # Texture pack folder-structure helpers
@@ -230,6 +249,8 @@ class ModDatabase:
     def __init__(self):
         _cfg.ensure_dirs()
         self._mods: Dict[str, ModInfo] = {}
+        self._recovery_required = False
+        self._recovery_backup = None
         self._load()
 
     # ------------------------------------------------------------------
@@ -247,6 +268,7 @@ class ModDatabase:
                         "Failed to load mod database %s: expected a JSON object at the top level",
                         db_file,
                     )
+                    self._recovery_required = True
                     self._mods = {}
                     return
                 # Load entries individually so a single corrupt record does not
@@ -257,16 +279,22 @@ class ModDatabase:
                         mods[k] = ModInfo.from_dict(v)
                     except (KeyError, TypeError, ValueError) as exc:
                         logger.warning("Skipping corrupt mod entry %s: %s", k, exc)
+                        self._recovery_required = True
                 self._mods = mods
             except (OSError, json.JSONDecodeError, TypeError) as exc:
                 logger.warning("Failed to load mod database %s: %s", db_file, exc)
+                self._recovery_required = True
                 self._mods = {}
 
     def save(self):
         db_file = _cfg.MODS_DB_FILE
         db_file.parent.mkdir(parents=True, exist_ok=True)
+        if self._recovery_required and self._recovery_backup is None and db_file.exists():
+            self._recovery_backup = _preserve_corrupt_database(db_file)
         data = {k: v.to_dict() for k, v in self._mods.items()}
         _atomic_json_write(db_file, data)
+        self._recovery_required = False
+        self._recovery_backup = None
 
     # ------------------------------------------------------------------
     # CRUD

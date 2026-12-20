@@ -123,6 +123,7 @@
 - List and export individual saves
 - **Import** a raw dump or **Copy** a save between cards using an exact-source/destination confirmation (defaults to No). These are best-effort raw page writes, not full save-archive operations; close PCSX2 first and use mymc when archive compatibility is needed
 - Every confirmed import/copy first creates a full destination-card image in its adjacent `backups` folder; a failed backup cancels the write. Success and write-failure messages include the backup path for manual recovery
+- Raw memory-card writes stage and sync a complete replacement image before atomically replacing the original card
 - **Backup** any card with a timestamped copy. Repeated backups use unique names and never replace existing files, including when created within the same second
 - Search save names and directory IDs, with saved sorting and selection preserved across filters
 - Clear empty-state actions and selection-aware controls; browsed cards survive refresh and new cards open automatically
@@ -297,6 +298,10 @@ python -m unittest discover -q
 
 Unit tests covering core logic, catalogue integrity, multi-part archive detection,
 texture structure normalization, PNACH merging, memory card operations, and more.
+
+If configuration or the mod database cannot be read, the original is preserved
+as `config.json.corrupt` or `mods.json.recovery` before a later save replaces the
+unreadable content. Numbered suffixes are used when a recovery copy already exists.
 
 ---
 

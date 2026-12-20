@@ -181,6 +181,50 @@ class TestConfigManager(unittest.TestCase):
         finally:
             cm.CONFIG_FILE = orig_file
 
+    def test_saving_after_invalid_config_preserves_recovery_copy(self):
+        import json
+        import src.core.config_manager as cm
+
+        config_file = Path(self.tmpdir) / "config.json"
+        original = "[]"
+        config_file.write_text(original, encoding="utf-8")
+        previous = cm.CONFIG_FILE
+        cm.CONFIG_FILE = config_file
+        try:
+            with self.assertLogs("src.core.config_manager", level="WARNING"):
+                config = load_config()
+            self.assertTrue(config.first_run)
+            save_config(config)
+            self.assertTrue(json.loads(config_file.read_text(encoding="utf-8"))["first_run"])
+            self.assertEqual(
+                (Path(self.tmpdir) / "config.json.corrupt").read_text(encoding="utf-8"),
+                original,
+            )
+        finally:
+            cm.CONFIG_FILE = previous
+
+    def test_invalid_config_save_failure_keeps_original_and_recovery_copy(self):
+        import src.core.config_manager as cm
+
+        config_file = Path(self.tmpdir) / "config.json"
+        original = "{malformed"
+        config_file.write_text(original, encoding="utf-8")
+        previous = cm.CONFIG_FILE
+        cm.CONFIG_FILE = config_file
+        try:
+            with self.assertLogs("src.core.config_manager", level="WARNING"):
+                config = load_config()
+            with patch("src.core.config_manager.json.dump", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    save_config(config)
+            self.assertEqual(config_file.read_text(encoding="utf-8"), original)
+            self.assertEqual(
+                (Path(self.tmpdir) / "config.json.corrupt").read_text(encoding="utf-8"),
+                original,
+            )
+        finally:
+            cm.CONFIG_FILE = previous
+
     def test_detect_pcsx2_paths_existing(self):
         root = Path(self.tmpdir) / "pcsx2"
         (root / "textures").mkdir(parents=True)
@@ -316,6 +360,40 @@ class TestModDatabase(unittest.TestCase):
 
         db = self._make_db()
         self.assertEqual(db.all(), [])
+
+    def test_saving_after_corrupt_database_preserves_recovery_copy(self):
+        import src.core.config_manager as cm
+        from src.core.mod_manager import ModDatabase
+
+        original = "{not valid json"
+        cm.MODS_DB_FILE.write_text(original, encoding="utf-8")
+        db = self._make_db()
+        db.add(ModInfo(id="new", name="New", mod_type=ModType.TEXTURE_PACK, path="/new"))
+        self.assertEqual(
+            (Path(self.tmpdir) / "mods.json.recovery").read_text(encoding="utf-8"),
+            original,
+        )
+        self.assertEqual(ModDatabase().get("new").name, "New")
+
+    def test_saving_after_corrupt_records_preserves_original_database(self):
+        import json
+        import src.core.config_manager as cm
+
+        good = ModInfo(id="good", name="Good", mod_type=ModType.TEXTURE_PACK, path="/good")
+        raw_good = good.to_dict()
+        original = json.dumps({
+            "good": raw_good,
+            "bad": {"id": "bad", "mod_type": "not-a-real-type"},
+        })
+        cm.MODS_DB_FILE.write_text(original, encoding="utf-8")
+        db = self._make_db()
+        db.add(ModInfo(id="new", name="New", mod_type=ModType.PNACH, path="/new"))
+        self.assertEqual(
+            (Path(self.tmpdir) / "mods.json.recovery").read_text(encoding="utf-8"),
+            original,
+        )
+        reloaded = self._make_db()
+        self.assertEqual({mod.id for mod in reloaded.all()}, {"good", "new"})
 
     def test_load_with_non_object_root_returns_empty(self):
         import json
@@ -2608,6 +2686,24 @@ class TestMemoryCardWrite(unittest.TestCase):
             import_raw_save(str(card), str(card), "SELF-IMPORT-SAVE")
 
         self.assertEqual(card.read_bytes(), original)
+
+    def test_import_raw_save_replace_failure_preserves_original_card(self):
+        from src.core.memory_card import MemoryCardError, import_raw_save
+
+        card = Path(self._make_card("AtomicImport.ps2"))
+        with card.open("r+b") as output:
+            output.seek(8192)
+            output.write(b"ATOMIC-SAVE-ID")
+        original = card.read_bytes()
+        source = Path(self.tmpdir) / "replacement.bin"
+        source.write_bytes(b"ATOMIC-SAVE-ID" + b"\x00" * 512)
+
+        with patch("src.core.memory_card.os.replace", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(MemoryCardError, "Import failed"):
+                import_raw_save(str(source), str(card), "ATOMIC-SAVE-ID")
+
+        self.assertEqual(card.read_bytes(), original)
+        self.assertEqual(list(Path(self.tmpdir).glob(".AtomicImport.ps2.*.tmp")), [])
 
     def test_import_raw_save_rejects_hard_link_alias(self):
         from src.core.memory_card import MemoryCardError, import_raw_save

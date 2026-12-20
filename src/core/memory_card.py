@@ -17,7 +17,9 @@ References:
 
 import logging
 import os
+import shutil
 import struct
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
@@ -316,8 +318,24 @@ def import_raw_save(src_path: str, memcard_path: str, save_name: str) -> bool:
             card_data[used_end : used_end + len(save_data)] = save_data
             found = False
 
-        with open(memcard_path, "wb") as f:
-            f.write(card_data)
+        fd, staged_path = tempfile.mkstemp(
+            dir=str(Path(memcard_path).parent),
+            prefix=f".{Path(memcard_path).name}.",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(card_data)
+                f.flush()
+                os.fsync(f.fileno())
+            shutil.copystat(memcard_path, staged_path)
+            os.replace(staged_path, memcard_path)
+        except BaseException:
+            try:
+                os.unlink(staged_path)
+            except OSError as cleanup_exc:
+                logger.warning("Could not remove staged memory card %s: %s", staged_path, cleanup_exc)
+            raise
 
         return found
     except OSError as exc:

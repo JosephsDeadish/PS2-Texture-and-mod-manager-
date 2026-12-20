@@ -3,12 +3,16 @@
 import json
 import logging
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
 from src.models.mod import AppConfig
 
 logger = logging.getLogger(__name__)
+
+_CONFIG_LOAD_FAILED = False
+_CONFIG_RECOVERY_BACKUP: Path | None = None
 
 # ---------------------------------------------------------------------------
 # README content placed in the user_catalogue directory
@@ -157,21 +161,59 @@ def ensure_dirs():
 
 def load_config() -> AppConfig:
     """Load configuration from disk."""
+    global _CONFIG_LOAD_FAILED, _CONFIG_RECOVERY_BACKUP
+    _CONFIG_LOAD_FAILED = False
+    _CONFIG_RECOVERY_BACKUP = None
     ensure_dirs()
     if CONFIG_FILE.exists():
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("expected a JSON object at the top level")
             return AppConfig.from_dict(data)
         except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
             logger.warning("Failed to load config file %s: %s", CONFIG_FILE, exc)
+            _CONFIG_LOAD_FAILED = True
+        except ValueError as exc:
+            logger.warning("Failed to load config file %s: %s", CONFIG_FILE, exc)
+            _CONFIG_LOAD_FAILED = True
     return AppConfig()
+
+
+def _backup_unreadable_config() -> None:
+    global _CONFIG_RECOVERY_BACKUP
+    if not _CONFIG_LOAD_FAILED or _CONFIG_RECOVERY_BACKUP is not None or not CONFIG_FILE.exists():
+        return
+    suffix = 0
+    while True:
+        extra = "" if suffix == 0 else f".{suffix}"
+        backup = CONFIG_FILE.with_name(f"{CONFIG_FILE.name}.corrupt{extra}")
+        try:
+            with CONFIG_FILE.open("rb") as source, backup.open("xb") as destination:
+                shutil.copyfileobj(source, destination)
+            _CONFIG_RECOVERY_BACKUP = backup
+            logger.warning(
+                "Preserved unreadable configuration as %s before replacing it",
+                backup,
+            )
+            return
+        except FileExistsError:
+            suffix += 1
+        except OSError:
+            try:
+                backup.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
 
 def save_config(config: AppConfig):
     """Save configuration to disk without replacing it until the write succeeds."""
+    global _CONFIG_LOAD_FAILED, _CONFIG_RECOVERY_BACKUP
     ensure_dirs()
     CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _backup_unreadable_config()
     fd, tmp_path = tempfile.mkstemp(
         dir=str(CONFIG_FILE.parent),
         prefix=f".{CONFIG_FILE.name}.",
@@ -183,6 +225,8 @@ def save_config(config: AppConfig):
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, CONFIG_FILE)
+        _CONFIG_LOAD_FAILED = False
+        _CONFIG_RECOVERY_BACKUP = None
     except BaseException:
         try:
             os.unlink(tmp_path)
