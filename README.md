@@ -212,6 +212,7 @@
 - Search names, source URLs, and notes alongside status, type, and partial serial filters
 - Saved search and sorting: newest, oldest, name, or size; Game Save includes legacy and current records
 - Debounced local filtering avoids re-reading the log while typing; visible history reloads when the log changes
+- Malformed or unreadable history remains viewable as an empty/error state but is never overwritten by append, delete, or clear operations; fix or back up the log before retrying
 - Two-line entries, scrollable details, visible-result counts, and one-click recovery from empty filters
 - **Review Download…** opens a new, editable download from a selected history entry's name, type, serial, and HTTP(S) source; nothing starts automatically and the original record is kept
 - History sources may be web pages: replace the file URL when needed; downloading again is not a resume or repair and can create a duplicate mod
