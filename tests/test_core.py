@@ -14343,34 +14343,55 @@ class TestModPanelEmptyState(unittest.TestCase):
 
     def test_mod_row_conflict_button_is_actionable_even_when_shadowed(self):
         self._import_mod_panel()
-        from src.ui import widgets
-        for shadowed in (False, True):
-            with self.subTest(shadowed=shadowed):
-                mod = ModInfo(id="a", name="A pack", mod_type=ModType.TEXTURE_PACK, path="/mods/a", enabled=False)
-                row = MagicMock(
-                    mod=mod, has_conflict=True, is_shadowed=shadowed,
-                    validation_errors=0, validation_warnings=0, tooltip_mode="normal",
-                )
-                qt = SimpleNamespace(AlignmentFlag=SimpleNamespace(AlignCenter=0))
-                buttons = MagicMock()
-                checkbox = MagicMock()
-                with patch.multiple(
-                    widgets, QLabel=MagicMock(), QHBoxLayout=MagicMock(),
-                    QVBoxLayout=MagicMock(), QPushButton=buttons,
-                    QCheckBox=checkbox, QFrame=MagicMock(), QSizePolicy=MagicMock(), Qt=qt,
-                ):
-                    widgets.ModItemWidget._build_ui(row)
-                calls = buttons.call_args_list
-                self.assertIn(unittest.mock.call("⚠ Review conflicts"), calls)
-                button = buttons.return_value
-                review_callback = button.clicked.connect.call_args_list[0].args[0]
-                review_callback()
-                row.conflicts_requested.emit.assert_called_once_with()
-                checkbox.assert_called_once_with("Disabled")
-                row.toggle.setAccessibleName.assert_called_once_with("Enable or disable A pack")
-                toggle_callback = row.toggle.toggled.connect.call_args_list[0].args[0]
-                toggle_callback(True)
-                row.toggle.setText.assert_called_with("Enabled")
+        import importlib
+        import sys
+        import src.ui
+
+        previous_widgets_attr = getattr(src.ui, "widgets", None)
+        had_widgets_attr = hasattr(src.ui, "widgets")
+        try:
+            with TestWidgetsLogging()._stub_widget_modules():
+                sys.modules.pop("src.ui.widgets", None)
+                if hasattr(src.ui, "widgets"):
+                    del src.ui.widgets
+                widgets = importlib.import_module("src.ui.widgets")
+                for shadowed in (False, True):
+                    with self.subTest(shadowed=shadowed):
+                        mod = ModInfo(
+                            id="a", name="A pack", mod_type=ModType.TEXTURE_PACK,
+                            path="/mods/a", enabled=False,
+                        )
+                        row = MagicMock(
+                            mod=mod, has_conflict=True, is_shadowed=shadowed,
+                            validation_errors=0, validation_warnings=0, tooltip_mode="normal",
+                        )
+                        qt = SimpleNamespace(AlignmentFlag=SimpleNamespace(AlignCenter=0))
+                        buttons = MagicMock()
+                        checkbox = MagicMock()
+                        with patch.multiple(
+                            widgets, QLabel=MagicMock(), QHBoxLayout=MagicMock(),
+                            QVBoxLayout=MagicMock(), QPushButton=buttons,
+                            QCheckBox=checkbox, QFrame=MagicMock(), QSizePolicy=MagicMock(), Qt=qt,
+                        ):
+                            widgets.ModItemWidget._build_ui(row)
+                        calls = buttons.call_args_list
+                        self.assertIn(unittest.mock.call("⚠ Review conflicts"), calls)
+                        button = buttons.return_value
+                        review_callback = button.clicked.connect.call_args_list[0].args[0]
+                        review_callback()
+                        row.conflicts_requested.emit.assert_called_once_with()
+                        checkbox.assert_called_once_with("Disabled")
+                        row.toggle.setAccessibleName.assert_called_once_with(
+                            "Enable or disable A pack"
+                        )
+                        toggle_callback = row.toggle.toggled.connect.call_args_list[0].args[0]
+                        toggle_callback(True)
+                        row.toggle.setText.assert_called_with("Enabled")
+        finally:
+            if had_widgets_attr:
+                src.ui.widgets = previous_widgets_attr
+            elif hasattr(src.ui, "widgets"):
+                del src.ui.widgets
 
 
 class TestLibraryPanelStatePersistence(unittest.TestCase):
