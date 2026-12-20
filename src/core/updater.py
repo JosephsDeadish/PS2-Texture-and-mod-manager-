@@ -140,20 +140,14 @@ class UpdateChecker:
                     logger.warning("Unexpected update-check failure for %s: %s", mod.id, exc)
                     mod_id, has_update = mod.id, None
                 if has_update is not None:
-                    current = self.db.get(mod_id)
-                    if current is None or (
-                        current.source_url, current.version
-                    ) != (checked_source, checked_version):
-                        has_update = None
-                    elif current.has_update != has_update:
-                        previous = current.has_update
-                        current.has_update = has_update
-                        try:
-                            self.db.update(current)
-                        except Exception as exc:
-                            current.has_update = previous
+                    try:
+                        if not self.db.apply_update_status(
+                            mod_id, checked_source, checked_version, has_update
+                        ):
                             has_update = None
-                            logger.warning("Failed to persist update flag for %s: %s", mod.id, exc)
+                    except Exception as exc:
+                        has_update = None
+                        logger.warning("Failed to persist update flag for %s: %s", mod.id, exc)
                 if has_update is True:
                     updates += 1
                 if on_result:

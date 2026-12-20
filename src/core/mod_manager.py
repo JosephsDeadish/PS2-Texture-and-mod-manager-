@@ -249,8 +249,10 @@ class ModDatabase:
     """Persistent mod database backed by JSON."""
 
     def __init__(self):
+        import threading
         _cfg.ensure_dirs()
         self._mods: Dict[str, ModInfo] = {}
+        self._lock = threading.RLock()
         self._recovery_required = False
         self._recovery_backup = None
         self._load()
@@ -289,52 +291,76 @@ class ModDatabase:
                 self._mods = {}
 
     def save(self):
-        db_file = _cfg.MODS_DB_FILE
-        db_file.parent.mkdir(parents=True, exist_ok=True)
-        if self._recovery_required and self._recovery_backup is None and db_file.exists():
-            self._recovery_backup = _preserve_corrupt_database(db_file)
-        data = {k: v.to_dict() for k, v in self._mods.items()}
-        _atomic_json_write(db_file, data)
-        self._recovery_required = False
-        self._recovery_backup = None
+        with self._lock:
+            db_file = _cfg.MODS_DB_FILE
+            db_file.parent.mkdir(parents=True, exist_ok=True)
+            if self._recovery_required and self._recovery_backup is None and db_file.exists():
+                self._recovery_backup = _preserve_corrupt_database(db_file)
+            data = {k: v.to_dict() for k, v in self._mods.items()}
+            _atomic_json_write(db_file, data)
+            self._recovery_required = False
+            self._recovery_backup = None
 
     # ------------------------------------------------------------------
     # CRUD
     # ------------------------------------------------------------------
 
     def add(self, mod: ModInfo):
-        previous = self._mods.get(mod.id)
-        self._mods[mod.id] = mod
-        try:
-            self.save()
-        except Exception:
-            if previous is None:
-                self._mods.pop(mod.id, None)
-            else:
-                self._mods[mod.id] = previous
-            raise
+        with self._lock:
+            previous = self._mods.get(mod.id)
+            self._mods[mod.id] = mod
+            try:
+                self.save()
+            except Exception:
+                if previous is None:
+                    self._mods.pop(mod.id, None)
+                else:
+                    self._mods[mod.id] = previous
+                raise
 
     def remove(self, mod_id: str):
-        previous = self._mods.pop(mod_id, None)
-        try:
-            self.save()
-        except Exception:
-            if previous is not None:
-                self._mods[mod_id] = previous
-            raise
+        with self._lock:
+            previous = self._mods.pop(mod_id, None)
+            try:
+                self.save()
+            except Exception:
+                if previous is not None:
+                    self._mods[mod_id] = previous
+                raise
 
     def get(self, mod_id: str) -> Optional[ModInfo]:
-        return self._mods.get(mod_id)
+        with self._lock:
+            return self._mods.get(mod_id)
 
     def all(self) -> List[ModInfo]:
-        return list(self._mods.values())
+        with self._lock:
+            return list(self._mods.values())
 
     def by_type(self, mod_type: ModType) -> List[ModInfo]:
-        return [m for m in self._mods.values() if m.mod_type == mod_type]
+        with self._lock:
+            return [m for m in self._mods.values() if m.mod_type == mod_type]
 
     def update(self, mod: ModInfo):
-        self._mods[mod.id] = mod
-        self.save()
+        with self._lock:
+            self._mods[mod.id] = mod
+            self.save()
+
+    def apply_update_status(self, mod_id: str, source: str, version: str, has_update: bool) -> bool:
+        """Persist a check only if the mod and checked metadata are still current."""
+        with self._lock:
+            mod = self._mods.get(mod_id)
+            if mod is None or (mod.source_url, mod.version) != (source, version):
+                return False
+            if mod.has_update == has_update:
+                return True
+            previous = mod.has_update
+            mod.has_update = has_update
+            try:
+                self.save()
+            except Exception:
+                mod.has_update = previous
+                raise
+            return True
 
 
 class ModManager:

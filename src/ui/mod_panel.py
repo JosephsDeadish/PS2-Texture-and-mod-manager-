@@ -1281,10 +1281,10 @@ class ModPanel(BasePanel):
                 self._ids = set(mod_ids)
             def all(self):
                 return [m for m in self._db.all() if m.id in self._ids]
-            def get(self, mod_id):
-                return self._db.get(mod_id) if mod_id in self._ids else None
-            def update(self, mod):
-                return self._db.update(mod)
+            def apply_update_status(self, mod_id, source, version, has_update):
+                return mod_id in self._ids and self._db.apply_update_status(
+                    mod_id, source, version, has_update
+                )
 
         scoped_db = _ScopedDB(self.db, [m.id for m in mods_with_source])
         self._update_checker = UpdateChecker(scoped_db)

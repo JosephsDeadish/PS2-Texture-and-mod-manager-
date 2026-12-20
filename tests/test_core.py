@@ -2887,12 +2887,50 @@ class TestUpdateChecker(unittest.TestCase):
         checker = UpdateChecker(db)
         callback = MagicMock()
         with patch("src.core.updater._check_single_mod", return_value=(mod.id, True)), \
-             patch.object(db, "update", side_effect=OSError("disk full")):
+             patch.object(db, "save", side_effect=OSError("disk full")):
             with self.assertLogs("src.core.updater", level="WARNING"):
                 checker.start(on_result=callback)
                 checker._thread.join(timeout=3)
         self.assertFalse(mod.has_update)
         callback.assert_called_once_with(mod.id, None)
+
+    def test_removal_cannot_race_with_update_status_persistence(self):
+        import threading
+        from src.core.updater import UpdateChecker
+
+        db = ModDatabase()
+        mod = ModInfo(id="test", name="Test", mod_type=ModType.TEXTURE_PACK, path="/tmp")
+        db.add(mod)
+        checker = UpdateChecker(db)
+        entered, release, removed = threading.Event(), threading.Event(), threading.Event()
+        save = db.save
+
+        def delayed_save():
+            if threading.current_thread() is checker._thread:
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("update save was not released")
+            save()
+
+        def remove():
+            db.remove(mod.id)
+            removed.set()
+
+        with patch("src.core.updater._check_single_mod", return_value=(mod.id, True)), \
+             patch.object(db, "save", side_effect=delayed_save):
+            checker.start()
+            remover = threading.Thread(target=remove)
+            try:
+                self.assertTrue(entered.wait(3))
+                remover.start()
+                self.assertFalse(removed.wait(0.1))
+            finally:
+                release.set()
+            checker._thread.join(timeout=3)
+            remover.join(timeout=3)
+        self.assertTrue(removed.is_set())
+        self.assertIsNone(db.get(mod.id))
+        self.assertIsNone(ModDatabase().get(mod.id))
 
     def test_checker_no_update_for_mod_without_url(self):
         """Mod without source_url should never report has_update=True."""
