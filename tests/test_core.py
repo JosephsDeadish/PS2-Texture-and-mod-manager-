@@ -21,6 +21,13 @@ from src.core.config_manager import detect_pcsx2_paths, load_config, save_config
 from src.core.mod_manager import ModDatabase, ModManager
 
 
+def _enter_context(test_case: unittest.TestCase, context_manager):
+    """Enter a context manager and register cleanup; compatible with Python 3.10."""
+    result = context_manager.__enter__()
+    test_case.addCleanup(context_manager.__exit__, None, None, None)
+    return result
+
+
 class TestModInfoSerialization(unittest.TestCase):
     """Test ModInfo serialization round-trip."""
 
@@ -2807,7 +2814,9 @@ class TestEditModDialogWorkflows(unittest.TestCase):
 
     def setUp(self):
         from types import MethodType, SimpleNamespace
-        self.module, self.message_box = self.enterContext(TestImportDialogLogging()._import_dialog_module())
+        self.module, self.message_box = _enter_context(
+            self, TestImportDialogLogging()._import_dialog_module()
+        )
         self.dialog_type = self.module.EditModDialog
         self.mod = ModInfo("m", "Original", ModType.TEXTURE_PACK, "/p",
                            game_id="SLUS-20062", description="<b>Literal notes</b>", tags=["hd"])
@@ -2837,8 +2846,10 @@ class TestEditModDialogWorkflows(unittest.TestCase):
             setattr(self.dialog, name, MethodType(getattr(self.dialog_type, name), self.dialog))
         self.dialog._original_meta = self.dialog._draft()
         self.relay = MagicMock()
-        self.enterContext(patch.object(self.module, "_ThumbnailResult", return_value=self.relay))
-        self.warning = self.enterContext(patch.object(self.message_box, "warning", create=True))
+        _enter_context(self, patch.object(self.module, "_ThumbnailResult", return_value=self.relay))
+        self.warning = _enter_context(
+            self, patch.object(self.message_box, "warning", create=True)
+        )
 
     def test_validation_and_readiness_cover_required_fields_and_malformed_urls(self):
         cases = [
@@ -25833,7 +25844,7 @@ class TestModProfilesDialogWorkflows(unittest.TestCase):
         from types import MethodType, SimpleNamespace
         from src.core.mod_profile import ModProfileManager
 
-        self.enterContext(TestWidgetsLogging()._stub_widget_modules())
+        _enter_context(self, TestWidgetsLogging()._stub_widget_modules())
         import importlib
         import src.ui
         previous_widgets_attr = getattr(src.ui, "widgets", None)
@@ -25852,7 +25863,7 @@ class TestModProfilesDialogWorkflows(unittest.TestCase):
         widgets = importlib.import_module("src.ui.widgets")
         self.widgets = widgets
         self.dialog_type = widgets.ModProfilesDialog
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.tmp = _enter_context(self, tempfile.TemporaryDirectory())
         self.pm = ModProfileManager(str(Path(self.tmp) / "profiles.json"))
         self.pm.create_profile("HD", "Graphics", ["on", "missing", "on"])
         self.pm.create_profile("Vanilla")
@@ -25871,13 +25882,25 @@ class TestModProfilesDialogWorkflows(unittest.TestCase):
         for name in ("_profile_preview", "_persist_profiles"):
             setattr(self.dialog, name, MethodType(getattr(self.dialog_type, name), self.dialog))
         self.input = SimpleNamespace(getText=MagicMock())
-        self.enterContext(patch.object(sys.modules["PyQt6.QtWidgets"], "QInputDialog", self.input, create=True))
-        self.enterContext(patch.object(
-            widgets.QMessageBox, "StandardButton", SimpleNamespace(Yes=1, No=2), create=True,
-        ))
-        self.question = self.enterContext(patch.object(widgets.QMessageBox, "question", return_value=1, create=True))
-        self.critical = self.enterContext(patch.object(widgets.QMessageBox, "critical", create=True))
-        self.warning = self.enterContext(patch.object(widgets.QMessageBox, "warning", create=True))
+        _enter_context(
+            self,
+            patch.object(sys.modules["PyQt6.QtWidgets"], "QInputDialog", self.input, create=True),
+        )
+        _enter_context(
+            self,
+            patch.object(
+                widgets.QMessageBox, "StandardButton", SimpleNamespace(Yes=1, No=2), create=True,
+            ),
+        )
+        self.question = _enter_context(
+            self, patch.object(widgets.QMessageBox, "question", return_value=1, create=True)
+        )
+        self.critical = _enter_context(
+            self, patch.object(widgets.QMessageBox, "critical", create=True)
+        )
+        self.warning = _enter_context(
+            self, patch.object(widgets.QMessageBox, "warning", create=True)
+        )
 
     def test_preview_deduplicates_missing_ids_and_reports_changes(self):
         _mods, installed, missing, enable, disable = self.dialog._profile_preview(self.pm.get_profile("HD"))
@@ -26075,7 +26098,10 @@ class TestModProfilesDialogWorkflows(unittest.TestCase):
         self.dialog._profile_list = MagicMock()
         self.dialog._on_selection_changed = MagicMock()
         self.dialog._search_edit.text.return_value = "graphics"
-        self.enterContext(patch.object(self.widgets, "QListWidgetItem", side_effect=lambda text: MagicMock()))
+        _enter_context(
+            self,
+            patch.object(self.widgets, "QListWidgetItem", side_effect=lambda text: MagicMock()),
+        )
         self.dialog_type._refresh(self.dialog)
         self.dialog._profile_list.setCurrentRow.assert_called_with(0)
         self.dialog._count_lbl.setText.assert_called_with("Showing 1 of 2 profiles")
@@ -26095,7 +26121,7 @@ class TestModProfileBatchDeployment(unittest.TestCase):
         from src.core.mod_manager import ModManager
         from src.models.mod import AppConfig, ModInfo, ModType
 
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.tmp = _enter_context(self, tempfile.TemporaryDirectory())
         self.root = Path(self.tmp)
         self.target = self.root / "target"
         self.target.mkdir()
