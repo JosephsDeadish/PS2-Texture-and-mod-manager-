@@ -1056,7 +1056,13 @@ class ModManager:
                     )
                     continue
                 try:
-                    _atomic_copy_cover(src, target / src.name)
+                    _atomic_copy_cover(
+                        src, target / src.name, validate_png=src.suffix.lower() == ".png",
+                    )
+                except ValueError as exc:
+                    logger.warning("Skipping invalid PNG cover %s: %s", src, exc)
+                    warnings.append(f"Cover art '{mod.name}' is not a valid PNG: {exc}")
+                    continue
                 except OSError as exc:
                     logger.warning("Could not deploy cover art %s: %s", src, exc)
                     warnings.append(f"Cover art '{mod.name}' could not be copied: {exc}")

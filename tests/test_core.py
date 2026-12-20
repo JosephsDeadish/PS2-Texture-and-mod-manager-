@@ -6465,9 +6465,8 @@ class TestCoverArtDeploy(unittest.TestCase):
         mod_dir = os.path.join(self.storage, "NoSerial")
         os.makedirs(mod_dir, exist_ok=True)
         img_path = os.path.join(mod_dir, "my_cover.png")
-        import struct, zlib
-        with open(img_path, 'wb') as f:
-            f.write(b'\x89PNG\r\n\x1a\n' + b'\x00' * 8)  # minimal stub
+        from PIL import Image
+        Image.new("RGB", (1, 1), color="white").save(img_path)
         import uuid
         mod = ModInfo(
             id=str(uuid.uuid4()),
@@ -6485,6 +6484,15 @@ class TestCoverArtDeploy(unittest.TestCase):
         self.assertEqual(count, 1)
         # Should exist under original name
         self.assertTrue(os.path.exists(os.path.join(self.target, "my_cover.png")))
+
+    def test_invalid_png_without_serial_is_not_copied(self):
+        from src.core.mod_manager import ModManager
+        image = self._make_cover("InvalidNoSerial", "")
+        Path(image.path).write_bytes(b"not png")
+        count, warnings = ModManager(self.db).deploy(ModType.COVER_ART, self.target)
+        self.assertEqual(count, 0)
+        self.assertFalse((Path(self.target) / Path(image.path).name).exists())
+        self.assertTrue(any("not a valid PNG" in warning for warning in warnings))
 
 
 class TestShadowedMods(unittest.TestCase):
@@ -26842,8 +26850,10 @@ class TestModProfileBatchDeployment(unittest.TestCase):
 
     def test_disable_removes_renamed_cover_output(self):
         from src.models.mod import ModType
+        from PIL import Image
         self.mods[0].mod_type = ModType.COVER_ART
         self.mods[0].game_id = "SLUS-20062"
+        Image.new("RGB", (1, 1), color="white").save(Path(self.mods[0].path) / "0.png")
         self.config.cover_art_path = str(self.target)
         self.manager.deploy(ModType.COVER_ART, str(self.target))
         canonical = self.target / "SLUS-20062.png"
