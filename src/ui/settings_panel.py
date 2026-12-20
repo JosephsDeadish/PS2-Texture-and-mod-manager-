@@ -299,10 +299,8 @@ class SettingsPanel(BasePanel):
             "A free mod manager for PCSX2.<br><br>"
             "Manage texture packs, PNACH patches, cover art, memory cards, and cheats "
             "all in one place.<br><br>"
-            f'If you enjoy this app, please consider supporting the developer on '
-            f'<a href="{PATREON_URL}" style="color:#f96854;">Patreon</a>!'
+            "If you enjoy this app, please consider supporting the developer with the button below."
         )
-        about_lbl.setOpenExternalLinks(True)
         about_lbl.setWordWrap(True)
         about_lbl.setStyleSheet("color: #9090b0; font-size: 12px; line-height: 1.6;")
         layout.addWidget(about_lbl)
