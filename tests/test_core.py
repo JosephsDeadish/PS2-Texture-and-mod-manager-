@@ -4748,6 +4748,10 @@ class TestWidgetsLogging(unittest.TestCase):
             "openUrl": staticmethod(lambda *args, **kwargs: True),
         })
 
+        pyqt_pkg.QtCore = qtcore
+        pyqt_pkg.QtWidgets = qtwidgets
+        pyqt_pkg.QtGui = qtgui
+
         return patch.dict(
             sys.modules,
             {
@@ -4757,6 +4761,13 @@ class TestWidgetsLogging(unittest.TestCase):
                 "PyQt6.QtGui": qtgui,
             },
         )
+
+    def test_widget_stubs_expose_submodules_on_package(self):
+        with self._stub_widget_modules():
+            import PyQt6
+
+            for name in ("QtCore", "QtGui", "QtWidgets"):
+                self.assertIs(getattr(PyQt6, name), sys.modules[f"PyQt6.{name}"])
 
     def test_custom_card_save_failure_logs_warning(self):
         import sys
@@ -9936,12 +9947,13 @@ class TestBrowsePanelStatePersistence(unittest.TestCase):
             relay = MagicMock()
             with patch("src.core.downloader.fetch_gametdb_art",
                        side_effect=[OSError("offline"), None, "/saved"]) as fetch:
-                with self.assertLogs("src.ui.browse_panel", level="WARNING"):
+                with patch.object(module.logger, "warning") as warning:
                     module._run_cover_job(relay, "r", "bulk", {
                         "serials": serials, "destination": directory,
                         "region": "EN", "skip_existing": True,
                     }, threading.Event())
             self.assertEqual(fetch.call_count, 3)
+            warning.assert_called_once_with("Could not download cover for %s: %s", serials[1][0], unittest.mock.ANY)
         payload = relay.finished.emit.call_args.args[1]
         self.assertEqual((payload["ok"], payload["skipped"], payload["failed"]), (1, 1, 2))
         self.assertEqual(payload["remaining"], list(serials[1:3]))
@@ -26916,6 +26928,18 @@ class TestWave53LoadOrderManager(unittest.TestCase):
             Path(f"{self.order_file}.corrupt").read_text(encoding="utf-8"),
             original,
         )
+
+    def test_load_partially_invalid_orders_preserves_original_before_save(self):
+        from src.core.load_order_manager import LoadOrderManager
+
+        original = '{"orders": {"SLUS-20062": ["pack-1"], "SCUS-97232": "invalid"}}'
+        Path(self.order_file).write_text(original, encoding="utf-8")
+        with self.assertLogs("src.core.load_order_manager", level="WARNING"):
+            lom = LoadOrderManager(self.order_file)
+        self.assertEqual(lom.get_order("SLUS-20062"), ["pack-1"])
+        lom.save()
+        self.assertEqual(Path(f"{self.order_file}.corrupt").read_text(encoding="utf-8"), original)
+        self.assertEqual(LoadOrderManager(self.order_file).get_order("SLUS-20062"), ["pack-1"])
 
     def test_clear_removes_all(self):
         from src.core.load_order_manager import LoadOrderManager

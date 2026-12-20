@@ -110,6 +110,13 @@ class LoadOrderManager:
             for serial, lst in orders.items():
                 if isinstance(lst, list):
                     self._orders[serial] = [str(x) for x in lst]
+                else:
+                    logger.warning(
+                        "Invalid load order for %s in %s: expected a list",
+                        serial,
+                        self._path,
+                    )
+                    self._load_failed = True
         except (OSError, json.JSONDecodeError, TypeError) as exc:
             logger.warning("Failed to load load-order file %s: %s", self._path, exc)
             self._load_failed = True
