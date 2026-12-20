@@ -17633,6 +17633,35 @@ class TestGameLibrary(unittest.TestCase):
                             with self.assertRaises(PermissionError):
                                 self.scan_library(directory, strict=True, recursive=recursive)
 
+    def test_flat_scan_skips_entry_errors_and_strict_scan_raises(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as directory:
+            game_path = Path(directory, "SLUS-20891.iso")
+            game_path.write_bytes(b"disc")
+            good_entry = SimpleNamespace(
+                name=game_path.name,
+                path=str(game_path),
+                is_file=lambda **_kwargs: True,
+                is_dir=lambda **_kwargs: False,
+            )
+            bad_entry = SimpleNamespace(
+                name="flaky.iso",
+                path=str(Path(directory, "flaky.iso")),
+                is_file=MagicMock(side_effect=OSError("stale directory entry")),
+                is_dir=MagicMock(),
+            )
+            with patch("src.core.game_library.os.scandir", return_value=[good_entry, bad_entry]):
+                with self.assertLogs("src.core.game_library", level="WARNING") as logs:
+                    games = self.scan_library(directory)
+            self.assertEqual([game.filename for game in games], [game_path.name])
+            self.assertTrue(any("Could not inspect game library entry" in msg for msg in logs.output))
+
+            with patch("src.core.game_library.os.scandir", return_value=[good_entry, bad_entry]):
+                with self.assertLogs("src.core.game_library", level="WARNING"):
+                    with self.assertRaisesRegex(OSError, "stale directory entry"):
+                        self.scan_library(directory, strict=True)
+
     # ── Extension filtering ──────────────────────────────────────────────────
 
     def test_only_supported_extensions_included(self):

@@ -278,11 +278,21 @@ def _flat_walk(root: str, *, strict: bool = False):
     p = Path(root)
     try:
         names = list(os.scandir(root))
-    except PermissionError as exc:
+    except OSError as exc:
         log.warning("Could not scan game library folder %s: %s", root, exc)
         if strict:
             raise
         return
-    files = [e.name for e in names if e.is_file(follow_symlinks=True)]
-    dirs = [e.name for e in names if e.is_dir(follow_symlinks=True)]
+    files = []
+    dirs = []
+    for entry in names:
+        try:
+            if entry.is_file(follow_symlinks=True):
+                files.append(entry.name)
+            elif entry.is_dir(follow_symlinks=True):
+                dirs.append(entry.name)
+        except OSError as exc:
+            log.warning("Could not inspect game library entry %s: %s", entry.path, exc)
+            if strict:
+                raise
     yield str(p), dirs, files
