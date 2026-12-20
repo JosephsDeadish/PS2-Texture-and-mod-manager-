@@ -6316,6 +6316,33 @@ class TestCoverArtDeploy(unittest.TestCase):
         self.assertEqual(existing.read_bytes(), b"existing image")
         self.assertTrue(any("could not be converted" in warning for warning in warnings))
 
+    def test_invalid_png_named_cover_is_skipped_without_pillow(self):
+        import sys
+        from src.core.mod_manager import ModManager
+
+        invalid = self._make_cover("InvalidPng", "SLUS-20062")
+        Path(invalid.path).write_bytes(b"not actually a PNG")
+        self._make_cover("GoodPng", "SCUS-97120")
+        existing = Path(self.target) / "SLUS-20062.png"
+        existing.write_bytes(b"existing image")
+        with patch.dict(sys.modules, {"PIL": None}):
+            count, warnings = ModManager(self.db).deploy(ModType.COVER_ART, self.target)
+        self.assertEqual(count, 1)
+        self.assertEqual(existing.read_bytes(), b"existing image")
+        self.assertTrue((Path(self.target) / "SCUS-97120.png").exists())
+        self.assertTrue(any("not a valid PNG" in warning for warning in warnings))
+
+    def test_png_signature_alone_does_not_validate_cover(self):
+        from src.core.mod_manager import ModManager
+
+        invalid = self._make_cover("BrokenPng", "SLUS-20062")
+        Path(invalid.path).write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 24)
+        with patch.dict("sys.modules", {"PIL": None}):
+            count, warnings = ModManager(self.db).deploy(ModType.COVER_ART, self.target)
+        self.assertEqual(count, 0)
+        self.assertFalse((Path(self.target) / "SLUS-20062.png").exists())
+        self.assertTrue(any("not a valid PNG" in warning for warning in warnings))
+
     def test_failed_conversion_preserves_cover_and_continues(self):
         import sys
         import types
@@ -21662,6 +21689,33 @@ class TestBackupManager(unittest.TestCase):
         self.assertEqual(restore_backup(entry, self.cfg), 1)
         self.assertEqual(pnach_file.read_text(), "patch data")
         self.assertFalse(cheats_dir.exists())
+
+    def test_backup_restores_to_renamed_configured_destination(self):
+        from src.core.backup_manager import create_backup, restore_backup
+
+        old_dir = Path(self.tmpdir) / "old" / "textures"
+        old_dir.mkdir(parents=True)
+        old_file = old_dir / "pack.bin"
+        old_file.write_bytes(b"texture data")
+        self.cfg.textures_path = str(old_dir)
+        entry = create_backup(self.cfg)
+
+        new_dir = Path(self.tmpdir) / "renamed" / "game textures"
+        new_dir.mkdir(parents=True)
+        self.cfg.textures_path = str(new_dir)
+        self.assertEqual(restore_backup(entry, self.cfg), 1)
+        self.assertEqual((new_dir / "pack.bin").read_bytes(), b"texture data")
+
+    def test_legacy_backup_still_restores_after_metadata_format_added(self):
+        import zipfile
+        from src.core.backup_manager import BackupEntry, get_backup_dir, restore_backup
+
+        archive_path = get_backup_dir(self.cfg) / "backup_legacy_mapping.zip"
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            archive.writestr("cheats/legacy.pnach", b"legacy")
+        entry = BackupEntry(str(archive_path), archive_path.name, "", 0)
+        self.assertEqual(restore_backup(entry, self.cfg), 1)
+        self.assertEqual(Path(self.cheats_dir, "legacy.pnach").read_bytes(), b"legacy")
 
     def test_create_backup_size_bytes(self):
         """size_bytes should be > 0 when files are present."""

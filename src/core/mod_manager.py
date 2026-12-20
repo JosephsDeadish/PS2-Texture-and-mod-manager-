@@ -1,11 +1,13 @@
 """Mod database and management logic for PS2 Mod Manager."""
 
 import hashlib
+import binascii
 import json
 import logging
 import os
 import re
 import shutil
+import struct
 import tempfile
 import uuid
 from copy import deepcopy
@@ -63,17 +65,112 @@ def _atomic_json_write(path: Path, data) -> None:
         raise
 
 
-def _atomic_copy_cover(source: Path, destination: Path) -> None:
+def _atomic_copy_cover(source: Path, destination: Path, *, validate_png: bool = False) -> None:
     fd, temporary = tempfile.mkstemp(dir=destination.parent, suffix=".tmp")
     os.close(fd)
     try:
         shutil.copy2(source, temporary)
+        if validate_png:
+            invalid_png = _validate_png(Path(temporary))
+            if invalid_png:
+                raise ValueError(invalid_png)
         os.replace(temporary, destination)
     finally:
         try:
             Path(temporary).unlink(missing_ok=True)
         except OSError as exc:
             logger.warning("Could not remove temporary cover %s: %s", temporary, exc)
+
+
+def _validate_png(source: Path) -> Optional[str]:
+    """Return a reason when *source* is not a structurally valid PNG."""
+    try:
+        with source.open("rb") as image_file:
+            if image_file.read(8) != b"\x89PNG\r\n\x1a\n":
+                return "invalid PNG signature"
+            saw_ihdr = saw_idat = saw_iend = idat_ended = False
+            while not saw_iend:
+                header = image_file.read(8)
+                if len(header) != 8:
+                    return "truncated PNG chunk header"
+                length, chunk_type = struct.unpack(">I4s", header)
+                if (
+                    not all(65 <= byte <= 90 or 97 <= byte <= 122 for byte in chunk_type)
+                    or (chunk_type[2] & 0x20)
+                ):
+                    return "invalid PNG chunk type"
+                if not saw_ihdr and (chunk_type != b"IHDR" or length != 13):
+                    return "missing or invalid PNG header"
+                if chunk_type[0] & 0x20 == 0 and chunk_type not in (
+                    b"IHDR", b"PLTE", b"IDAT", b"IEND",
+                ):
+                    return "unknown critical PNG chunk"
+                if chunk_type == b"IHDR":
+                    if saw_ihdr or length != 13:
+                        return "invalid PNG header"
+                elif not saw_ihdr:
+                    return "PNG header must be the first chunk"
+                if chunk_type == b"IDAT":
+                    if idat_ended:
+                        return "PNG image data chunks are not consecutive"
+                    saw_idat = True
+                elif saw_idat and chunk_type != b"IEND":
+                    idat_ended = True
+                if chunk_type == b"IEND" and (length != 0 or not saw_idat):
+                    return "invalid PNG end chunk"
+
+                crc = binascii.crc32(chunk_type)
+                chunk_data = bytearray() if chunk_type == b"IHDR" else None
+                remaining = length
+                while remaining:
+                    block = image_file.read(min(remaining, 64 * 1024))
+                    if not block:
+                        return "truncated PNG chunk data"
+                    crc = binascii.crc32(block, crc)
+                    if chunk_data is not None:
+                        chunk_data.extend(block)
+                    remaining -= len(block)
+                stored_crc = image_file.read(4)
+                if len(stored_crc) != 4 or struct.unpack(">I", stored_crc)[0] != crc & 0xFFFFFFFF:
+                    return "invalid PNG chunk checksum"
+                if chunk_type == b"IHDR":
+                    width, height, bit_depth, color_type, compression, filtering, interlace = struct.unpack(
+                        ">IIBBBBB", chunk_data,
+                    )
+                    if (
+                        not width or not height or width > 0x7FFFFFFF or height > 0x7FFFFFFF
+                        or bit_depth not in (1, 2, 4, 8, 16)
+                        or color_type not in (0, 2, 3, 4, 6)
+                        or compression != 0 or filtering != 0 or interlace not in (0, 1)
+                        or (color_type == 0 and bit_depth not in (1, 2, 4, 8, 16))
+                        or (color_type == 2 and bit_depth not in (8, 16))
+                        or (color_type == 3 and bit_depth not in (1, 2, 4, 8))
+                        or (color_type == 4 and bit_depth not in (8, 16))
+                        or (color_type == 6 and bit_depth not in (8, 16))
+                    ):
+                        return "invalid PNG image header values"
+                    saw_ihdr = True
+                if chunk_type == b"IDAT":
+                    saw_idat = True
+                elif chunk_type == b"IEND":
+                    saw_iend = True
+            if image_file.read(1):
+                return "unexpected data after PNG end chunk"
+    except OSError as exc:
+        return str(exc)
+    except (struct.error, OverflowError) as exc:
+        return f"invalid PNG structure: {exc}"
+
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        with Image.open(str(source)) as image:
+            image.verify()
+    except Exception as exc:
+        return f"image decoder rejected PNG: {exc}"
+    return None
 
 
 class ModDatabase:
@@ -946,7 +1043,11 @@ class ModManager:
             dest = target / f"{serial}.png"
             if img_src.suffix.lower() == ".png":
                 try:
-                    _atomic_copy_cover(img_src, dest)
+                    _atomic_copy_cover(img_src, dest, validate_png=True)
+                except ValueError as exc:
+                    logger.warning("Skipping invalid PNG cover %s: %s", img_src, exc)
+                    warnings.append(f"Cover art '{mod.name}' is not a valid PNG: {exc}")
+                    continue
                 except OSError as exc:
                     logger.warning("Could not deploy cover art %s: %s", img_src, exc)
                     warnings.append(f"Cover art '{mod.name}' could not be copied: {exc}")

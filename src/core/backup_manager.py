@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import logging
 import datetime
+import json
 import os
 import shutil
 import tempfile
@@ -43,6 +44,8 @@ logger = logging.getLogger(__name__)
 
 # Sub-directory name (relative to the exe directory) used for all archives.
 BACKUP_SUBDIR = "backups"
+_BACKUP_MANIFEST_COMMENT = b"PS2ModManager backup manifest v1:"
+_BACKUP_CONFIG_PATHS = ("pnach_path", "cheats_path", "cover_art_path", "textures_path")
 
 
 # ---------------------------------------------------------------------------
@@ -121,17 +124,17 @@ def _collect_paths(config) -> List[Path]:
     """Return the list of existing PCSX2 data directories to back up."""
     return [
         path
-        for path, _archive_name in _configured_archive_roots(config)
+        for path, _archive_name, _attr in _configured_archive_roots(config)
         if path.exists()
     ]
 
 
-def _configured_archive_roots(config) -> List[tuple[Path, str]]:
+def _configured_archive_roots(config) -> List[tuple[Path, str, str]]:
     """Return unique configured directories and their unambiguous archive roots."""
     paths: List[Path] = []
     seen = set()
     attributes: List[str] = []
-    for attr in ("pnach_path", "cheats_path", "cover_art_path", "textures_path"):
+    for attr in _BACKUP_CONFIG_PATHS:
         raw = getattr(config, attr, "") or ""
         if raw:
             p = Path(raw)
@@ -150,7 +153,7 @@ def _configured_archive_roots(config) -> List[tuple[Path, str]]:
         key = path.name.casefold()
         name_counts[key] = name_counts.get(key, 0) + 1
 
-    roots: List[tuple[Path, str]] = []
+    roots: List[tuple[Path, str, str]] = []
     used_names = set()
     for path, attr in zip(paths, attributes):
         archive_name = path.name
@@ -164,7 +167,7 @@ def _configured_archive_roots(config) -> List[tuple[Path, str]]:
         while archive_name.casefold() in used_names:
             archive_name = f"_{archive_name}"
         used_names.add(archive_name.casefold())
-        roots.append((path, archive_name))
+        roots.append((path, archive_name, attr))
     return roots
 
 
@@ -209,7 +212,12 @@ def create_backup(config, note: str = "") -> BackupEntry:
     filename = "backup_" + ts + (f"_{safe_note}" if safe_note else "") + ".zip"
     zip_path = backup_dir / filename
 
-    archive_roots = dict(_configured_archive_roots(config))
+    configured_roots = _configured_archive_roots(config)
+    archive_roots = {path: archive_name for path, archive_name, _attr in configured_roots}
+    manifest = {
+        "version": 1,
+        "roots": {archive_name: attr for _path, archive_name, attr in configured_roots},
+    }
     paths_to_include = _collect_paths(config)
     total_size = 0
 
@@ -251,6 +259,9 @@ def create_backup(config, note: str = "") -> BackupEntry:
                             if first_error is None:
                                 first_error = exc
                             logger.warning("Failed to inspect backup file %s after archiving: %s", item, exc)
+            zf.comment = _BACKUP_MANIFEST_COMMENT + json.dumps(
+                manifest, separators=(",", ":"), ensure_ascii=True
+            ).encode("ascii")
         if failures and written_files:
             logger.warning(
                 "Created backup archive %s with %s recoverable failure(s)",
@@ -376,14 +387,19 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
     # Build a map from current archive roots to destinations. Legacy archives
     # used the directory basename, so only restore those when it is unambiguous.
     configured_roots = _configured_archive_roots(config)
-    folder_map = {archive_name: dest for dest, archive_name in configured_roots}
+    folder_map = {archive_name: dest for dest, archive_name, _attr in configured_roots}
     basename_counts: dict[str, int] = {}
-    for dest, _archive_name in configured_roots:
+    for dest, _archive_name, _attr in configured_roots:
         key = dest.name.casefold()
         basename_counts[key] = basename_counts.get(key, 0) + 1
     ambiguous_legacy_roots = {
-        dest.name for dest, _archive_name in configured_roots
+        dest.name.casefold() for dest, _archive_name, _attr in configured_roots
         if basename_counts[dest.name.casefold()] > 1
+    }
+    configured_by_attr = {
+        attr: Path(getattr(config, attr))
+        for attr in _BACKUP_CONFIG_PATHS
+        if getattr(config, attr, "") or ""
     }
 
     restored = 0
@@ -391,6 +407,30 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
     skipped = 0
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
+            manifest = None
+            if zf.comment.startswith(_BACKUP_MANIFEST_COMMENT):
+                try:
+                    candidate = json.loads(
+                        zf.comment[len(_BACKUP_MANIFEST_COMMENT):].decode("ascii")
+                    )
+                    roots = candidate.get("roots") if isinstance(candidate, dict) else None
+                    if (
+                        candidate.get("version") == 1
+                        and isinstance(roots, dict)
+                        and all(
+                            isinstance(root, str)
+                            and root not in ("", ".", "..")
+                            and "/" not in root
+                            and "\\" not in root
+                            and attr in _BACKUP_CONFIG_PATHS
+                            for root, attr in roots.items()
+                        )
+                    ):
+                        manifest = roots
+                    else:
+                        raise ValueError("unsupported or invalid backup manifest")
+                except (UnicodeDecodeError, json.JSONDecodeError, AttributeError, ValueError) as exc:
+                    logger.warning("Ignoring invalid backup manifest in %s: %s", zip_path, exc)
             for info in zf.infolist():
                 if info.is_dir():
                     continue
@@ -399,7 +439,10 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
                     skipped += 1
                     continue
                 top_folder, rel_path = parts
-                if top_folder in ambiguous_legacy_roots:
+                if manifest is not None:
+                    attr = manifest.get(top_folder)
+                    dest_root = configured_by_attr.get(attr)
+                elif top_folder.casefold() in ambiguous_legacy_roots:
                     skipped += 1
                     logger.warning(
                         "Skipping ambiguous legacy backup folder %s; multiple "
@@ -407,7 +450,8 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
                         top_folder,
                     )
                     continue
-                dest_root = folder_map.get(top_folder)
+                else:
+                    dest_root = folder_map.get(top_folder)
                 if dest_root is None:
                     skipped += 1
                     continue
