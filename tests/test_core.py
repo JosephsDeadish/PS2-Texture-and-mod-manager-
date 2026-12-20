@@ -529,6 +529,88 @@ class TestModManager(unittest.TestCase):
         self.assertIsNone(db.get(mod.id))
         self.assertFalse(Path(mod_path).exists())
 
+    def test_remove_mod_cleans_deployment_before_deleting_source(self):
+        from src.models.mod import AppConfig
+
+        db, mgr = self._make_manager()
+        source = Path(self.tmpdir) / "managed"
+        source.mkdir()
+        (source / "texture.png").write_bytes(b"managed")
+        target = Path(self.tmpdir) / "pcsx2-textures"
+        target.mkdir()
+        (target / "texture.png").write_bytes(b"deployed")
+        mod = ModInfo(
+            id="remove-deployed", name="Deployed", mod_type=ModType.TEXTURE_PACK,
+            path=str(source), enabled=True, files=["texture.png"],
+        )
+        db.add(mod)
+
+        mgr.remove_mod(mod.id, config=AppConfig(textures_path=str(target)))
+
+        self.assertIsNone(db.get(mod.id))
+        self.assertFalse(source.exists())
+        self.assertFalse((target / "texture.png").exists())
+
+    def test_remove_mod_redeploys_remaining_mods(self):
+        from src.models.mod import AppConfig
+
+        db, mgr = self._make_manager()
+        target = Path(self.tmpdir) / "pcsx2-textures"
+        target.mkdir()
+        mods = []
+        for mid, content, enabled in (("remove", b"removed", True), ("keep", b"kept", True)):
+            source = Path(self.tmpdir) / mid
+            source.mkdir()
+            (source / "shared.png").write_bytes(content)
+            mod = ModInfo(
+                id=mid, name=mid, mod_type=ModType.TEXTURE_PACK, path=str(source),
+                enabled=enabled, files=["shared.png"], priority=0 if mid == "remove" else 1,
+            )
+            db.add(mod)
+            mods.append(mod)
+        (target / "shared.png").write_bytes(b"removed")
+
+        mgr.remove_mod("remove", config=AppConfig(textures_path=str(target)))
+
+        self.assertIsNone(db.get("remove"))
+        self.assertEqual((target / "shared.png").read_bytes(), b"kept")
+
+    def test_remove_mod_keeps_source_when_deployment_cleanup_warns(self):
+        from src.models.mod import AppConfig
+
+        db, mgr = self._make_manager()
+        source = Path(self.tmpdir) / "managed"
+        source.mkdir()
+        (source / "texture.png").write_bytes(b"managed")
+        mod = ModInfo(
+            id="cleanup-warning", name="Warning", mod_type=ModType.TEXTURE_PACK,
+            path=str(source), enabled=True,
+        )
+        db.add(mod)
+        with patch.object(mgr, "undeploy_mod", return_value=(0, ["cleanup failed"])):
+            with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+                mgr.remove_mod(mod.id, config=AppConfig(textures_path=self.tmpdir))
+        self.assertIs(db.get(mod.id), mod)
+        self.assertFalse(mod.enabled)
+        self.assertTrue(source.is_dir())
+
+    def test_remove_mod_requires_target_before_discarding_enabled_mod(self):
+        from src.models.mod import AppConfig
+
+        db, mgr = self._make_manager()
+        source = Path(self.tmpdir) / "managed"
+        source.mkdir()
+        mod = ModInfo(
+            id="missing-target", name="No Target", mod_type=ModType.TEXTURE_PACK,
+            path=str(source), enabled=True,
+        )
+        db.add(mod)
+        with self.assertRaisesRegex(RuntimeError, "No target path configured"):
+            mgr.remove_mod(mod.id, config=AppConfig())
+        self.assertIs(db.get(mod.id), mod)
+        self.assertTrue(mod.enabled)
+        self.assertTrue(source.is_dir())
+
     def test_remove_mod_preserves_database_entry_when_file_deletion_fails(self):
         db, mgr = self._make_manager()
         mod_path = Path(self.tmpdir) / "undeletable"

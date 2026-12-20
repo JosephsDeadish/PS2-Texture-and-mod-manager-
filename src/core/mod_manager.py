@@ -492,9 +492,38 @@ class ModManager:
             shutil.rmtree(str(dest_dir), ignore_errors=True)
             raise
 
-    def remove_mod(self, mod_id: str, delete_files: bool = True):
-        """Remove a mod from the database and optionally delete its files."""
+    def remove_mod(self, mod_id: str, delete_files: bool = True, config=None):
+        """Remove a mod, cleaning its deployment before deleting its source.
+
+        When a deployment configuration is supplied, non-save mods are
+        undeployed and the remaining enabled mods are reconciled first. If
+        cleanup or redeployment reports warnings, keep the mod and its source
+        available so the user can resolve the problem and retry.
+        """
         mod = self.db.get(mod_id)
+        if mod is None:
+            return
+
+        if config is not None and mod.mod_type != ModType.SAVE_FILE:
+            from src.core.pcsx2_layout import get_deploy_path
+            target_path = get_deploy_path(config, mod.mod_type)
+            if not target_path:
+                raise RuntimeError(
+                    f"No target path configured for {mod.mod_type.value}. "
+                    "Configure its PCSX2 folder before removing this mod."
+                )
+            previous_enabled = mod.enabled
+            if previous_enabled:
+                mod.enabled = False
+                try:
+                    self.db.update(mod)
+                except Exception:
+                    mod.enabled = previous_enabled
+                    raise
+            _count, warnings = self.undeploy_mod(mod_id, config)
+            if warnings:
+                raise RuntimeError("\n".join(warnings))
+
         if mod and delete_files:
             p = Path(mod.path)
             if p.is_dir():

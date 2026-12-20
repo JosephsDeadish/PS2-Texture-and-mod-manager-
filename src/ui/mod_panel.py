@@ -889,12 +889,24 @@ class ModPanel(BasePanel):
         reply = QMessageBox.question(
             self,
             "Remove Mod",
-            f"Remove '{mod.name}'?\nThis will also delete its files from mod storage.",
+            f"Remove '{mod.name}'?\nThis will also remove its deployed files from PCSX2, "
+            "reconcile the remaining mods, and delete its files from mod storage.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if reply == QMessageBox.StandardButton.Yes:
-            self.manager.remove_mod(mod_id)
+            try:
+                self.manager.remove_mod(mod_id, config=self.config)
+            except Exception as exc:
+                logger.warning("Could not remove mod %s: %s", mod_id, exc)
+                QMessageBox.warning(
+                    self,
+                    "Mod Removal Incomplete",
+                    f"'{mod.name}' was kept in the library so its files remain available.\n\n{exc}",
+                )
+                self._invalidate_issue_state_cache()
+                self._apply_filter()
+                return
             self.emit_status(f"Removed '{mod.name}'")
             self._invalidate_issue_state_cache()
             self._apply_filter()
