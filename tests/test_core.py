@@ -25556,6 +25556,16 @@ class TestWave53LoadOrderManager(unittest.TestCase):
         self.assertEqual(lom.get_order("SLUS-20062"), [])
         self.assertTrue(any("Failed to load load-order file" in msg for msg in cm.output))
 
+    def test_load_directory_logs_warning_and_uses_empty_orders(self):
+        from src.core.load_order_manager import LoadOrderManager
+
+        Path(self.order_file).mkdir()
+        with self.assertLogs("src.core.load_order_manager", level="WARNING") as cm:
+            lom = LoadOrderManager(self.order_file)
+
+        self.assertEqual(lom.get_order("SLUS-20062"), [])
+        self.assertTrue(any("Failed to load load-order file" in msg for msg in cm.output))
+
     def test_load_non_object_json_logs_warning(self):
         from src.core.load_order_manager import LoadOrderManager
 
