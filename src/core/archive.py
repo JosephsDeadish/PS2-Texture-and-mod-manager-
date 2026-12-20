@@ -158,10 +158,10 @@ def check_multipart_completeness(path: str) -> Tuple[bool, List[str], int]:
     if not nums:
         return True, parts, 0
 
-    nums.sort()
-    expected = list(range(min(nums), max(nums) + 1))
-    missing = len(expected) - len(nums)
-    return missing == 0, parts, missing
+    part_numbers = set(nums)
+    expected = set(range(1, max(part_numbers) + 1))
+    missing = len(expected - part_numbers)
+    return part_numbers == expected, parts, missing
 
 
 # ---------------------------------------------------------------------------

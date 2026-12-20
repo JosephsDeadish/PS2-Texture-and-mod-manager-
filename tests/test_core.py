@@ -1710,6 +1710,18 @@ class TestMultipartArchive(unittest.TestCase):
         self.assertFalse(ok)
         self.assertGreater(missing, 0)
 
+    def test_incomplete_set_reports_missing_first_part(self):
+        from src.core.archive import check_multipart_completeness
+        # Parts 2 and 3 must not make a set appear complete without part 1.
+        for i in (2, 3):
+            Path(self.tmpdir, f"Pack_Part{i}.zip").write_bytes(b"data")
+        ok, parts, missing = check_multipart_completeness(
+            str(Path(self.tmpdir) / "Pack_Part2.zip")
+        )
+        self.assertFalse(ok)
+        self.assertEqual(len(parts), 2)
+        self.assertEqual(missing, 1)
+
     # -- extract_archive with multi-part zips --------------------------------
 
     def test_extract_named_parts_merges_contents(self):
