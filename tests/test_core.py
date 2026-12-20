@@ -21269,7 +21269,6 @@ class TestBackupManager(unittest.TestCase):
 
     def test_restore_backup_continues_after_file_write_error(self):
         from src.core.backup_manager import restore_backup, BackupEntry, get_backup_dir
-        import builtins
         import zipfile
 
         backup_dir = get_backup_dir(self.cfg)
@@ -21285,14 +21284,14 @@ class TestBackupManager(unittest.TestCase):
             size_bytes=0,
         )
         failing_dest = os.path.join(self.covers_dir, "SLUS-20062.png")
-        original_open = builtins.open
+        original_replace = os.replace
 
-        def flaky_open(file, mode="r", *args, **kwargs):
-            if os.fspath(file) == failing_dest and "w" in mode:
+        def flaky_replace(src, dest):
+            if os.fspath(dest) == failing_dest:
                 raise OSError("disk full")
-            return original_open(file, mode, *args, **kwargs)
+            return original_replace(src, dest)
 
-        with patch("builtins.open", side_effect=flaky_open):
+        with patch("src.core.backup_manager.os.replace", side_effect=flaky_replace):
             with self.assertLogs("src.core.backup_manager", level="WARNING") as logs:
                 count = restore_backup(entry, self.cfg)
 
@@ -21301,6 +21300,30 @@ class TestBackupManager(unittest.TestCase):
         self.assertFalse(os.path.exists(failing_dest))
         self.assertTrue(any("Failed to restore backup entry" in msg for msg in logs.output))
         self.assertTrue(any("with 1 failure(s)" in msg for msg in logs.output))
+
+    def test_restore_corrupt_entry_preserves_existing_file_and_continues(self):
+        import zipfile
+        from src.core.backup_manager import BackupEntry, restore_backup, get_backup_dir
+
+        archive = get_backup_dir(self.cfg) / "backup_corrupt.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as zf:
+            zf.writestr("cheats/bad.pnach", b"backup contents")
+            zf.writestr("cheats/good.pnach", b"good")
+            info = zf.getinfo("cheats/bad.pnach")
+        with archive.open("r+b") as f:
+            f.seek(info.header_offset + 30 + len(info.filename.encode()) + len(info.extra))
+            f.write(b"X")
+
+        existing = Path(self.cheats_dir, "bad.pnach")
+        existing.write_bytes(b"existing contents")
+        entry = BackupEntry(str(archive), archive.name, "", 0)
+        with self.assertLogs("src.core.backup_manager", level="WARNING"):
+            report = restore_backup(entry, self.cfg, detailed=True)
+
+        self.assertEqual((report.restored, report.failed, report.skipped), (1, 1, 0))
+        self.assertEqual(existing.read_bytes(), b"existing contents")
+        self.assertEqual(Path(self.cheats_dir, "good.pnach").read_bytes(), b"good")
+        self.assertEqual({p.name for p in Path(self.cheats_dir).iterdir()}, {"bad.pnach", "good.pnach"})
 
     def test_detailed_restore_reports_unmatched_unsafe_and_failed_files(self):
         import zipfile
@@ -21313,14 +21336,14 @@ class TestBackupManager(unittest.TestCase):
             zf.writestr("root.txt", "skip")
             zf.writestr("cheats/../escape.txt", "skip")
         entry = BackupEntry(str(archive), archive.name, "", 0)
-        original_open = open
+        original_replace = os.replace
 
-        def failing_open(path, *args, **kwargs):
-            if str(path).endswith("fail.pnach"):
+        def failing_replace(src, dest):
+            if str(dest).endswith("fail.pnach"):
                 raise OSError("disk full")
-            return original_open(path, *args, **kwargs)
+            return original_replace(src, dest)
 
-        with patch("builtins.open", side_effect=failing_open):
+        with patch("src.core.backup_manager.os.replace", side_effect=failing_replace):
             with self.assertLogs("src.core.backup_manager", level="WARNING"):
                 report = restore_backup(entry, self.cfg, detailed=True)
         self.assertEqual((report.restored, report.failed, report.skipped), (1, 1, 3))

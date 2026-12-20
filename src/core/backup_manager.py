@@ -361,7 +361,8 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
                 dest_file = dest_root / rel_path
                 # Guard against zip-slip: reject any path that escapes dest_root.
                 try:
-                    dest_file.resolve().relative_to(dest_root.resolve())
+                    dest_file = dest_file.resolve()
+                    dest_file.relative_to(dest_root.resolve())
                 except ValueError:
                     skipped += 1
                     logger.warning(
@@ -370,10 +371,16 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
                         info.filename,
                     )
                     continue
+                temp_path = None
                 try:
                     dest_file.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(info) as src, open(dest_file, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
+                    with zf.open(info) as src:
+                        with tempfile.NamedTemporaryFile(
+                            mode="wb", dir=dest_file.parent, delete=False
+                        ) as dst:
+                            temp_path = Path(dst.name)
+                            shutil.copyfileobj(src, dst)
+                    os.replace(temp_path, dest_file)
                 except Exception as exc:
                     failures += 1
                     logger.warning(
@@ -383,6 +390,12 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
                         exc,
                     )
                     continue
+                finally:
+                    if temp_path is not None:
+                        try:
+                            temp_path.unlink(missing_ok=True)
+                        except OSError as exc:
+                            logger.warning("Could not remove temporary restore file %s: %s", temp_path, exc)
                 restored += 1
     except Exception as exc:
         logger.warning("Failed to restore backup archive %s: %s", zip_path, exc)
