@@ -26498,7 +26498,7 @@ class TestWave53TextureHashDB(unittest.TestCase):
 
         valid = {"texture_id": "a.png", "pack_id": "pack", "file_path": "/a",
                  "content_hash": "hash", "size_bytes": 100, "broken": False}
-        for raw in ([], {"entries": {}}, {"entries": [valid, {"texture_id": "bad"}]},
+        for raw in ([], {}, {"entries": {}}, {"entries": [valid, {"texture_id": "bad"}]},
                     {"entries": [{**valid, "content_hash": []}]}):
             with self.subTest(raw=raw):
                 original = json.dumps(raw)

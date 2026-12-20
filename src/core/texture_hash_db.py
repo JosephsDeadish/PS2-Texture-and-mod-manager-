@@ -171,10 +171,10 @@ class TextureHashDB:
             return
         try:
             raw = json.loads(self._db_path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict) or not isinstance(raw.get("entries", []), list):
+            if not isinstance(raw, dict) or not isinstance(raw.get("entries"), list):
                 raise ValueError("expected an object containing an entries list")
             entries = []
-            for rec in raw.get("entries", []):
+            for rec in raw["entries"]:
                 if not isinstance(rec, dict):
                     raise ValueError("expected each texture entry to be an object")
                 entry = TextureEntry.from_dict(rec)
