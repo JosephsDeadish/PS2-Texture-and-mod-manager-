@@ -26905,6 +26905,29 @@ class TestWave53LoadOrderManager(unittest.TestCase):
         self.assertEqual(lom.get_order("SLUS-20062"), [])
         self.assertTrue(any("Failed to load load-order file" in msg for msg in cm.output))
 
+    def test_failed_load_order_backup_preserves_existing_recovery_file(self):
+        from src.core.load_order_manager import LoadOrderManager
+
+        Path(self.order_file).mkdir()
+        backup = Path(f"{self.order_file}.corrupt")
+        backup.write_bytes(b"previous recovery")
+        with self.assertLogs("src.core.load_order_manager", level="WARNING"):
+            lom = LoadOrderManager(self.order_file)
+        with self.assertRaises(OSError):
+            lom.save()
+        self.assertEqual(backup.read_bytes(), b"previous recovery")
+        self.assertTrue(Path(self.order_file).is_dir())
+
+    def test_invalid_load_order_utf8_is_preserved(self):
+        from src.core.load_order_manager import LoadOrderManager
+
+        original = b"\xffinvalid"
+        Path(self.order_file).write_bytes(original)
+        with self.assertLogs("src.core.load_order_manager", level="WARNING"):
+            lom = LoadOrderManager(self.order_file)
+        lom.save()
+        self.assertEqual(Path(f"{self.order_file}.corrupt").read_bytes(), original)
+
     def test_load_non_object_json_logs_warning(self):
         from src.core.load_order_manager import LoadOrderManager
 

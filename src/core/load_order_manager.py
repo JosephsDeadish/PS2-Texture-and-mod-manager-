@@ -117,7 +117,7 @@ class LoadOrderManager:
                         self._path,
                     )
                     self._load_failed = True
-        except (OSError, json.JSONDecodeError, TypeError) as exc:
+        except (OSError, UnicodeError, json.JSONDecodeError, TypeError) as exc:
             logger.warning("Failed to load load-order file %s: %s", self._path, exc)
             self._load_failed = True
 
@@ -128,11 +128,14 @@ class LoadOrderManager:
         while True:
             extra = "" if suffix == 0 else f".{suffix}"
             backup = self._path.with_name(f"{self._path.name}.corrupt{extra}")
+            created = False
             try:
-                with self._path.open("rb") as source, backup.open("xb") as destination:
-                    shutil.copyfileobj(source, destination)
-                    destination.flush()
-                    os.fsync(destination.fileno())
+                with self._path.open("rb") as source:
+                    with backup.open("xb") as destination:
+                        created = True
+                        shutil.copyfileobj(source, destination)
+                        destination.flush()
+                        os.fsync(destination.fileno())
                 logger.warning(
                     "Preserved unreadable load-order file as %s before replacing it",
                     backup,
@@ -141,14 +144,15 @@ class LoadOrderManager:
             except FileExistsError:
                 suffix += 1
             except OSError:
-                try:
-                    backup.unlink(missing_ok=True)
-                except OSError as cleanup_exc:
-                    logger.warning(
-                        "Could not remove incomplete load-order recovery file %s: %s",
-                        backup,
-                        cleanup_exc,
-                    )
+                if created:
+                    try:
+                        backup.unlink(missing_ok=True)
+                    except OSError as cleanup_exc:
+                        logger.warning(
+                            "Could not remove incomplete load-order recovery file %s: %s",
+                            backup,
+                            cleanup_exc,
+                        )
                 raise
 
     def save(self) -> None:
