@@ -21711,6 +21711,30 @@ class TestDownloadHistory(unittest.TestCase):
         self.assertEqual(entries[0].mod_name, "Valid Entry")
         self.assertTrue(any("Skipping malformed download history entry" in msg for msg in logs.output))
 
+    def test_history_mutations_preserve_corrupt_store(self):
+        import json
+        from src.core.download_history import (
+            HistoryEntry, clear_history, delete_entry, get_history_file, record_event,
+        )
+
+        history_path = get_history_file(self.cfg)
+        mutations = (
+            lambda: record_event(self.cfg, mod_name="New", mod_type="pnach"),
+            lambda: clear_history(self.cfg),
+            lambda: delete_entry(
+                HistoryEntry(id="existing", timestamp="", mod_name="", mod_type="other"),
+                self.cfg,
+            ),
+        )
+        for raw in ("not valid json", json.dumps({"not": "an array"}), json.dumps([None])):
+            for mutate in mutations:
+                with self.subTest(raw=raw, mutation=mutate):
+                    history_path.write_text(raw, encoding="utf-8")
+                    with self.assertLogs("src.core.download_history", level="WARNING"):
+                        with self.assertRaises((ValueError, json.JSONDecodeError)):
+                            mutate()
+                    self.assertEqual(history_path.read_text(encoding="utf-8"), raw)
+
     # --- clear_history -----------------------------------------------------
 
     def test_clear_history_returns_count(self):

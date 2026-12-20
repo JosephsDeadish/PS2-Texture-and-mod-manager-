@@ -222,8 +222,8 @@ def get_history_file(config=None) -> Path:
 # Internal I/O
 # ---------------------------------------------------------------------------
 
-def _load(config=None) -> List[HistoryEntry]:
-    """Return all history entries from disk, newest first.  Never raises."""
+def _load(config=None, *, strict: bool = False) -> List[HistoryEntry]:
+    """Return history entries, optionally rejecting unreadable or corrupt stores."""
     path = get_history_file(config)
     if not path.exists():
         return []
@@ -231,20 +231,26 @@ def _load(config=None) -> List[HistoryEntry]:
         with open(path, "r", encoding="utf-8") as fh:
             raw = json.load(fh)
         if not isinstance(raw, list):
+            exc = ValueError("expected a JSON array at the top level")
             logger.warning(
                 "Failed to load download history from %s: expected a JSON array at the top level",
                 path,
             )
+            if strict:
+                raise exc
             return []
         entries: List[HistoryEntry] = []
         for idx, item in enumerate(raw):
             if not isinstance(item, dict):
+                exc = ValueError(f"expected a JSON object at entry {idx}")
                 logger.warning(
                     "Skipping malformed download history entry %s[%s]: expected a JSON object, got %r",
                     path,
                     idx,
                     item,
                 )
+                if strict:
+                    raise exc
                 continue
             try:
                 entries.append(HistoryEntry.from_dict(item))
@@ -255,9 +261,13 @@ def _load(config=None) -> List[HistoryEntry]:
                     idx,
                     exc,
                 )
+                if strict:
+                    raise ValueError(f"malformed download history entry {idx}: {exc}") from exc
         return entries
     except Exception as exc:
         logger.warning("Failed to load download history from %s: %s", path, exc)
+        if strict:
+            raise
         return []
 
 
@@ -332,7 +342,7 @@ def record_event(
         size_bytes = size_bytes,
         note       = note,
     )
-    entries = _load(config)
+    entries = _load(config, strict=True)
     entries.insert(0, entry)   # newest first
     _save(entries, config)
     return entry
@@ -385,7 +395,7 @@ def clear_history(config) -> int:
     int
         The number of entries that were removed.
     """
-    entries = _load(config)
+    entries = _load(config, strict=True)
     count   = len(entries)
     _save([], config)
     return count
@@ -406,7 +416,7 @@ def delete_entry(entry: HistoryEntry, config) -> bool:
     bool
         ``True`` if an entry was found and removed, ``False`` otherwise.
     """
-    entries = _load(config)
+    entries = _load(config, strict=True)
     new_entries = [e for e in entries if e.id != entry.id]
     if len(new_entries) == len(entries):
         return False
