@@ -252,6 +252,7 @@
 | requests | ≥ 2.31.0 |
 | Pillow | ≥ 10.0.0 |
 | py7zr | ≥ 0.20.0 |
+| rarfile | ≥ 4.0 |
 
 Install all runtime dependencies:
 

@@ -235,7 +235,10 @@ class SettingsPanel(BasePanel):
         theme_row.addStretch()
         layout.addLayout(theme_row)
 
-        theme_note = QLabel("ℹ  Theme is applied immediately and saved with settings.")
+        theme_note = QLabel(
+            "ℹ  Theme changes preview immediately. Save settings to keep them, "
+            "or choose Revert Changes to restore the saved theme."
+        )
         theme_note.setStyleSheet("color: #7070a0; font-size: 12px;")
         layout.addWidget(theme_note)
 

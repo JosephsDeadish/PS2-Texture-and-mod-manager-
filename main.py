@@ -3,7 +3,6 @@
 
 import sys
 import os
-import time
 
 # Ensure the project root is on the Python path
 _here = os.path.dirname(os.path.abspath(__file__))
@@ -79,9 +78,6 @@ def main():
 
     splash.set_message("Ready!", 1.0)
     app.processEvents()
-
-    # Small pause so the user sees the "Ready!" state
-    time.sleep(0.3)
 
     window.show()
     destroy_splash(splash)

@@ -406,6 +406,18 @@ def validate_pnach_file(path: str) -> List[ValidationIssue]:
         proc = patch.processor.upper()
         size = patch.size.lower()
 
+        if patch.enabled not in (0, 1):
+            issues.append(ValidationIssue(
+                line_number=line_num,
+                severity="error",
+                code="invalid_enabled_flag",
+                message=(
+                    f"Invalid enabled flag '{patch.enabled}' at address "
+                    f"{patch.address}. Valid values are 0 or 1."
+                ),
+                patch=patch,
+            ))
+
         if proc not in _VALID_PROCESSORS:
             issues.append(ValidationIssue(
                 line_number=line_num,

@@ -36123,6 +36123,21 @@ class TestWave91And92And93(unittest.TestCase):
         finally:
             os.unlink(good_path)
 
+    def test_validate_pnach_file_invalid_enabled_flag(self):
+        """A patch enabled flag other than 0 or 1 should produce an error."""
+        import tempfile, os
+        from src.core.pnach import validate_pnach_file
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = os.path.join(tmp_dir, "ABCD1234.pnach")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("gametitle=Test\npatch=2,EE,00200000,word,00000001\n")
+
+            issues = validate_pnach_file(path)
+
+        invalid_flags = [issue for issue in issues if issue.code == "invalid_enabled_flag"]
+        self.assertEqual(len(invalid_flags), 1)
+        self.assertEqual(invalid_flags[0].severity, "error")
+
     def test_validate_pnach_file_value_overflow(self):
         """A word-size patch with a 9-nibble value should produce value_overflow error."""
         import tempfile, os
