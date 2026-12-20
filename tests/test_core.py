@@ -3596,6 +3596,68 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
         panel._saved_values = panel._draft_values()
         return panel
 
+    def test_settings_wizard_cancel_keeps_unsaved_draft(self):
+        module = self._import_settings_panel()
+        panel = SimpleNamespace(
+            _draft_values=MagicMock(return_value={"theme": "light"}),
+            _saved_values={"theme": "dark"},
+            rerun_wizard=MagicMock(),
+            _save=MagicMock(),
+            _revert_changes=MagicMock(),
+        )
+        buttons = SimpleNamespace(Save=1, Discard=2, Cancel=4)
+        with patch.object(module.QMessageBox, "StandardButton", buttons, create=True), patch.object(
+            module.QMessageBox, "warning", return_value=buttons.Cancel,
+        ):
+            module.SettingsPanel._start_wizard(panel)
+
+        panel._save.assert_not_called()
+        panel._revert_changes.assert_not_called()
+        panel.rerun_wizard.emit.assert_not_called()
+
+    def test_settings_wizard_discard_and_successful_save_allow_launch(self):
+        module = self._import_settings_panel()
+        buttons = SimpleNamespace(Save=1, Discard=2, Cancel=4)
+        for choice in (buttons.Discard, buttons.Save):
+            with self.subTest(choice=choice):
+                panel = SimpleNamespace(
+                    _draft_values=MagicMock(return_value={"theme": "light"}),
+                    _saved_values={"theme": "dark"},
+                    rerun_wizard=MagicMock(),
+                    _save=MagicMock(),
+                    _revert_changes=MagicMock(),
+                )
+                if choice == buttons.Save:
+                    panel._save.side_effect = lambda: setattr(
+                        panel, "_saved_values", panel._draft_values()
+                    )
+                with patch.object(module.QMessageBox, "StandardButton", buttons, create=True), patch.object(
+                    module.QMessageBox, "warning", return_value=choice,
+                ):
+                    module.SettingsPanel._start_wizard(panel)
+
+                panel._save.assert_called_once() if choice == buttons.Save else panel._save.assert_not_called()
+                panel._revert_changes.assert_called_once() if choice == buttons.Discard else panel._revert_changes.assert_not_called()
+                panel.rerun_wizard.emit.assert_called_once()
+
+    def test_settings_wizard_does_not_launch_when_save_fails(self):
+        module = self._import_settings_panel()
+        buttons = SimpleNamespace(Save=1, Discard=2, Cancel=4)
+        panel = SimpleNamespace(
+            _draft_values=MagicMock(return_value={"theme": "light"}),
+            _saved_values={"theme": "dark"},
+            rerun_wizard=MagicMock(),
+            _save=MagicMock(),
+            _revert_changes=MagicMock(),
+        )
+        with patch.object(module.QMessageBox, "StandardButton", buttons, create=True), patch.object(
+            module.QMessageBox, "warning", return_value=buttons.Save,
+        ):
+            module.SettingsPanel._start_wizard(panel)
+
+        panel._save.assert_called_once()
+        panel.rerun_wizard.emit.assert_not_called()
+
     def _stub_ui_modules(self):
         import sys
         import types
@@ -26774,12 +26836,41 @@ class TestWave53LoadOrderManager(unittest.TestCase):
     def test_load_invalid_json_logs_warning(self):
         from src.core.load_order_manager import LoadOrderManager
 
-        Path(self.order_file).write_text("{not-json", encoding="utf-8")
+        original = "{not-json"
+        Path(self.order_file).write_text(original, encoding="utf-8")
         with self.assertLogs("src.core.load_order_manager", level="WARNING") as cm:
             lom = LoadOrderManager(self.order_file)
 
         self.assertEqual(lom.get_order("SLUS-20062"), [])
         self.assertTrue(any("Failed to load load-order file" in msg for msg in cm.output))
+        lom.add_pack("SLUS-20062", "new-pack")
+        lom.save()
+        self.assertEqual(
+            Path(f"{self.order_file}.corrupt").read_text(encoding="utf-8"),
+            original,
+        )
+        self.assertEqual(
+            json.loads(Path(self.order_file).read_text(encoding="utf-8"))["orders"],
+            {"SLUS-20062": ["new-pack"]},
+        )
+
+    def test_load_order_corrupt_backup_does_not_overwrite_existing_recovery(self):
+        from src.core.load_order_manager import LoadOrderManager
+
+        original = "{still-not-json"
+        Path(self.order_file).write_text(original, encoding="utf-8")
+        first_backup = Path(f"{self.order_file}.corrupt")
+        first_backup.write_text("previous recovery", encoding="utf-8")
+        with self.assertLogs("src.core.load_order_manager", level="WARNING"):
+            lom = LoadOrderManager(self.order_file)
+        lom.add_pack("SLUS-20062", "new-pack")
+        lom.save()
+
+        self.assertEqual(first_backup.read_text(encoding="utf-8"), "previous recovery")
+        self.assertEqual(
+            Path(f"{self.order_file}.corrupt.1").read_text(encoding="utf-8"),
+            original,
+        )
 
     def test_load_directory_logs_warning_and_uses_empty_orders(self):
         from src.core.load_order_manager import LoadOrderManager

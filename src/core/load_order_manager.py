@@ -54,6 +54,7 @@ from __future__ import annotations
 import logging
 import json
 import os
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -77,6 +78,7 @@ class LoadOrderManager:
         self._path = Path(order_file)
         #: serial → ordered list of pack_ids (first = lowest priority)
         self._orders: Dict[str, List[str]] = {}
+        self._load_failed = False
         self._load()
 
     # ------------------------------------------------------------------
@@ -94,6 +96,7 @@ class LoadOrderManager:
                     self._path,
                     type(raw).__name__,
                 )
+                self._load_failed = True
                 return
             orders = raw.get("orders", {})
             if isinstance(orders, dict):
@@ -102,6 +105,37 @@ class LoadOrderManager:
                         self._orders[serial] = [str(x) for x in lst]
         except (OSError, json.JSONDecodeError, TypeError) as exc:
             logger.warning("Failed to load load-order file %s: %s", self._path, exc)
+            self._load_failed = True
+
+    def _backup_unreadable_file(self) -> None:
+        if not self._load_failed or not self._path.exists():
+            return
+        suffix = 0
+        while True:
+            extra = "" if suffix == 0 else f".{suffix}"
+            backup = self._path.with_name(f"{self._path.name}.corrupt{extra}")
+            try:
+                with self._path.open("rb") as source, backup.open("xb") as destination:
+                    shutil.copyfileobj(source, destination)
+                    destination.flush()
+                    os.fsync(destination.fileno())
+                logger.warning(
+                    "Preserved unreadable load-order file as %s before replacing it",
+                    backup,
+                )
+                return
+            except FileExistsError:
+                suffix += 1
+            except OSError:
+                try:
+                    backup.unlink(missing_ok=True)
+                except OSError as cleanup_exc:
+                    logger.warning(
+                        "Could not remove incomplete load-order recovery file %s: %s",
+                        backup,
+                        cleanup_exc,
+                    )
+                raise
 
     def save(self) -> None:
         """Persist the current load orders to disk atomically."""
@@ -110,6 +144,7 @@ class LoadOrderManager:
             indent=2,
         )
         self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._backup_unreadable_file()
         fd, tmp = tempfile.mkstemp(
             dir=str(self._path.parent),
             prefix=".loadorder_tmp_",
@@ -118,6 +153,7 @@ class LoadOrderManager:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(payload)
             os.replace(tmp, str(self._path))
+            self._load_failed = False
         except Exception as exc:
             logger.warning("Failed to save load-order file %s: %s", self._path, exc)
             try:
