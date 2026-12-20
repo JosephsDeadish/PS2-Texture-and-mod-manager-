@@ -212,7 +212,7 @@ class SettingsPanel(BasePanel):
         layout.addWidget(_section("Setup"))
 
         wizard_btn = QPushButton("🧙 Re-run Setup Wizard")
-        wizard_btn.clicked.connect(self.rerun_wizard.emit)
+        wizard_btn.clicked.connect(self._start_wizard)
         layout.addWidget(wizard_btn)
 
         layout.addWidget(_sep())
@@ -423,6 +423,27 @@ class SettingsPanel(BasePanel):
         self.reload_config(self.config)
         self._on_theme_changed(0)
         self._feedback_lbl.setText("Changes reverted.")
+
+    def _start_wizard(self):
+        if self._draft_values() != self._saved_values:
+            choice = QMessageBox.warning(
+                self,
+                "Unsaved Settings",
+                "Save or discard your settings changes before opening the setup wizard?",
+                QMessageBox.StandardButton.Save
+                | QMessageBox.StandardButton.Discard
+                | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if choice == QMessageBox.StandardButton.Save:
+                self._save()
+                if self._draft_values() != self._saved_values:
+                    return
+            elif choice == QMessageBox.StandardButton.Discard:
+                self._revert_changes()
+            else:
+                return
+        self.rerun_wizard.emit()
 
     def _save(self):
         self._validation_timer.stop()
