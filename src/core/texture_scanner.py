@@ -3,8 +3,8 @@
 This module detects texture packs that are already present in the PCSX2
 ``textures/`` directory but were not installed through PS2 Mod Manager.
 
-Such "unmanaged" packs can be registered with the mod manager so they can
-be toggled, combined, or replaced just like any other installed mod.
+Such "unmanaged" packs can be registered in place without copying or claiming
+ownership of their files.
 
 Typical layout detected::
 
@@ -49,7 +49,7 @@ def _is_ps2_serial(name: str) -> bool:
     return bool(_PS2_SERIAL_RE.match(name))
 
 
-def _dir_size_and_count(path: Path):
+def _dir_size_and_count(path: Path, excluded: Optional[Set[str]] = None):
     """Return ``(total_bytes, file_count)`` for all files under *path*."""
     total = 0
     count = 0
@@ -57,7 +57,10 @@ def _dir_size_and_count(path: Path):
         for root, _dirs, files in os.walk(path):
             for fname in files:
                 try:
-                    total += (Path(root) / fname).stat().st_size
+                    file = Path(root) / fname
+                    if excluded and str(file.resolve()) in excluded:
+                        continue
+                    total += file.stat().st_size
                     count += 1
                 except OSError as exc:
                     logger.warning(
@@ -121,6 +124,8 @@ class UnmanagedPack:
 def scan_unmanaged_texture_packs(
     textures_root: str,
     managed_paths: Optional[Set[str]] = None,
+    *,
+    lightweight: bool = False,
 ) -> List[UnmanagedPack]:
     """Scan *textures_root* for texture packs not tracked by the mod manager.
 
@@ -198,7 +203,15 @@ def scan_unmanaged_texture_packs(
         if resolved in managed:
             continue
 
-        size_bytes, file_count = _dir_size_and_count(replacements)
+        if lightweight:
+            size_bytes = 0
+            file_count = 0
+            for scan_root, _dirs, files in os.walk(replacements):
+                if any(str((Path(scan_root) / name).resolve()) not in managed for name in files):
+                    file_count = 1
+                    break
+        else:
+            size_bytes, file_count = _dir_size_and_count(replacements, managed)
         if file_count == 0:
             continue  # empty directory — nothing to manage
 

@@ -843,6 +843,10 @@ class ModPanel(BasePanel):
 
         # set_enabled always deploys/undeploys immediately
         count, warnings = self.manager.set_enabled(mod_id, enabled, self.config)
+        if warnings:
+            QMessageBox.warning(self, "Mod Deployment Warnings", "\n".join(warnings))
+        if mod and mod.enabled != enabled:
+            action = "Could not enable" if enabled else "Could not disable"
 
         meta = _TYPE_META[self.mod_type]
         target_path = getattr(self.config, meta["deploy_key"], "")
@@ -893,16 +897,16 @@ class ModPanel(BasePanel):
         reply = QMessageBox.question(
             self,
             "Remove Mod",
-            f"Remove '{mod.name}'?\nThis will also remove its deployed files from PCSX2, "
-            "reconcile the remaining mods, and delete its files from mod storage.\n\n"
-            "Deployed files modified outside the manager may be deleted or overwritten. "
-            "Back them up first.",
+            f"Remove '{mod.name}'?\nPath: {mod.path}\n"
+            "Detected files or texture replacement folders will be deleted from PCSX2. "
+            "Overlapping sources and uncertain ownership are protected. Managed files "
+            "are removed only when their deployment can be verified.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if reply == QMessageBox.StandardButton.Yes:
             try:
-                self.manager.remove_mod(mod_id, config=self.config)
+                self.manager.remove_mod(mod_id, config=self.config, confirm_existing=True)
             except Exception as exc:
                 logger.warning("Could not remove mod %s: %s", mod_id, exc)
                 QMessageBox.warning(
@@ -1357,8 +1361,10 @@ class ModPanel(BasePanel):
             type_meta = _TYPE_META[self.mod_type]
             target_path = getattr(self.config, type_meta["deploy_key"], "")
             if target_path:
-                count, warnings = self.manager.deploy(self.mod_type, target_path)
+                count, warnings = self.manager.deploy_mod(mod.id, self.config)
                 self.emit_status(f"Imported '{mod.name}' — deployed {count} to PCSX2")
+                if warnings:
+                    QMessageBox.warning(self, "Mod Deployment Warnings", "\n".join(warnings))
             else:
                 self.emit_status(
                     f"Imported '{mod.name}' (configure PCSX2 path in Settings to deploy)"

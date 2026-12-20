@@ -2830,6 +2830,7 @@ class InstalledScannerDialog(QDialog):
     def __init__(self, config, parent=None):
         super().__init__(parent)
         self._config = config
+        self._db = getattr(parent, "db", None)
         self._items = []          # list[UnmanagedItem]
         self._catalogue = []      # full catalogue for matching
         self.setWindowTitle("🔍  Scan for Unmanaged PCSX2 Content")
@@ -2926,7 +2927,14 @@ class InstalledScannerDialog(QDialog):
             return
 
         self._catalogue = CATALOGUE
-        self._items = scan_all(self._config)
+        tracked = set()
+        db = getattr(self, "_db", None)
+        if db is not None:
+            for mod in db.all():
+                if mod.discovered:
+                    tracked.add(str(Path(mod.path).resolve()))
+                tracked.update(mod.deployed_files)
+        self._items = scan_all(self._config, managed_paths=tracked)
 
         if not self._items:
             self._detail_label.setText(
@@ -5119,7 +5127,7 @@ class ModProfilesDialog(QDialog):
                 if not to_enable and not to_disable:
                     lines.append("Enabled states already match this profile.")
                 if self._config is None:
-                    lines.append("No configuration supplied: database flags only, no deployment.")
+                    lines.append("No configuration supplied: disabling deployed content is refused.")
                 lines.append("\nEnabled mods in this profile:")
                 for mid in dict.fromkeys(profile.enabled_mods):
                     lines.append(f"• {mods[mid].name or mid}" if mid in mods else f"• Missing: {mid}")
@@ -5191,7 +5199,7 @@ class ModProfilesDialog(QDialog):
             f"{len(missing)} saved mod(s) are missing and will be skipped.</p>"
             + ("Configured PCSX2 folders will be updated. Priorities are unchanged. "
                "Live memory cards are never copied or removed."
-               if self._config is not None else "Database flags only; no deployment configuration supplied."),
+               if self._config is not None else "No deployment configuration supplied; disabling content is refused."),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )

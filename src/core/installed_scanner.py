@@ -2,9 +2,8 @@
 
 This module detects content (texture packs, PNACH patches, cheats, cover art,
 and memory-card saves) that already exists inside the PCSX2 directory tree but
-was *not* installed through PS2 Mod Manager.  Such "unmanaged" items can then
-be registered with the manager so they can be toggled, combined, or replaced
-just like any other installed mod.
+was *not* installed through PS2 Mod Manager. Such items can be registered in
+place without treating their files as manager-owned deployments.
 
 Typical PCSX2 layout handled by this module::
 
@@ -357,6 +356,8 @@ def scan_cover_art(
 def scan_textures(
     textures_path: str,
     managed_paths: Optional[Set[str]] = None,
+    *,
+    lightweight: bool = False,
 ) -> List[UnmanagedItem]:
     """Scan *textures_path* for unmanaged texture packs.
 
@@ -376,7 +377,7 @@ def scan_textures(
         One entry per unmanaged texture pack directory, sorted by serial.
     """
     from src.core.texture_scanner import scan_unmanaged_texture_packs
-    packs = scan_unmanaged_texture_packs(textures_path, managed_paths)
+    packs = scan_unmanaged_texture_packs(textures_path, managed_paths, lightweight=lightweight)
     results: List[UnmanagedItem] = []
     for pack in packs:
         results.append(UnmanagedItem(
@@ -391,7 +392,7 @@ def scan_textures(
     return results
 
 
-def scan_all(config, managed_paths: Optional[Set[str]] = None) -> List[UnmanagedItem]:
+def scan_all(config, managed_paths: Optional[Set[str]] = None, *, lightweight: bool = False) -> List[UnmanagedItem]:
     """Scan all PCSX2 content directories for unmanaged items.
 
     Runs all individual scanners (:func:`scan_textures`, :func:`scan_pnach`,
@@ -426,7 +427,10 @@ def scan_all(config, managed_paths: Optional[Set[str]] = None) -> List[Unmanaged
         except Exception as exc:
             logger.warning("Could not scan unmanaged %s: %s", label, exc)
 
-    _extend_scan("texture packs", scan_textures, textures_path, managed_paths)
+    try:
+        results.extend(scan_textures(textures_path, managed_paths, lightweight=lightweight))
+    except Exception as exc:
+        logger.warning("Could not scan unmanaged texture packs: %s", exc)
     _extend_scan("PNACH files", scan_pnach, pnach_path, managed_paths)
     _extend_scan("cheats", scan_cheats, cheats_path, managed_paths)
     _extend_scan("cover art", scan_cover_art, cover_art_path, managed_paths)

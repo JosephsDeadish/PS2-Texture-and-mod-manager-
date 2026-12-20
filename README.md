@@ -31,6 +31,11 @@
 - Set priority order — higher-priority packs win conflicts
 - Greyed-out **"Completely Shadowed"** badge when a pack is 100% overridden by a higher-priority one
 - One-click **Deploy** to push enabled packs to PCSX2
+- Existing PCSX2 textures, patches, cheats and covers are detected in place,
+  without copying them into storage. They are protected from automatic
+  deployment or disabling. Confirmed removal is available for individually
+  detected files and safe replacement folders; legacy imports remain protected when ownership
+  is uncertain. Deployments warn and skip unowned or externally changed files.
 - **👤 See more by [author]** quick-filter button on every mod item
 - **Cross-panel navigation** — "Find PNACH by this author" opens the PNACH panel pre-filtered
 - **Remembered status filters** — show enabled/disabled mods, conflicts, completely shadowed texture packs, or code issues in enabled PNACH/cheat mods

@@ -43,6 +43,9 @@ class ModInfo:
     installed: bool = True
     has_update: bool = False
     installed_at: float = field(default_factory=time.time)  # Unix timestamp
+    discovered: bool = False
+    deployed_files: dict = field(default_factory=dict)
+    pending_disable: bool = field(default=False, repr=False)
 
     def to_dict(self) -> dict:
         return {
@@ -50,7 +53,7 @@ class ModInfo:
             "name": self.name,
             "mod_type": self.mod_type.value,
             "path": self.path,
-            "enabled": self.enabled,
+            "enabled": self.enabled or self.pending_disable,
             "version": self.version,
             "author": self.author,
             "description": self.description,
@@ -65,6 +68,8 @@ class ModInfo:
             "installed": self.installed,
             "has_update": self.has_update,
             "installed_at": self.installed_at,
+            "discovered": self.discovered,
+            "deployed_files": self.deployed_files,
         }
 
     @classmethod

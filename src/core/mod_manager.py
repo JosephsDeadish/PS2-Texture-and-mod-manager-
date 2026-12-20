@@ -368,6 +368,22 @@ class ModManager:
 
     def __init__(self, db: ModDatabase):
         self.db = db
+        self._deployment_depth = 0
+        self._affected_paths = None
+
+    def _begin_deployment(self):
+        if self._deployment_depth == 0:
+            mods = self.db.all()
+            self._source_roots = {Path(m.path).resolve() for m in mods}
+            self._deployment_owners = {key: m for m in mods for key in m.deployed_files}
+            self._pending_deployments = 0
+        self._deployment_depth += 1
+
+    def _end_deployment(self):
+        self._deployment_depth -= 1
+        if self._deployment_depth == 0 and self._pending_deployments:
+            self.db.save()
+            self._pending_deployments = 0
 
     # ------------------------------------------------------------------
     # Installed-content sync
@@ -378,92 +394,153 @@ class ModManager:
 
         Returns the number of new items imported.
         """
-        try:
-            from src.core.config_manager import get_data_dir
-            from src.core.installed_scanner import scan_all
-            from src.core.game_registry import normalise_serial
-        except Exception as exc:
-            logger.warning("Auto-import setup failed: %s", exc)
-            return 0
-
-        storage = (getattr(config, "mods_storage_path", "") or "").strip()
-        if not storage:
-            storage = str(get_data_dir() / "mods")
-        Path(storage).mkdir(parents=True, exist_ok=True)
-
-        unmanaged = scan_all(config)
-        if not unmanaged:
-            return 0
-
-        crc_re = re.compile(r'^([0-9A-Fa-f]{8})\.pnach$')
-        known_signatures: set[tuple[str, str]] = set()
-
-        def _add_sig(kind: str, value: str):
-            if kind and value:
-                known_signatures.add((kind, value.upper()))
-
-        # Build signatures from already tracked mods so we don't re-import.
-        for mod in self.db.all():
-            if mod.mod_type == ModType.TEXTURE_PACK:
-                serial = normalise_serial(mod.game_id) if mod.game_id else ""
-                if serial:
-                    _add_sig("texture_pack", serial)
-            elif mod.mod_type == ModType.COVER_ART:
-                serial = normalise_serial(mod.game_id) if mod.game_id else ""
-                if serial:
-                    _add_sig("cover_art", serial)
-            elif mod.mod_type in (ModType.PNACH, ModType.CHEAT):
-                p = Path(mod.path)
-                if p.is_file():
-                    m = crc_re.match(p.name)
-                    if m:
-                        _add_sig(mod.mod_type.value, m.group(1))
-                elif p.is_dir():
-                    try:
-                        for pf in p.rglob("*.pnach"):
-                            m = crc_re.match(pf.name)
-                            if m:
-                                _add_sig(mod.mod_type.value, m.group(1))
-                    except OSError as exc:
-                        logger.warning("Could not scan PNACH directory for %s: %s", p, exc)
-
+        from src.core.installed_scanner import scan_all
+        mods = self.db.all()
+        tracked = {str(Path(m.path).resolve()) for m in mods if m.discovered}
+        # A recorded deployment is not evidence that its entire texture
+        # directory belongs to us, so only exclude individual output files.
+        tracked.update(path for m in mods for path in m.deployed_files)
+        unmanaged = scan_all(config, tracked, lightweight=True)
         imported = 0
         for item in unmanaged:
-            if item.item_type == ModType.TEXTURE_PACK:
-                serial = (item.serial or "").upper()
-                sig = ("texture_pack", serial) if serial else ("texture_pack_path", str(item.path.resolve()).upper())
-                name = f"{serial} Texture Pack (Detected)" if serial else f"{item.name} (Detected)"
-            elif item.item_type == ModType.COVER_ART:
-                serial = (item.serial or "").upper()
-                sig = ("cover_art", serial) if serial else ("cover_art_path", str(item.path.resolve()).upper())
-                name = f"{serial} Cover Art (Detected)" if serial else f"{item.name} (Detected)"
-            elif item.item_type in (ModType.PNACH, ModType.CHEAT):
-                crc = (item.crc or "").upper()
-                sig = (item.item_type.value, crc) if crc else (f"{item.item_type.value}_path", str(item.path.resolve()).upper())
-                name = f"{item.name} (Detected)"
-            else:
+            path = str(item.path.resolve())
+            if path in tracked:
                 continue
-
-            if sig in known_signatures:
-                continue
-
             try:
-                self.install_from_folder(
-                    source_path=str(item.path),
+                self.db.add(ModInfo(
+                    id=str(uuid.uuid4()),
+                    path=path,
                     mod_type=item.item_type,
-                    dest_base=storage,
-                    name=name,
+                    name=f"{item.name} (Detected)",
                     author="Existing Installation",
                     description="Auto-detected from existing PCSX2 content.",
                     game_id=(item.serial or "").upper(),
-                )
-                known_signatures.add(sig)
+                    discovered=True,
+                ))
+                tracked.add(path)
                 imported += 1
             except Exception as exc:
                 logger.warning("Auto-import failed for %s: %s", item.path, exc)
                 continue
 
         return imported
+
+    @staticmethod
+    def _existing(mod: ModInfo) -> bool:
+        return mod.discovered or mod.author == "Existing Installation"
+
+    @staticmethod
+    def _signature(path: Path):
+        stat = path.stat()
+        return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+    def _owner(self, dest: Path):
+        key = str(dest.resolve())
+        candidates = ([self._deployment_owners[key]] if key in self._deployment_owners else []) if self._deployment_depth else self.db.all()
+        for mod in candidates:
+            record = mod.deployed_files.get(key)
+            if isinstance(record, dict) and dest.is_file():
+                try:
+                    if record.get("stat") == self._signature(dest):
+                        return mod, record
+                except OSError:
+                    pass
+        return None, None
+
+    def _can_write(self, dest: Path, sources: List[Path], warnings: List[str]) -> bool:
+        resolved = dest.resolve()
+        if dest.is_symlink():
+            warnings.append(f"Skipped symlink destination: {dest}")
+            return False
+        if any(resolved == src.resolve() for src in sources):
+            warnings.append(f"Skipped self-copy: {dest}")
+            return False
+        roots = self._source_roots if self._deployment_depth else {Path(mod.path).resolve() for mod in self.db.all()}
+        if resolved in roots or any(parent in roots for parent in resolved.parents):
+            warnings.append(f"Skipped destination overlapping a mod source: {dest}")
+            return False
+        if dest.exists() or dest.is_symlink():
+            owner, _ = self._owner(dest)
+            if not owner:
+                warnings.append(f"Skipped unowned or modified destination: {dest}")
+                return False
+        return True
+
+    def _record_write(self, mod: ModInfo, dest: Path, sources: List[Path]):
+        key = str(dest.resolve())
+        previous = self._deployment_owners.get(key)
+        if previous is not None:
+            previous.deployed_files.pop(key, None)
+        mod.deployed_files[key] = {
+            "stat": self._signature(dest),
+            "sources": [[str(src.resolve()), self._signature(src)] for src in sources],
+        }
+        self._deployment_owners[key] = mod
+        self._pending_deployments += 1
+
+    def _unchanged(self, dest: Path, sources: List[Path]) -> bool:
+        _, record = self._owner(dest)
+        if not record:
+            return False
+        try:
+            return record.get("sources") == [
+                [str(src.resolve()), self._signature(src)] for src in sources
+            ]
+        except OSError:
+            return False
+
+    def _disable_warning(self, mod: ModInfo, config) -> str:
+        self._begin_deployment()
+        try:
+            return self._disable_warning_impl(mod, config)
+        finally:
+            self._end_deployment()
+
+    def _disable_warning_impl(self, mod: ModInfo, config) -> str:
+        if self._existing(mod):
+            return f"Existing content '{mod.name}' cannot be disabled safely."
+        if mod.mod_type == ModType.SAVE_FILE:
+            return ""
+        if config is None:
+            return f"Cannot disable '{mod.name}' without a configured PCSX2 destination."
+        from src.core.pcsx2_layout import get_deploy_path
+        path = get_deploy_path(config, mod.mod_type)
+        if not path:
+            return f"No target path configured for {mod.mod_type.value}."
+        target, src = Path(path), Path(mod.path)
+        root, source = target.resolve(), src.resolve()
+        if source == root or source.is_relative_to(root) or root.is_relative_to(source):
+            return f"Source for '{mod.name}' overlaps its PCSX2 folder."
+        if not src.exists():
+            return f"Missing source for '{mod.name}'; cannot safely disable it."
+        if mod.mod_type == ModType.COVER_ART:
+            from src.core.game_registry import detect_game_serial, detect_serial_from_path, normalise_serial
+            serial = normalise_serial(mod.game_id) if mod.game_id else ""
+            serial = serial or detect_game_serial(str(src)) or detect_serial_from_path(str(src))
+            destinations = [target / (f"{serial}.png" if serial else src.name)]
+        elif mod.mod_type in (ModType.PNACH, ModType.CHEAT):
+            from src.core.pnach import extract_game_crc
+            files = src.rglob("*.pnach") if src.is_dir() else [src]
+            destinations = [target / (f"{extract_game_crc(str(f))}.pnach" if extract_game_crc(str(f)) else f.name) for f in files]
+        else:
+            files = (f for f in src.rglob("*") if f.is_file()) if src.is_dir() else [src]
+            destinations = [target / (f.relative_to(src) if src.is_dir() else f.name) for f in files]
+        for name in mod.files:
+            relative = Path(name.replace("\\", "/"))
+            if relative.is_absolute() or PureWindowsPath(name).drive or ".." in relative.parts or relative == Path("."):
+                return f"Cannot disable '{mod.name}': unsafe inventory path {name}"
+            if mod.mod_type in (ModType.PNACH, ModType.CHEAT) and relative.suffix.lower() == ".pnach":
+                from src.core.pnach import extract_game_crc
+                crc = extract_game_crc(str(relative))
+                destinations.append(target / (f"{crc}.pnach" if crc else relative.name))
+            elif mod.mod_type == ModType.TEXTURE_PACK:
+                destinations.append(target / relative)
+        for dest in destinations:
+            if not dest.resolve().is_relative_to(root):
+                return f"Cannot disable '{mod.name}': destination outside target: {dest}"
+            if (dest.exists() or dest.is_symlink()) and self._owner(dest)[0] is None:
+                return f"Cannot disable '{mod.name}': destination is unowned or modified: {dest}"
+        return ""
 
     # ------------------------------------------------------------------
     # Install / Remove
@@ -515,6 +592,8 @@ class ModManager:
 
         mod_id = str(uuid.uuid4())
         dest_dir = Path(dest_base) / mod_id
+        if source.is_dir() and dest_dir.resolve().is_relative_to(source.resolve()):
+            raise ValueError("Mod storage overlaps the source folder; refusing recursive self-copy.")
         dest_dir.mkdir(parents=True, exist_ok=False)
 
         try:
@@ -553,7 +632,7 @@ class ModManager:
             shutil.rmtree(str(dest_dir), ignore_errors=True)
             raise
 
-    def remove_mod(self, mod_id: str, delete_files: bool = True, config=None):
+    def remove_mod(self, mod_id: str, delete_files: bool = True, config=None, *, confirm_existing: bool = False):
         """Remove a mod, cleaning its deployment before deleting its source.
 
         When a deployment configuration is supplied, non-save mods are
@@ -564,6 +643,58 @@ class ModManager:
         mod = self.db.get(mod_id)
         if mod is None:
             return
+
+        if self._existing(mod):
+            source = Path(mod.path)
+            if config is None or not mod.discovered or not confirm_existing or source.is_symlink():
+                raise RuntimeError("Existing installation content is protected; confirmation and configuration are required.")
+            resolved = source.resolve()
+            from src.core.pcsx2_layout import get_deploy_path
+            configured = get_deploy_path(config, mod.mod_type)
+            root = Path(configured).resolve() if configured else None
+            if not root or not resolved.is_relative_to(root) or resolved == root:
+                raise RuntimeError("Detected content is outside its configured PCSX2 folder.")
+            if not source.absolute().is_relative_to(root):
+                raise RuntimeError("Detected path no longer matches its configured PCSX2 folder.")
+            for parent in (source, *source.parents):
+                if parent == root:
+                    break
+                if parent.is_symlink():
+                    raise RuntimeError("Detected path contains a symlink; nothing was removed.")
+            is_folder = source.is_dir()
+            if is_folder:
+                if (mod.mod_type != ModType.TEXTURE_PACK or source.name != "replacements"
+                        or source.parent.parent.resolve() != root):
+                    raise RuntimeError("Only a detected replacements folder can be removed.")
+                for walk_root, dirs, files in os.walk(source, followlinks=False):
+                    if any((Path(walk_root) / name).is_symlink() for name in dirs + files):
+                        raise RuntimeError("Detected folder contains symlinks; nothing was removed.")
+            elif not source.is_file():
+                raise RuntimeError("Detected file no longer exists.")
+            for other in self.db.all():
+                if other.id == mod.id:
+                    continue
+                other_path = Path(other.path).resolve()
+                if resolved == other_path or resolved.is_relative_to(other_path) or other_path.is_relative_to(resolved):
+                    raise RuntimeError("Another mod source overlaps this file; nothing was removed.")
+                if is_folder and any(Path(key).resolve().is_relative_to(resolved) for key in other.deployed_files):
+                    raise RuntimeError("Managed deployments overlap this folder; nothing was removed.")
+            if delete_files:
+                if is_folder:
+                    shutil.rmtree(source)
+                else:
+                    source.unlink()
+            self.db.remove(mod_id)
+            return
+
+        if delete_files:
+            source = Path(mod.path).resolve()
+            for other in self.db.all():
+                if other.id == mod.id:
+                    continue
+                other_path = Path(other.path).resolve()
+                if source == other_path or source.is_relative_to(other_path) or other_path.is_relative_to(source):
+                    raise RuntimeError("Mod sources overlap; no files were removed.")
 
         if config is not None:
             from src.core.pcsx2_layout import get_deploy_path
@@ -581,6 +712,9 @@ class ModManager:
                     )
 
         if config is not None and mod.mod_type != ModType.SAVE_FILE:
+            warning = self._disable_warning(mod, config)
+            if warning:
+                raise RuntimeError(warning)
             target_path = get_deploy_path(config, mod.mod_type)
             if not target_path:
                 raise RuntimeError(
@@ -590,13 +724,23 @@ class ModManager:
             previous_enabled = mod.enabled
             if previous_enabled:
                 mod.enabled = False
+                mod.pending_disable = True
                 try:
                     self.db.update(mod)
                 except Exception:
                     mod.enabled = previous_enabled
+                    mod.pending_disable = False
                     raise
-            _count, warnings = self.undeploy_mod(mod_id, config)
+            try:
+                _count, warnings = self._reconcile_deployment([mod], config)
+            except Exception:
+                mod.enabled = previous_enabled
+                mod.pending_disable = False
+                raise
             if warnings:
+                mod.enabled = previous_enabled
+                mod.pending_disable = False
+                self.db.update(mod)
                 raise RuntimeError("\n".join(warnings))
 
         self.db.remove(mod_id)
@@ -609,6 +753,8 @@ class ModManager:
                     p.unlink(missing_ok=True)
         except Exception as exc:
             try:
+                mod.enabled = previous_enabled if config is not None and mod.mod_type != ModType.SAVE_FILE else mod.enabled
+                mod.pending_disable = False
                 self.db.add(mod)
             except Exception as restore_exc:
                 raise RuntimeError(
@@ -637,37 +783,14 @@ class ModManager:
         When *enabled* is ``False`` the mod is removed from the PCSX2 target
         folder and the remaining enabled mods are re-deployed so nothing is lost.
 
-        *config* must be an :class:`~src.models.mod.AppConfig` instance so the
-        target path can be resolved.  If *config* is ``None`` (e.g. in tests
-        that only check the DB state) the method still toggles the flag but
-        skips the filesystem deploy.
+        Disabling deployed content requires a configuration so its live
+        destination can be checked. Save-file flags are database-only.
 
         Returns ``(deployed_count, warnings)`` — same as :meth:`deploy`.
         """
-        mod = self.db.get(mod_id)
-        if not mod:
+        if self.db.get(mod_id) is None:
             return 0, []
-
-        mod.enabled = enabled
-        self.db.update(mod)
-
-        if config is None:
-            return 0, []
-
-        from src.core.pcsx2_layout import get_deploy_path
-        target_path = get_deploy_path(config, mod.mod_type)
-        if not target_path:
-            return 0, [
-                f"No target path configured for {mod.mod_type.value}. "
-                "Check Settings → PCSX2 Paths."
-            ]
-
-        if enabled:
-            # Re-deploy all enabled mods of this type (applies priority order)
-            return self.deploy(mod.mod_type, target_path)
-        else:
-            # Remove this mod's files then re-deploy remaining enabled mods
-            return self.undeploy_mod(mod_id, config)
+        return self.set_enabled_many({mod_id: enabled}, config)
 
     def set_enabled_many(
         self, states: Dict[str, bool], config=None,
@@ -678,19 +801,111 @@ class ModManager:
         failure does not mistake persisted flags for successfully copied files.
         Save-file flags are updated without touching live memory cards.
         """
-        mods = [mod for mod in self.db.all() if mod.id in states]
+        requested = [mod for mod in self.db.all() if mod.id in states]
+        blocked = {mod.id: self._disable_warning(mod, config) for mod in requested if not states[mod.id]}
+        warnings = [warning for warning in blocked.values() if warning]
+        mods = [mod for mod in requested if not self._existing(mod) and not blocked.get(mod.id)]
         previous = {mod.id: mod.enabled for mod in mods}
         for mod in mods:
             mod.enabled = states[mod.id]
+            mod.pending_disable = bool(config is not None and not mod.enabled and previous[mod.id])
         try:
             self.db.save()
         except Exception:
             for mod in mods:
                 mod.enabled = previous[mod.id]
+                mod.pending_disable = False
             raise
-        return self._reconcile_deployment(mods, config)
+        try:
+            count, notices = self._reconcile_deployment(mods, config)
+        except Exception:
+            for mod in mods:
+                if not states[mod.id] and previous[mod.id]:
+                    mod.enabled = True
+                mod.pending_disable = False
+            self.db.save()
+            raise
+        pending = [mod for mod in mods if mod.pending_disable]
+        if pending:
+            for mod in pending:
+                mod.pending_disable = False
+            try:
+                self.db.save()
+            except Exception:
+                for mod in pending:
+                    mod.enabled = True
+                raise
+        return count, list(dict.fromkeys(warnings + notices))
+
+    def deploy_mod(self, mod_id: str, config) -> Tuple[int, List[str]]:
+        """Reconcile only outputs affected by a single installed mod."""
+        mod = self.db.get(mod_id)
+        if mod is None:
+            return 0, [f"Mod not found: {mod_id}"]
+        return self._reconcile_deployment([mod], config)
 
     def _reconcile_deployment(self, mods: List[ModInfo], config=None) -> Tuple[int, List[str]]:
+        if config is None:
+            return 0, []
+        from src.core.pcsx2_layout import get_deploy_path
+        from src.core.pnach import extract_game_crc
+        from src.core.game_registry import detect_game_serial, detect_serial_from_path, normalise_serial
+
+        affected = set()
+        desired = {}
+        roots = {Path(mod.path).resolve() for mod in mods}
+        requested_ids = {mod.id for mod in mods}
+        for owner in self.db.all():
+            for path, record in owner.deployed_files.items():
+                if not isinstance(record, dict):
+                    continue
+                recorded = record.get("sources", [])
+                if isinstance(recorded, dict):
+                    source_paths = recorded
+                elif isinstance(recorded, list):
+                    source_paths = [entry[0] for entry in recorded
+                                    if isinstance(entry, list) and entry and isinstance(entry[0], str)]
+                else:
+                    source_paths = []
+                if owner.id in requested_ids or any(
+                    Path(source) in roots or any(parent in roots for parent in Path(source).parents)
+                    for source in source_paths
+                ):
+                    affected.add(path)
+        for mod in mods:
+            configured = get_deploy_path(config, mod.mod_type)
+            if not configured:
+                continue
+            target, source = Path(configured), Path(mod.path)
+            desired[mod.id] = set()
+            if mod.mod_type == ModType.COVER_ART:
+                serial = normalise_serial(mod.game_id) if mod.game_id else ""
+                serial = serial or detect_game_serial(str(source)) or detect_serial_from_path(str(source))
+                desired[mod.id].add(str((target / (f"{serial}.png" if serial else source.name)).resolve()))
+            elif mod.mod_type in (ModType.PNACH, ModType.CHEAT):
+                files = source.rglob("*.pnach") if source.is_dir() else [source]
+                for file in files:
+                    crc = extract_game_crc(str(file))
+                    desired[mod.id].add(str((target / (f"{crc}.pnach" if crc else file.name)).resolve()))
+            else:
+                files = (f for f in source.rglob("*") if f.is_file()) if source.is_dir() else [source]
+                for file in files:
+                    desired[mod.id].add(str((target / (file.relative_to(source) if source.is_dir() else file.name)).resolve()))
+            affected.update(desired[mod.id])
+        previous = self._affected_paths
+        self._affected_paths = affected
+        try:
+            count, warnings = self._reconcile_deployment_impl(mods, config)
+            for mod in mods:
+                if mod.enabled and mod.id in desired:
+                    for path in mod.deployed_files:
+                        if path not in desired[mod.id] and Path(path).exists():
+                            warnings.append(f"Previous deployment left in place for review: {path}")
+            return count, warnings
+        finally:
+            self._affected_paths = previous
+
+    def _reconcile_deployment_impl(self, mods: List[ModInfo], config=None) -> Tuple[int, List[str]]:
         if config is None:
             return 0, []
 
@@ -712,8 +927,18 @@ class ModManager:
         # Finish cleanup before deploying: different types can share a target.
         for mod in mods:
             if mod.mod_type in targets and not mod.enabled:
-                _count, notices = self.undeploy_mod(mod.id, config, redeploy=False)
+                try:
+                    _count, notices = self.undeploy_mod(mod.id, config, redeploy=False)
+                except Exception:
+                    mod.enabled = True
+                    self.db.update(mod)
+                    raise
                 warnings.extend(notices)
+                if notices:
+                    mod.enabled = True
+                    self.db.update(mod)
+        if warnings:
+            return 0, warnings
         code_targets = set()
         for mod_type, target_path in targets.items():
             if mod_type in (ModType.PNACH, ModType.CHEAT):
@@ -750,93 +975,59 @@ class ModManager:
         mod = self.db.get(mod_id)
         if not mod:
             return 0, []
+        if self._existing(mod):
+            return 0, [f"Existing content '{mod.name}' is protected."]
+        if redeploy:
+            if mod.enabled:
+                return 0, [f"Disable '{mod.name}' before undeploying it."]
+            return self._reconcile_deployment([mod], config)
 
+        return self._undeploy_owned(mod, config)
+
+    def _undeploy_owned(self, mod: ModInfo, config):
+        self._begin_deployment()
+        try:
+            return self._undeploy_owned_impl(mod, config)
+        finally:
+            self._end_deployment()
+
+    def _undeploy_owned_impl(self, mod: ModInfo, config):
+        warnings = []
         from src.core.pcsx2_layout import get_deploy_path
-        target_path = get_deploy_path(config, mod.mod_type)
-        if not target_path:
-            return 0, []
-
-        target = Path(target_path)
-        cleanup_warnings: List[str] = []
-        if target.exists():
-            # Remove files that belong to this mod from the target folder
-            mod_src = Path(mod.path)
-            if not mod_src.exists():
-                cleanup_warnings.append(
-                    f"Missing source for '{mod.name}': {mod_src}. "
-                    "Could not verify complete deployed-file cleanup. Restore the source and retry."
-                )
-            inventory = []
-            for name in mod.files:
-                relative = Path(name.replace("\\", "/"))
-                if (relative.is_absolute() or PureWindowsPath(name).drive
-                        or ".." in relative.parts or relative == Path(".")):
-                    cleanup_warnings.append(f"Skipped unsafe deployed-file inventory path: {name}")
+        configured = get_deploy_path(config, mod.mod_type)
+        if not configured:
+            return 0, [f"No target path configured for {mod.mod_type.value}."]
+        root = Path(configured).resolve()
+        source_roots = {Path(other.path).resolve() for other in self.db.all()}
+        for key in list(mod.deployed_files):
+            dest = Path(key)
+            try:
+                resolved = dest.resolve()
+                if not dest.is_absolute() or dest.is_symlink() or not resolved.is_relative_to(root) or resolved == root:
+                    warnings.append(f"Skipped deployed-file cleanup outside target: {dest}")
                     continue
-                inventory.append(relative)
-            deployed_files = []
-            if mod.mod_type == ModType.COVER_ART:
-                from src.core.game_registry import (
-                    detect_game_serial, detect_serial_from_path, normalise_serial,
-                )
-                serial = normalise_serial(mod.game_id) if mod.game_id else ""
-                serial = serial or detect_game_serial(str(mod_src)) or detect_serial_from_path(str(mod_src))
-                deployed_files = [target / (f"{serial}.png" if serial else mod_src.name)]
-            elif mod.mod_type in (ModType.PNACH, ModType.CHEAT):
-                from src.core.pnach import extract_game_crc
-                sources = list(mod_src.rglob("*.pnach")) if mod_src.is_dir() else [mod_src]
-                sources.extend(inventory)
-                for source in sources:
-                    if source.suffix.lower() == ".pnach":
-                        crc = extract_game_crc(str(source))
-                        deployed_files.append(target / (f"{crc}.pnach" if crc else source.name))
-            elif mod_src.is_dir():
-                deployed_files = [
-                    target / f.relative_to(mod_src)
-                    for f in mod_src.rglob("*") if f.is_file()
-                ]
-                deployed_files.extend(target / relative for relative in inventory)
-            elif mod_src.is_file():
-                deployed_files = [target / mod_src.name]
-            else:
-                deployed_files = [target / relative for relative in inventory]
-            target_root = target.resolve()
-            for deployed_file in dict.fromkeys(deployed_files):
-                try:
-                    resolved = deployed_file.resolve()
-                    safe = resolved != target_root and resolved.is_relative_to(target_root)
-                except (OSError, RuntimeError):
-                    safe = False
-                if not safe:
-                    cleanup_warnings.append(f"Skipped deployed-file cleanup outside target: {deployed_file}")
-                    continue
-                if deployed_file.exists():
-                    try:
-                        deployed_file.unlink()
-                    except OSError as exc:
-                        msg = f"Could not remove deployed file {deployed_file}: {exc}"
-                        logger.warning(msg)
-                        cleanup_warnings.append(msg)
-
-        # Re-deploy remaining enabled mods so priority ordering is honoured
-        if not redeploy:
-            return 0, cleanup_warnings
-        if mod.mod_type in (ModType.PNACH, ModType.CHEAT):
-            target_root = target.resolve()
-            shared_types = {
-                kind for kind in (ModType.PNACH, ModType.CHEAT)
-                if get_deploy_path(config, kind)
-                and Path(get_deploy_path(config, kind)).resolve() == target_root
-            }
-            mods = sorted(
-                [item for item in self.db.all() if item.enabled and item.mod_type in shared_types],
-                key=lambda item: item.priority, reverse=True,
-            )
-            target.mkdir(parents=True, exist_ok=True)
-            deployed, warnings = self._deploy_pnach(mods, target, [])
-            return deployed, cleanup_warnings + warnings
-        deployed, warnings = self.deploy(mod.mod_type, target_path)
-        return deployed, cleanup_warnings + warnings
+            except (OSError, RuntimeError):
+                warnings.append(f"Skipped unsafe deployed-file cleanup: {dest}")
+                continue
+            owner, _ = self._owner(dest)
+            if not dest.exists():
+                mod.deployed_files.pop(key, None)
+                continue
+            if owner is not mod:
+                warnings.append(f"Skipped unowned or modified destination: {dest}")
+                continue
+            if resolved in source_roots or any(parent in source_roots for parent in resolved.parents):
+                warnings.append(f"Skipped destination overlapping a mod source: {dest}")
+                continue
+            try:
+                dest.unlink()
+                mod.deployed_files.pop(key, None)
+            except OSError as exc:
+                message = f"Could not remove deployed file {dest}: {exc}"
+                logger.warning(message)
+                warnings.append(message)
+        self.db.save()
+        return 0, warnings
 
     def set_priority(self, mod_id: str, priority: int, config=None) -> Tuple[int, List[str]]:
         """Persist priority with rollback, then reconcile files when configured.
@@ -1088,6 +1279,13 @@ class ModManager:
     # ------------------------------------------------------------------
 
     def deploy(self, mod_type: ModType, target_path: str) -> Tuple[int, List[str]]:
+        self._begin_deployment()
+        try:
+            return self._deploy(mod_type, target_path)
+        finally:
+            self._end_deployment()
+
+    def _deploy(self, mod_type: ModType, target_path: str) -> Tuple[int, List[str]]:
         """
         Copy enabled mods of *mod_type* into *target_path* in priority order.
 
@@ -1106,7 +1304,7 @@ class ModManager:
         target.mkdir(parents=True, exist_ok=True)
 
         mods = sorted(
-            [m for m in self.db.by_type(mod_type) if m.enabled],
+            [m for m in self.db.by_type(mod_type) if m.enabled and not self._existing(m)],
             key=lambda m: m.priority,
             reverse=True,
         )
@@ -1122,19 +1320,35 @@ class ModManager:
         if mod_type == ModType.COVER_ART:
             return self._deploy_cover_art(mods, target, warnings)
 
-        # Copy low priority first so the highest-priority files are written last.
-        for mod in reversed(mods):
+        # Select winners first: reconciliation must not repeatedly copy lower
+        # priority files only to overwrite them again.
+        outputs = {}
+        for mod in mods:
             src = Path(mod.path)
             if not src.exists():
                 warnings.append(f"Missing path for mod '{mod.name}': {mod.path}")
                 continue
-            if src.is_dir():
-                shutil.copytree(str(src), str(target), dirs_exist_ok=True)
-            else:
-                shutil.copy2(str(src), str(target / src.name))
-            deployed += 1
+            files = (f for f in src.rglob("*") if f.is_file()) if src.is_dir() else [src]
+            for file in files:
+                dest = target / (file.relative_to(src) if src.is_dir() else file.name)
+                outputs.setdefault(dest, (mod, file))
+        deployed_mods = set()
+        for dest, (mod, file) in outputs.items():
+            if self._affected_paths is not None and str(dest.resolve()) not in self._affected_paths:
+                continue
+            if not dest.resolve().is_relative_to(target.resolve()):
+                warnings.append(f"Skipped destination outside target: {dest}")
+                continue
+            if self._unchanged(dest, [file]):
+                continue
+            if not self._can_write(dest, [file], warnings):
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(file, dest)
+            self._record_write(mod, dest, [file])
+            deployed_mods.add(mod.id)
 
-        return deployed, warnings
+        return len(deployed_mods), warnings
 
     def _deploy_cover_art(
         self,
@@ -1183,6 +1397,13 @@ class ModManager:
                         "cannot deploy a folder without a game serial."
                     )
                     continue
+                dest = target / src.name
+                if self._affected_paths is not None and str(dest.resolve()) not in self._affected_paths:
+                    continue
+                if self._unchanged(dest, [src]):
+                    continue
+                if not self._can_write(dest, [src], warnings):
+                    continue
                 try:
                     _atomic_copy_cover(
                         src, target / src.name, validate_png=src.suffix.lower() == ".png",
@@ -1199,6 +1420,7 @@ class ModManager:
                     f"Cover art '{mod.name}' has no game serial set; "
                     "copied with original filename. PCSX2 may not find it."
                 )
+                self._record_write(mod, dest, [src])
                 deployed += 1
                 continue
 
@@ -1226,6 +1448,14 @@ class ModManager:
 
             # Always save as PNG to match PCSX2 expectations
             dest = target / f"{serial}.png"
+            if self._affected_paths is not None and str(dest.resolve()) not in self._affected_paths:
+                continue
+            if self._unchanged(dest, [img_src]):
+                deployed_serials.add(serial)
+                continue
+            if not self._can_write(dest, [img_src], warnings):
+                deployed_serials.add(serial)
+                continue
             if img_src.suffix.lower() == ".png":
                 try:
                     _atomic_copy_cover(img_src, dest, validate_png=True)
@@ -1264,6 +1494,7 @@ class ModManager:
                             logger.warning("Could not remove temporary cover %s: %s", tmp_path, exc)
 
             deployed_serials.add(serial)
+            self._record_write(mod, dest, [img_src])
             deployed += 1
 
         return deployed, warnings
@@ -1285,7 +1516,14 @@ class ModManager:
 
         return [(s, mods) for s, mods in by_serial.items() if len(mods) > 1]
 
-    def _deploy_pnach(
+    def _deploy_pnach(self, mods: List, target: Path, warnings: List[str]) -> Tuple[int, List[str]]:
+        self._begin_deployment()
+        try:
+            return self._deploy_pnach_impl(mods, target, warnings)
+        finally:
+            self._end_deployment()
+
+    def _deploy_pnach_impl(
         self,
         mods: List,
         target: Path,
@@ -1304,11 +1542,13 @@ class ModManager:
         import tempfile
 
         # Map CRC → [(priority, pnach_file_path), …]
-        crc_files: Dict[str, List[Tuple[int, str]]] = {}
-        no_crc_files: List[Tuple[int, str]] = []
+        crc_files = {}
+        no_crc_files = []
         deployed = 0
 
         for mod in mods:
+            if self._existing(mod):
+                continue
             src = Path(mod.path)
             if not src.exists():
                 warnings.append(f"Missing path for mod '{mod.name}': {mod.path}")
@@ -1325,21 +1565,29 @@ class ModManager:
             for pf in pnach_files:
                 crc = extract_game_crc(str(pf))
                 if crc:
-                    crc_files.setdefault(crc, []).append((mod.priority, str(pf)))
+                    crc_files.setdefault(crc, []).append((mod.priority, str(pf), mod))
                 else:
-                    no_crc_files.append((mod.priority, str(pf)))
+                    no_crc_files.append((mod.priority, str(pf), mod))
 
         # Sort each CRC group by priority (highest first)
         for crc, entries in crc_files.items():
             entries.sort(key=lambda e: e[0], reverse=True)
             paths = [e[1] for e in entries]
+            sources = [Path(p) for p in paths]
+            dest = target / f"{crc}.pnach"
+            if self._affected_paths is not None and str(dest.resolve()) not in self._affected_paths:
+                continue
+            if self._unchanged(dest, sources):
+                continue
+            if not self._can_write(dest, sources, warnings):
+                continue
 
             if len(paths) == 1:
-                shutil.copy2(paths[0], str(target / f"{crc}.pnach"))
+                shutil.copy2(paths[0], str(dest))
                 deployed += 1
             else:
                 try:
-                    with tempfile.TemporaryDirectory() as tmp:
+                    with tempfile.TemporaryDirectory(dir=target) as tmp:
                         merged = merge_pnach_files(paths, tmp, game_crc=crc)
                         shutil.copy2(merged, str(target / f"{crc}.pnach"))
                     deployed += 1
@@ -1355,10 +1603,20 @@ class ModManager:
                     )
                     shutil.copy2(paths[0], str(target / f"{crc}.pnach"))
                     deployed += 1
+            self._record_write(entries[0][2], dest, sources)
 
         # Copy no-CRC files directly
-        for _prio, path in sorted(no_crc_files, key=lambda entry: entry[0]):
-            shutil.copy2(path, str(target / Path(path).name))
+        unique_no_crc = {}
+        for entry in sorted(no_crc_files, key=lambda item: item[0], reverse=True):
+            unique_no_crc.setdefault(Path(entry[1]).name, entry)
+        for _prio, path, mod in unique_no_crc.values():
+            dest = target / Path(path).name
+            if self._affected_paths is not None and str(dest.resolve()) not in self._affected_paths:
+                continue
+            if self._unchanged(dest, [Path(path)]) or not self._can_write(dest, [Path(path)], warnings):
+                continue
+            shutil.copy2(path, str(dest))
+            self._record_write(mod, dest, [Path(path)])
             deployed += 1
 
         return deployed, warnings
