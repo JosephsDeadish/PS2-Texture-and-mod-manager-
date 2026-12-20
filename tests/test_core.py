@@ -1631,9 +1631,11 @@ class TestMultipartArchive(unittest.TestCase):
         self.assertTrue(is_multipart_archive("Pack.7z.002"))
 
     def test_zip_split_detected(self):
-        from src.core.archive import is_multipart_archive
+        from src.core.archive import is_multipart_archive, is_zip_split_archive
         self.assertTrue(is_multipart_archive("Pack.z01"))
         self.assertTrue(is_multipart_archive("Pack.z02"))
+        self.assertTrue(is_zip_split_archive("Pack.z01"))
+        self.assertFalse(is_zip_split_archive("Pack.zip"))
 
     def test_regular_zip_not_multipart(self):
         from src.core.archive import is_multipart_archive
@@ -2609,6 +2611,23 @@ class TestImportDialogLogging(unittest.TestCase):
         self.assertTrue(any("Could not inspect multipart archive" in msg for msg in logs.output))
         fake._multipart_hint.setText.assert_called()
         fake._multipart_hint.show.assert_called()
+
+    def test_split_zip_warning_does_not_claim_automatic_extraction(self):
+        with self._import_dialog_module() as (module, _):
+            fake = type("FakeDialog", (), {})()
+            fake._multipart_hint = MagicMock()
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                Path(tmpdir, "Pack.z01").write_bytes(b"")
+                Path(tmpdir, "Pack.zip").write_bytes(b"")
+                module.ImportModDialog._check_multipart_archive(
+                    fake, str(Path(tmpdir, "Pack.z01"))
+                )
+
+        message = fake._multipart_hint.setText.call_args.args[0]
+        self.assertIn("can't be extracted automatically", message)
+        self.assertNotIn("extracted together", message)
+        fake._multipart_hint.show.assert_called_once()
 
     def test_auto_detect_game_id_failure_shows_manual_entry_hint(self):
         import sys

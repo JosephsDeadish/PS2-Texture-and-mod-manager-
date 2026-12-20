@@ -483,6 +483,8 @@ class ImportModDialog(QDialog):
         try:
             from src.core.archive import (
                 is_multipart_archive,
+                is_zip_split_archive,
+                find_multipart_parts,
                 check_multipart_completeness,
             )
         except ImportError as exc:
@@ -501,6 +503,20 @@ class ImportModDialog(QDialog):
         try:
             if not is_multipart_archive(path):
                 self._multipart_hint.hide()
+                return
+
+            if is_zip_split_archive(path):
+                parts = find_multipart_parts(path)
+                self._multipart_hint.setStyleSheet(
+                    "background: #1a0800; color: #e09040; border: 1px solid #604020;"
+                    "border-radius: 4px; padding: 6px 8px; font-size: 11px;"
+                )
+                self._multipart_hint.setText(
+                    f"📦  Split ZIP volumes detected — {len(parts)} part(s) found.\n"
+                    "This format can't be extracted automatically. Reassemble it with "
+                    "an archive utility, then import the resulting archive or folder."
+                )
+                self._multipart_hint.show()
                 return
 
             is_complete, parts, missing = check_multipart_completeness(path)

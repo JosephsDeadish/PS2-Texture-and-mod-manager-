@@ -75,6 +75,11 @@ def is_multipart_archive(path: str) -> bool:
     )
 
 
+def is_zip_split_archive(path: str) -> bool:
+    """Return True if *path* is a volume of a split ZIP archive."""
+    return bool(_ZIP_SPLIT_RE.match(Path(path).name))
+
+
 def _parse_multipart(path: str) -> Optional[Tuple]:
     """Return ``(parent, base, part_num, kind)`` or ``None`` if not multi-part.
 
