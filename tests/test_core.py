@@ -2598,6 +2598,46 @@ class TestImportDialogLogging(unittest.TestCase):
 
         return _ctx()
 
+    def test_online_title_lookup_emits_through_relay(self):
+        from types import SimpleNamespace
+        import src.core.game_registry as registry
+
+        with self._import_dialog_module() as (module, _):
+            dialog = SimpleNamespace(
+                _gameid_edit=MagicMock(), _on_game_title_finished=MagicMock(),
+            )
+            dialog._gameid_edit.text.return_value = ""
+            relay = MagicMock()
+            with patch.object(module, "_GameTitleResult", return_value=relay), \
+                 patch.object(registry, "detect_game_serial_from_file", return_value="SLUS-99999"), \
+                 patch.object(registry, "serial_to_display", return_value="SLUS-99999"), \
+                 patch.object(registry, "lookup_game_title", return_value=""), \
+                 patch.object(registry, "serial_to_display_with_online_fallback",
+                              return_value="SLUS-99999 — Example"), \
+                 patch("threading.Thread") as thread:
+                module.ImportModDialog._auto_detect_game_id(dialog, "/tmp/game.iso")
+                relay.finished.connect.assert_called_once_with(dialog._on_game_title_finished)
+                thread.call_args.kwargs["target"]()
+            relay.finished.emit.assert_called_once_with("SLUS-99999", "SLUS-99999 — Example")
+            relay.deleteLater.assert_called_once()
+
+    def test_online_title_result_ignores_changed_serial_or_hidden_dialog(self):
+        from types import SimpleNamespace
+
+        with self._import_dialog_module() as (module, _):
+            dialog = SimpleNamespace(_gameid_edit=MagicMock(), isVisible=MagicMock(return_value=True))
+            dialog._gameid_edit.text.return_value = "SLUS-20062"
+            module.ImportModDialog._on_game_title_finished(dialog, "SLUS-99999", "Old title")
+            dialog._gameid_edit.setToolTip.assert_not_called()
+            dialog._gameid_edit.text.return_value = "SLUS-99999"
+            dialog.isVisible.return_value = False
+            module.ImportModDialog._on_game_title_finished(dialog, "SLUS-99999", "Old title")
+            dialog._gameid_edit.setToolTip.assert_not_called()
+            dialog.isVisible.return_value = True
+            module.ImportModDialog._on_game_title_finished(dialog, "SLUS-99999", "New title")
+            dialog._gameid_edit.setToolTip.assert_called_once_with("New title")
+            dialog._gameid_edit.setPlaceholderText.assert_called_once_with("New title")
+
     def test_replacement_pattern_logs_archive_failure(self):
         import sys
         import types
@@ -6209,6 +6249,29 @@ class TestCoverArtDeploy(unittest.TestCase):
         # One warning about the skipped duplicate
         self.assertEqual(len(warnings), 1)
         self.assertIn("higher-priority", warnings[0])
+
+    def test_missing_pillow_does_not_replace_existing_png_with_unconverted_cover(self):
+        import sys
+        from src.core.mod_manager import ModManager
+
+        self._make_cover("Cover", "SLUS-20062", "cover.jpg")
+        existing = Path(self.target) / "SLUS-20062.png"
+        existing.write_bytes(b"existing image")
+        with patch.dict(sys.modules, {"PIL": None}):
+            count, warnings = ModManager(self.db).deploy(ModType.COVER_ART, self.target)
+        self.assertEqual(count, 0)
+        self.assertEqual(existing.read_bytes(), b"existing image")
+        self.assertTrue(any("could not be converted" in warning for warning in warnings))
+
+    def test_folder_cover_without_serial_is_skipped(self):
+        from src.core.mod_manager import ModManager
+
+        mod = self._make_cover("Cover", "")
+        mod.path = str(Path(mod.path).parent)
+        self.db.update(mod)
+        count, warnings = ModManager(self.db).deploy(ModType.COVER_ART, self.target)
+        self.assertEqual(count, 0)
+        self.assertTrue(any("cannot deploy a folder" in warning for warning in warnings))
 
     def test_detect_cover_art_conflicts_two_enabled(self):
         """detect_cover_art_conflicts returns serials with >1 enabled cover."""

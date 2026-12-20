@@ -888,14 +888,17 @@ class ModManager:
                 serial = detect_serial_from_path(str(src))
 
             if not serial:
-                # No serial detected — copy with original filename but warn
-                dest_name = src.name
-                if not any(dest_name.lower().endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".webp")):
+                if not src.is_file():
                     warnings.append(
                         f"Cover art '{mod.name}' has no game serial set; "
-                        "copied with original filename. PCSX2 may not find it."
+                        "cannot deploy a folder without a game serial."
                     )
-                shutil.copy2(str(src), str(target / dest_name))
+                    continue
+                warnings.append(
+                    f"Cover art '{mod.name}' has no game serial set; "
+                    "copied with original filename. PCSX2 may not find it."
+                )
+                shutil.copy2(str(src), str(target / src.name))
                 deployed += 1
                 continue
 
@@ -913,7 +916,7 @@ class ModManager:
             elif src.is_dir():
                 # Look for an image in the folder
                 for img in src.iterdir():
-                    if img.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+                    if img.is_file() and img.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
                         img_src = img
                         break
 
@@ -926,16 +929,15 @@ class ModManager:
             if img_src.suffix.lower() == ".png":
                 shutil.copy2(str(img_src), str(dest))
             else:
-                # Convert to PNG via Pillow if available, otherwise copy as-is
                 try:
                     from PIL import Image
                     with Image.open(str(img_src)) as im:
                         im.save(str(dest), "PNG")
                 except ImportError:
-                    shutil.copy2(str(img_src), str(dest))
                     warnings.append(
-                        f"Pillow not installed; '{mod.name}' copied without format conversion."
+                        f"Pillow not installed; '{mod.name}' could not be converted to PNG."
                     )
+                    continue
 
             deployed_serials.add(serial)
             deployed += 1

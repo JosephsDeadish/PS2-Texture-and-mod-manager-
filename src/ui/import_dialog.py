@@ -77,6 +77,10 @@ def _import_validation_problem(
 # Import Mod Dialog
 # ---------------------------------------------------------------------------
 
+class _GameTitleResult(QObject):
+    finished = pyqtSignal(str, str)
+
+
 class ImportModDialog(QDialog):
     """
     Shown before importing a mod.  Lets the user choose a source
@@ -376,26 +380,18 @@ class ImportModDialog(QDialog):
                 # lookup_game_title() is the fast local-registry-only check (no network call).
                 if not lookup_game_title(serial):
                     import threading
-                    from PyQt6.QtCore import QTimer
-                    import weakref
-
-                    # Weak reference prevents the background thread from keeping the dialog
-                    # alive after the user has closed it (avoids updating a destroyed widget).
-                    self_ref = weakref.ref(self)
+                    result = _GameTitleResult()
+                    result.finished.connect(self._on_game_title_finished)
 
                     def _online_lookup():
                         from src.core.game_registry import serial_to_display_with_online_fallback
-                        display = serial_to_display_with_online_fallback(serial, timeout=5)
-
-                        def _update():
-                            dlg = self_ref()
-                            if dlg is None or not dlg.isVisible():
-                                return
-                            if display and display != serial:
-                                dlg._gameid_edit.setToolTip(display)
-                                dlg._gameid_edit.setPlaceholderText(display)
-
-                        QTimer.singleShot(0, _update)
+                        try:
+                            display = serial_to_display_with_online_fallback(serial, timeout=5)
+                            result.finished.emit(serial, display or "")
+                        except Exception as exc:
+                            logger.warning("Could not look up game title for %s: %s", serial, exc)
+                        finally:
+                            result.deleteLater()
 
                     threading.Thread(target=_online_lookup, daemon=True).start()
         except Exception as exc:
@@ -408,6 +404,14 @@ class ImportModDialog(QDialog):
                 "background: #1a1000; color: #e0a040; border: 1px solid #604010;"
                 "border-radius: 4px; padding: 6px 8px;"
             )
+
+    @pyqtSlot(str, str)
+    def _on_game_title_finished(self, serial: str, display: str):
+        if not self.isVisible() or self._gameid_edit.text().strip() != serial:
+            return
+        if display and display != serial:
+            self._gameid_edit.setToolTip(display)
+            self._gameid_edit.setPlaceholderText(display)
 
     def _check_replacement_pattern(self, path: str) -> None:
         """Show a hint if the selected path looks like a 'replacement'-named pack.
