@@ -21428,26 +21428,34 @@ class TestBackupManager(unittest.TestCase):
 
         pnach_dir = Path(self.tmpdir) / "first" / "mods"
         cheats_dir = Path(self.tmpdir) / "second" / "mods"
+        textures_dir = Path(self.tmpdir) / "third" / "mods__pnach_path"
         pnach_dir.mkdir(parents=True)
         cheats_dir.mkdir(parents=True)
+        textures_dir.mkdir(parents=True)
         pnach_file = pnach_dir / "same.pnach"
         cheats_file = cheats_dir / "same.pnach"
+        textures_file = textures_dir / "same.png"
         pnach_file.write_text("pnach data")
         cheats_file.write_text("cheats data")
+        textures_file.write_text("texture data")
         self.cfg.pnach_path = str(pnach_dir)
         self.cfg.cheats_path = str(cheats_dir)
+        self.cfg.textures_path = str(textures_dir)
 
         entry = create_backup(self.cfg)
         with zipfile.ZipFile(entry.path) as archive:
             names = archive.namelist()
-        self.assertIn("mods__pnach_path/same.pnach", names)
+        self.assertIn("_mods__pnach_path/same.pnach", names)
         self.assertIn("mods__cheats_path/same.pnach", names)
+        self.assertIn("mods__pnach_path/same.png", names)
 
         pnach_file.unlink()
         cheats_file.unlink()
-        self.assertEqual(restore_backup(entry, self.cfg), 2)
+        textures_file.unlink()
+        self.assertEqual(restore_backup(entry, self.cfg), 3)
         self.assertEqual(pnach_file.read_text(), "pnach data")
         self.assertEqual(cheats_file.read_text(), "cheats data")
+        self.assertEqual(textures_file.read_text(), "texture data")
 
     def test_restore_skips_ambiguous_legacy_backup_folder(self):
         import zipfile

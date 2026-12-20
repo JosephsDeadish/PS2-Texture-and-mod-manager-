@@ -158,6 +158,11 @@ def _configured_archive_roots(config) -> List[tuple[Path, str]]:
         archive_name = path.name
         if name_counts[path.name.casefold()] > 1:
             archive_name = f"{path.name}__{attr}"
+            while (
+                archive_name.casefold() in used_names
+                or archive_name.casefold() in name_counts
+            ):
+                archive_name = f"_{archive_name}"
         while archive_name.casefold() in used_names:
             archive_name = f"_{archive_name}"
         used_names.add(archive_name.casefold())
