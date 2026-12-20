@@ -21284,6 +21284,7 @@ class TestBackupManager(unittest.TestCase):
             size_bytes=0,
         )
         failing_dest = os.path.join(self.covers_dir, "SLUS-20062.png")
+        Path(failing_dest).write_bytes(b"existing")
         original_replace = os.replace
 
         def flaky_replace(src, dest):
@@ -21297,7 +21298,8 @@ class TestBackupManager(unittest.TestCase):
 
         self.assertEqual(count, 1)
         self.assertTrue(os.path.exists(os.path.join(self.cheats_ws_dir, "DEADBEEF.pnach")))
-        self.assertFalse(os.path.exists(failing_dest))
+        self.assertEqual(Path(failing_dest).read_bytes(), b"existing")
+        self.assertEqual([p.name for p in Path(self.covers_dir).iterdir()], ["SLUS-20062.png"])
         self.assertTrue(any("Failed to restore backup entry" in msg for msg in logs.output))
         self.assertTrue(any("with 1 failure(s)" in msg for msg in logs.output))
 
