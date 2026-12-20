@@ -3150,6 +3150,17 @@ class TestEditModDialogWorkflows(unittest.TestCase):
                 thread.call_args.kwargs["target"]()
         self.relay.finished.emit.assert_called_once_with("SLUS-20062", "", "offline")
 
+    def test_worker_start_failure_allows_thumbnail_retry(self):
+        with patch("threading.Thread") as thread:
+            thread.return_value.start.side_effect = RuntimeError("thread limit")
+            self.dialog._fetch_thumbnail()
+        self.assertEqual(self.dialog._fetching_game_id, "")
+        self.dialog._thumb_status_lbl.setText.assert_called_with(
+            "Could not start thumbnail fetch: thread limit"
+        )
+        self.dialog._fetch_thumb_btn.setEnabled.assert_called_with(True)
+        self.relay.deleteLater.assert_called_once()
+
     def test_fetch_uses_compact_serial_but_emits_normalized_identity(self):
         import src.core.config_manager as config
         self.dialog._gameid_edit.text.return_value = "sles_50386"
@@ -6261,6 +6272,29 @@ class TestCoverArtDeploy(unittest.TestCase):
             count, warnings = ModManager(self.db).deploy(ModType.COVER_ART, self.target)
         self.assertEqual(count, 0)
         self.assertEqual(existing.read_bytes(), b"existing image")
+        self.assertTrue(any("could not be converted" in warning for warning in warnings))
+
+    def test_failed_conversion_preserves_cover_and_continues(self):
+        import sys
+        import types
+        from src.core.mod_manager import ModManager
+
+        self._make_cover("BadCover", "SLUS-20062", "cover.jpg")
+        self._make_cover("GoodCover", "SCUS-97120")
+        existing = Path(self.target) / "SLUS-20062.png"
+        existing.write_bytes(b"existing image")
+        image = MagicMock()
+        image.open.return_value.__enter__.return_value.save.side_effect = OSError("disk full")
+        pillow = types.ModuleType("PIL")
+        pillow.Image = image
+        with patch.dict(sys.modules, {"PIL": pillow}):
+            with self.assertLogs("src.core.mod_manager", level="WARNING"):
+                count, warnings = ModManager(self.db).deploy(ModType.COVER_ART, self.target)
+        self.assertEqual(count, 1)
+        self.assertEqual(existing.read_bytes(), b"existing image")
+        self.assertTrue((Path(self.target) / "SCUS-97120.png").exists())
+        self.assertEqual({p.name for p in Path(self.target).iterdir()},
+                         {"SLUS-20062.png", "SCUS-97120.png"})
         self.assertTrue(any("could not be converted" in warning for warning in warnings))
 
     def test_folder_cover_without_serial_is_skipped(self):

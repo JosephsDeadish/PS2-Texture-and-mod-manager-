@@ -931,13 +931,28 @@ class ModManager:
             else:
                 try:
                     from PIL import Image
-                    with Image.open(str(img_src)) as im:
-                        im.save(str(dest), "PNG")
                 except ImportError:
                     warnings.append(
                         f"Pillow not installed; '{mod.name}' could not be converted to PNG."
                     )
                     continue
+                tmp_path = None
+                try:
+                    with tempfile.NamedTemporaryFile(dir=target, suffix=".tmp", delete=False) as tmp:
+                        tmp_path = Path(tmp.name)
+                    with Image.open(str(img_src)) as im:
+                        im.save(str(tmp_path), "PNG")
+                    os.replace(tmp_path, dest)
+                except (OSError, ValueError) as exc:
+                    logger.warning("Could not deploy cover art %s: %s", img_src, exc)
+                    warnings.append(f"Cover art '{mod.name}' could not be converted: {exc}")
+                    continue
+                finally:
+                    if tmp_path is not None:
+                        try:
+                            tmp_path.unlink(missing_ok=True)
+                        except OSError as exc:
+                            logger.warning("Could not remove temporary cover %s: %s", tmp_path, exc)
 
             deployed_serials.add(serial)
             deployed += 1

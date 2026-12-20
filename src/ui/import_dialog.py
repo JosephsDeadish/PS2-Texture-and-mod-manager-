@@ -842,7 +842,13 @@ class EditModDialog(QDialog):
                 path, error = "", str(exc)
             result.finished.emit(game_id, path, error)
             result.deleteLater()
-        threading.Thread(target=_run, daemon=True).start()
+        try:
+            threading.Thread(target=_run, daemon=True).start()
+        except RuntimeError as exc:
+            result.deleteLater()
+            self._fetching_game_id = ""
+            self._thumb_status_lbl.setText(f"Could not start thumbnail fetch: {exc}")
+            self._update_readiness()
 
     @pyqtSlot(str, str, str)
     def _on_thumbnail_finished(self, game_id, path, error):
