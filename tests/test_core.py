@@ -133,6 +133,28 @@ class TestConfigManager(unittest.TestCase):
         finally:
             cm.CONFIG_FILE = orig_file
 
+    def test_failed_config_write_preserves_previous_file_and_cleans_temporary_file(self):
+        import src.core.config_manager as cm
+
+        config_file = Path(self.tmpdir) / "config.json"
+        original = '{"first_run": false, "pcsx2_path": "/previous"}'
+        config_file.write_text(original, encoding="utf-8")
+        orig_file = cm.CONFIG_FILE
+        cm.CONFIG_FILE = config_file
+
+        def partial_write(_data, stream, **_kwargs):
+            stream.write("{partial")
+            raise OSError("disk full")
+
+        try:
+            with patch("src.core.config_manager.json.dump", side_effect=partial_write):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    save_config(AppConfig(pcsx2_path="/new"))
+            self.assertEqual(config_file.read_text(encoding="utf-8"), original)
+            self.assertEqual(list(Path(self.tmpdir).iterdir()), [config_file])
+        finally:
+            cm.CONFIG_FILE = orig_file
+
     def test_load_config_missing_file_returns_default(self):
         import src.core.config_manager as cm
         orig_file = cm.CONFIG_FILE
@@ -21324,6 +21346,21 @@ class TestBackupManager(unittest.TestCase):
             names = zf.namelist()
         self.assertTrue(any("AABBCCDD.pnach" in n for n in names))
         self.assertTrue(any("SLUS-20062.png" in n for n in names))
+
+    def test_create_backup_deduplicates_shared_configured_folder(self):
+        import zipfile
+        from src.core.backup_manager import create_backup
+
+        patch_file = Path(self.cheats_dir) / "AABBCCDD.pnach"
+        patch_file.write_text("patch=1,EE,0,word,0")
+        self.cfg.cheats_path = self.cfg.pnach_path
+
+        entry = create_backup(self.cfg)
+        with zipfile.ZipFile(entry.path) as archive:
+            names = archive.namelist()
+
+        self.assertEqual(names.count("cheats/AABBCCDD.pnach"), 1)
+        self.assertEqual(entry.file_count, 1)
 
     def test_create_backup_size_bytes(self):
         """size_bytes should be > 0 when files are present."""

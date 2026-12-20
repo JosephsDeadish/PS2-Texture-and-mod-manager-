@@ -120,11 +120,20 @@ def get_backup_dir(config) -> Path:
 def _collect_paths(config) -> List[Path]:
     """Return the list of existing PCSX2 data directories to back up."""
     paths: List[Path] = []
+    seen = set()
     for attr in ("pnach_path", "cheats_path", "cover_art_path", "textures_path"):
         raw = getattr(config, attr, "") or ""
         if raw:
             p = Path(raw)
-            if p.exists():
+            try:
+                if not p.exists():
+                    continue
+                identity = p.resolve()
+            except OSError as exc:
+                logger.warning("Could not resolve backup folder %s: %s", p, exc)
+                identity = p.absolute()
+            if identity not in seen:
+                seen.add(identity)
                 paths.append(p)
     return paths
 

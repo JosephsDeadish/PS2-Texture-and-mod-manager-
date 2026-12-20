@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import sys
+import tempfile
 from pathlib import Path
 from src.models.mod import AppConfig
 
@@ -168,10 +169,26 @@ def load_config() -> AppConfig:
 
 
 def save_config(config: AppConfig):
-    """Save configuration to disk."""
+    """Save configuration to disk without replacing it until the write succeeds."""
     ensure_dirs()
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(config.to_dict(), f, indent=2)
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        dir=str(CONFIG_FILE.parent),
+        prefix=f".{CONFIG_FILE.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(config.to_dict(), f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, CONFIG_FILE)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError as exc:
+            logger.warning("Could not remove temporary config file %s: %s", tmp_path, exc)
+        raise
 
 
 def detect_pcsx2_paths(pcsx2_root: str) -> dict:
