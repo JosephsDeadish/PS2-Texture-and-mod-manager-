@@ -119,8 +119,18 @@ def get_backup_dir(config) -> Path:
 
 def _collect_paths(config) -> List[Path]:
     """Return the list of existing PCSX2 data directories to back up."""
+    return [
+        path
+        for path, _archive_name in _configured_archive_roots(config)
+        if path.exists()
+    ]
+
+
+def _configured_archive_roots(config) -> List[tuple[Path, str]]:
+    """Return unique configured directories and their unambiguous archive roots."""
     paths: List[Path] = []
     seen = set()
+    attributes: List[str] = []
     for attr in ("pnach_path", "cheats_path", "cover_art_path", "textures_path"):
         raw = getattr(config, attr, "") or ""
         if raw:
@@ -135,7 +145,24 @@ def _collect_paths(config) -> List[Path]:
             if identity not in seen:
                 seen.add(identity)
                 paths.append(p)
-    return paths
+                attributes.append(attr)
+
+    name_counts: dict[str, int] = {}
+    for path in paths:
+        key = path.name.casefold()
+        name_counts[key] = name_counts.get(key, 0) + 1
+
+    roots: List[tuple[Path, str]] = []
+    used_names = set()
+    for path, attr in zip(paths, attributes):
+        archive_name = path.name
+        if name_counts[path.name.casefold()] > 1:
+            archive_name = f"{path.name}__{attr}"
+        while archive_name.casefold() in used_names:
+            archive_name = f"_{archive_name}"
+        used_names.add(archive_name.casefold())
+        roots.append((path, archive_name))
+    return roots
 
 
 # ---------------------------------------------------------------------------
@@ -179,6 +206,7 @@ def create_backup(config, note: str = "") -> BackupEntry:
     filename = "backup_" + ts + (f"_{safe_note}" if safe_note else "") + ".zip"
     zip_path = backup_dir / filename
 
+    archive_roots = dict(_configured_archive_roots(config))
     paths_to_include = _collect_paths(config)
     total_size = 0
 
@@ -192,7 +220,7 @@ def create_backup(config, note: str = "") -> BackupEntry:
         first_error: Exception | None = None
         with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             for folder in paths_to_include:
-                folder_name = folder.name
+                folder_name = archive_roots[folder]
                 try:
                     items = sorted(folder.rglob("*"))
                 except OSError as exc:
@@ -342,13 +370,18 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
     if not zip_path.exists():
         raise FileNotFoundError(f"Backup archive not found: {zip_path}")
 
-    # Build a map: archive top-level folder name → destination root path.
-    folder_map: dict = {}
-    for attr in ("pnach_path", "cheats_path", "cover_art_path", "textures_path"):
-        raw = getattr(config, attr, "") or ""
-        if raw:
-            dest = Path(raw)
-            folder_map[dest.name] = dest
+    # Build a map from current archive roots to destinations. Legacy archives
+    # used the directory basename, so only restore those when it is unambiguous.
+    configured_roots = _configured_archive_roots(config)
+    folder_map = {archive_name: dest for dest, archive_name in configured_roots}
+    basename_counts: dict[str, int] = {}
+    for dest, _archive_name in configured_roots:
+        key = dest.name.casefold()
+        basename_counts[key] = basename_counts.get(key, 0) + 1
+    ambiguous_legacy_roots = {
+        dest.name for dest, _archive_name in configured_roots
+        if basename_counts[dest.name.casefold()] > 1
+    }
 
     restored = 0
     failures = 0
@@ -363,6 +396,14 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
                     skipped += 1
                     continue
                 top_folder, rel_path = parts
+                if top_folder in ambiguous_legacy_roots:
+                    skipped += 1
+                    logger.warning(
+                        "Skipping ambiguous legacy backup folder %s; multiple "
+                        "configured destinations share this name",
+                        top_folder,
+                    )
+                    continue
                 dest_root = folder_map.get(top_folder)
                 if dest_root is None:
                     skipped += 1

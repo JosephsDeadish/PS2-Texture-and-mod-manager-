@@ -21422,6 +21422,55 @@ class TestBackupManager(unittest.TestCase):
         self.assertEqual(names.count("cheats/AABBCCDD.pnach"), 1)
         self.assertEqual(entry.file_count, 1)
 
+    def test_backup_preserves_distinct_folders_with_same_name(self):
+        import zipfile
+        from src.core.backup_manager import create_backup, restore_backup
+
+        pnach_dir = Path(self.tmpdir) / "first" / "mods"
+        cheats_dir = Path(self.tmpdir) / "second" / "mods"
+        pnach_dir.mkdir(parents=True)
+        cheats_dir.mkdir(parents=True)
+        pnach_file = pnach_dir / "same.pnach"
+        cheats_file = cheats_dir / "same.pnach"
+        pnach_file.write_text("pnach data")
+        cheats_file.write_text("cheats data")
+        self.cfg.pnach_path = str(pnach_dir)
+        self.cfg.cheats_path = str(cheats_dir)
+
+        entry = create_backup(self.cfg)
+        with zipfile.ZipFile(entry.path) as archive:
+            names = archive.namelist()
+        self.assertIn("mods__pnach_path/same.pnach", names)
+        self.assertIn("mods__cheats_path/same.pnach", names)
+
+        pnach_file.unlink()
+        cheats_file.unlink()
+        self.assertEqual(restore_backup(entry, self.cfg), 2)
+        self.assertEqual(pnach_file.read_text(), "pnach data")
+        self.assertEqual(cheats_file.read_text(), "cheats data")
+
+    def test_restore_skips_ambiguous_legacy_backup_folder(self):
+        import zipfile
+        from src.core.backup_manager import BackupEntry, get_backup_dir, restore_backup
+
+        pnach_dir = Path(self.tmpdir) / "first" / "mods"
+        cheats_dir = Path(self.tmpdir) / "second" / "mods"
+        pnach_dir.mkdir(parents=True)
+        cheats_dir.mkdir(parents=True)
+        self.cfg.pnach_path = str(pnach_dir)
+        self.cfg.cheats_path = str(cheats_dir)
+        archive_path = get_backup_dir(self.cfg) / "backup_legacy.zip"
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            archive.writestr("mods/legacy.pnach", "unknown destination")
+        entry = BackupEntry(str(archive_path), archive_path.name, "", 0)
+
+        with self.assertLogs("src.core.backup_manager", level="WARNING"):
+            report = restore_backup(entry, self.cfg, detailed=True)
+
+        self.assertEqual((report.restored, report.failed, report.skipped), (0, 0, 1))
+        self.assertFalse((pnach_dir / "legacy.pnach").exists())
+        self.assertFalse((cheats_dir / "legacy.pnach").exists())
+
     def test_create_backup_size_bytes(self):
         """size_bytes should be > 0 when files are present."""
         from src.core.backup_manager import create_backup
