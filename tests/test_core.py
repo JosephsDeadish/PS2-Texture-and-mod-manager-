@@ -3742,6 +3742,42 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
         panel._on_form_changed()
         panel._validation_timer.start.assert_not_called()
 
+    def test_settings_refresh_reconciles_external_favorites_without_losing_drafts(self):
+        module = self._import_settings_panel()
+        panel = self._make_settings_panel(module)
+        panel._saved_values["favorite_authors"] = ["Alice", "Bob", "Carol"]
+        panel.config.favorite_authors = ["Alice", "Carol", "Discover"]
+        text = ["Alice\nBob\nDraft"]
+        panel._fav_authors_edit.toPlainText.side_effect = lambda: text[0]
+        panel._fav_authors_edit.setPlainText.side_effect = lambda value: text.__setitem__(0, value)
+        panel._updates_check.isChecked.return_value = not panel.config.check_updates_on_start
+
+        panel.refresh()
+
+        self.assertEqual(text[0], "Alice\nDraft\nDiscover")
+        self.assertEqual(panel._saved_values["favorite_authors"], ["Alice", "Carol", "Discover"])
+        panel._save_btn.setEnabled.assert_called_with(True)
+        with patch.object(module, "save_config") as save:
+            panel._save()
+        self.assertEqual(save.call_args.args[0].favorite_authors, ["Alice", "Draft", "Discover"])
+        self.assertEqual(panel.config.favorite_authors, ["Alice", "Draft", "Discover"])
+        self.assertFalse(panel.config.check_updates_on_start)
+
+    def test_settings_refresh_follows_external_favorites_when_editor_is_unchanged(self):
+        module = self._import_settings_panel()
+        panel = self._make_settings_panel(module)
+        panel.config.favorite_authors = ["Discover"]
+        text = [""]
+        panel._fav_authors_edit.toPlainText.side_effect = lambda: text[0]
+        panel._fav_authors_edit.setPlainText.side_effect = lambda value: text.__setitem__(0, value)
+
+        panel.refresh()
+
+        self.assertEqual(text[0], "Discover")
+        self.assertEqual(panel._saved_values["favorite_authors"], ["Discover"])
+        panel._save_btn.setEnabled.assert_called_with(False)
+        panel._revert_btn.setEnabled.assert_called_with(False)
+
     def test_settings_save_commits_only_after_persistence_and_needs_no_success_modal(self):
         module = self._import_settings_panel()
         panel = self._make_settings_panel(module)

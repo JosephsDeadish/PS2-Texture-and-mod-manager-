@@ -364,6 +364,28 @@ class SettingsPanel(BasePanel):
         )
         return values
 
+    def refresh(self):
+        baseline = self._saved_values["favorite_authors"]
+        current = list(self.config.favorite_authors)
+        if current == baseline:
+            return
+        draft = self._draft_values()["favorite_authors"]
+        merged = [
+            author for author in draft
+            if author not in baseline or author in current
+        ]
+        merged.extend(
+            author for author in current
+            if author not in baseline and author not in merged
+        )
+        self._syncing = True
+        try:
+            self._saved_values["favorite_authors"] = current
+            self._fav_authors_edit.setPlainText("\n".join(merged))
+        finally:
+            self._syncing = False
+        self._update_form_state()
+
     def _on_form_changed(self, *_args):
         if self._syncing:
             return
