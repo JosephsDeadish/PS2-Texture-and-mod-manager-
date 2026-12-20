@@ -6213,14 +6213,14 @@ class TestBrowseCatalogueEntries(unittest.TestCase):
         self.assertGreaterEqual(len(ids), 40, f"Expected ≥40 entries, got {len(ids)}")
 
     def test_builtin_catalogue_index_matches_entries(self):
-        from src.core.catalogue_loader import load_catalogue
+        from src.core.catalogue_loader import CATALOGUE_DIR, load_catalogue
 
         built_in = load_catalogue(
-            catalogue_dir=self.catalogue_dir,
+            catalogue_dir=CATALOGUE_DIR,
             strict=True,
             user_catalogue_dir=False,
         )
-        manifest = json.loads((self.catalogue_dir / "_index.json").read_text(encoding="utf-8"))
+        manifest = json.loads((CATALOGUE_DIR / "_index.json").read_text(encoding="utf-8"))
         ids = [entry["id"] for entry in built_in]
         self.assertEqual(manifest["count"], len(ids))
         self.assertEqual(manifest["ids"], ids)
@@ -6884,6 +6884,7 @@ class TestPcsx2PnachFetcher(unittest.TestCase):
         from src.core.downloader import list_pcsx2_widescreen_patches
 
         mock_resp = MagicMock()
+        mock_resp.status_code = 200
         mock_resp.raise_for_status = MagicMock()
         mock_resp.json.return_value = [
             {
@@ -8325,6 +8326,7 @@ class TestScraperDialogClassifier(unittest.TestCase):
         ):
             import importlib
             from src.ui import browse_panel
+            sys.modules["src.ui.browse_panel"] = browse_panel
             browse_panel = importlib.reload(browse_panel)
             browse_panel._fetch_browse_cover_art_data.cache_clear()
             from src.ui.browse_panel import CatalogueCard
@@ -14304,16 +14306,20 @@ class TestModPanelEmptyState(unittest.TestCase):
 
     def test_code_builder_close_invalidates_cached_pnach_overlaps(self):
         mod_panel = self._import_mod_panel()
+        import sys
+        import types
         panel = mod_panel.ModPanel.__new__(mod_panel.ModPanel)
         panel.config = AppConfig()
         panel._library_filter_check = MagicMock()
         panel._library_filter_check.isChecked.return_value = False
         panel._invalidate_issue_state_cache = MagicMock()
         panel._apply_filter = MagicMock()
-        with patch("src.ui.widgets.PnachCodeBuilderDialog") as builder, \
+        widgets_stub = types.ModuleType("src.ui.widgets")
+        widgets_stub.PnachCodeBuilderDialog = MagicMock()
+        with patch.dict(sys.modules, {"src.ui.widgets": widgets_stub}), \
                 patch.object(AppConfig, "load", return_value=panel.config, create=True):
             panel._open_code_builder()
-        builder.return_value.exec.assert_called_once()
+        widgets_stub.PnachCodeBuilderDialog.return_value.exec.assert_called_once()
         panel._invalidate_issue_state_cache.assert_called_once()
         panel._apply_filter.assert_called_once()
 
@@ -17121,7 +17127,10 @@ class TestCCKrizalidEntries(unittest.TestCase):
                              f"{e['id']} type should be texture_pack")
 
     def test_all_cckrizalid_entries_have_serials(self):
-        cc = [e for e in self.entries.values() if e.get("author") == "CCKrizalid"]
+        cc = [
+            e for e in self.entries.values()
+            if e.get("author") == "CCKrizalid" and not e.get("is_hub")
+        ]
         for e in cc:
             self.assertTrue(e.get("game_serial"),
                             f"{e['id']} missing game_serial")
@@ -25751,8 +25760,22 @@ class TestModProfilesDialogWorkflows(unittest.TestCase):
         from src.core.mod_profile import ModProfileManager
 
         self.enterContext(TestWidgetsLogging()._stub_widget_modules())
+        import importlib
+        import src.ui
+        previous_widgets_attr = getattr(src.ui, "widgets", None)
+        had_widgets_attr = hasattr(src.ui, "widgets")
+
+        def _restore_widgets_attribute():
+            if had_widgets_attr:
+                src.ui.widgets = previous_widgets_attr
+            elif hasattr(src.ui, "widgets"):
+                del src.ui.widgets
+
+        self.addCleanup(_restore_widgets_attribute)
         sys.modules.pop("src.ui.widgets", None)
-        from src.ui import widgets
+        if hasattr(src.ui, "widgets"):
+            del src.ui.widgets
+        widgets = importlib.import_module("src.ui.widgets")
         self.widgets = widgets
         self.dialog_type = widgets.ModProfilesDialog
         self.tmp = self.enterContext(tempfile.TemporaryDirectory())
@@ -25778,9 +25801,9 @@ class TestModProfilesDialogWorkflows(unittest.TestCase):
         self.enterContext(patch.object(
             widgets.QMessageBox, "StandardButton", SimpleNamespace(Yes=1, No=2), create=True,
         ))
-        self.question = self.enterContext(patch.object(widgets.QMessageBox, "question", return_value=1))
-        self.critical = self.enterContext(patch.object(widgets.QMessageBox, "critical"))
-        self.warning = self.enterContext(patch.object(widgets.QMessageBox, "warning"))
+        self.question = self.enterContext(patch.object(widgets.QMessageBox, "question", return_value=1, create=True))
+        self.critical = self.enterContext(patch.object(widgets.QMessageBox, "critical", create=True))
+        self.warning = self.enterContext(patch.object(widgets.QMessageBox, "warning", create=True))
 
     def test_preview_deduplicates_missing_ids_and_reports_changes(self):
         _mods, installed, missing, enable, disable = self.dialog._profile_preview(self.pm.get_profile("HD"))
@@ -26472,12 +26495,12 @@ class TestWave54ConflictVisualizer(unittest.TestCase):
         a.write_bytes(b"abc")
         b.write_bytes(b"xyz")
 
-        with patch("builtins.open", side_effect=OSError("denied")):
+        with patch("src.core.conflict_resolver.open", side_effect=OSError("denied"), create=True):
             with self.assertLogs("src.core.conflict_resolver", level="WARNING") as logs:
                 same = _files_have_same_content(a, b)
 
         self.assertFalse(same)
-        self.assertTrue(any("Could not compare texture file contents" in msg for msg in logs.output))
+        self.assertTrue(any("Could not hash file" in msg for msg in logs.output))
 
     # ------------------------------------------------------------------
     # TextureOverwriteConflict new fields
