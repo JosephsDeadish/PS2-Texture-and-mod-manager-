@@ -1867,6 +1867,56 @@ class TestMultipartArchive(unittest.TestCase):
                 extract_archive(str(volume), str(Path(self.tmpdir) / "out"))
         run.assert_not_called()
 
+    def test_split_zip_timeout_scales_with_volume_size(self):
+        from src.core.archive import _split_zip_timeout
+        volume = Path(self.tmpdir) / "Sized.z01"
+        final = Path(self.tmpdir) / "Sized.zip"
+        with volume.open("wb") as stream:
+            stream.truncate(100 * 1024 * 1024)
+        final.write_bytes(b"end")
+        self.assertGreater(_split_zip_timeout(final), 300)
+        self.assertLessEqual(_split_zip_timeout(final), 24 * 60 * 60)
+
+    def test_split_zip_publish_failure_rolls_back_existing_files(self):
+        from types import SimpleNamespace
+        import src.core.archive as archive
+
+        volume = Path(self.tmpdir) / "Rollback.z01"
+        final = Path(self.tmpdir) / "Rollback.zip"
+        volume.write_bytes(b"volume")
+        final.write_bytes(b"final")
+        destination = Path(self.tmpdir) / "out"
+        destination.mkdir()
+        first = destination / "first.txt"
+        second = destination / "second.txt"
+        first.write_text("original first")
+        second.write_text("original second")
+
+        def fake_extract(command, **kwargs):
+            staging = Path(next(arg[2:] for arg in command if arg.startswith("-o")))
+            (staging / "first.txt").write_text("new first")
+            (staging / "second.txt").write_text("new second")
+            return SimpleNamespace(returncode=0)
+
+        replace = archive.os.replace
+        failed_once = False
+
+        def fail_second_publish(source, target):
+            nonlocal failed_once
+            if Path(target) == second and Path(source).suffix == ".tmp" and not failed_once:
+                failed_once = True
+                raise OSError("disk full")
+            return replace(source, target)
+
+        with patch.object(archive.shutil, "which", return_value="/usr/bin/7z"), patch.object(
+            archive.subprocess, "run", side_effect=fake_extract,
+        ), patch.object(archive.os, "replace", side_effect=fail_second_publish):
+            with self.assertRaisesRegex(archive.ArchiveError, "publish"):
+                archive.extract_archive(str(volume), str(destination))
+        self.assertEqual(first.read_text(), "original first")
+        self.assertEqual(second.read_text(), "original second")
+        self.assertEqual({item.name for item in destination.iterdir()}, {"first.txt", "second.txt"})
+
     def test_is_archive_recognises_named_parts(self):
         from src.core.archive import is_archive
         self.assertTrue(is_archive("Pack_Part1.zip"))

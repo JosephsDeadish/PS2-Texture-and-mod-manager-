@@ -321,7 +321,7 @@ def _extract_split_zip(src: Path, dest: Path) -> List[str]:
                     [executable, "x", "-y", "-snl-", "-snh-", f"-o{staging}", str(src)],
                     stdout=log_file,
                     stderr=subprocess.STDOUT,
-                    timeout=300,
+                    timeout=_split_zip_timeout(src),
                     check=False,
                 )
                 log_file.seek(0, os.SEEK_END)
@@ -346,27 +346,110 @@ def _extract_split_zip(src: Path, dest: Path) -> List[str]:
             if item.is_file():
                 staged_files.append(item)
 
+        planned_outputs = []
         for item in staged_files:
             relative = item.relative_to(staging)
             destination = dest / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
             try:
+                destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.resolve().relative_to(destination_root)
             except ValueError as exc:
                 raise ArchiveError(f"Destination path escapes target folder: {relative}") from exc
-            fd, temporary = tempfile.mkstemp(dir=destination.parent, suffix=".tmp")
-            os.close(fd)
-            try:
-                shutil.copy2(item, temporary)
-                os.replace(temporary, destination)
             except OSError as exc:
+                raise ArchiveError(f"Could not prepare destination for {relative}: {exc}") from exc
+            if destination.exists() and destination.is_dir() and not destination.is_symlink():
+                raise ArchiveError(f"Cannot replace destination directory with file: {relative}")
+            planned_outputs.append((relative, destination, item))
+
+        staged_outputs = []
+        try:
+            for relative, destination, item in planned_outputs:
+                fd, temporary = tempfile.mkstemp(dir=destination.parent, suffix=".tmp")
+                os.close(fd)
                 try:
+                    shutil.copy2(item, temporary)
+                except OSError as exc:
                     Path(temporary).unlink(missing_ok=True)
+                    raise ArchiveError(f"Could not prepare extracted file {relative}: {exc}") from exc
+                staged_outputs.append((relative, destination, Path(temporary)))
+        except Exception:
+            for _relative, _destination, prepared in staged_outputs:
+                try:
+                    prepared.unlink(missing_ok=True)
                 except OSError as cleanup_exc:
-                    logger.warning("Could not remove temporary extracted file %s: %s", temporary, cleanup_exc)
-                raise ArchiveError(f"Could not write extracted file {relative}: {exc}") from exc
-            extracted.append(relative.as_posix())
+                    logger.warning("Could not remove staged output %s: %s", prepared, cleanup_exc)
+            raise
+
+        published = []
+        try:
+            for relative, destination, temporary in staged_outputs:
+                backup = None
+                if destination.exists() or destination.is_symlink():
+                    fd, backup_name = tempfile.mkstemp(dir=destination.parent, suffix=".backup")
+                    os.close(fd)
+                    backup = Path(backup_name)
+                    backup.unlink()
+                    os.replace(destination, backup)
+                try:
+                    os.replace(temporary, destination)
+                except OSError:
+                    if backup is not None and backup.exists():
+                        try:
+                            os.replace(backup, destination)
+                        except OSError:
+                            published.append((destination, backup))
+                    raise
+                published.append((destination, backup))
+                extracted.append(relative.as_posix())
+        except OSError as exc:
+            for destination, backup in reversed(published):
+                try:
+                    if destination.exists() or destination.is_symlink():
+                        destination.unlink()
+                    if backup is not None and backup.exists():
+                        os.replace(backup, destination)
+                except OSError as rollback_exc:
+                    logger.error("Could not roll back split ZIP output %s: %s", destination, rollback_exc)
+            for _relative, _destination, temporary in staged_outputs:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError as cleanup_exc:
+                    logger.warning("Could not remove staged output %s: %s", temporary, cleanup_exc)
+            raise ArchiveError(f"Could not publish split ZIP contents: {exc}") from exc
+
+        for _destination, backup in published:
+            if backup is not None:
+                try:
+                    backup.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("Could not remove replaced split ZIP backup %s: %s", backup, exc)
     return extracted
+
+
+def _split_zip_timeout(src: Path) -> float:
+    """Scale extraction allowance with archive size while retaining a hard cap."""
+    volumes = find_multipart_parts(str(src))
+    total_bytes = 0
+    for volume in volumes:
+        try:
+            total_bytes += Path(volume).stat().st_size
+        except OSError:
+            continue
+    estimated = 300 + 2 * total_bytes / (1024 * 1024)
+    return min(24 * 60 * 60, max(300, estimated))
+
+
+def _split_zip_timeout(src: Path) -> float:
+    """Scale extraction allowance with archive size while retaining a hard cap."""
+    volumes = find_multipart_parts(str(src))
+    total_bytes = 0
+    for volume in volumes:
+        try:
+            total_bytes += Path(volume).stat().st_size
+        except OSError:
+            continue
+    estimated = 300 + 2 * total_bytes / (1024 * 1024)
+    return min(24 * 60 * 60, max(300, estimated))
 
 
 # ---------------------------------------------------------------------------
