@@ -226,7 +226,7 @@
 - Background listing, creation, restore, and deletion keep the dialog responsive; reload failures retain previous results but disable destructive actions until a successful reload
 - Selection survives search, sorting, and reloads; scrollable plain-text details and **Copy Archive Path / Copy Last Result** make recovery information easy to keep
 - Creating backups never replaces existing archives, even for repeated same-second requests; empty or partially created backups are reported explicitly
-- Restore/delete require default-No confirmation. Restore shows the exact archive and current destination settings; files match destination folder names, and unmatched or unsafe paths are skipped
+- Restore/delete require default-No confirmation. New backups record destination categories so restores follow current settings after folder renames; legacy archives match folder names. Ambiguous, unmatched, and unsafe paths are skipped
 - Restore results distinguish restored, failed, and skipped files. Failed entries leave existing destination files intact; successful restores may overwrite them, with no automatic undo. Close PCSX2 first; mod library flags and memory cards are not restored
 - Keep the app open until file operations finish; closing the dialog is blocked during create/restore/delete. Reading the ZIP index does not integrity-check every archived file
 

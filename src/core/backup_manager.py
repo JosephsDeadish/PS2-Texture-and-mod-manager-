@@ -425,6 +425,7 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
                             and attr in _BACKUP_CONFIG_PATHS
                             for root, attr in roots.items()
                         )
+                        and len(set(roots.values())) == len(roots)
                     ):
                         manifest = roots
                     else:

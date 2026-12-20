@@ -6343,6 +6343,33 @@ class TestCoverArtDeploy(unittest.TestCase):
         self.assertFalse((Path(self.target) / "SLUS-20062.png").exists())
         self.assertTrue(any("not a valid PNG" in warning for warning in warnings))
 
+    def test_png_with_corrupt_compressed_data_is_rejected(self):
+        import binascii
+        import struct
+        from src.core.mod_manager import ModManager
+
+        invalid = self._make_cover("CorruptPng", "SLUS-20062")
+        png = bytearray(Path(invalid.path).read_bytes())
+        offset = 8
+        while offset < len(png):
+            length = struct.unpack_from(">I", png, offset)[0]
+            chunk_type = bytes(png[offset + 4:offset + 8])
+            if chunk_type == b"IDAT":
+                data_start = offset + 8
+                data_end = data_start + length
+                png[data_start:data_end] = b"\x00" * length
+                crc = binascii.crc32(chunk_type)
+                crc = binascii.crc32(png[data_start:data_end], crc) & 0xFFFFFFFF
+                struct.pack_into(">I", png, data_end, crc)
+                break
+            offset += 12 + length
+        Path(invalid.path).write_bytes(png)
+        with patch.dict("sys.modules", {"PIL": None}):
+            count, warnings = ModManager(self.db).deploy(ModType.COVER_ART, self.target)
+        self.assertEqual(count, 0)
+        self.assertFalse((Path(self.target) / "SLUS-20062.png").exists())
+        self.assertTrue(any("not a valid PNG" in warning for warning in warnings))
+
     def test_failed_conversion_preserves_cover_and_continues(self):
         import sys
         import types
@@ -21715,6 +21742,21 @@ class TestBackupManager(unittest.TestCase):
             archive.writestr("cheats/legacy.pnach", b"legacy")
         entry = BackupEntry(str(archive_path), archive_path.name, "", 0)
         self.assertEqual(restore_backup(entry, self.cfg), 1)
+        self.assertEqual(Path(self.cheats_dir, "legacy.pnach").read_bytes(), b"legacy")
+
+    def test_invalid_backup_manifest_falls_back_to_legacy_folder_mapping(self):
+        import zipfile
+        from src.core.backup_manager import (
+            BackupEntry, _BACKUP_MANIFEST_COMMENT, get_backup_dir, restore_backup,
+        )
+
+        archive_path = get_backup_dir(self.cfg) / "backup_bad_manifest.zip"
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            archive.writestr("cheats/legacy.pnach", b"legacy")
+            archive.comment = _BACKUP_MANIFEST_COMMENT + b"{bad json"
+        entry = BackupEntry(str(archive_path), archive_path.name, "", 0)
+        with self.assertLogs("src.core.backup_manager", level="WARNING"):
+            self.assertEqual(restore_backup(entry, self.cfg), 1)
         self.assertEqual(Path(self.cheats_dir, "legacy.pnach").read_bytes(), b"legacy")
 
     def test_create_backup_size_bytes(self):

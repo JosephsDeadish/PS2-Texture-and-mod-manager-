@@ -3816,7 +3816,8 @@ class BackupManagerDialog(QDialog):
             "Restore Backup",
             f"Restore {entry.label}?\n\nClose PCSX2 first. Existing destination files may be overwritten. "
             "There is no automatic undo; create a backup first if needed.\n"
-            "Archive folders match the names of current destination folders; unmatched files are skipped. "
+            "New backups follow destination categories to current settings, including renamed folders. "
+            "Older backups match destination folder names; ambiguous or unmatched files are skipped. "
             "Mod library flags and memory cards are not restored.",
             f"Archive:\n{entry.path}\n\nCurrent destination settings:\n{destinations}",
         ):
