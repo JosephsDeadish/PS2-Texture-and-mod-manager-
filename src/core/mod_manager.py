@@ -337,7 +337,7 @@ class ModManager:
         if mod and delete_files:
             p = Path(mod.path)
             if p.is_dir():
-                shutil.rmtree(str(p), ignore_errors=True)
+                shutil.rmtree(str(p))
             elif p.is_file():
                 p.unlink(missing_ok=True)
         self.db.remove(mod_id)

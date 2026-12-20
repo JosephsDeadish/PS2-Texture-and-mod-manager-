@@ -507,6 +507,25 @@ class TestModManager(unittest.TestCase):
         self.assertIsNone(db.get(mod.id))
         self.assertFalse(Path(mod_path).exists())
 
+    def test_remove_mod_preserves_database_entry_when_file_deletion_fails(self):
+        db, mgr = self._make_manager()
+        mod_path = Path(self.tmpdir) / "undeletable"
+        mod_path.mkdir()
+        mod = ModInfo(
+            id="undeletable-mod",
+            name="Undeletable",
+            mod_type=ModType.TEXTURE_PACK,
+            path=str(mod_path),
+        )
+        db.add(mod)
+
+        with patch("src.core.mod_manager.shutil.rmtree", side_effect=PermissionError("denied")):
+            with self.assertRaises(PermissionError):
+                mgr.remove_mod(mod.id, delete_files=True)
+
+        self.assertIs(db.get(mod.id), mod)
+        self.assertTrue(mod_path.is_dir())
+
     def test_remove_mod_file_path(self):
         """remove_mod should delete a single file when mod.path is a file (not a dir)."""
         db, mgr = self._make_manager()
