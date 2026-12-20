@@ -3636,8 +3636,12 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
                 ):
                     module.SettingsPanel._start_wizard(panel)
 
-                panel._save.assert_called_once() if choice == buttons.Save else panel._save.assert_not_called()
-                panel._revert_changes.assert_called_once() if choice == buttons.Discard else panel._revert_changes.assert_not_called()
+                if choice == buttons.Save:
+                    panel._save.assert_called_once()
+                    panel._revert_changes.assert_not_called()
+                else:
+                    panel._save.assert_not_called()
+                    panel._revert_changes.assert_called_once()
                 panel.rerun_wizard.emit.assert_called_once()
 
     def test_settings_wizard_does_not_launch_when_save_fails(self):
@@ -26885,12 +26889,33 @@ class TestWave53LoadOrderManager(unittest.TestCase):
     def test_load_non_object_json_logs_warning(self):
         from src.core.load_order_manager import LoadOrderManager
 
-        Path(self.order_file).write_text("[]", encoding="utf-8")
+        original = "[]"
+        Path(self.order_file).write_text(original, encoding="utf-8")
         with self.assertLogs("src.core.load_order_manager", level="WARNING") as cm:
             lom = LoadOrderManager(self.order_file)
 
         self.assertEqual(lom.get_order("SLUS-20062"), [])
         self.assertTrue(any("expected JSON object" in msg for msg in cm.output))
+        lom.save()
+        self.assertEqual(
+            Path(f"{self.order_file}.corrupt").read_text(encoding="utf-8"),
+            original,
+        )
+
+    def test_load_invalid_orders_value_is_preserved_before_save(self):
+        from src.core.load_order_manager import LoadOrderManager
+
+        original = '{"orders": []}'
+        Path(self.order_file).write_text(original, encoding="utf-8")
+        with self.assertLogs("src.core.load_order_manager", level="WARNING") as cm:
+            lom = LoadOrderManager(self.order_file)
+
+        self.assertTrue(any("expected 'orders' object" in msg for msg in cm.output))
+        lom.save()
+        self.assertEqual(
+            Path(f"{self.order_file}.corrupt").read_text(encoding="utf-8"),
+            original,
+        )
 
     def test_clear_removes_all(self):
         from src.core.load_order_manager import LoadOrderManager

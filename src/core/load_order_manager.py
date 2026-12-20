@@ -99,10 +99,17 @@ class LoadOrderManager:
                 self._load_failed = True
                 return
             orders = raw.get("orders", {})
-            if isinstance(orders, dict):
-                for serial, lst in orders.items():
-                    if isinstance(lst, list):
-                        self._orders[serial] = [str(x) for x in lst]
+            if not isinstance(orders, dict):
+                logger.warning(
+                    "Failed to load load-order file %s: expected 'orders' object, got %s",
+                    self._path,
+                    type(orders).__name__,
+                )
+                self._load_failed = True
+                return
+            for serial, lst in orders.items():
+                if isinstance(lst, list):
+                    self._orders[serial] = [str(x) for x in lst]
         except (OSError, json.JSONDecodeError, TypeError) as exc:
             logger.warning("Failed to load load-order file %s: %s", self._path, exc)
             self._load_failed = True
