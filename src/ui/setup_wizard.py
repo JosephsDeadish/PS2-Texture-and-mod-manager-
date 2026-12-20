@@ -4,7 +4,7 @@ import os
 import logging
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (
     QDialog,
@@ -31,6 +31,10 @@ from src.ui.widgets import PathChooser
 logger = logging.getLogger(__name__)
 
 
+class _SetupLibraryScanResult(QObject):
+    finished = pyqtSignal(int, str, object, str)
+
+
 class SetupWizard(QDialog):
     """
     Multi-page setup wizard shown on first launch.
@@ -49,6 +53,10 @@ class SetupWizard(QDialog):
         self.setMinimumSize(680, 520)
         self.setModal(True)
         self._page_index = 0
+        self._game_lib_scan_generation = 0
+        self._game_lib_scan_active = None
+        self._game_lib_scan_pending = None
+        self._setup_summary_lines = None
         self._build_ui()
 
     # ------------------------------------------------------------------
@@ -286,6 +294,7 @@ class SetupWizard(QDialog):
         preview_row = QHBoxLayout()
         scan_btn = QPushButton("🔍 Scan Now")
         scan_btn.clicked.connect(self._scan_game_library)
+        self._game_lib_scan_btn = scan_btn
         preview_row.addWidget(scan_btn)
         self._game_lib_count_lbl = QLabel("")
         self._game_lib_count_lbl.setStyleSheet("color: #7070a0; font-size: 12px;")
@@ -309,29 +318,110 @@ class SetupWizard(QDialog):
         return w
 
     def _on_game_lib_changed(self, path: str):
+        self._game_lib_scan_generation += 1
         if path:
-            self._scan_game_library()
+            self._game_lib_scan_pending = (
+                self._game_lib_scan_generation, path
+            )
+            self._game_lib_count_lbl.setText("  Waiting to scan selected folder…")
+            self._start_game_lib_scan()
+        else:
+            self._game_lib_scan_pending = None
+            self._game_lib_count_lbl.setText("  No folder selected")
+            self._clear_game_lib_preview()
+            self._update_setup_game_library_summary("🎮 Game Library: not configured")
 
     def _scan_game_library(self):
         path = self._game_lib_chooser.get_path()
         if not path:
+            self._on_game_lib_changed("")
             return
-        from src.core.game_library import scan_library
-        games = scan_library(path)
+        if self._game_lib_scan_active and self._game_lib_scan_active[1] == path:
+            return
+        if self._game_lib_scan_pending and self._game_lib_scan_pending[1] == path:
+            return
+        self._game_lib_scan_generation += 1
+        self._game_lib_scan_pending = (self._game_lib_scan_generation, path)
+        self._start_game_lib_scan()
 
-        # Clear old rows
+    def _start_game_lib_scan(self):
+        if self._game_lib_scan_active is not None or self._game_lib_scan_pending is None:
+            return
+        import threading
+        from src.core.game_library import scan_library
+
+        generation, path = self._game_lib_scan_pending
+        self._game_lib_scan_pending = None
+        self._game_lib_scan_active = (generation, path)
+        self._game_lib_scan_btn.setEnabled(False)
+        self._game_lib_count_lbl.setText("  Scanning disc images…")
+        result = _SetupLibraryScanResult()
+        result.finished.connect(self._on_game_lib_scan_finished)
+
+        def run():
+            games, error = [], ""
+            try:
+                games = scan_library(path, strict=True)
+            except Exception as exc:
+                logger.warning("Could not scan game library during setup: %s", exc)
+                error = "missing_folder" if isinstance(exc, FileNotFoundError) else (
+                    str(exc) or type(exc).__name__
+                )
+            result.finished.emit(generation, path, games, error)
+            result.deleteLater()
+
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except RuntimeError as exc:
+            logger.warning("Could not start setup game library scan: %s", exc)
+            self._game_lib_scan_active = None
+            self._game_lib_count_lbl.setText("  Could not scan that folder")
+            self._game_lib_scan_btn.setEnabled(True)
+            result.deleteLater()
+            self._update_setup_game_library_summary("⚠️  Could not scan game library.")
+
+    @pyqtSlot(int, str, object, str)
+    def _on_game_lib_scan_finished(self, generation, path, games, error):
+        if self._game_lib_scan_active != (generation, path):
+            return
+        self._game_lib_scan_active = None
+        self._game_lib_scan_btn.setEnabled(True)
+        if (
+            generation == self._game_lib_scan_generation
+            and path == self._game_lib_chooser.get_path()
+        ):
+            status = self._show_game_lib_scan_result(games, error)
+            self._update_setup_game_library_summary(status)
+        pending = self._game_lib_scan_pending
+        if pending and pending[1] == self._game_lib_chooser.get_path():
+            self._start_game_lib_scan()
+
+    def _clear_game_lib_preview(self):
         while self._game_lib_list_layout.count() > 1:
             item = self._game_lib_list_layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
 
-        if games:
+    def _show_game_lib_scan_result(self, games, error):
+        self._clear_game_lib_preview()
+        if error:
+            status = (
+                "⚠️  Could not scan game library: folder not found."
+                if error == "missing_folder"
+                else f"⚠️  Could not scan game library: {error}"
+            )
+            self._game_lib_count_lbl.setText(
+                "  Folder not found" if error == "missing_folder"
+                else "  Could not scan that folder"
+            )
+        elif games:
+            status = f"🎮 Game Library: {len(games)} disc image(s) found"
             self._game_lib_count_lbl.setText(f"  {len(games)} disc image(s) found")
-            for g in games[:50]:  # cap preview to 50 rows
-                lbl = QLabel(f"  {'✅' if g.serial else '❓'}  {g.display_name}")
-                lbl.setStyleSheet("font-size: 11px; color: #9090b0;")
+            for game in games[:50]:
+                label = QLabel(f"  {'✅' if game.serial else '❓'}  {game.display_name}")
+                label.setStyleSheet("font-size: 11px; color: #9090b0;")
                 self._game_lib_list_layout.insertWidget(
-                    self._game_lib_list_layout.count() - 1, lbl
+                    self._game_lib_list_layout.count() - 1, label
                 )
             if len(games) > 50:
                 more = QLabel(f"  … and {len(games) - 50} more")
@@ -340,7 +430,19 @@ class SetupWizard(QDialog):
                     self._game_lib_list_layout.count() - 1, more
                 )
         else:
+            status = "🎮 Game Library: no disc images found"
             self._game_lib_count_lbl.setText("  No disc images found in that folder")
+        return status
+
+    def _update_setup_game_library_summary(self, status):
+        lines = getattr(self, "_setup_summary_lines", None)
+        if not lines:
+            return
+        for index, line in enumerate(lines):
+            if line.startswith("🎮 Game Library:") or line.startswith("⚠️  Could not scan game library"):
+                lines[index] = status
+                self._done_summary.setText("\n".join(lines))
+                return
 
     def _page_done(self) -> QWidget:
         w = QWidget()
@@ -471,16 +573,7 @@ class SetupWizard(QDialog):
         if self.config.mods_storage_path:
             summary_lines.append(f"📦 Mod Storage: {self.config.mods_storage_path}")
         if self.config.game_library_path:
-            try:
-                from src.core.game_library import scan_library
-                games = scan_library(self.config.game_library_path)
-            except Exception as exc:
-                logger.warning("Could not scan game library during setup: %s", exc)
-                summary_lines.append(f"⚠️  Could not scan game library: {exc}")
-            else:
-                summary_lines.append(
-                    f"🎮 Game Library: {len(games)} disc image(s) found"
-                )
+            summary_lines.append("🎮 Game Library: scan in progress…")
         missing = [
             label for label, path in (
                 ("Textures", self.config.textures_path),
@@ -498,7 +591,10 @@ class SetupWizard(QDialog):
             summary_lines.append("⚡ Mods deploy automatically when toggled on/off")
 
         if summary_lines:
+            self._setup_summary_lines = summary_lines
             self._done_summary.setText("\n".join(summary_lines))
+        if self.config.game_library_path:
+            self._scan_game_library()
 
     def _finish(self):
         self._collect_current_page()

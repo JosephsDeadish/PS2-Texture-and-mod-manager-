@@ -3946,20 +3946,46 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
 
             fake = SimpleNamespace(
                 config=AppConfig(game_library_path="/games"),
+                _game_lib_chooser=MagicMock(),
+                _game_lib_count_lbl=MagicMock(),
+                _game_lib_scan_btn=MagicMock(),
+                _game_lib_scan_generation=0,
+                _game_lib_scan_active=None,
+                _game_lib_scan_pending=None,
+                _on_game_lib_scan_finished=MagicMock(),
+                _setup_summary_lines=["🎮 Game Library: scan in progress…"],
                 _done_summary=MagicMock(),
+                _scan_game_library=MagicMock(),
+                _show_game_lib_scan_result=MagicMock(
+                    return_value="⚠️  Could not scan game library: boom"
+                ),
+                _update_setup_game_library_summary=MagicMock(),
             )
+            fake._game_lib_chooser.get_path.return_value = "/games"
 
-            with patch("src.core.game_library.scan_library", side_effect=RuntimeError("boom")):
-                with self.assertLogs("src.ui.setup_wizard", level="WARNING") as logs:
-                    SetupWizard._run_automatic_setup(fake)
+            SetupWizard._run_automatic_setup(fake)
+            fake._scan_game_library.assert_called_once()
+
+            fake._game_lib_scan_generation = 1
+            fake._game_lib_scan_pending = (1, "/games")
+            fake._game_lib_scan_active = None
+            with patch("src.ui.setup_wizard._SetupLibraryScanResult") as relay_factory:
+                relay = relay_factory.return_value
+                with patch("threading.Thread") as thread_factory:
+                    with patch(
+                        "src.core.game_library.scan_library",
+                        side_effect=RuntimeError("boom"),
+                    ):
+                        with self.assertLogs("src.ui.setup_wizard", level="WARNING") as logs:
+                            SetupWizard._start_game_lib_scan(fake)
+                            thread_factory.call_args.kwargs["target"]()
+                relay.finished.emit.assert_called_once_with(1, "/games", [], "boom")
+                SetupWizard._on_game_lib_scan_finished(fake, 1, "/games", [], "boom")
 
         self.assertTrue(any("Could not scan game library during setup" in msg for msg in logs.output))
-        fake._done_summary.setText.assert_called_once()
-        self.assertTrue(
-            any(
-                "Could not scan game library" in call.args[0]
-                for call in fake._done_summary.setText.call_args_list
-            )
+        fake._show_game_lib_scan_result.assert_called_once_with([], "boom")
+        fake._update_setup_game_library_summary.assert_called_once_with(
+            "⚠️  Could not scan game library: boom"
         )
 
     def test_setup_summary_distinguishes_missing_destinations_from_ready_setup(self):
@@ -3976,7 +4002,11 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
                         memcards_path="/memcards" if complete else "",
                         mods_storage_path="/mods",
                     )
-                    fake = SimpleNamespace(config=config, _done_summary=MagicMock())
+                    fake = SimpleNamespace(
+                        config=config,
+                        _done_summary=MagicMock(),
+                        _scan_game_library=MagicMock(),
+                    )
                     SetupWizard._run_automatic_setup(fake)
                     summary = fake._done_summary.setText.call_args.args[0]
                     self.assertIn("Mod Storage: /mods", summary)
@@ -20761,6 +20791,36 @@ class TestConflictResolver(unittest.TestCase):
         content = c_file.read_text(encoding="utf-8")
         self.assertIn(other_ws_addr, content)
         self.assertNotIn(shared_addr, content)
+
+    def test_pnach_address_removal_replace_failure_preserves_original_file(self):
+        from src.core.conflict_resolver import _remove_pnach_addresses
+
+        pnach = Path(self.tmpdir) / "11223344.pnach"
+        original = (
+            "patch=1,EE,00100000,word,11111111\n"
+            "patch=1,EE,00200000,word,22222222\n"
+        )
+        pnach.write_text(original, encoding="utf-8")
+
+        with patch("src.core.conflict_resolver.os.replace", side_effect=OSError("disk full")):
+            with self.assertLogs("src.core.conflict_resolver", level="WARNING"):
+                result = _remove_pnach_addresses(pnach, {"00100000"})
+
+        self.assertEqual(result, (0, 0))
+        self.assertEqual(pnach.read_text(encoding="utf-8"), original)
+        self.assertEqual([item.name for item in Path(self.tmpdir).iterdir()], [pnach.name])
+
+    def test_pnach_address_removal_preserves_file_permissions(self):
+        from src.core.conflict_resolver import _remove_pnach_addresses
+
+        pnach = Path(self.tmpdir) / "11223344.pnach"
+        pnach.write_text("patch=1,EE,00100000,word,11111111\n", encoding="utf-8")
+        pnach.chmod(0o640)
+
+        removed, remaining = _remove_pnach_addresses(pnach, {"00100000"})
+
+        self.assertEqual((removed, remaining), (1, 0))
+        self.assertEqual(pnach.stat().st_mode & 0o777, 0o640)
 
     def test_pnach_auto_fix_identical_unparseable_lines(self):
         from src.core.conflict_resolver import resolve_pnach_conflicts, auto_fix_conflict

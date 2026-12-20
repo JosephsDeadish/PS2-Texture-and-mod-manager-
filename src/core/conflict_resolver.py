@@ -37,6 +37,8 @@ import hashlib
 import logging
 import os
 import re
+import stat
+import tempfile
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -46,6 +48,29 @@ logger = logging.getLogger(__name__)
 
 # (processor, address, size, value) for a single enabled PNACH patch line
 PatchSignature = Tuple[str, str, str, str]
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Replace a text file only after its complete contents have been written."""
+    mode = stat.S_IMODE(path.stat().st_mode)
+    fd, temp_path = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.chmod(temp_path, mode)
+            os.fsync(stream.fileno())
+        os.replace(temp_path, path)
+    except BaseException:
+        try:
+            os.unlink(temp_path)
+        except OSError as exc:
+            logger.warning("Could not remove temporary PNACH file %s: %s", temp_path, exc)
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -250,7 +275,9 @@ def _remove_pnach_addresses(path: Path, addresses: Set[str]) -> Tuple[int, int]:
         return 0, remaining_patches
 
     try:
-        path.write_text("\n".join(kept_lines) + ("\n" if kept_lines else ""), encoding="utf-8")
+        _atomic_write_text(
+            path, "\n".join(kept_lines) + ("\n" if kept_lines else "")
+        )
     except OSError as exc:
         logger.warning("Could not write PNACH file %s: %s", path, exc)
         return 0, 0
@@ -275,7 +302,10 @@ def _merge_pnach_files(keep_path: Path, remove_path: Path) -> Tuple[bool, str]:
             added += 1
 
     try:
-        keep_path.write_text("\n".join(merged_lines) + ("\n" if merged_lines else ""), encoding="utf-8")
+        _atomic_write_text(
+            keep_path,
+            "\n".join(merged_lines) + ("\n" if merged_lines else ""),
+        )
     except OSError as exc:
         return False, f"Could not write merged PNACH file {keep_path.name}: {exc}"
 
