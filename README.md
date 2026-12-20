@@ -192,6 +192,7 @@
 - All paths configurable individually
 - Setup completion lists unconfigured destinations and explains which features need Settings before use
 - Settings show inline folder guidance, unsaved-change feedback, and Revert Changes; optional paths may stay blank
+- Favourite-author changes from Discover are reconciled with any unsaved Settings edits
 - Saving confirms inline without an extra dialog, and failed saves leave the active configuration unchanged
 - Library scans run on request instead of on every path edit or settings reload
 
