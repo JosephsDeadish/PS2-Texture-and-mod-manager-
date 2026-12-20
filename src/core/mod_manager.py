@@ -63,6 +63,19 @@ def _atomic_json_write(path: Path, data) -> None:
         raise
 
 
+def _atomic_copy_cover(source: Path, destination: Path) -> None:
+    fd, temporary = tempfile.mkstemp(dir=destination.parent, suffix=".tmp")
+    os.close(fd)
+    try:
+        shutil.copy2(source, temporary)
+        os.replace(temporary, destination)
+    finally:
+        try:
+            Path(temporary).unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Could not remove temporary cover %s: %s", temporary, exc)
+
+
 class ModDatabase:
     """Persistent mod database backed by JSON."""
 
@@ -894,11 +907,16 @@ class ModManager:
                         "cannot deploy a folder without a game serial."
                     )
                     continue
+                try:
+                    _atomic_copy_cover(src, target / src.name)
+                except OSError as exc:
+                    logger.warning("Could not deploy cover art %s: %s", src, exc)
+                    warnings.append(f"Cover art '{mod.name}' could not be copied: {exc}")
+                    continue
                 warnings.append(
                     f"Cover art '{mod.name}' has no game serial set; "
                     "copied with original filename. PCSX2 may not find it."
                 )
-                shutil.copy2(str(src), str(target / src.name))
                 deployed += 1
                 continue
 
@@ -927,7 +945,12 @@ class ModManager:
             # Always save as PNG to match PCSX2 expectations
             dest = target / f"{serial}.png"
             if img_src.suffix.lower() == ".png":
-                shutil.copy2(str(img_src), str(dest))
+                try:
+                    _atomic_copy_cover(img_src, dest)
+                except OSError as exc:
+                    logger.warning("Could not deploy cover art %s: %s", img_src, exc)
+                    warnings.append(f"Cover art '{mod.name}' could not be copied: {exc}")
+                    continue
             else:
                 try:
                     from PIL import Image

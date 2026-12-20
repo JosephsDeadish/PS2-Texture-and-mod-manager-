@@ -48,7 +48,8 @@ _ARCHIVE_EXTS = _ZIP_EXTS | _7Z_EXTS | {".rar"}
 
 # Named zip/7z parts: Pack_Part1.zip · Pack Part 2.7z · Pack-pt3.zip
 _NAMED_PART_RE = _re.compile(
-    r"^(?P<base>.+?)[\s_\-]+[Pp](?:ar)?t[\s_\-]*(?P<num>\d+)\.(?P<ext>zip|7z)$"
+    r"^(?P<base>.+?)[\s_\-]+p(?:ar)?t[\s_\-]*(?P<num>\d+)\.(?P<ext>zip|7z)$",
+    _re.IGNORECASE,
 )
 
 # 7-zip multi-volume: Pack.7z.001, Pack.7z.002 …
@@ -118,8 +119,13 @@ def find_multipart_parts(path: str) -> List[str]:
     parent, base, _num, kind = parsed
 
     found: List[Tuple[int, str]] = []
+    final = None
     try:
         for f in parent.iterdir():
+            if not f.is_file():
+                continue
+            if kind == "zip_split" and f.name.casefold() == (base + ".zip").casefold():
+                final = str(f)
             fp = _parse_multipart(str(f))
             if fp is None:
                 continue
@@ -127,17 +133,11 @@ def find_multipart_parts(path: str) -> List[str]:
             # Must be same kind and same base name (case-insensitive)
             if f_kind == kind and f_base.lower() == base.lower():
                 found.append((f_num, str(f)))
-        # For zip-split, the last piece is Pack.zip — add it if present
-        if kind == "zip_split":
-            final = parent / (base + ".zip")
-            if final.exists():
-                # Use a high number so it sorts last
-                found.append((9999, str(final)))
     except OSError as exc:
         logger.warning("Could not inspect multipart archive parts for %s: %s", path, exc)
 
     found.sort(key=lambda x: x[0])
-    return [p for _, p in found]
+    return [p for _, p in found] + ([final] if final else [])
 
 
 def check_multipart_completeness(path: str) -> Tuple[bool, List[str], int]:
@@ -151,22 +151,27 @@ def check_multipart_completeness(path: str) -> Tuple[bool, List[str], int]:
     """
     parts = find_multipart_parts(path)
     if not parts:
-        # Not a multi-part — treat as complete single file
+        if is_multipart_archive(path):
+            return False, [], 1
         return True, [path], 0
 
     nums: List[int] = []
     for p in parts:
         parsed = _parse_multipart(p)
-        if parsed and parsed[3] != "zip_split":  # zip_split uses synthetic 9999
+        if parsed:
             nums.append(parsed[2])
 
     if not nums:
-        return True, parts, 0
+        return False, parts, 1
 
     part_numbers = set(nums)
-    expected = set(range(1, max(part_numbers) + 1))
-    missing = len(expected - part_numbers)
-    return part_numbers == expected, parts, missing
+    valid_numbers = {num for num in part_numbers if num > 0}
+    missing = max(valid_numbers, default=0) - len(valid_numbers)
+    if not valid_numbers or 0 in part_numbers:
+        missing += 1
+    if is_zip_split_archive(path) and all(_parse_multipart(p) for p in parts):
+        missing += 1
+    return missing == 0, parts, missing
 
 
 # ---------------------------------------------------------------------------
@@ -226,9 +231,12 @@ def extract_archive(source_path: str, dest_dir: str) -> List[str]:
             return _extract_7z(src, dest)
 
         if kind in ("named_zip", "named_7z"):
-            parts = find_multipart_parts(source_path)
-            if not parts:
-                parts = [source_path]
+            complete, parts, missing = check_multipart_completeness(source_path)
+            if not complete or src not in (Path(part) for part in parts):
+                raise ArchiveError(
+                    f"Multi-part archive is incomplete or unavailable ({missing} missing part(s) detected). "
+                    "Ensure all parts are in the same folder before importing."
+                )
             all_extracted: List[str] = []
             for part in parts:
                 part_path = Path(part)

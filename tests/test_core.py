@@ -1765,6 +1765,39 @@ class TestMultipartArchive(unittest.TestCase):
         self.assertEqual(len(parts), 2)
         self.assertEqual(missing, 1)
 
+    def test_split_zip_requires_final_archive_and_reports_numbered_gaps(self):
+        from src.core.archive import check_multipart_completeness
+        first = Path(self.tmpdir) / "Pack.z01"
+        first.write_bytes(b"data")
+        (Path(self.tmpdir) / "Pack.z03").write_bytes(b"data")
+        ok, _, missing = check_multipart_completeness(str(first))
+        self.assertFalse(ok)
+        self.assertEqual(missing, 2)
+        (Path(self.tmpdir) / "Pack.z02").write_bytes(b"data")
+        (Path(self.tmpdir) / "Pack.ZIP").write_bytes(b"data")
+        ok, parts, missing = check_multipart_completeness(str(first))
+        self.assertTrue(ok)
+        self.assertEqual(missing, 0)
+        self.assertEqual(Path(parts[-1]).name, "Pack.ZIP")
+
+    def test_extremely_large_part_number_does_not_allocate_a_range(self):
+        from src.core.archive import check_multipart_completeness
+        part = Path(self.tmpdir) / "Pack_PART1000000000.ZIP"
+        part.write_bytes(b"data")
+        ok, _, missing = check_multipart_completeness(str(part))
+        self.assertFalse(ok)
+        self.assertEqual(missing, 999999999)
+
+    def test_part_directories_are_not_treated_as_archive_files(self):
+        from src.core.archive import check_multipart_completeness
+        first = Path(self.tmpdir) / "Pack_Part1.zip"
+        first.write_bytes(b"data")
+        (Path(self.tmpdir) / "Pack_Part2.zip").mkdir()
+        (Path(self.tmpdir) / "Pack_Part3.zip").write_bytes(b"data")
+        ok, _, missing = check_multipart_completeness(str(first))
+        self.assertFalse(ok)
+        self.assertEqual(missing, 1)
+
     # -- extract_archive with multi-part zips --------------------------------
 
     def test_extract_named_parts_merges_contents(self):
@@ -1790,6 +1823,15 @@ class TestMultipartArchive(unittest.TestCase):
             str(Path(self.tmpdir) / "Solo_Part1.zip"), dest
         )
         self.assertIn("file.png", extracted)
+
+    def test_extract_incomplete_named_parts_does_not_write_partial_output(self):
+        from src.core.archive import ArchiveError, extract_archive
+        first = self._make_zip("Set_Part1.zip", {"texA.png": b"A"})
+        self._make_zip("Set_Part3.zip", {"texC.png": b"C"})
+        dest = Path(self.tmpdir) / "out"
+        with self.assertRaises(ArchiveError):
+            extract_archive(first, str(dest))
+        self.assertEqual(list(dest.iterdir()), [])
 
     def test_is_archive_recognises_named_parts(self):
         from src.core.archive import is_archive
@@ -6296,6 +6338,30 @@ class TestCoverArtDeploy(unittest.TestCase):
         self.assertEqual({p.name for p in Path(self.target).iterdir()},
                          {"SLUS-20062.png", "SCUS-97120.png"})
         self.assertTrue(any("could not be converted" in warning for warning in warnings))
+
+    def test_failed_png_copy_preserves_existing_cover_and_continues(self):
+        from src.core.mod_manager import ModManager
+
+        bad = self._make_cover("BadCover", "SLUS-20062")
+        self._make_cover("GoodCover", "SCUS-97120")
+        existing = Path(self.target) / "SLUS-20062.png"
+        existing.write_bytes(b"existing image")
+        original_copy = shutil.copy2
+
+        def partial_copy(source, destination, *args, **kwargs):
+            if Path(source) == Path(bad.path):
+                Path(destination).write_bytes(b"partial image")
+                raise OSError("disk full")
+            return original_copy(source, destination, *args, **kwargs)
+
+        with patch("src.core.mod_manager.shutil.copy2", side_effect=partial_copy):
+            with self.assertLogs("src.core.mod_manager", level="WARNING"):
+                count, warnings = ModManager(self.db).deploy(ModType.COVER_ART, self.target)
+        self.assertEqual(count, 1)
+        self.assertEqual(existing.read_bytes(), b"existing image")
+        self.assertEqual({p.name for p in Path(self.target).iterdir()},
+                         {"SLUS-20062.png", "SCUS-97120.png"})
+        self.assertTrue(any("could not be copied" in warning for warning in warnings))
 
     def test_folder_cover_without_serial_is_skipped(self):
         from src.core.mod_manager import ModManager
