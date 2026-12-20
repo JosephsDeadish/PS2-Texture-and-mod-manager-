@@ -285,8 +285,13 @@ class ModDatabase:
             raise
 
     def remove(self, mod_id: str):
-        self._mods.pop(mod_id, None)
-        self.save()
+        previous = self._mods.pop(mod_id, None)
+        try:
+            self.save()
+        except Exception:
+            if previous is not None:
+                self._mods[mod_id] = previous
+            raise
 
     def get(self, mod_id: str) -> Optional[ModInfo]:
         return self._mods.get(mod_id)
@@ -504,8 +509,22 @@ class ModManager:
         if mod is None:
             return
 
-        if config is not None and mod.mod_type != ModType.SAVE_FILE:
+        if config is not None:
             from src.core.pcsx2_layout import get_deploy_path
+            source = Path(mod.path).resolve()
+            for kind in (ModType.TEXTURE_PACK, ModType.PNACH, ModType.CHEAT,
+                         ModType.COVER_ART, ModType.SAVE_FILE):
+                configured_path = get_deploy_path(config, kind)
+                if not configured_path:
+                    continue
+                target = Path(configured_path).resolve()
+                if source == target or source.is_relative_to(target) or target.is_relative_to(source):
+                    raise RuntimeError(
+                        "The mod source overlaps a configured PCSX2 folder. No files were removed; "
+                        "move the source to a separate mod-storage folder first."
+                    )
+
+        if config is not None and mod.mod_type != ModType.SAVE_FILE:
             target_path = get_deploy_path(config, mod.mod_type)
             if not target_path:
                 raise RuntimeError(
@@ -524,13 +543,23 @@ class ModManager:
             if warnings:
                 raise RuntimeError("\n".join(warnings))
 
-        if mod and delete_files:
-            p = Path(mod.path)
-            if p.is_dir():
-                shutil.rmtree(str(p))
-            elif p.is_file():
-                p.unlink(missing_ok=True)
         self.db.remove(mod_id)
+        try:
+            if delete_files:
+                p = Path(mod.path)
+                if p.is_dir():
+                    shutil.rmtree(str(p))
+                elif p.is_file():
+                    p.unlink(missing_ok=True)
+        except Exception as exc:
+            try:
+                self.db.add(mod)
+            except Exception as restore_exc:
+                raise RuntimeError(
+                    f"Could not remove mod files: {exc}. Could not restore the library entry: "
+                    f"{restore_exc}. Check the mod storage at {mod.path}."
+                ) from restore_exc
+            raise
 
     # ------------------------------------------------------------------
     # Enable / Disable  (always triggers deploy / undeploy immediately)
@@ -736,6 +765,20 @@ class ModManager:
         # Re-deploy remaining enabled mods so priority ordering is honoured
         if not redeploy:
             return 0, cleanup_warnings
+        if mod.mod_type in (ModType.PNACH, ModType.CHEAT):
+            target_root = target.resolve()
+            shared_types = {
+                kind for kind in (ModType.PNACH, ModType.CHEAT)
+                if get_deploy_path(config, kind)
+                and Path(get_deploy_path(config, kind)).resolve() == target_root
+            }
+            mods = sorted(
+                [item for item in self.db.all() if item.enabled and item.mod_type in shared_types],
+                key=lambda item: item.priority, reverse=True,
+            )
+            target.mkdir(parents=True, exist_ok=True)
+            deployed, warnings = self._deploy_pnach(mods, target, [])
+            return deployed, cleanup_warnings + warnings
         deployed, warnings = self.deploy(mod.mod_type, target_path)
         return deployed, cleanup_warnings + warnings
 

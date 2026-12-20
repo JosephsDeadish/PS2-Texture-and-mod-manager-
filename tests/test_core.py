@@ -589,10 +589,47 @@ class TestModManager(unittest.TestCase):
         db.add(mod)
         with patch.object(mgr, "undeploy_mod", return_value=(0, ["cleanup failed"])):
             with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
-                mgr.remove_mod(mod.id, config=AppConfig(textures_path=self.tmpdir))
+                mgr.remove_mod(mod.id, config=AppConfig(textures_path=str(Path(self.tmpdir) / "target")))
         self.assertIs(db.get(mod.id), mod)
         self.assertFalse(mod.enabled)
         self.assertTrue(source.is_dir())
+
+    def test_removal_rejects_source_in_any_configured_pcsx2_folder(self):
+        from src.models.mod import AppConfig
+
+        db, mgr = self._make_manager()
+        cards = Path(self.tmpdir) / "memcards"
+        cards.mkdir()
+        card = cards / "card.ps2"
+        card.write_bytes(b"saved game")
+        mod = ModInfo("live-card", "Card", ModType.SAVE_FILE, str(card))
+        db.add(mod)
+        with self.assertRaisesRegex(RuntimeError, "overlaps a configured PCSX2 folder"):
+            mgr.remove_mod(mod.id, config=AppConfig(memcards_path=str(cards)))
+        self.assertIs(db.get(mod.id), mod)
+        self.assertEqual(card.read_bytes(), b"saved game")
+
+    def test_database_remove_restores_entry_when_save_fails(self):
+        db, _mgr = self._make_manager()
+        mod = ModInfo("keep", "Keep", ModType.TEXTURE_PACK, "/unused")
+        db.add(mod)
+        with patch.object(db, "save", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                db.remove(mod.id)
+        self.assertIs(db.get(mod.id), mod)
+
+    def test_removal_preserves_source_when_database_save_fails(self):
+        db, mgr = self._make_manager()
+        source = Path(self.tmpdir) / "managed"
+        source.mkdir()
+        (source / "file.txt").write_text("original", encoding="utf-8")
+        mod = ModInfo("keep-source", "Keep", ModType.TEXTURE_PACK, str(source))
+        db.add(mod)
+        with patch.object(db, "save", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                mgr.remove_mod(mod.id)
+        self.assertIs(db.get(mod.id), mod)
+        self.assertEqual((source / "file.txt").read_text(encoding="utf-8"), "original")
 
     def test_remove_mod_requires_target_before_discarding_enabled_mod(self):
         from src.models.mod import AppConfig
@@ -5800,6 +5837,17 @@ class TestManagedConflictDeployment(unittest.TestCase):
         self.assertNotIn("20300000,word,00000002", text)
         for index in range(3):
             self.assertIn(f"2030000{index + 1}", text)
+
+    def test_undeploy_rebuilds_both_shared_code_types(self):
+        self._code_mods()
+        self.manager.set_priority("0", 10, self.config)
+        self.mods[0].enabled = False
+        _count, warnings = self.manager.undeploy_mod("0", self.config)
+        self.assertEqual(warnings, [])
+        text = (self.target / "DEADBEEF.pnach").read_text()
+        self.assertNotIn("20300001", text)
+        self.assertIn("20300002", text)
+        self.assertIn("20300003", text)
 
     def test_no_crc_filename_collision_uses_highest_priority(self):
         self._code_mods("custom.pnach")

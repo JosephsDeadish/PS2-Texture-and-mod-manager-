@@ -890,7 +890,9 @@ class ModPanel(BasePanel):
             self,
             "Remove Mod",
             f"Remove '{mod.name}'?\nThis will also remove its deployed files from PCSX2, "
-            "reconcile the remaining mods, and delete its files from mod storage.",
+            "reconcile the remaining mods, and delete its files from mod storage.\n\n"
+            "Deployed files modified outside the manager may be deleted or overwritten. "
+            "Back them up first.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -902,7 +904,8 @@ class ModPanel(BasePanel):
                 QMessageBox.warning(
                     self,
                     "Mod Removal Incomplete",
-                    f"'{mod.name}' was kept in the library so its files remain available.\n\n{exc}",
+                    f"Could not finish removing '{mod.name}'. Check its library entry and "
+                    f"storage files before retrying.\n\n{exc}",
                 )
                 self._invalidate_issue_state_cache()
                 self._apply_filter()
