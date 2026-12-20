@@ -29,6 +29,8 @@ def _preserve_corrupt_database(path: Path) -> Path:
         try:
             with path.open("rb") as source, backup.open("xb") as destination:
                 shutil.copyfileobj(source, destination)
+                destination.flush()
+                os.fsync(destination.fileno())
             logger.warning("Preserved incomplete mod database as %s", backup)
             return backup
         except FileExistsError:

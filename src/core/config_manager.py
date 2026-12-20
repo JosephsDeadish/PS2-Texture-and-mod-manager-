@@ -192,6 +192,8 @@ def _backup_unreadable_config() -> None:
         try:
             with CONFIG_FILE.open("rb") as source, backup.open("xb") as destination:
                 shutil.copyfileobj(source, destination)
+                destination.flush()
+                os.fsync(destination.fileno())
             _CONFIG_RECOVERY_BACKUP = backup
             logger.warning(
                 "Preserved unreadable configuration as %s before replacing it",
