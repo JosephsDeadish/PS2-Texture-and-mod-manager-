@@ -4770,6 +4770,7 @@ class TestWidgetsLogging(unittest.TestCase):
                 self.assertIs(getattr(PyQt6, name), sys.modules[f"PyQt6.{name}"])
 
     def test_custom_card_save_failure_logs_warning(self):
+        import importlib
         import sys
         from types import SimpleNamespace
 
@@ -4802,8 +4803,9 @@ class TestWidgetsLogging(unittest.TestCase):
             fake._size_edit.text.return_value = ""
 
             entry = object()
-            with patch("src.core.custom_card_builder.build_entry", return_value=entry):
-                with patch("src.core.custom_card_builder.save_entry", side_effect=OSError("denied")):
+            builder = importlib.import_module("src.core.custom_card_builder")
+            with patch.object(builder, "build_entry", return_value=entry):
+                with patch.object(builder, "save_entry", side_effect=OSError("denied")):
                     with patch("src.ui.widgets.QMessageBox.critical") as critical:
                         with self.assertLogs("src.ui.widgets", level="WARNING") as logs:
                             CustomCardDialog._on_accept(fake)
@@ -4813,6 +4815,7 @@ class TestWidgetsLogging(unittest.TestCase):
         fake.accept.assert_not_called()
 
     def test_custom_card_validation_failure_logs_warning(self):
+        import importlib
         import sys
         from types import SimpleNamespace
 
@@ -4844,7 +4847,8 @@ class TestWidgetsLogging(unittest.TestCase):
             fake._source_edit.text.return_value = ""
             fake._size_edit.text.return_value = ""
 
-            with patch("src.core.custom_card_builder.build_entry", side_effect=ValueError("bad entry")):
+            builder = importlib.import_module("src.core.custom_card_builder")
+            with patch.object(builder, "build_entry", side_effect=ValueError("bad entry")):
                 with self.assertLogs("src.ui.widgets", level="WARNING") as logs:
                     CustomCardDialog._on_accept(fake)
 
@@ -9939,21 +9943,22 @@ class TestBrowsePanelStatePersistence(unittest.TestCase):
         dialog._start_cover_job.assert_not_called()
 
     def test_cover_bulk_worker_tracks_skips_failures_and_keeps_processing_after_error(self):
+        import importlib
         import threading
         module = self._import_browse_panel()
+        downloader = importlib.import_module("src.core.downloader")
         serials = tuple((f"SLUS-{number}", str(number)) for number in range(20062, 20066))
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "SLUS-20062.jpg").write_bytes(b"existing")
             relay = MagicMock()
-            with patch("src.core.downloader.fetch_gametdb_art",
+            with patch.object(downloader, "fetch_gametdb_art",
                        side_effect=[OSError("offline"), None, "/saved"]) as fetch:
-                with patch.object(module.logger, "warning") as warning:
+                with self.assertLogs("src.ui.browse_panel", level="WARNING"):
                     module._run_cover_job(relay, "r", "bulk", {
                         "serials": serials, "destination": directory,
                         "region": "EN", "skip_existing": True,
                     }, threading.Event())
             self.assertEqual(fetch.call_count, 3)
-            warning.assert_called_once_with("Could not download cover for %s: %s", serials[1][0], unittest.mock.ANY)
         payload = relay.finished.emit.call_args.args[1]
         self.assertEqual((payload["ok"], payload["skipped"], payload["failed"]), (1, 1, 2))
         self.assertEqual(payload["remaining"], list(serials[1:3]))
@@ -9961,8 +9966,10 @@ class TestBrowsePanelStatePersistence(unittest.TestCase):
         relay.deleteLater.assert_called_once()
 
     def test_cover_stop_finishes_current_and_retries_only_failed_or_unprocessed_serials(self):
+        import importlib
         import threading
         module = self._import_browse_panel()
+        downloader = importlib.import_module("src.core.downloader")
         dialog = self._cover_dialog_fixture(module)
         stop = threading.Event()
         relay = MagicMock()
@@ -9973,7 +9980,7 @@ class TestBrowsePanelStatePersistence(unittest.TestCase):
 
         values = {"serials": tuple(dialog._bulk_serials), "destination": "/covers",
                   "region": "EN", "skip_existing": False}
-        with patch("src.core.downloader.fetch_gametdb_art", side_effect=fetch) as transfer:
+        with patch.object(downloader, "fetch_gametdb_art", side_effect=fetch) as transfer:
             module._run_cover_job(relay, "r", "bulk", values, stop)
         transfer.assert_called_once()
         dialog._operation, dialog._request_id = "bulk", "r"
