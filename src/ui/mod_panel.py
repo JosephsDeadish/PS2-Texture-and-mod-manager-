@@ -171,6 +171,7 @@ class ModPanel(BasePanel):
     # Emitted when the user asks to view mods by an author in a *different* panel type.
     # Payload: (author: str, target_mod_type: ModType)
     navigate_to_author_type = pyqtSignal(str, object)
+    _update_results_ready = pyqtSignal(object)
 
     def __init__(self, mod_type: ModType, db: ModDatabase, config: AppConfig,
                  extra_types: list = None, parent=None):
@@ -192,6 +193,8 @@ class ModPanel(BasePanel):
         self._shown_mod_ids = ()
         self._batch_busy = False
         self._batch_retry_states = {}
+        self._update_checker = None
+        self._update_results_ready.connect(self._show_update_results)
         self._build()
 
     def _all_mods(self) -> list:
@@ -248,6 +251,7 @@ class ModPanel(BasePanel):
         updates_btn = QPushButton("🔔 Updates")
         updates_btn.setToolTip("Check for updates for mods that have a GitHub source URL")
         updates_btn.clicked.connect(self._check_updates)
+        self._updates_btn = updates_btn
         toolbar.addWidget(updates_btn)
 
         # PNACH Code Builder button — only visible on PNACH panel
@@ -1240,6 +1244,8 @@ class ModPanel(BasePanel):
         """
         from src.core.updater import UpdateChecker
 
+        if self._update_checker is not None:
+            return
         mods_with_source = [
             m for m in self._all_mods()
             if m.source_url
@@ -1254,40 +1260,18 @@ class ModPanel(BasePanel):
             return
 
         self.emit_status("Checking for updates…")
+        self._updates_btn.setEnabled(False)
 
         # We collect results; since this is a background thread we accumulate
         # and show a dialog when done.
         results: list = []
+        names = {mod.id: mod.name for mod in mods_with_source}
 
-        def _on_result(mod_id: str, has_update: bool):
-            mod = self.db.get(mod_id)
-            if mod:
-                results.append((mod.name, has_update))
+        def _on_result(mod_id: str, has_update):
+            results.append((names.get(mod_id, mod_id), has_update))
 
         def _on_complete(updates_found: int):
-            from PyQt6.QtCore import QTimer
-            def _show():
-                self._apply_filter()
-                if updates_found == 0:
-                    QMessageBox.information(
-                        self, "Up to Date",
-                        f"✅ All {len(mods_with_source)} checked mod(s) are up to date."
-                    )
-                else:
-                    update_names = "\n".join(
-                        f"  • {name}" for name, upd in results if upd
-                    )
-                    QMessageBox.information(
-                        self, "Updates Available",
-                        f"🔔 {updates_found} update(s) available:\n\n{update_names}\n\n"
-                        "Mods with available updates are marked with '↑ Update'.\n"
-                        "To update, remove the mod and re-import the new version, "
-                        "or use 'Download from URL' in the Browse panel."
-                    )
-                self.emit_status(
-                    f"Update check complete — {updates_found} update(s) available"
-                )
-            QTimer.singleShot(0, _show)
+            self._update_results_ready.emit((results, len(mods_with_source), updates_found))
 
         # Use a temporarily-scoped db view for just this panel's mods
         class _ScopedDB:
@@ -1297,12 +1281,44 @@ class ModPanel(BasePanel):
                 self._ids = set(mod_ids)
             def all(self):
                 return [m for m in self._db.all() if m.id in self._ids]
+            def get(self, mod_id):
+                return self._db.get(mod_id) if mod_id in self._ids else None
             def update(self, mod):
                 return self._db.update(mod)
 
         scoped_db = _ScopedDB(self.db, [m.id for m in mods_with_source])
-        checker = UpdateChecker(scoped_db)
-        checker.start(on_result=_on_result, on_complete=_on_complete)
+        self._update_checker = UpdateChecker(scoped_db)
+        try:
+            self._update_checker.start(on_result=_on_result, on_complete=_on_complete)
+        except Exception as exc:
+            self._update_checker = None
+            self._updates_btn.setEnabled(True)
+            logger.warning("Could not start update check: %s", exc)
+            QMessageBox.warning(self, "Update Check Failed", f"Could not start update check: {exc}")
+
+    def _show_update_results(self, result):
+        results, total, updates_found = result
+        self._update_checker = None
+        self._updates_btn.setEnabled(True)
+        self._apply_filter()
+        unknown = total - sum(status is not None for _, status in results)
+        if updates_found:
+            update_names = "\n".join(f"  • {name}" for name, status in results if status is True)
+            message = (
+                f"🔔 {updates_found} update(s) available:\n\n{update_names}\n\n"
+                "Mods with available updates are marked with '↑ Update'.\n"
+                "To update, remove the mod and re-import the new version, "
+                "or use 'Download from URL' in the Browse panel."
+            )
+        else:
+            message = "No updates were found among the successfully checked mods."
+        if unknown:
+            message += (
+                f"\n\n{unknown} mod(s) could not be checked. Only GitHub latest "
+                "releases with numeric dotted versions are supported."
+            )
+        QMessageBox.information(self, "Update Check", message)
+        self.emit_status(f"Update check complete — {updates_found} update(s) available")
 
     # ------------------------------------------------------------------
     # Import

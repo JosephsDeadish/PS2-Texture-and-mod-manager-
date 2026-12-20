@@ -158,6 +158,7 @@ class TextureHashDB:
         self._by_texture_id: Dict[str, List[TextureEntry]] = {}
         #: content_hash → list[TextureEntry]
         self._by_hash: Dict[str, List[TextureEntry]] = {}
+        self._load_error = None
         self._load()
 
     # ------------------------------------------------------------------
@@ -170,14 +171,37 @@ class TextureHashDB:
             return
         try:
             raw = json.loads(self._db_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or not isinstance(raw.get("entries", []), list):
+                raise ValueError("expected an object containing an entries list")
+            entries = []
             for rec in raw.get("entries", []):
+                if not isinstance(rec, dict):
+                    raise ValueError("expected each texture entry to be an object")
                 entry = TextureEntry.from_dict(rec)
+                if (
+                    not all(isinstance(value, str) for value in (
+                        entry.texture_id, entry.pack_id, entry.file_path, entry.content_hash
+                    ))
+                    or not isinstance(entry.size_bytes, int)
+                    or isinstance(entry.size_bytes, bool)
+                    or entry.size_bytes < 0
+                    or not isinstance(entry.broken, bool)
+                ):
+                    raise ValueError("invalid texture entry fields")
+                entries.append(entry)
+            for entry in entries:
                 self._index(entry)
-        except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
             logger.warning("Failed to load texture hash DB %s: %s", self._db_path, exc)
+            self._load_error = str(exc) or type(exc).__name__
 
     def save(self) -> None:
-        """Persist all entries to disk atomically."""
+        """Persist all entries atomically, unless the original could not be loaded."""
+        if self._load_error is not None:
+            raise RuntimeError(
+                f"Cannot save texture hash DB {self._db_path}: the existing file "
+                f"could not be loaded ({self._load_error}). Restore or move it first."
+            )
         entries = [
             e.to_dict()
             for lst in self._by_texture_id.values()

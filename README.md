@@ -183,7 +183,7 @@
 - Used for cover art naming, thumbnail fetching, and display in mod items
 
 ### 🔔 Update Checking
-- **"🔔 Updates" toolbar button** in every mod panel — runs a targeted update check for visible mods
+- **"🔔 Updates" toolbar button** in every mod panel — checks mods with source URLs in that panel. GitHub latest releases with numeric dotted versions (such as `v1.2.3`) are compared; unsupported versions, sources, and failed checks are reported as unknown rather than up to date. Existing update badges are retained when a check is unknown.
 - Background check on startup for mods with a GitHub Releases source URL
 - Status-bar notification when updates are found
 

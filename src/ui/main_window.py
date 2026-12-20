@@ -441,21 +441,21 @@ class MainWindow(QMainWindow):
                 f"🔔 {count} mod update(s) available — check individual mod panels for details",
                 10_000,
             )
-            # Refresh all mod panels so "↑ Update" badges appear immediately
-            for panel in (
-                self._texture_panel,
-                self._pnach_panel,
-                self._cover_panel,
-            ):
-                try:
-                    panel._apply_filter()
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to refresh %s after update check: %s",
-                        panel.__class__.__name__,
-                        exc,
-                    )
+        # Refresh after zero updates too, so cleared badges disappear.
+        for panel in (
+            self._texture_panel,
+            self._pnach_panel,
+            self._cover_panel,
+        ):
             try:
-                self._library_panel.refresh()
+                panel._apply_filter()
             except Exception as exc:
-                logger.warning("Failed to refresh library panel after update check: %s", exc)
+                logger.warning(
+                    "Failed to refresh %s after update check: %s",
+                    panel.__class__.__name__,
+                    exc,
+                )
+        try:
+            self._library_panel.refresh()
+        except Exception as exc:
+            logger.warning("Failed to refresh library panel after update check: %s", exc)

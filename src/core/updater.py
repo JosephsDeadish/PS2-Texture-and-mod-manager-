@@ -12,8 +12,9 @@ home on its own.
 from __future__ import annotations
 
 import logging
+import re
 import threading
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 from src.core.mod_manager import ModDatabase
 from src.models.mod import ModInfo
@@ -21,18 +22,24 @@ from src.models.mod import ModInfo
 logger = logging.getLogger(__name__)
 
 
-def _check_single_mod(mod: ModInfo) -> Tuple[str, bool]:
-    """
-    Return ``(mod_id, has_update)`` for a single mod.
+def _numeric_version(version: str) -> Optional[Tuple[int, ...]]:
+    if not isinstance(version, str):
+        return None
+    version = version.strip()
+    if not re.fullmatch(r"[vV]?[0-9]+(?:\.[0-9]+)*", version):
+        return None
+    parts = tuple(int(part) for part in version.lstrip("vV").split("."))
+    return parts
 
-    Currently uses a simple heuristic:
-    - If the mod has no source_url, no update can be checked → False.
-    - If the source is a GitHub Releases URL we try to fetch the latest
-      release tag and compare against mod.version.
-    - For all other sources we fall back to False (cannot determine).
+
+def _check_single_mod(mod: ModInfo) -> Tuple[str, Optional[bool]]:
+    """
+    Return ``(mod_id, has_update)``; None means the status is unknown.
+
+    Only numeric dotted versions from GitHub's latest release are compared.
     """
     if not mod.source_url:
-        return mod.id, False
+        return mod.id, None
 
     url = mod.source_url.strip()
 
@@ -44,7 +51,7 @@ def _check_single_mod(mod: ModInfo) -> Tuple[str, bool]:
         is_github = (
             parsed.scheme in ("https", "http")
             and parsed.hostname is not None
-            and (parsed.hostname == "github.com" or parsed.hostname.endswith(".github.com"))
+            and parsed.hostname == "github.com"
         )
     except Exception as exc:
         logger.warning("Failed to inspect source URL for %s: %s", mod.id, exc)
@@ -67,14 +74,15 @@ def _check_single_mod(mod: ModInfo) -> Tuple[str, bool]:
                 )
                 with urllib.request.urlopen(req, timeout=8) as resp:
                     data = json.loads(resp.read())
-                latest_tag = data.get("tag_name", "").lstrip("v")
-                current = mod.version.lstrip("v")
-                if latest_tag and current and latest_tag != current:
-                    return mod.id, True
+                latest = _numeric_version(data.get("tag_name", ""))
+                current = _numeric_version(mod.version)
+                if latest is not None and current is not None:
+                    width = max(len(latest), len(current))
+                    return mod.id, latest + (0,) * (width - len(latest)) > current + (0,) * (width - len(current))
         except Exception as exc:
             logger.warning("Failed to check GitHub releases for %s: %s", mod.id, exc)
 
-    return mod.id, False
+    return mod.id, None
 
 
 class UpdateChecker:
@@ -98,7 +106,7 @@ class UpdateChecker:
 
     def start(
         self,
-        on_result: Optional[Callable[[str, bool], None]] = None,
+        on_result: Optional[Callable[[str, Optional[bool]], None]] = None,
         on_complete: Optional[Callable[[int], None]] = None,
     ):
         """
@@ -125,18 +133,28 @@ class UpdateChecker:
             for mod in mods:
                 if self._stop_event.is_set():
                     break
+                checked_source, checked_version = mod.source_url, mod.version
                 try:
                     mod_id, has_update = _check_single_mod(mod)
                 except Exception as exc:
                     logger.warning("Unexpected update-check failure for %s: %s", mod.id, exc)
-                    mod_id, has_update = mod.id, False
-                if has_update:
-                    # Persist the flag
-                    mod.has_update = True
-                    try:
-                        self.db.update(mod)
-                    except Exception as exc:
-                        logger.warning("Failed to persist update flag for %s: %s", mod.id, exc)
+                    mod_id, has_update = mod.id, None
+                if has_update is not None:
+                    current = self.db.get(mod_id)
+                    if current is None or (
+                        current.source_url, current.version
+                    ) != (checked_source, checked_version):
+                        has_update = None
+                    elif current.has_update != has_update:
+                        previous = current.has_update
+                        current.has_update = has_update
+                        try:
+                            self.db.update(current)
+                        except Exception as exc:
+                            current.has_update = previous
+                            has_update = None
+                            logger.warning("Failed to persist update flag for %s: %s", mod.id, exc)
+                if has_update is True:
                     updates += 1
                 if on_result:
                     try:

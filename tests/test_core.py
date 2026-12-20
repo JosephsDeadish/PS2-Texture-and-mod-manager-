@@ -2809,6 +2809,91 @@ class TestUpdateChecker(unittest.TestCase):
         done.wait(timeout=2)
         self.assertTrue(done.is_set(), "UpdateChecker did not complete in time")
 
+    def test_numeric_github_versions_only_report_newer_releases(self):
+        from src.core.updater import _check_single_mod
+
+        mod = ModInfo(id="test", name="Test", mod_type=ModType.TEXTURE_PACK,
+                      path="/tmp", source_url="https://github.com/owner/repo", version="v2.0")
+        for tag, expected in (("2.1", True), ("V2.0.0", False), ("1.9", False),
+                              ("v2.1-beta", None), ("", None)):
+            with self.subTest(tag=tag):
+                response = MagicMock()
+                response.__enter__.return_value.read.return_value = json.dumps({"tag_name": tag}).encode()
+                with patch("urllib.request.urlopen", return_value=response):
+                    self.assertEqual(_check_single_mod(mod), (mod.id, expected))
+
+    def test_unsupported_sources_and_failed_fetch_are_unknown(self):
+        from src.core.updater import _check_single_mod
+
+        mod = ModInfo(id="test", name="Test", mod_type=ModType.TEXTURE_PACK,
+                      path="/tmp", source_url="https://example.com/mod", version="1.0")
+        self.assertIsNone(_check_single_mod(mod)[1])
+        mod.source_url = "https://github.com/owner/repo"
+        with patch("urllib.request.urlopen", side_effect=OSError("offline")):
+            with self.assertLogs("src.core.updater", level="WARNING"):
+                self.assertIsNone(_check_single_mod(mod)[1])
+
+    def test_checker_updates_and_clears_flag_but_preserves_unknown(self):
+        from src.core.updater import UpdateChecker
+
+        db = ModDatabase()
+        mod = ModInfo(id="test", name="Test", mod_type=ModType.TEXTURE_PACK,
+                      path="/tmp", source_url="https://github.com/owner/repo", version="1")
+        db.add(mod)
+        checker = UpdateChecker(db)
+        for status, expected in ((True, True), (None, True), (False, False)):
+            with self.subTest(status=status):
+                callback = MagicMock()
+                with patch("src.core.updater._check_single_mod", return_value=(mod.id, status)):
+                    checker.start(on_result=callback)
+                    checker._thread.join(timeout=3)
+                self.assertFalse(checker.running)
+                self.assertEqual(db.get(mod.id).has_update, expected)
+                self.assertEqual(ModDatabase().get(mod.id).has_update, expected)
+                callback.assert_called_once_with(mod.id, status)
+
+    def test_checker_ignores_stale_or_removed_mod_results(self):
+        from src.core.updater import UpdateChecker
+
+        for removed in (False, True):
+            with self.subTest(removed=removed):
+                db = ModDatabase()
+                mod = ModInfo(id="test", name="Test", mod_type=ModType.TEXTURE_PACK,
+                              path="/tmp", source_url="https://github.com/owner/repo", version="1")
+                db.add(mod)
+                checker = UpdateChecker(db)
+                callback = MagicMock()
+                def check(_mod):
+                    if removed:
+                        db.remove(mod.id)
+                    else:
+                        mod.version = "2"
+                    return mod.id, True
+                with patch("src.core.updater._check_single_mod", side_effect=check):
+                    checker.start(on_result=callback)
+                    checker._thread.join(timeout=3)
+                callback.assert_called_once_with(mod.id, None)
+                if removed:
+                    self.assertIsNone(db.get(mod.id))
+                else:
+                    self.assertFalse(mod.has_update)
+
+    def test_checker_restores_flag_when_save_fails(self):
+        from src.core.updater import UpdateChecker
+
+        db = ModDatabase()
+        mod = ModInfo(id="test", name="Test", mod_type=ModType.TEXTURE_PACK, path="/tmp")
+        db.add(mod)
+        checker = UpdateChecker(db)
+        callback = MagicMock()
+        with patch("src.core.updater._check_single_mod", return_value=(mod.id, True)), \
+             patch.object(db, "update", side_effect=OSError("disk full")):
+            with self.assertLogs("src.core.updater", level="WARNING"):
+                checker.start(on_result=callback)
+                checker._thread.join(timeout=3)
+        self.assertFalse(mod.has_update)
+        callback.assert_called_once_with(mod.id, None)
+
     def test_checker_no_update_for_mod_without_url(self):
         """Mod without source_url should never report has_update=True."""
         from src.core.mod_manager import ModDatabase
@@ -13460,6 +13545,19 @@ class TestMainWindowNavigationState(unittest.TestCase):
         ):
             return importlib.import_module("src.ui.main_window")
 
+    def test_update_check_refreshes_panels_when_no_updates_remain(self):
+        module = self._import_main_window()
+        window = SimpleNamespace(
+            _status_bar=MagicMock(), _texture_panel=MagicMock(),
+            _pnach_panel=MagicMock(), _cover_panel=MagicMock(),
+            _library_panel=MagicMock(),
+        )
+        module.MainWindow._on_updates_found(window, 0)
+        window._status_bar.showMessage.assert_not_called()
+        for panel in (window._texture_panel, window._pnach_panel, window._cover_panel):
+            panel._apply_filter.assert_called_once()
+        window._library_panel.refresh.assert_called_once()
+
     def test_activate_nav_persists_selected_panel(self):
         main_window = self._import_main_window()
         MainWindow = main_window.MainWindow
@@ -14743,6 +14841,18 @@ class TestModPanelEmptyState(unittest.TestCase):
         self.assertIn("search 'gta'", message)
         self.assertIn("author 'TexMaster'", message)
         self.assertIn("library-only filter", message)
+
+    def test_update_results_distinguish_unknown_from_up_to_date(self):
+        module = self._import_mod_panel()
+        panel = SimpleNamespace(
+            _update_checker=object(), _updates_btn=MagicMock(),
+            _apply_filter=MagicMock(), emit_status=MagicMock(),
+        )
+        with patch.object(module.QMessageBox, "information", create=True) as info:
+            module.ModPanel._show_update_results(panel, ([("Unknown", None)], 1, 0))
+        self.assertIn("could not be checked", info.call_args.args[2])
+        self.assertNotIn("All", info.call_args.args[2])
+        panel._updates_btn.setEnabled.assert_called_once_with(True)
 
     def test_restore_filter_state_applies_saved_values(self):
         mod_panel = self._import_mod_panel()
@@ -26379,6 +26489,36 @@ class TestWave53TextureHashDB(unittest.TestCase):
 
         self.assertEqual(db.stats()["total_entries"], 0)
         self.assertTrue(any("Failed to load texture hash DB" in msg for msg in logs.output))
+        with self.assertRaises(RuntimeError):
+            db.save()
+        self.assertEqual(Path(self.db_path).read_text(encoding="utf-8"), "{not valid json")
+
+    def test_invalid_texture_db_does_not_publish_partial_entries_or_overwrite(self):
+        from src.core.texture_hash_db import TextureHashDB
+
+        valid = {"texture_id": "a.png", "pack_id": "pack", "file_path": "/a",
+                 "content_hash": "hash", "size_bytes": 100, "broken": False}
+        for raw in ([], {"entries": {}}, {"entries": [valid, {"texture_id": "bad"}]},
+                    {"entries": [{**valid, "content_hash": []}]}):
+            with self.subTest(raw=raw):
+                original = json.dumps(raw)
+                Path(self.db_path).write_text(original, encoding="utf-8")
+                with self.assertLogs("src.core.texture_hash_db", level="WARNING"):
+                    db = TextureHashDB(self.db_path)
+                self.assertEqual(db.all_entries(), [])
+                with self.assertRaises(RuntimeError):
+                    db.save()
+                self.assertEqual(Path(self.db_path).read_text(encoding="utf-8"), original)
+
+    def test_invalid_utf8_texture_db_is_not_overwritten(self):
+        from src.core.texture_hash_db import TextureHashDB
+
+        Path(self.db_path).write_bytes(b"\xff")
+        with self.assertLogs("src.core.texture_hash_db", level="WARNING"):
+            db = TextureHashDB(self.db_path)
+        with self.assertRaises(RuntimeError):
+            db.save()
+        self.assertEqual(Path(self.db_path).read_bytes(), b"\xff")
 
     def test_all_entries_empty(self):
         from src.core.texture_hash_db import TextureHashDB
