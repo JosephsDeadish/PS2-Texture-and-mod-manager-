@@ -172,11 +172,17 @@ class ModProfileManager:
         self._path = Path(profiles_file)
         self._profiles: Dict[str, ModProfile] = {}
         self._active: Optional[str] = None
+        self._load_error = ""
         self._load()
 
     # ------------------------------------------------------------------
     # Persistence
     # ------------------------------------------------------------------
+
+    @property
+    def load_error(self) -> str:
+        """Return the load error, if the existing profile store could not be read."""
+        return self._load_error
 
     def _load(self) -> None:
         if not self._path.exists():
@@ -184,23 +190,39 @@ class ModProfileManager:
         try:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
-                logger.warning(
-                    "Failed to load mod profiles file %s: expected JSON object, got %s",
-                    self._path,
-                    type(raw).__name__,
-                )
-                return
-            for pname, pdata in raw.get("profiles", {}).items():
-                if isinstance(pdata, dict):
-                    self._profiles[pname] = ModProfile.from_dict(pname, pdata)
+                raise ValueError(f"expected JSON object, got {type(raw).__name__}")
+            profiles = raw.get("profiles", {})
+            if not isinstance(profiles, dict):
+                raise ValueError("profiles must be a JSON object")
+            loaded = {}
+            for pname, pdata in profiles.items():
+                if not isinstance(pdata, dict):
+                    raise ValueError(f"profile {pname!r} must be a JSON object")
+                if not isinstance(pdata.get("enabled_mods", []), list):
+                    raise ValueError(f"profile {pname!r} has an invalid enabled-mod list")
+                order = pdata.get("load_order", {})
+                if not isinstance(order, dict) or any(
+                    not isinstance(value, list) for value in order.values()
+                ):
+                    raise ValueError(f"profile {pname!r} has an invalid load order")
+                loaded[pname] = ModProfile.from_dict(pname, pdata)
             active = raw.get("active_profile")
-            if active and active in self._profiles:
+            if active is not None and not isinstance(active, str):
+                raise ValueError("active_profile must be a string")
+            self._profiles = loaded
+            if active and active in loaded:
                 self._active = active
-        except (json.JSONDecodeError, TypeError) as exc:
+        except (OSError, UnicodeError, ValueError, TypeError) as exc:
+            self._load_error = str(exc)
             logger.warning("Failed to load mod profiles file %s: %s", self._path, exc)
 
     def save(self) -> None:
         """Persist all profiles to disk atomically."""
+        if self._load_error:
+            raise ValueError(
+                f"Profiles could not be loaded from {self._path}: {self._load_error}. "
+                "The original file has not been changed. Repair or restore it, then reopen Profiles."
+            )
         payload = json.dumps({
             "version": self._VERSION,
             "active_profile": self._active or "",

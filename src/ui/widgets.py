@@ -4896,6 +4896,13 @@ class ModProfilesDialog(QDialog):
 
         self._build()
         self._refresh()
+        if self._pm.load_error:
+            self._save_btn.setEnabled(False)
+            self._status_lbl.setText(
+                f"Profiles could not be loaded: {self._pm.load_error}. "
+                f"The original file is unchanged: {PROFILES_FILE}. "
+                "Repair or restore it, then reopen Profiles."
+            )
 
     # ------------------------------------------------------------------
     def _build(self):

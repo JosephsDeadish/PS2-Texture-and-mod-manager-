@@ -26558,6 +26558,45 @@ class TestWave53ModProfiles(unittest.TestCase):
         self.assertEqual(pm.list_profiles(), [])
         self.assertTrue(any("expected JSON object" in msg for msg in cm.output))
 
+    def test_invalid_profiles_are_not_overwritten(self):
+        from src.core.mod_profile import ModProfileManager
+
+        invalid = [
+            "{not-json",
+            "[]",
+            '{"profiles": null}',
+            '{"profiles": []}',
+            '{"profiles": {"broken": null}}',
+            '{"profiles": {"broken": {"enabled_mods": null}}}',
+            '{"profiles": {"broken": {"load_order": {"SLUS-20062": null}}}}',
+            '{"profiles": {}, "active_profile": []}',
+        ]
+        path = Path(self.profiles_file)
+        for contents in invalid:
+            with self.subTest(contents=contents):
+                path.write_text(contents, encoding="utf-8")
+                with self.assertLogs("src.core.mod_profile", level="WARNING"):
+                    pm = ModProfileManager(self.profiles_file)
+                self.assertTrue(pm.load_error)
+                self.assertEqual(pm.list_profiles(), [])
+                pm.create_profile("New")
+                with self.assertRaisesRegex(ValueError, "original file has not been changed"):
+                    pm.save()
+                self.assertEqual(path.read_text(encoding="utf-8"), contents)
+
+    def test_unreadable_profiles_are_not_overwritten(self):
+        from src.core.mod_profile import ModProfileManager
+
+        path = Path(self.profiles_file)
+        path.write_text('{"profiles": {}}', encoding="utf-8")
+        with patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+            with self.assertLogs("src.core.mod_profile", level="WARNING"):
+                pm = ModProfileManager(self.profiles_file)
+        self.assertIn("denied", pm.load_error)
+        with self.assertRaises(ValueError):
+            pm.save()
+        self.assertEqual(path.read_text(encoding="utf-8"), '{"profiles": {}}')
+
     def test_reload_preserves_load_order(self):
         from src.core.mod_profile import ModProfileManager
         pm = ModProfileManager(self.profiles_file)
