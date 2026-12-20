@@ -10,6 +10,7 @@ import shutil
 import struct
 import tempfile
 import uuid
+import zlib
 from copy import deepcopy
 from pathlib import Path, PureWindowsPath
 from typing import Dict, List, Optional, Tuple
@@ -89,6 +90,10 @@ def _validate_png(source: Path) -> Optional[str]:
             if image_file.read(8) != b"\x89PNG\r\n\x1a\n":
                 return "invalid PNG signature"
             saw_ihdr = saw_idat = saw_iend = idat_ended = False
+            decompressor = None
+            decoded_size = 0
+            expected_decoded_size = 0
+            max_decoded_size = 512 * 1024 * 1024
             while not saw_iend:
                 header = image_file.read(8)
                 if len(header) != 8:
@@ -114,6 +119,8 @@ def _validate_png(source: Path) -> Optional[str]:
                     if idat_ended:
                         return "PNG image data chunks are not consecutive"
                     saw_idat = True
+                    if decompressor is None:
+                        decompressor = zlib.decompressobj()
                 elif saw_idat and chunk_type != b"IEND":
                     idat_ended = True
                 if chunk_type == b"IEND" and (length != 0 or not saw_idat):
@@ -129,6 +136,24 @@ def _validate_png(source: Path) -> Optional[str]:
                     crc = binascii.crc32(block, crc)
                     if chunk_data is not None:
                         chunk_data.extend(block)
+                    if chunk_type == b"IDAT":
+                        pending = block
+                        while True:
+                            decoded = decompressor.decompress(pending, 1024 * 1024)
+                            decoded_size += len(decoded)
+                            if decoded_size > max_decoded_size:
+                                return "PNG image exceeds the safe decode size limit"
+                            if decompressor.unused_data:
+                                return "unexpected data after PNG image stream"
+                            pending = decompressor.unconsumed_tail
+                            if pending:
+                                if not decoded:
+                                    return "invalid PNG compressed image data"
+                                continue
+                            if len(decoded) == 1024 * 1024:
+                                pending = b""
+                                continue
+                            break
                     remaining -= len(block)
                 stored_crc = image_file.read(4)
                 if len(stored_crc) != 4 or struct.unpack(">I", stored_crc)[0] != crc & 0xFFFFFFFF:
@@ -149,16 +174,42 @@ def _validate_png(source: Path) -> Optional[str]:
                         or (color_type == 6 and bit_depth not in (8, 16))
                     ):
                         return "invalid PNG image header values"
+                    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color_type]
+                    passes = (
+                        ((0, 0, 1, 1),)
+                        if interlace == 0 else
+                        ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8),
+                         (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
+                    )
+                    expected_decoded_size = 0
+                    for start_x, start_y, step_x, step_y in passes:
+                        pass_width = max(0, (width - start_x + step_x - 1) // step_x)
+                        pass_height = max(0, (height - start_y + step_y - 1) // step_y)
+                        if pass_width and pass_height:
+                            row_bytes = (pass_width * channels * bit_depth + 7) // 8
+                            expected_decoded_size += (row_bytes + 1) * pass_height
+                    if expected_decoded_size > max_decoded_size:
+                        return "PNG image exceeds the safe decode size limit"
                     saw_ihdr = True
                 if chunk_type == b"IDAT":
                     saw_idat = True
                 elif chunk_type == b"IEND":
                     saw_iend = True
+                    if (
+                        decompressor is None
+                        or not decompressor.eof
+                        or decoded_size != expected_decoded_size
+                    ):
+                        return "invalid or incomplete PNG image data"
+                if chunk_type == b"PLTE" and (
+                    not length or length > 768 or length % 3
+                ):
+                    return "invalid PNG palette"
             if image_file.read(1):
                 return "unexpected data after PNG end chunk"
     except OSError as exc:
         return str(exc)
-    except (struct.error, OverflowError) as exc:
+    except (struct.error, OverflowError, zlib.error) as exc:
         return f"invalid PNG structure: {exc}"
 
     try:
