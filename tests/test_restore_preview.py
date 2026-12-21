@@ -100,6 +100,22 @@ class RestorePreviewTests(unittest.TestCase):
         with self.assertRaises(zipfile.BadZipFile):
             preview_restore(self.entry, self.config)
 
+    def test_existing_directory_destinations_are_counted_and_sampled(self):
+        names = [f"renamed/dir-{i}" for i in range(7)]
+        for i in range(7):
+            (self.dest / f"dir-{i}").mkdir()
+        (self.dest / "existing").write_bytes(b"old")
+        self.write_archive(names + ["renamed/existing", "renamed/new"])
+        preview = preview_restore(self.entry, self.config)
+        self.assertEqual((preview.mapped, preview.overwrites, preview.skipped), (9, 1, 0))
+        self.assertEqual(preview.destination_conflicts, 7)
+        self.assertEqual(len(preview.destination_conflict_paths), 5)
+        self.assertIn(str(self.dest / "dir-0"), preview.destination_conflict_paths)
+        self.assertTrue((self.dest / "dir-0").is_dir())
+        report = restore_backup(self.entry, self.config, detailed=True)
+        self.assertEqual((report.restored, report.failed), (2, 7))
+        self.assertTrue((self.dest / "dir-0").is_dir())
+
 
 @unittest.skipUnless(importlib.util.find_spec("PyQt6"), "PyQt6 is not installed")
 class RestorePreviewUiTests(unittest.TestCase):
@@ -117,7 +133,8 @@ class RestorePreviewUiTests(unittest.TestCase):
         dialog._status_label = MagicMock()
         dialog._update_actions = MagicMock()
         with patch("src.core.backup_manager.preview_restore", return_value=RestorePreview(
-            1, 1, 1, ["old/a → /original/a"], ["/original/a"], ["bad/a"]
+            1, 1, 1, ["old/a → /original/a"], ["/original/a"], ["bad/a"],
+            destination_conflicts=1, destination_conflict_paths=["/original/dir"],
         )) as preview:
             dialog._on_restore()
             kind, work = dialog._start_operation.call_args.args
@@ -131,9 +148,11 @@ class RestorePreviewUiTests(unittest.TestCase):
             text, details = dialog._confirm_action.call_args.args[1:]
             self.assertIn("mapped: 1", text)
             self.assertIn("existing files: 1", text)
+            self.assertIn("existing non-file destinations: 1", text)
             self.assertIn("unsafe): 1", text)
             self.assertIn("advisory", text)
             self.assertIn("bad/a", details)
+            self.assertIn("/original/dir", details)
             kind, work, _ = dialog._start_operation.call_args.args
             self.assertEqual(kind, "restore")
             work()

@@ -22820,6 +22820,7 @@ class TestBackupBrowser(unittest.TestCase):
             mapped=2, overwrites=1, skipped=1,
             mapped_paths=["textures/a → /pcsx2/textures/a"],
             overwrite_paths=["/pcsx2/textures/a"], skipped_paths=["unknown/b"],
+            destination_conflicts=1, destination_conflict_paths=["/pcsx2/textures/dir"],
         )
         with patch("src.core.backup_manager.preview_restore", return_value=preview_result) as preview, \
              patch("src.core.backup_manager.restore_backup") as restore:
@@ -22848,8 +22849,10 @@ class TestBackupBrowser(unittest.TestCase):
         self.assertIn("no automatic undo", text)
         self.assertIn("mapped: 2", text)
         self.assertIn("existing files: 1", text)
+        self.assertIn("existing non-file destinations: 1", text)
         self.assertIn("unsafe): 1", text)
         self.assertIn("unknown/b", samples)
+        self.assertIn("/pcsx2/textures/dir", samples)
 
     def test_restore_preview_declined_or_failed_never_starts_restore(self):
         from src.core.backup_manager import RestorePreview

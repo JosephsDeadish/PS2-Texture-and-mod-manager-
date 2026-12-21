@@ -111,6 +111,8 @@ class RestorePreview:
     mapped_paths: list[str] = field(default_factory=list)
     overwrite_paths: list[str] = field(default_factory=list)
     skipped_paths: list[str] = field(default_factory=list)
+    destination_conflicts: int = 0
+    destination_conflict_paths: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -452,8 +454,8 @@ def _restore_mappings(zf: zipfile.ZipFile, config):
 def preview_restore(entry: BackupEntry, config) -> RestorePreview:
     """Inspect ZIP metadata and destination state without reading file payloads.
 
-    Counts are per archive file; overwrite counts refer to files that already
-    exist at preview time. Results are advisory and do not guarantee success.
+    Counts are per archive file; overwrites and non-file destination conflicts
+    describe existing paths at preview time. Results are advisory.
     """
     preview = RestorePreview()
     with zipfile.ZipFile(entry.path, "r") as zf:
@@ -470,6 +472,10 @@ def preview_restore(entry: BackupEntry, config) -> RestorePreview:
                 preview.overwrites += 1
                 if len(preview.overwrite_paths) < 5:
                     preview.overwrite_paths.append(str(dest_file))
+            elif dest_file.exists():
+                preview.destination_conflicts += 1
+                if len(preview.destination_conflict_paths) < 5:
+                    preview.destination_conflict_paths.append(str(dest_file))
     return preview
 
 

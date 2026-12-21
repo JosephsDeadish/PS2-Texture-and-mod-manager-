@@ -3764,6 +3764,7 @@ class BackupManagerDialog(QDialog):
                 for title, paths in (
                     ("Mapped examples (archive → destination)", result.mapped_paths),
                     ("Existing file examples", result.overwrite_paths),
+                    ("Existing non-file destination examples", result.destination_conflict_paths),
                     ("Skipped archive examples", result.skipped_paths),
                 )
             )
@@ -3776,7 +3777,9 @@ class BackupManagerDialog(QDialog):
                 f"Restore {entry.label}?\n\n"
                 f"Archive files mapped: {result.mapped}\n"
                 f"Mapped files overwriting existing files: {result.overwrites}\n"
+                f"Mapped files with existing non-file destinations: {result.destination_conflicts}\n"
                 f"Skipped (unknown, ambiguous or unsafe): {result.skipped}\n\n"
+                "Non-file destinations may prevent restoration. "
                 "Preview is advisory: files and archive may change, and contents are not checked. "
                 "Mappings and path safety are checked again during restore. "
                 "Close PCSX2 first. There is no automatic undo; create a backup first if needed. "
