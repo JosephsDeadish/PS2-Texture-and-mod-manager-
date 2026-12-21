@@ -125,6 +125,7 @@
 - Higher priority wins copied-file collisions as well as merged PNACH addresses; priority choices affect other overlaps too, not just the selected pair
 - Confirmations, deployment warnings, and retryable actions distinguish saved library state from installed files; live memory cards are never modified
 - Use **Texture Picker** or **Code Picker** for individual-file/code choices and merged exports; overlap reviews are snapshots, not a persisted “allow both” policy
+- Texture exports do not overwrite existing files; unsafe paths, ambiguous choices, and other skipped files are reported. Export into a separate folder and review any incomplete results before importing.
 
 ### 💾 Memory Card & Save File Manager
 - Browse all `.ps2` / `.mcd` memory card images

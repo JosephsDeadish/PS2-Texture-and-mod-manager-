@@ -953,7 +953,9 @@ class TextureFilePickerDialog(QDialog):
                         triple = (ma.id, mb.id, rf)
                         rmap = self._radio_rows.get(triple, {})
                         winner = ma.id if pick == "a" else mb.id
-                        if winner in rmap:
+                        if "_default" in rmap:
+                            rmap["_default"] = winner
+                        elif winner in rmap:
                             rmap[winner].setChecked(True)
                 return _do
 
@@ -1096,54 +1098,201 @@ class TextureFilePickerDialog(QDialog):
         return self._dest_dir
 
     def write_merged(self) -> dict:
-        """Copy selected texture files to *dest_dir*.
+        """Copy selected files without overwriting existing destination files.
 
-        Returns a dict with:
-          ``"copied"``  — number of files copied
-          ``"skipped"`` — number skipped (missing source)
-          ``"dest"``    — destination folder path
+        Checks are best effort: another process can replace directories between
+        checks and operations, so this is not adversarial TOCTOU protection.
+        Returns copied and skipped counts, destination, and diagnostic errors.
         """
+        import ntpath
         import shutil
-        from pathlib import Path as _P
+        import stat
 
-        choices = self.get_file_choices()
-        dest = _P(self._dest_dir)
-        dest.mkdir(parents=True, exist_ok=True)
+        def relative_path(value):
+            if not isinstance(value, str) or not value or "\0" in value:
+                raise ValueError("invalid relative path")
+            text = value.replace("\\", "/")
+            if ntpath.splitdrive(text)[0] or text.startswith("/"):
+                raise ValueError("absolute or drive path")
+            parts = text.split("/")
+            reserved = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+                        *(f"LPT{i}" for i in range(1, 10))}
+            if any(part in ("", ".", "..") or ":" in part or
+                   part.endswith((" ", ".")) or part.split(".")[0].upper() in reserved
+                   for part in parts):
+                raise ValueError("unsafe path component")
+            return Path(*parts)
 
-        # Collect all involved mod IDs
-        all_mod_ids: set = set()
+        def key(path):
+            return os.path.normcase(str(path))
+
+        def check_components(path):
+            path = Path(os.path.abspath(path))
+            current = Path(path.anchor)
+            for part in path.parts[1:]:
+                current = current / part
+                try:
+                    info = current.lstat()
+                except FileNotFoundError:
+                    break
+                if (stat.S_ISLNK(info.st_mode) or
+                        getattr(info, "st_file_attributes", 0) &
+                        getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+                    raise ValueError(f"symlink or reparse path: {current}")
+
+        def overlaps(a, b):
+            try:
+                common = os.path.commonpath((os.path.normcase(str(a)),
+                                             os.path.normcase(str(b))))
+                if common in (os.path.normcase(str(a)), os.path.normcase(str(b))):
+                    return True
+            except ValueError:  # Different Windows drives
+                return False
+            for left, right in ((a, b), (b, a)):
+                for parent in (right, *right.parents):
+                    try:
+                        if os.path.samefile(left, parent):
+                            return True
+                    except OSError:
+                        continue
+            return False
+
+        result = {"copied": 0, "skipped": 0, "dest": self._dest_dir,
+                  "errors": [], "errors_omitted": 0}
+
+        def report(message):
+            if len(result["errors"]) < 50:
+                result["errors"].append(message[:500] + ("..." if len(message) > 500 else ""))
+            else:
+                result["errors_omitted"] += 1
+
+        def skip(label, reason):
+            result["skipped"] += 1
+            report(f"{label}: {reason}")
+
+        if not self._dest_dir:
+            report("No output folder selected.")
+            return result
+        dest = Path(os.path.abspath(self._dest_dir))
+        result["dest"] = str(dest)
+        mods = {}
+        all_mod_ids = set()
         for conflict in self.conflicts:
             all_mod_ids.add(conflict.mod_a_id)
             all_mod_ids.add(conflict.mod_b_id)
-
-        # Track which relative paths have been resolved by the choices map
-        resolved_paths: dict = {}  # rel_path → winning_mod_id
-        for (ma_id, mb_id, rel_file), winner_id in choices.items():
-            resolved_paths[rel_file] = winner_id
-
-        copied = 0
-        skipped = 0
-
-        for mod_id in all_mod_ids:
+        for mod_id in sorted(all_mod_ids, key=str):
             mod = self.db.get(mod_id)
             if not mod:
+                skip(str(mod_id), "mod is missing")
                 continue
-            src_root = _P(mod.path)
-            for rel_file in (mod.files or []):
-                # If this file is a conflict, only copy the winner
-                if rel_file in resolved_paths:
-                    if resolved_paths[rel_file] != mod_id:
-                        continue  # this mod lost the conflict
-                src_file = src_root / rel_file
-                if not src_file.is_file():
-                    skipped += 1
-                    continue
-                dest_file = dest / rel_file
-                dest_file.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(src_file), str(dest_file))
-                copied += 1
+            mods[mod_id] = mod
 
-        return {"copied": copied, "skipped": skipped, "dest": str(dest)}
+        # Refuse the entire export if any source tree overlaps the output.
+        try:
+            check_components(dest)
+            for mod in mods.values():
+                if not mod.path:
+                    raise ValueError(f"{mod.name}: missing source folder")
+                root = Path(os.path.abspath(mod.path))
+                check_components(root)
+                if overlaps(root, dest):
+                    raise ValueError(f"source and destination overlap: {root}")
+        except (OSError, ValueError) as exc:
+            report(str(exc))
+            result["skipped"] += sum(len(mod.files or []) for mod in mods.values())
+            return result
+
+        groups = {}
+        for mod_id, mod in mods.items():
+            for rel_file in (mod.files or []):
+                try:
+                    rel = relative_path(rel_file)
+                except ValueError as exc:
+                    skip(str(rel_file), str(exc))
+                    continue
+                groups.setdefault(key(rel), []).append((mod_id, rel))
+
+        decisions = {}
+        for (a, b, name), winner in self.get_file_choices().items():
+            try:
+                path_key = key(relative_path(name))
+            except ValueError:
+                continue
+            decisions.setdefault(path_key, []).append((a, b, winner))
+
+        for path_key in decisions.keys() - groups.keys():
+            skip(path_key, "selected source is missing")
+
+        for path_key, entries in groups.items():
+            mod_ids = [item[0] for item in entries]
+            label = str(entries[0][1])
+            if len(set(mod_ids)) != len(mod_ids):
+                skip(label, "ambiguous duplicate destination")
+                continue
+            path_decisions = decisions.get(path_key, [])
+            if len(entries) > 1 or path_decisions:
+                participants = set(mod_ids)
+                for a, b, _ in path_decisions:
+                    participants.update((a, b))
+                candidates = set(participants)
+                for a, b, winner in path_decisions:
+                    if a != b and winner in (a, b):
+                        candidates.discard(b if winner == a else a)
+                    else:
+                        candidates.clear()
+                        break
+                if len(candidates) != 1:
+                    skip(label, "ambiguous duplicate destination or conflicting winners")
+                    continue
+                winner = next(iter(candidates))
+                # Every other contributor must have explicitly lost to the winner.
+                if not all(any({a, b} == {winner, other} and w == winner
+                               for a, b, w in path_decisions)
+                           for other in participants if other != winner):
+                    skip(label, "ambiguous duplicate destination or conflicting winners")
+                    continue
+                if winner not in mod_ids:
+                    skip(label, "selected source is missing")
+                    continue
+                mod_id, rel = next(entry for entry in entries if entry[0] == winner)
+            else:
+                mod_id, rel = entries[0]
+            src_file = Path(os.path.abspath(mods[mod_id].path)) / rel
+            dest_file = dest / rel
+            created = None
+            created_file = False
+            try:
+                check_components(src_file)
+                if not stat.S_ISREG(src_file.stat().st_mode):
+                    raise ValueError("source is not a regular file")
+                check_components(dest_file)
+                dest_file.parent.mkdir(parents=True, exist_ok=True)
+                check_components(src_file)
+                check_components(dest_file)
+                with src_file.open("rb") as source, dest_file.open("xb") as target:
+                    created_file = True
+                    created = os.fstat(target.fileno())
+                    shutil.copyfileobj(source, target)
+                result["copied"] += 1
+            except (OSError, ValueError) as exc:
+                reason = str(exc)
+                if created_file:
+                    cleanup_confirmed = False
+                    try:
+                        current = dest_file.lstat()
+                        if (created is not None and created.st_ino and current.st_dev == created.st_dev and
+                                current.st_ino == created.st_ino):
+                            dest_file.unlink()
+                            cleanup_confirmed = True
+                    except FileNotFoundError:
+                        cleanup_confirmed = True
+                    except OSError:
+                        pass
+                    if not cleanup_confirmed:
+                        reason += f"; partial file may remain at {dest_file} (cleanup not confirmed)"
+                skip(label, reason)
+
+        return result
 
 
 # ---------------------------------------------------------------------------
@@ -1449,22 +1598,31 @@ class ConflictDialog(QDialog):
             return
         dlg = TextureFilePickerDialog(conflicts, self.db, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            result = dlg.write_merged()
+            try:
+                result = dlg.write_merged()
+            except Exception as exc:
+                logger.exception("Could not export merged texture pack")
+                QMessageBox.warning(
+                    self, "Texture Export Failed",
+                    f"Export failed: {exc}\nSome files may already have been copied to {dlg.dest_dir()}.",
+                )
+                return
             dest = result.get("dest", "")
             copied = result.get("copied", 0)
             skipped = result.get("skipped", 0)
-            if dest:
-                msg = (
-                    f"✅  Merged texture pack written to:\n{dest}\n\n"
-                    f"Files copied: {copied}"
-                )
-                if skipped:
-                    msg += f"\nFiles skipped (missing source): {skipped}"
+            errors = result.get("errors", [])
+            msg = f"Output folder: {dest or '(none)'}\nFiles copied: {copied}\nFiles skipped: {skipped}"
+            if errors:
+                msg += "\n\nIssues:\n" + "\n".join(errors)
+            if result.get("errors_omitted", 0):
+                msg += f"\n... and {result['errors_omitted']} more issue(s)."
+            if copied and not skipped and not errors:
                 msg += "\n\nImport the folder from the Texture Packs panel."
                 QMessageBox.information(self, "Texture Pack Merged", msg)
             else:
-                QMessageBox.warning(self, "Nothing Written",
-                                    "No files were copied. Choose an output folder.")
+                if copied:
+                    msg += "\n\nThe export is incomplete; review the issues before importing."
+                QMessageBox.warning(self, "Texture Export Incomplete", msg)
 
     def _open_code_picker(self):
         from src.ui.widgets import PnachCodePickerDialog
