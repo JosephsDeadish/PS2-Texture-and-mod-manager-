@@ -50,6 +50,7 @@
 
 ### 📋 Mod Profiles
 - Save, search, duplicate, rename, and delete named enabled-mod setups from **Library → Profiles**
+- Import or export individual profiles as versioned JSON files for backup or sharing; imports reject malformed files and duplicate names rather than replacing saved profiles
 - Preview installed/missing mods and the names of mods being enabled or disabled across the whole library before applying
 - Applying batches deployment/undeployment once per affected mod type and reports warnings; reapplying retries file updates even when enabled flags already match, and priorities are unchanged
 - Profiles never copy or remove live memory-card files; PNACH and cheats sharing a folder are merged together

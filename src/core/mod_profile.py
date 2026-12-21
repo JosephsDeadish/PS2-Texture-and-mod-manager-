@@ -167,6 +167,8 @@ class ModProfileManager:
     """
 
     _VERSION = 1
+    _EXPORT_FORMAT = "ps2-mod-manager-profile"
+    _EXPORT_VERSION = 1
 
     def __init__(self, profiles_file: str) -> None:
         self._path = Path(profiles_file)
@@ -251,6 +253,72 @@ class ModProfileManager:
                     cleanup_exc,
                 )
             raise
+
+    def export_profile(self, name: str, destination: str) -> None:
+        """Export one profile to a portable JSON file without replacing files."""
+        profile = self._profiles.get(name)
+        if profile is None:
+            raise ValueError(f"Profile does not exist: {name!r}")
+        payload = json.dumps({
+            "format": self._EXPORT_FORMAT,
+            "version": self._EXPORT_VERSION,
+            "profile": {"name": name, **profile.to_dict()},
+        }, ensure_ascii=False, indent=2)
+        path = Path(destination)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        created = False
+        try:
+            with path.open("x", encoding="utf-8", newline="\n") as stream:
+                created = True
+                stream.write(payload)
+                stream.write("\n")
+        except Exception:
+            if created:
+                try:
+                    path.unlink()
+                except OSError as cleanup_exc:
+                    logger.warning("Could not remove partial profile export %s: %s", path, cleanup_exc)
+            raise
+
+    def import_profile(self, source: str) -> ModProfile:
+        """Import one validated profile; duplicate names are never overwritten."""
+        try:
+            payload = json.loads(Path(source).read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Could not read profile export: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("Profile export must be a JSON object")
+        if payload.get("format") != self._EXPORT_FORMAT or payload.get("version") != self._EXPORT_VERSION:
+            raise ValueError("Unsupported profile export format or version")
+        data = payload.get("profile")
+        if not isinstance(data, dict):
+            raise ValueError("Profile export is missing its profile object")
+        name = data.get("name")
+        description = data.get("description", "")
+        enabled = data.get("enabled_mods", [])
+        load_order = data.get("load_order", {})
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Profile name must be a non-empty string")
+        if not isinstance(description, str):
+            raise ValueError("Profile description must be a string")
+        if not isinstance(enabled, list) or any(not isinstance(item, str) or not item for item in enabled):
+            raise ValueError("Enabled mods must be a list of non-empty string IDs")
+        if not isinstance(load_order, dict) or any(
+            not isinstance(serial, str) or not isinstance(order, list)
+            or any(not isinstance(item, str) or not item for item in order)
+            for serial, order in load_order.items()
+        ):
+            raise ValueError("Load order must map serials to lists of non-empty string IDs")
+        name = name.strip()
+        if name in self._profiles:
+            raise ValueError(f"Profile already exists: {name!r}")
+        profile = ModProfile.from_dict(name, {
+            "description": description,
+            "enabled_mods": enabled,
+            "load_order": load_order,
+        })
+        self._profiles[name] = profile
+        return profile
 
     # ------------------------------------------------------------------
     # Profile CRUD

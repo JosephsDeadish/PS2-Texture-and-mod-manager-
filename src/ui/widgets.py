@@ -5294,6 +5294,19 @@ class ModProfilesDialog(QDialog):
 
         root.addWidget(splitter, 1)
 
+        portability_row = QHBoxLayout()
+        self._import_btn = QPushButton("Import Profile…")
+        self._import_btn.setAccessibleName("Import profile from JSON")
+        self._import_btn.clicked.connect(self._on_import_profile)
+        portability_row.addWidget(self._import_btn)
+        self._export_btn = QPushButton("Export Selected…")
+        self._export_btn.setAccessibleName("Export selected profile to JSON")
+        self._export_btn.setEnabled(False)
+        self._export_btn.clicked.connect(self._on_export_profile)
+        portability_row.addWidget(self._export_btn)
+        portability_row.addStretch()
+        root.addLayout(portability_row)
+
         # Action buttons row
         act_row = QHBoxLayout()
 
@@ -5427,6 +5440,7 @@ class ModProfilesDialog(QDialog):
             self._selection = name
         has_sel = bool(name)
         self._apply_btn.setEnabled(has_sel)
+        self._export_btn.setEnabled(has_sel)
         self._rename_btn.setEnabled(has_sel)
         self._dup_btn.setEnabled(has_sel)
         self._del_btn.setEnabled(has_sel)
@@ -5507,6 +5521,47 @@ class ModProfilesDialog(QDialog):
                 manager.create_profile(name, description=desc.strip(), enabled_mods=enabled_ids)
             manager.set_active(name)
         self._persist_profiles(update, name, f"Saved profile '{name}'.")
+
+    def _on_export_profile(self):
+        name = self._selected_profile()
+        if not name:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Profile", f"{name}.ps2profile.json",
+            "PS2 Mod Manager profile (*.ps2profile.json);;JSON files (*.json)",
+        )
+        if not path:
+            return
+        try:
+            self._pm.export_profile(name, path)
+        except Exception as exc:
+            logger.warning("Could not export profile %s: %s", name, exc)
+            self._status_lbl.setText("Profile export failed; existing files were not overwritten.")
+            QMessageBox.warning(self, "Profile Export Failed", f"<p>{escape(str(exc))}</p>")
+            return
+        self._status_lbl.setText(f"Exported profile '{name}' to {path}.")
+
+    def _on_import_profile(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import Profile", "",
+            "PS2 Mod Manager profile (*.ps2profile.json);;JSON files (*.json)",
+        )
+        if not path:
+            return
+        try:
+            candidate = deepcopy(self._pm)
+            profile = candidate.import_profile(path)
+            candidate.save()
+        except Exception as exc:
+            logger.warning("Could not import profile from %s: %s", path, exc)
+            self._status_lbl.setText("Profile import failed. Saved profiles were not changed.")
+            QMessageBox.warning(self, "Profile Import Failed", f"<p>{escape(str(exc))}</p>")
+            return
+        self._pm = candidate
+        self._refresh(profile.name)
+        self._status_lbl.setText(
+            f"Imported '{profile.name}'. Apply it to preview missing mods before changing installed state."
+        )
 
     def _on_apply(self):
         name = self._selected_profile()
