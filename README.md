@@ -72,6 +72,7 @@
 - Removing detected content requires confirmation and the configured destination, and is refused for unsafe paths, symlinks, or overlapping managed content. Unowned files in partially managed texture folders remain discoverable
 - Detected-content removal saves the library change before deleting files; a deletion failure restores its entry. Failed directory deletion can leave partially removed files and reports that explicitly
 - Background texture discovery rechecks one unmanaged file before registration without walking the folder again; if that file disappeared, a later scan can rediscover any remaining unmanaged files
+- The manual installed-content scanner uses lightweight texture detection; texture sizes and file counts are shown as not calculated rather than scanning entire packs
 
 ### ✏️ Mod Metadata
 - Edit names, authors, versions, Game IDs, descriptions, source links, and tags from a mod row or **Details → Edit Metadata**

@@ -2915,11 +2915,13 @@ class InstalledScannerDialog(QDialog):
     def _run_scan(self):
         self._list_widget.clear()
         self._match_list.clear()
+        self._items = []
+        self._create_btn.setEnabled(False)
         self._detail_label.setText("⏳ Scanning…")
         QApplication.processEvents()
 
         try:
-            from src.core.installed_scanner import scan_all, find_catalogue_matches
+            from src.core.installed_scanner import scan_all
             from src.core.catalogue_loader import CATALOGUE
         except Exception as exc:
             logger.warning("Could not import unmanaged-content scan helpers: %s", exc)
@@ -2934,7 +2936,7 @@ class InstalledScannerDialog(QDialog):
                 if mod.discovered:
                     tracked.add(str(Path(mod.path).resolve()))
                 tracked.update(mod.deployed_files)
-        self._items = scan_all(self._config, managed_paths=tracked)
+        self._items = scan_all(self._config, managed_paths=tracked, lightweight=True)
 
         if not self._items:
             self._detail_label.setText(
@@ -2981,7 +2983,10 @@ class InstalledScannerDialog(QDialog):
             lines.append(f"Game: {item.suggested_game}")
         if item.crc:
             lines.append(f"CRC: {item.crc}")
-        lines.append(f"Size: {item.size_label}  |  Files: {item.file_count}")
+        if item.item_type == ModType.TEXTURE_PACK:
+            lines.append("Size: Not calculated  |  Files: Not calculated")
+        else:
+            lines.append(f"Size: {item.size_label}  |  Files: {item.file_count}")
         lines.append(f"Path: <small>{item.path}</small>")
         self._detail_label.setText("<br>".join(lines))
 
@@ -3010,7 +3015,7 @@ class InstalledScannerDialog(QDialog):
             "name":        item.name,
             "game":        item.suggested_game,
             "game_serial": item.serial,
-            "size_label":  item.size_label,
+            "size_label":  "" if item.item_type == ModType.TEXTURE_PACK else item.size_label,
         }
 
         dlg = CustomCardDialog(self, prefill=prefill)
