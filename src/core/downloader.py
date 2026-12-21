@@ -141,14 +141,6 @@ def download_file(
                 staging_path.unlink(missing_ok=True)
             except OSError as cleanup_exc:
                 logger.warning("Could not remove staging download %s: %s", staging_path, cleanup_exc)
-        # Retain backwards-compatible cleanup of a destination left by older
-        # callers or interrupted downloads (never remove an existing file).
-        try:
-            if not dest.exists():
-                dest.unlink(missing_ok=True)
-        except OSError as cleanup_exc:
-            logger.warning("Could not remove partial download %s: %s", dest, cleanup_exc)
-
     try:
         with requests.get(
             url,

@@ -207,12 +207,10 @@ def catalogue_matches_query(entry: object, query: object, serial_db: Optional[ob
             for tag in tags
             if isinstance(tag, str)
         )
-    combined = "\n".join(searchable)
-    if needle in combined:
-        return True
-    if compact:
-        combined_compact = "".join(ch for ch in combined if ch.isalnum())
-        if compact in combined_compact:
+    for value in searchable:
+        if needle in value or (
+            compact and compact in "".join(ch for ch in value if ch.isalnum())
+        ):
             return True
 
     title_matches_query = getattr(serial_db, "title_matches_query", None)

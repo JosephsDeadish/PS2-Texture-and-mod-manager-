@@ -6,6 +6,30 @@ from unittest.mock import MagicMock, patch
 
 
 class TestDownloadReliabilityImprovements(unittest.TestCase):
+    def test_failed_download_preserves_dangling_destination_symlink(self):
+        import requests
+        from src.core.downloader import download_file, DownloadError
+
+        with tempfile.TemporaryDirectory(dir=".") as directory:
+            dest = Path(directory) / "download.bin"
+            dest.symlink_to("missing-target")
+            response = MagicMock()
+            response.__enter__.return_value = response
+            response.__exit__.return_value = False
+            response.headers = {}
+
+            def interrupted(*args, **kwargs):
+                yield b"partial"
+                raise requests.ConnectionError("interrupted")
+
+            response.iter_content.side_effect = interrupted
+            with patch("src.core.downloader.requests.get", return_value=response):
+                with self.assertRaises(DownloadError):
+                    download_file("https://example.com/file.bin", str(dest))
+            self.assertTrue(dest.is_symlink())
+            self.assertEqual(dest.readlink(), Path("missing-target"))
+            self.assertEqual(list(Path(directory).glob("*.part")), [])
+
     def test_content_encoded_response_length_mismatch_is_not_rejected(self):
         from src.core.downloader import download_file
 
@@ -131,6 +155,16 @@ class TestUpdaterReliabilityImprovements(unittest.TestCase):
 
 
 class TestCatalogueSearchReliabilityImprovements(unittest.TestCase):
+    def test_compact_search_does_not_join_unrelated_fields_or_tags(self):
+        from src.core.catalogue_loader import catalogue_matches_query
+        from src.ui.browse_panel import _entry_matches_query
+
+        for entry in ({"name": "God", "author": "War"}, {"tags": ["God", "War"]}):
+            with self.subTest(entry=entry):
+                self.assertFalse(catalogue_matches_query(entry, "godwar"))
+                self.assertFalse(_entry_matches_query(entry, "godwar"))
+        self.assertTrue(catalogue_matches_query({"name": "God-War"}, "godwar"))
+
     def test_browse_search_uses_shared_catalogue_matcher(self):
         from src.core.catalogue_loader import catalogue_matches_query
         from src.ui.browse_panel import _entry_matches_query
