@@ -150,6 +150,7 @@ class UnmanagedItem:
     suggested_game: str = ""
     crc: str = ""
     catalogue_matches: List[str] = field(default_factory=list)
+    unmanaged_file: Optional[Path] = None
 
     @property
     def size_label(self) -> str:
@@ -388,6 +389,7 @@ def scan_textures(
             file_count=pack.file_count,
             serial=pack.serial,
             suggested_game=pack.suggested_game,
+            unmanaged_file=pack.unmanaged_file,
         ))
     return results
 

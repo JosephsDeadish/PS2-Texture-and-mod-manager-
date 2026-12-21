@@ -21693,6 +21693,41 @@ class TestModManagerAutoImportUnmanagedContent(unittest.TestCase):
         self.assertFalse(any(m.mod_type in (ModType.PNACH, ModType.TEXTURE_PACK)
                              for m in self.db.all()))
 
+    def test_snapshot_does_not_claim_managed_folder_after_unmanaged_file_disappears(self):
+        config = self._make_pcsx2_layout()
+        folder = Path(config.textures_path) / "SLUS-20062" / "replacements"
+        managed_file = folder / "managed.png"
+        managed_file.write_bytes(b"managed")
+        owner = ModInfo(id="owner", name="owner", mod_type=ModType.TEXTURE_PACK,
+                        path=str(Path(self.tmpdir) / "managed-source"))
+        owner.deployed_files[str(managed_file)] = {}
+        self.db.add(owner)
+        snapshot = self.mgr.scan_installed_content(config, self.db.all())
+        (folder / "a.png").unlink()
+        with patch("os.walk", side_effect=AssertionError("recursive UI scan")):
+            self.assertEqual(self.mgr.apply_installed_content(snapshot, config), 3)
+        self.assertFalse(any(m.discovered and m.mod_type == ModType.TEXTURE_PACK for m in self.db.all()))
+        self.assertTrue(managed_file.exists())
+
+    def test_scoped_texture_reconciliation_preserves_symlink_directory_relative_path(self):
+        from src.models.mod import AppConfig
+        source = Path(self.tmpdir) / "managed"
+        target = Path(self.tmpdir) / "textures"
+        (source / "alias").mkdir(parents=True)
+        (source / "alias" / "file.png").write_bytes(b"first")
+        (target / "actual").mkdir(parents=True)
+        (target / "alias").symlink_to(target / "actual", target_is_directory=True)
+        mod = ModInfo(id="pack", name="pack", mod_type=ModType.TEXTURE_PACK, path=str(source))
+        self.db.add(mod)
+        config = AppConfig(textures_path=str(target))
+        self.assertEqual(self.mgr.deploy_mod(mod.id, config), (1, []))
+        self.assertEqual((target / "actual" / "file.png").read_bytes(), b"first")
+        (source / "alias" / "file.png").write_bytes(b"second")
+        self.assertEqual(self.mgr.deploy_mod(mod.id, config), (1, []))
+        self.assertEqual((target / "actual" / "file.png").read_bytes(), b"second")
+        self.assertEqual(self.mgr.set_enabled(mod.id, False, config)[1], [])
+        self.assertFalse((target / "actual" / "file.png").exists())
+
     def test_detected_file_removal_requires_confirmation_and_configuration(self):
         config = self._make_pcsx2_layout()
         self.mgr.auto_import_unmanaged_content(config)
@@ -21717,6 +21752,51 @@ class TestModManagerAutoImportUnmanagedContent(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.mgr.remove_mod(detected.id, config=config, confirm_existing=True)
         self.assertTrue(Path(detected.path).exists())
+
+    def test_detected_removal_save_failure_never_deletes_content(self):
+        config = self._make_pcsx2_layout()
+        self.mgr.auto_import_unmanaged_content(config)
+        for kind in (ModType.PNACH, ModType.TEXTURE_PACK):
+            mod = next(m for m in self.db.all() if m.mod_type == kind)
+            with self.subTest(kind=kind), patch.object(self.db, "save", side_effect=OSError("save failed")), \
+                 patch("shutil.rmtree", side_effect=AssertionError("deleted before save")), \
+                 patch.object(Path, "unlink", side_effect=AssertionError("deleted before save")):
+                with self.assertRaisesRegex(OSError, "save failed"):
+                    self.mgr.remove_mod(mod.id, config=config, confirm_existing=True)
+            self.assertIs(self.db.get(mod.id), mod)
+            self.assertTrue(Path(mod.path).exists())
+
+    def test_detected_file_deletion_failure_restores_persisted_record(self):
+        from src.core.mod_manager import ModDatabase
+        config = self._make_pcsx2_layout()
+        self.mgr.auto_import_unmanaged_content(config)
+        mod = next(m for m in self.db.all() if m.mod_type == ModType.PNACH)
+        with patch.object(Path, "unlink", side_effect=OSError("unlink failed")):
+            with self.assertRaisesRegex(OSError, "unlink failed"):
+                self.mgr.remove_mod(mod.id, config=config, confirm_existing=True)
+        self.assertIs(self.db.get(mod.id), mod)
+        self.assertIsNotNone(ModDatabase().get(mod.id))
+        self.assertTrue(Path(mod.path).exists())
+
+    def test_detected_partial_directory_deletion_restores_record_and_warns(self):
+        from src.core.mod_manager import ModDatabase
+        config = self._make_pcsx2_layout()
+        self.mgr.auto_import_unmanaged_content(config)
+        mod = next(m for m in self.db.all() if m.mod_type == ModType.TEXTURE_PACK)
+        folder = Path(mod.path)
+        (folder / "keep.png").write_bytes(b"keep")
+
+        def partial_delete(path):
+            self.assertIsNone(self.db.get(mod.id))
+            self.assertIsNone(ModDatabase().get(mod.id))
+            (Path(path) / "a.png").unlink()
+            raise OSError("partial failure")
+
+        with patch("shutil.rmtree", side_effect=partial_delete):
+            with self.assertRaisesRegex(RuntimeError, "some files may already have been removed"):
+                self.mgr.remove_mod(mod.id, config=config, confirm_existing=True)
+        self.assertIsNotNone(ModDatabase().get(mod.id))
+        self.assertEqual((folder / "keep.png").read_bytes(), b"keep")
 
     def test_legacy_record_does_not_hide_or_claim_live_file(self):
         config = self._make_pcsx2_layout()
@@ -21919,6 +21999,7 @@ class TestModManagerAutoImportUnmanagedContent(unittest.TestCase):
             item_type=ModType.TEXTURE_PACK,
             serial="SLUS-20062",
             path=Path(config.textures_path) / "SLUS-20062" / "replacements",
+            unmanaged_file=Path(config.textures_path) / "SLUS-20062" / "replacements" / "a.png",
             name="Fake Pack",
         )
 

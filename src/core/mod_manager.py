@@ -388,6 +388,7 @@ class ModManager:
         self.db = db
         self._deployment_depth = 0
         self._affected_paths = None
+        self._affected_texture_paths = None
         self._live_roots = ()
 
     def _begin_deployment(self):
@@ -444,6 +445,13 @@ class ModManager:
                 continue
             if item.item_type == ModType.TEXTURE_PACK:
                 if not item.path.is_dir():
+                    continue
+                witness = getattr(item, "unmanaged_file", None)
+                if (
+                    witness is None or not witness.is_file()
+                    or not witness.resolve().is_relative_to(Path(path))
+                    or str(witness.resolve()) in tracked
+                ):
                     continue
             elif not item.path.is_file():
                 continue
@@ -759,12 +767,27 @@ class ModManager:
                     for key in other.deployed_files
                 ):
                     raise RuntimeError("Managed deployments overlap this folder; nothing was removed.")
-            if delete_files:
-                if is_folder:
-                    shutil.rmtree(source)
-                else:
-                    source.unlink()
             self.db.remove(mod_id)
+            try:
+                if delete_files:
+                    if is_folder:
+                        shutil.rmtree(source)
+                    else:
+                        source.unlink()
+            except Exception as exc:
+                try:
+                    self.db.add(mod)
+                except Exception as restore_exc:
+                    raise RuntimeError(
+                        f"Could not remove detected content: {exc}. Could not restore its "
+                        f"library entry: {restore_exc}. Check {source}; files may be partially removed."
+                    ) from restore_exc
+                if is_folder:
+                    raise RuntimeError(
+                        f"Could not finish removing detected folder {source}: {exc}. "
+                        "The library entry was restored, but some files may already have been removed."
+                    ) from exc
+                raise
             return
 
         if delete_files:
@@ -950,6 +973,7 @@ class ModManager:
         if not mods:
             return 0, warnings
         affected = set()
+        texture_paths = set()
         desired = {}
         roots = {Path(mod.path).resolve() for mod in mods}
         requested_ids = {mod.id for mod in mods}
@@ -970,6 +994,18 @@ class ModManager:
                     for source in source_paths
                 ):
                     affected.add(path)
+                    if owner.mod_type == ModType.TEXTURE_PACK:
+                        target = get_deploy_path(config, owner.mod_type)
+                        if target:
+                            source_root = Path(owner.path).resolve()
+                            for recorded_source in source_paths:
+                                source_path = Path(recorded_source)
+                                if source_path.is_relative_to(source_root):
+                                    texture_paths.add(str(
+                                        (Path(target) / source_path.relative_to(source_root)).absolute()
+                                    ))
+                            if not source_paths:
+                                texture_paths.add(path)
         for mod in mods:
             configured = get_deploy_path(config, mod.mod_type)
             if not configured:
@@ -988,11 +1024,16 @@ class ModManager:
             else:
                 files = (f for f in source.rglob("*") if f.is_file()) if source.is_dir() else [source]
                 for file in files:
-                    desired[mod.id].add(str((target / (file.relative_to(source) if source.is_dir() else file.name)).resolve()))
+                    dest = target / (file.relative_to(source) if source.is_dir() else file.name)
+                    desired[mod.id].add(str(dest.resolve()))
+                    if mod.mod_type == ModType.TEXTURE_PACK:
+                        texture_paths.add(str(dest.absolute()))
             affected.update(desired[mod.id])
         previous = self._affected_paths
         previous_roots = self._live_roots
+        previous_texture_paths = self._affected_texture_paths
         self._affected_paths = affected
+        self._affected_texture_paths = texture_paths
         self._live_roots = live_roots
         try:
             count, notices = self._reconcile_deployment_impl(mods, config)
@@ -1006,6 +1047,7 @@ class ModManager:
         finally:
             self._affected_paths = previous
             self._live_roots = previous_roots
+            self._affected_texture_paths = previous_texture_paths
 
     def _reconcile_deployment_impl(self, mods: List[ModInfo], config=None) -> Tuple[int, List[str]]:
         if config is None:
@@ -1435,10 +1477,10 @@ class ModManager:
                 continue
             if self._affected_paths is not None and src.is_dir():
                 files = []
-                for path in self._affected_paths:
+                for path in self._affected_texture_paths or self._affected_paths:
                     dest = Path(path)
-                    if dest.is_relative_to(target.resolve()):
-                        candidate = src / dest.relative_to(target.resolve())
+                    if dest.is_relative_to(target.absolute()):
+                        candidate = src / dest.relative_to(target.absolute())
                         if candidate.is_file():
                             files.append(candidate)
             else:

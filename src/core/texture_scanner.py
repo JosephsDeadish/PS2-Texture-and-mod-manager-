@@ -103,6 +103,7 @@ class UnmanagedPack:
     file_count: int = 0
     size_bytes: int = 0
     suggested_game: str = ""
+    unmanaged_file: Optional[Path] = None
 
     @property
     def size_label(self) -> str:
@@ -203,11 +204,17 @@ def scan_unmanaged_texture_packs(
         if resolved in managed:
             continue
 
+        unmanaged_file = None
         if lightweight:
             size_bytes = 0
             file_count = 0
             for scan_root, _dirs, files in os.walk(replacements):
-                if any(str((Path(scan_root) / name).resolve()) not in managed for name in files):
+                unmanaged_file = next(
+                    (Path(scan_root) / name for name in files
+                     if str((Path(scan_root) / name).resolve()) not in managed),
+                    None,
+                )
+                if unmanaged_file is not None:
                     file_count = 1
                     break
         else:
@@ -230,6 +237,7 @@ def scan_unmanaged_texture_packs(
                 file_count=file_count,
                 size_bytes=size_bytes,
                 suggested_game=suggested,
+                unmanaged_file=unmanaged_file,
             )
         )
 
