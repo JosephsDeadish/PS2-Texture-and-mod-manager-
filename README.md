@@ -314,6 +314,7 @@ pip install -r requirements.txt
 python -m unittest discover -q
 ```
 
+CI runs this suite on Python 3.10, 3.11, and 3.12 with Qt's offscreen platform.
 Unit tests covering core logic, catalogue integrity, multi-part archive detection,
 texture structure normalization, PNACH merging, memory card operations, and more.
 

@@ -22812,24 +22812,64 @@ class TestBackupBrowser(unittest.TestCase):
         self.assertIn("may be incomplete", self.d._result_text)
         self.assertIn("1 recoverable", self.d._result_text)
 
-    def test_restore_declined_never_runs_and_confirmed_uses_frozen_archive_and_destinations(self):
+    def test_restore_confirms_after_preview_and_uses_frozen_context_only_on_yes(self):
+        from src.core.backup_manager import RestorePreview
+
         self.select_first()
-        self.d._confirm_action.return_value = False
-        self.d._on_restore()
-        self.d._start_operation.assert_not_called()
-        self.d._confirm_action.return_value = True
-        with patch("src.core.backup_manager.restore_backup") as restore:
+        preview_result = RestorePreview(
+            mapped=2, overwrites=1, skipped=1,
+            mapped_paths=["textures/a → /pcsx2/textures/a"],
+            overwrite_paths=["/pcsx2/textures/a"], skipped_paths=["unknown/b"],
+        )
+        with patch("src.core.backup_manager.preview_restore", return_value=preview_result) as preview, \
+             patch("src.core.backup_manager.restore_backup") as restore:
             self.d._on_restore()
-            kind, work, details = self.d._start_operation.call_args.args
+            kind, work = self.d._start_operation.call_args.args
+            self.assertEqual(kind, "preview")
+            self.d._confirm_action.assert_not_called()
+            restore.assert_not_called()
             self.d._config.textures_path = "/changed"
             self.d._row = -1
-            work()
-        self.assertEqual(kind, "restore")
-        self.assertIs(restore.call_args.args[0], self.first)
-        self.assertEqual(restore.call_args.args[1].textures_path, "/pcsx2/textures")
-        self.assertEqual(restore.call_args.kwargs, {"detailed": True})
+            result = work()
+            self.assertIs(preview.call_args.args[0], self.first)
+            self.assertEqual(preview.call_args.args[1].textures_path, "/pcsx2/textures")
+            self.d._confirm_action.return_value = True
+            self.d._operation_finished("preview", result, "")
+            self.assertEqual(self.d._start_operation.call_count, 2)
+            kind, restore_work, details = self.d._start_operation.call_args.args
+            self.assertEqual(kind, "restore")
+            restore.assert_not_called()
+            restore_work()
+            self.assertIs(restore.call_args.args[0], self.first)
+            self.assertEqual(restore.call_args.args[1].textures_path, "/pcsx2/textures")
+            self.assertEqual(restore.call_args.kwargs, {"detailed": True})
         self.assertIn(self.first.path, details)
-        self.assertIn("no automatic undo", self.d._confirm_action.call_args.args[1])
+        text, samples = self.d._confirm_action.call_args.args[1:]
+        self.assertIn("no automatic undo", text)
+        self.assertIn("mapped: 2", text)
+        self.assertIn("existing files: 1", text)
+        self.assertIn("unsafe): 1", text)
+        self.assertIn("unknown/b", samples)
+
+    def test_restore_preview_declined_or_failed_never_starts_restore(self):
+        from src.core.backup_manager import RestorePreview
+
+        for error in ("", "unreadable archive"):
+            with self.subTest(error=error):
+                self.select_first()
+                self.d._start_operation.reset_mock()
+                self.d._confirm_action.reset_mock(return_value=True)
+                self.d._confirm_action.return_value = False
+                self.d._on_restore()
+                self.d._confirm_action.assert_not_called()
+                self.assertEqual(self.d._start_operation.call_args.args[0], "preview")
+                self.d._operation_finished("preview", RestorePreview(), error)
+                self.assertEqual(self.d._start_operation.call_count, 1)
+                if error:
+                    self.d._confirm_action.assert_not_called()
+                    self.assertIn("No files were changed", self.d._result_text)
+                else:
+                    self.d._confirm_action.assert_called_once()
 
     def test_restore_result_reports_partial_outcomes_and_preserves_copyable_context(self):
         from src.core.backup_manager import RestoreReport
@@ -22895,7 +22935,7 @@ class TestBackupBrowser(unittest.TestCase):
         self.assertFalse(self.d._confirming)
 
     def test_mutating_operations_block_close_and_busy_reentry(self):
-        for kind in ("create", "restore", "delete"):
+        for kind in ("create", "preview", "restore", "delete"):
             with self.subTest(kind=kind):
                 self.d._busy = kind
                 self.select_first()

@@ -3714,6 +3714,7 @@ class BackupManagerDialog(QDialog):
         self._busy = kind
         self._operation_details = details
         labels = {"list": "Reading backup archives…", "create": "Creating backup…",
+                  "preview": "Checking restore destinations…",
                   "restore": "Restoring backup…", "delete": "Deleting backup…"}
         self._status_label.setText(labels[kind])
         self._update_actions()
@@ -3748,6 +3749,47 @@ class BackupManagerDialog(QDialog):
                 if error else "Ready. Close PCSX2 before creating or restoring archives."
             )
             self._apply_filters()
+            return
+        if kind == "preview":
+            entry, config, destinations = self._preview_context
+            self._preview_context = None
+            if error:
+                self._status_label.setText("Restore preview failed.")
+                self._set_result(f"Restore preview failed: {error}\nNo files were changed.")
+                self._update_actions()
+                return
+            self._status_label.setText("Ready. Close PCSX2 before restoring.")
+            samples = "\n\n".join(
+                f"{title}:\n" + ("\n".join(paths) if paths else "(none)")
+                for title, paths in (
+                    ("Mapped examples (archive → destination)", result.mapped_paths),
+                    ("Existing file examples", result.overwrite_paths),
+                    ("Skipped archive examples", result.skipped_paths),
+                )
+            )
+            details = (
+                f"Archive:\n{entry.path}\n\nCurrent destination settings:\n{destinations}"
+                f"\n\n{samples}"
+            )
+            if self._confirm_action(
+                "Restore Backup",
+                f"Restore {entry.label}?\n\n"
+                f"Archive files mapped: {result.mapped}\n"
+                f"Mapped files overwriting existing files: {result.overwrites}\n"
+                f"Skipped (unknown, ambiguous or unsafe): {result.skipped}\n\n"
+                "Preview is advisory: files and archive may change, and contents are not checked. "
+                "Mappings and path safety are checked again during restore. "
+                "Close PCSX2 first. There is no automatic undo; create a backup first if needed. "
+                "Mod library flags and memory cards are not restored.",
+                details,
+            ):
+                from src.core.backup_manager import restore_backup
+                self._start_operation(
+                    "restore", lambda: restore_backup(entry, config, detailed=True),
+                    f"Archive:\n{entry.path}\n\nDestination settings used:\n{destinations}",
+                )
+            else:
+                self._update_actions()
             return
         if error:
             self._set_result(
@@ -3820,21 +3862,9 @@ class BackupManagerDialog(QDialog):
             f"{attr}: {getattr(config, attr, '') or '(not configured)'}"
             for attr in ("pnach_path", "cheats_path", "cover_art_path", "textures_path")
         )
-        if not self._confirm_action(
-            "Restore Backup",
-            f"Restore {entry.label}?\n\nClose PCSX2 first. Existing destination files may be overwritten. "
-            "There is no automatic undo; create a backup first if needed.\n"
-            "New backups follow destination categories to current settings, including renamed folders. "
-            "Older backups match destination folder names; ambiguous or unmatched files are skipped. "
-            "Mod library flags and memory cards are not restored.",
-            f"Archive:\n{entry.path}\n\nCurrent destination settings:\n{destinations}",
-        ):
-            return
-        from src.core.backup_manager import restore_backup
-        self._start_operation(
-            "restore", lambda: restore_backup(entry, config, detailed=True),
-            f"Archive:\n{entry.path}\n\nDestination settings used:\n{destinations}",
-        )
+        self._preview_context = (entry, config, destinations)
+        from src.core.backup_manager import preview_restore
+        self._start_operation("preview", lambda: preview_restore(entry, config))
 
     # ------------------------------------------------------------------
     def _on_delete(self):
@@ -3850,13 +3880,13 @@ class BackupManagerDialog(QDialog):
         self._start_operation("delete", lambda: delete_backup(entry), f"Archive:\n{entry.path}")
 
     def reject(self):
-        if self._confirming or self._busy in ("create", "restore", "delete"):
+        if self._confirming or self._busy in ("create", "preview", "restore", "delete"):
             self._status_label.setText("Please wait for the file operation to finish before closing.")
             return
         super().reject()
 
     def closeEvent(self, event):
-        if self._confirming or self._busy in ("create", "restore", "delete"):
+        if self._confirming or self._busy in ("create", "preview", "restore", "delete"):
             self._status_label.setText("Please wait for the file operation to finish before closing.")
             event.ignore()
         else:

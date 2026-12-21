@@ -1,0 +1,163 @@
+"""Restore preview uses the same mapping and safety rules as restore."""
+
+import json
+import importlib.util
+import shutil
+import unittest
+import uuid
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from src.core.backup_manager import (
+    BackupEntry, RestorePreview, _BACKUP_MANIFEST_COMMENT, preview_restore, restore_backup,
+)
+
+
+class RestorePreviewTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path.cwd() / f".restore-preview-test-{uuid.uuid4().hex}"
+        self.root.mkdir()
+        self.addCleanup(shutil.rmtree, self.root)
+        self.dest = self.root / "renamed"
+        self.dest.mkdir()
+        self.config = SimpleNamespace(textures_path=str(self.dest))
+        self.archive = self.root / "backup.zip"
+        self.entry = BackupEntry(str(self.archive), "backup.zip", "", 0)
+
+    def write_archive(self, names, comment=b""):
+        with zipfile.ZipFile(self.archive, "w") as archive:
+            for name in names:
+                archive.writestr(name, b"data")
+            archive.comment = comment
+
+    def test_manifest_preview_is_metadata_only_and_matches_restore(self):
+        (self.dest / "existing").write_bytes(b"old")
+        self.write_archive(
+            ["old/existing", "old/new", "old/../escape", "unknown/a", "single", "old/dir/"],
+            _BACKUP_MANIFEST_COMMENT + json.dumps(
+                {"version": 1, "roots": {"old": "textures_path"}}
+            ).encode("ascii"),
+        )
+        with patch.object(zipfile.ZipFile, "open", side_effect=AssertionError("payload read")), \
+             patch.object(Path, "rglob", side_effect=AssertionError("tree scan")), \
+             patch.object(Path, "mkdir", side_effect=AssertionError("mutation")):
+            preview = preview_restore(self.entry, self.config)
+        self.assertEqual((preview.mapped, preview.overwrites, preview.skipped), (2, 1, 3))
+        self.assertIn("old/new", preview.mapped_paths[1])
+        self.assertEqual(preview.overwrite_paths, [str(self.dest / "existing")])
+        self.assertIn("old/../escape", preview.skipped_paths)
+        self.assertEqual((self.dest / "existing").read_bytes(), b"old")
+        self.assertFalse((self.dest / "new").exists())
+        report = restore_backup(self.entry, self.config, detailed=True)
+        self.assertEqual((report.restored, report.skipped), (2, 3))
+
+    def test_legacy_ambiguity_and_invalid_manifest_fallback(self):
+        first = self.root / "one" / "mods"
+        second = self.root / "two" / "mods"
+        self.config.pnach_path, self.config.cheats_path = str(first), str(second)
+        self.write_archive(["mods/a", "renamed/b"], _BACKUP_MANIFEST_COMMENT + b"{bad")
+        preview = preview_restore(self.entry, self.config)
+        self.assertEqual((preview.mapped, preview.skipped), (1, 1))
+        report = restore_backup(self.entry, self.config, detailed=True)
+        self.assertEqual((report.restored, report.skipped), (1, 1))
+        self.assertTrue((self.dest / "b").is_file())
+
+    def test_restore_rechecks_symlink_after_preview(self):
+        self.write_archive(["renamed/link/file"])
+        preview = preview_restore(self.entry, self.config)
+        self.assertEqual(preview.mapped, 1)
+        outside = self.root / "outside"
+        outside.mkdir()
+        (self.dest / "link").symlink_to(outside, target_is_directory=True)
+        report = restore_backup(self.entry, self.config, detailed=True)
+        self.assertEqual((report.restored, report.skipped), (0, 1))
+        self.assertFalse((outside / "file").exists())
+
+    def test_manifest_categories_and_changed_archive_are_rechecked(self):
+        first = self.root / "one" / "mods"
+        second = self.root / "two" / "mods"
+        self.config.pnach_path, self.config.cheats_path = str(first), str(second)
+        manifest = _BACKUP_MANIFEST_COMMENT + json.dumps({
+            "version": 1, "roots": {"first": "pnach_path", "second": "cheats_path"},
+        }).encode("ascii")
+        self.write_archive(["first/a", "second/b"], manifest)
+        preview = preview_restore(self.entry, self.config)
+        self.assertEqual((preview.mapped, preview.skipped), (2, 0))
+        self.write_archive(["first/../escape", "second/c"], manifest)
+        report = restore_backup(self.entry, self.config, detailed=True)
+        self.assertEqual((report.restored, report.skipped), (1, 1))
+        self.assertEqual((second / "c").read_bytes(), b"data")
+        self.assertFalse((self.root / "one" / "escape").exists())
+
+    def test_samples_are_bounded_and_invalid_archive_raises(self):
+        self.write_archive([f"renamed/{i}" for i in range(8)] + [f"unknown/{i}" for i in range(8)])
+        preview = preview_restore(self.entry, self.config)
+        self.assertEqual((preview.mapped, preview.skipped), (8, 8))
+        self.assertEqual((len(preview.mapped_paths), len(preview.skipped_paths)), (5, 5))
+        self.archive.write_bytes(b"not a zip")
+        with self.assertRaises(zipfile.BadZipFile):
+            preview_restore(self.entry, self.config)
+
+
+@unittest.skipUnless(importlib.util.find_spec("PyQt6"), "PyQt6 is not installed")
+class RestorePreviewUiTests(unittest.TestCase):
+    def test_worker_precedes_confirmation_and_uses_frozen_context(self):
+        from src.ui.widgets import BackupManagerDialog
+
+        dialog = BackupManagerDialog.__new__(BackupManagerDialog)
+        entry = BackupEntry("/archive.zip", "archive.zip", "", 0, file_count=1)
+        dialog._selected_entry = MagicMock(return_value=entry)
+        dialog._busy = dialog._load_error = ""
+        dialog._confirming = False
+        dialog._config = SimpleNamespace(textures_path="/original")
+        dialog._start_operation = MagicMock()
+        dialog._confirm_action = MagicMock(return_value=True)
+        dialog._status_label = MagicMock()
+        dialog._update_actions = MagicMock()
+        with patch("src.core.backup_manager.preview_restore", return_value=RestorePreview(
+            1, 1, 1, ["old/a → /original/a"], ["/original/a"], ["bad/a"]
+        )) as preview:
+            dialog._on_restore()
+            kind, work = dialog._start_operation.call_args.args
+            self.assertEqual(kind, "preview")
+            dialog._confirm_action.assert_not_called()
+            dialog._config.textures_path = "/changed"
+            result = work()
+        self.assertEqual(preview.call_args.args[1].textures_path, "/original")
+        with patch("src.core.backup_manager.restore_backup") as restore:
+            dialog._operation_finished("preview", result, "")
+            text, details = dialog._confirm_action.call_args.args[1:]
+            self.assertIn("mapped: 1", text)
+            self.assertIn("existing files: 1", text)
+            self.assertIn("unsafe): 1", text)
+            self.assertIn("advisory", text)
+            self.assertIn("bad/a", details)
+            kind, work, _ = dialog._start_operation.call_args.args
+            self.assertEqual(kind, "restore")
+            work()
+        self.assertIs(restore.call_args.args[0], entry)
+        self.assertEqual(restore.call_args.args[1].textures_path, "/original")
+
+    def test_preview_failure_or_decline_never_restores(self):
+        from src.ui.widgets import BackupManagerDialog
+
+        for error in ("unreadable", ""):
+            with self.subTest(error=error):
+                dialog = BackupManagerDialog.__new__(BackupManagerDialog)
+                dialog._preview_context = (BackupEntry("/a", "a", "", 0), object(), "")
+                dialog._status_label = MagicMock()
+                dialog._set_result = MagicMock()
+                dialog._update_actions = MagicMock()
+                dialog._confirm_action = MagicMock(return_value=False)
+                dialog._start_operation = MagicMock()
+                dialog._operation_finished("preview", RestorePreview(), error)
+                dialog._start_operation.assert_not_called()
+                if error:
+                    dialog._confirm_action.assert_not_called()
+                    self.assertIn("No files were changed", dialog._set_result.call_args.args[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

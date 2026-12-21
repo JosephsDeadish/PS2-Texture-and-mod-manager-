@@ -13,6 +13,7 @@ Public API::
         get_backup_dir,
         create_backup,
         list_backups,
+        preview_restore,
         restore_backup,
         delete_backup,
     )
@@ -98,6 +99,18 @@ class RestoreReport:
     restored: int = 0
     failed: int = 0
     skipped: int = 0
+
+
+@dataclass
+class RestorePreview:
+    """Advisory counts of archive files and a bounded sample of paths."""
+
+    mapped: int = 0
+    overwrites: int = 0
+    skipped: int = 0
+    mapped_paths: list[str] = field(default_factory=list)
+    overwrite_paths: list[str] = field(default_factory=list)
+    skipped_paths: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -353,37 +366,8 @@ def list_backups(config) -> List[BackupEntry]:
     return entries
 
 
-def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int | RestoreReport:
-    """Extract a backup archive into the appropriate PCSX2 directories.
-
-    Each top-level folder inside the archive is matched by name to the
-    configured PCSX2 directories.  Unknown top-level folders are silently
-    skipped so that archives remain forward-compatible.
-
-    Parameters
-    ----------
-    entry:
-        A :class:`BackupEntry` obtained from :func:`list_backups` or
-        :func:`create_backup`.
-    config:
-        :class:`~src.models.mod.AppConfig` providing destination paths.
-
-    Returns
-    -------
-    int or RestoreReport
-        Number of files restored, or counts of restored, failed and skipped
-        files when ``detailed=True``. Skipped files include unknown folders
-        and unsafe paths.
-
-    Raises
-    ------
-    FileNotFoundError
-        If the archive ``.zip`` file no longer exists on disk.
-    """
-    zip_path = Path(entry.path)
-    if not zip_path.exists():
-        raise FileNotFoundError(f"Backup archive not found: {zip_path}")
-
+def _restore_mappings(zf: zipfile.ZipFile, config):
+    """Yield each file and its safe destination, or None when skipped."""
     # Build a map from current archive roots to destinations. Legacy archives
     # used the directory basename, so only restore those when it is unambiguous.
     configured_roots = _configured_archive_roots(config)
@@ -402,72 +386,111 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
         if getattr(config, attr, "") or ""
     }
 
+    manifest = None
+    if zf.comment.startswith(_BACKUP_MANIFEST_COMMENT):
+        try:
+            candidate = json.loads(zf.comment[len(_BACKUP_MANIFEST_COMMENT):].decode("ascii"))
+            roots = candidate.get("roots") if isinstance(candidate, dict) else None
+            if (
+                candidate.get("version") == 1
+                and isinstance(roots, dict)
+                and all(
+                    isinstance(root, str)
+                    and root not in ("", ".", "..")
+                    and "/" not in root
+                    and "\\" not in root
+                    and attr in _BACKUP_CONFIG_PATHS
+                    for root, attr in roots.items()
+                )
+                and len(set(roots.values())) == len(roots)
+            ):
+                manifest = roots
+            else:
+                raise ValueError("unsupported or invalid backup manifest")
+        except (UnicodeDecodeError, json.JSONDecodeError, AttributeError, ValueError) as exc:
+            logger.warning("Ignoring invalid backup manifest in %s: %s", zf.filename, exc)
+    for info in zf.infolist():
+        if info.is_dir():
+            continue
+        parts = info.filename.split("/", 1)
+        if len(parts) < 2:
+            yield info, None
+            continue
+        top_folder, rel_path = parts
+        if manifest is not None:
+            attr = manifest.get(top_folder)
+            dest_root = configured_by_attr.get(attr)
+        elif top_folder.casefold() in ambiguous_legacy_roots:
+            logger.warning(
+                "Skipping ambiguous legacy backup folder %s; multiple "
+                "configured destinations share this name",
+                top_folder,
+            )
+            yield info, None
+            continue
+        else:
+            dest_root = folder_map.get(top_folder)
+        if dest_root is None:
+            yield info, None
+            continue
+        dest_file = dest_root / rel_path
+        # Guard against zip-slip: reject any path that escapes dest_root.
+        try:
+            dest_file = dest_file.resolve()
+            dest_file.relative_to(dest_root.resolve())
+        except ValueError:
+            logger.warning(
+                "Skipping backup archive entry outside destination %s: %s",
+                dest_root,
+                info.filename,
+            )
+            yield info, None
+            continue
+        yield info, dest_file
+
+
+def preview_restore(entry: BackupEntry, config) -> RestorePreview:
+    """Inspect ZIP metadata and destination state without reading file payloads.
+
+    Counts are per archive file; overwrite counts refer to files that already
+    exist at preview time. Results are advisory and do not guarantee success.
+    """
+    preview = RestorePreview()
+    with zipfile.ZipFile(entry.path, "r") as zf:
+        for info, dest_file in _restore_mappings(zf, config):
+            if dest_file is None:
+                preview.skipped += 1
+                if len(preview.skipped_paths) < 5:
+                    preview.skipped_paths.append(info.filename)
+                continue
+            preview.mapped += 1
+            if len(preview.mapped_paths) < 5:
+                preview.mapped_paths.append(f"{info.filename} → {dest_file}")
+            if dest_file.is_file():
+                preview.overwrites += 1
+                if len(preview.overwrite_paths) < 5:
+                    preview.overwrite_paths.append(str(dest_file))
+    return preview
+
+
+def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int | RestoreReport:
+    """Restore mapped files, rechecking archive mappings and path safety.
+
+    Returns the number restored, or a RestoreReport when detailed is True.
+    Unknown, ambiguous and unsafe paths are skipped.
+    """
+    zip_path = Path(entry.path)
+    if not zip_path.exists():
+        raise FileNotFoundError(f"Backup archive not found: {zip_path}")
+
     restored = 0
     failures = 0
     skipped = 0
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
-            manifest = None
-            if zf.comment.startswith(_BACKUP_MANIFEST_COMMENT):
-                try:
-                    candidate = json.loads(
-                        zf.comment[len(_BACKUP_MANIFEST_COMMENT):].decode("ascii")
-                    )
-                    roots = candidate.get("roots") if isinstance(candidate, dict) else None
-                    if (
-                        candidate.get("version") == 1
-                        and isinstance(roots, dict)
-                        and all(
-                            isinstance(root, str)
-                            and root not in ("", ".", "..")
-                            and "/" not in root
-                            and "\\" not in root
-                            and attr in _BACKUP_CONFIG_PATHS
-                            for root, attr in roots.items()
-                        )
-                        and len(set(roots.values())) == len(roots)
-                    ):
-                        manifest = roots
-                    else:
-                        raise ValueError("unsupported or invalid backup manifest")
-                except (UnicodeDecodeError, json.JSONDecodeError, AttributeError, ValueError) as exc:
-                    logger.warning("Ignoring invalid backup manifest in %s: %s", zip_path, exc)
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                parts = info.filename.split("/", 1)
-                if len(parts) < 2:
+            for info, dest_file in _restore_mappings(zf, config):
+                if dest_file is None:
                     skipped += 1
-                    continue
-                top_folder, rel_path = parts
-                if manifest is not None:
-                    attr = manifest.get(top_folder)
-                    dest_root = configured_by_attr.get(attr)
-                elif top_folder.casefold() in ambiguous_legacy_roots:
-                    skipped += 1
-                    logger.warning(
-                        "Skipping ambiguous legacy backup folder %s; multiple "
-                        "configured destinations share this name",
-                        top_folder,
-                    )
-                    continue
-                else:
-                    dest_root = folder_map.get(top_folder)
-                if dest_root is None:
-                    skipped += 1
-                    continue
-                dest_file = dest_root / rel_path
-                # Guard against zip-slip: reject any path that escapes dest_root.
-                try:
-                    dest_file = dest_file.resolve()
-                    dest_file.relative_to(dest_root.resolve())
-                except ValueError:
-                    skipped += 1
-                    logger.warning(
-                        "Skipping backup archive entry outside destination %s: %s",
-                        dest_root,
-                        info.filename,
-                    )
                     continue
                 temp_path = None
                 try:
