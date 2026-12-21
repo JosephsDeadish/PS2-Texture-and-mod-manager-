@@ -41,6 +41,7 @@ class TestProfileApplyPreview(unittest.TestCase):
             [SimpleNamespace(id="old", name="Old Pack")],
         ))
         dialog._apply_btn = MagicMock()
+        dialog._export_btn = MagicMock()
         dialog._rename_btn = MagicMock()
         dialog._dup_btn = MagicMock()
         dialog._del_btn = MagicMock()

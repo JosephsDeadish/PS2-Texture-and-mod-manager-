@@ -5440,7 +5440,9 @@ class ModProfilesDialog(QDialog):
             self._selection = name
         has_sel = bool(name)
         self._apply_btn.setEnabled(has_sel)
-        self._export_btn.setEnabled(has_sel)
+        export_btn = self.__dict__.get("_export_btn")
+        if export_btn is not None:
+            export_btn.setEnabled(has_sel)
         self._rename_btn.setEnabled(has_sel)
         self._dup_btn.setEnabled(has_sel)
         self._del_btn.setEnabled(has_sel)
