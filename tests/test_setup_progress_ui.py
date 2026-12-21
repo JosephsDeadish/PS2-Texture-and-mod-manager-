@@ -37,13 +37,13 @@ class SetupProgressUiTests(unittest.TestCase):
     def test_small_wizard_pages_scroll_and_navigation_stays_visible(self):
         wizard = self.SetupWizard(AppConfig())
         self.addCleanup(wizard.close)
-        wizard.resize(400, 320)
+        wizard.resize(320, 240)
         wizard.show()
         wizard._go_next()
         wizard._go_next()
         self.app.processEvents()
-        self.assertLessEqual(wizard.width(), 400)
-        self.assertLessEqual(wizard.height(), 320)
+        self.assertLessEqual(wizard.width(), 320)
+        self.assertLessEqual(wizard.height(), 240)
         for index in range(wizard._stack.count()):
             self.assertIsInstance(wizard._stack.widget(index), QScrollArea)
         scroll = wizard._stack.currentWidget()
@@ -55,6 +55,23 @@ class SetupProgressUiTests(unittest.TestCase):
         self.assertTrue(wizard._back_btn.isVisible())
         wizard._go_next()
         self.assertEqual(wizard._page_index, 3)
+
+    def test_wizard_initial_size_fits_small_available_screen(self):
+        screen = SimpleNamespace(availableGeometry=lambda: SimpleNamespace(
+            width=lambda: 320, height=lambda: 240,
+        ))
+        with patch.object(self.SetupWizard, "screen", return_value=screen):
+            wizard = self.SetupWizard(AppConfig())
+        self.addCleanup(wizard.close)
+        self.assertLessEqual(wizard.width(), 320)
+        self.assertLessEqual(wizard.height(), 240)
+        self.assertLessEqual(wizard.minimumWidth(), 320)
+        self.assertLessEqual(wizard.minimumHeight(), 240)
+        wizard.show()
+        self.app.processEvents()
+        self.assertTrue(wizard._back_btn.isVisible())
+        self.assertTrue(wizard._skip_btn.isVisible())
+        self.assertTrue(wizard._next_btn.isVisible())
 
     def test_wizard_scan_replaces_preview_and_ignores_stale_completion(self):
         wizard = self.SetupWizard(AppConfig())

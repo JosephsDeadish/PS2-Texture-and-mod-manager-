@@ -203,7 +203,7 @@
 
 ### ⚙️ Settings & Setup Wizard
 - Guided setup wizard on first launch
-- Setup pages scroll on smaller displays, and the sidebar switches to accessible icon navigation in narrow or short windows
+- Setup pages scroll and the wizard sizes itself to the available display area; the sidebar switches to accessible icon navigation in narrow or short windows
 - Setup changes become active only after a successful Finish; closing or skipping discards the wizard's path edits. Optional folder creation also waits until settings are saved
 - Auto-detection of PCSX2 config sub-folders
 - All paths configurable individually

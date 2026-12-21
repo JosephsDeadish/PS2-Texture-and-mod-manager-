@@ -58,7 +58,12 @@ class SetupWizard(QDialog):
         self._original_config = config
         self.config = replace(config)
         self.setWindowTitle(f"{APP_NAME} — Setup")
-        self.setMinimumSize(400, 320)
+        screen_getter = getattr(self, "screen", None)
+        screen = screen_getter() if callable(screen_getter) else None
+        available = screen.availableGeometry() if screen else None
+        minimum_width = min(280, available.width()) if available else 280
+        minimum_height = min(220, available.height()) if available else 220
+        self.setMinimumSize(minimum_width, minimum_height)
         self.setModal(True)
         self._page_index = 0
         self._game_lib_scan_generation = 0
@@ -72,7 +77,18 @@ class SetupWizard(QDialog):
     # ------------------------------------------------------------------
 
     def _build_ui(self):
-        self.resize(680, 520)
+        screen_getter = getattr(self, "screen", None)
+        screen = screen_getter() if callable(screen_getter) else None
+        available = screen.availableGeometry() if screen else None
+        width = (
+            max(min(280, available.width()), min(680, available.width() - 32))
+            if available else 680
+        )
+        height = (
+            max(min(220, available.height()), min(520, available.height() - 64))
+            if available else 520
+        )
+        self.resize(width, height)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
