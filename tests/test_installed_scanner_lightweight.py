@@ -2,6 +2,8 @@
 
 import os
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,6 +11,9 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PyQt6 import sip
+from PyQt6.QtCore import QCoreApplication, QEvent, QTimer
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QWidget
 
 from src.core import installed_scanner
@@ -35,6 +40,15 @@ class InstalledScannerLightweightTests(unittest.TestCase):
         for name in names:
             (pack / name).write_bytes(b"texture data")
         return pack
+
+    def _wait_until(self, predicate):
+        deadline = time.monotonic() + 5
+        while not predicate() and time.monotonic() < deadline:
+            QTest.qWait(10)
+        self.assertTrue(predicate(), "timed out waiting for scan")
+
+    def _wait_scan(self, dialog):
+        self._wait_until(lambda: not dialog._scanning)
 
     def test_lightweight_discovery_preserves_exclusions_matches_and_sizes(self):
         pack = self._pack("SLUS-00001", ("owned.png", "new.png", "extra.png"))
@@ -65,6 +79,7 @@ class InstalledScannerLightweightTests(unittest.TestCase):
              patch("src.core.catalogue_loader.CATALOGUE", catalogue):
             dialog = widgets.InstalledScannerDialog(config, parent)
             self.addCleanup(dialog.close)
+            self._wait_scan(dialog)
             self.assertTrue(scan.call_args.kwargs["lightweight"])
             self.assertEqual(len(dialog._items), 2)
             texture_row = next(i for i, item in enumerate(dialog._items)
@@ -97,6 +112,7 @@ class InstalledScannerLightweightTests(unittest.TestCase):
                 SimpleNamespace(discovered=True, path=str(tracked_pack), deployed_files={}),
             ]
             dialog._run_scan()
+            self._wait_scan(dialog)
             self.assertEqual(dialog._items, [])
             self.assertFalse(dialog._create_btn.isEnabled())
             self.assertIn("No unmanaged content", dialog._detail_label.text())
@@ -105,6 +121,7 @@ class InstalledScannerLightweightTests(unittest.TestCase):
         (self.pnach / "1234ABCD.pnach").write_bytes(b"")
         dialog = widgets.InstalledScannerDialog(AppConfig(pnach_path=str(self.pnach)))
         self.addCleanup(dialog.close)
+        self._wait_scan(dialog)
         dialog._list_widget.setCurrentRow(0)
         self.assertIn("Size: 0 B  |  Files: 1", dialog._detail_label.text())
         with patch.object(widgets, "CustomCardDialog") as card:
@@ -118,6 +135,7 @@ class InstalledScannerLightweightTests(unittest.TestCase):
             AppConfig(textures_path=str(missing), pnach_path=str(self.pnach))
         )
         self.addCleanup(dialog.close)
+        self._wait_scan(dialog)
         self.assertEqual(len(dialog._items), 1)
         self.assertFalse(dialog._scan_warning.isHidden())
         self.assertIn("Scan incomplete", dialog._scan_warning.text())
@@ -129,6 +147,7 @@ class InstalledScannerLightweightTests(unittest.TestCase):
         self.assertIn("Scan incomplete", dialog._scan_warning.text())
         missing.mkdir()
         dialog._run_scan()
+        self._wait_scan(dialog)
         self.assertTrue(dialog._scan_warning.isHidden())
         self.assertEqual(len(dialog._items), 1)
 
@@ -137,6 +156,7 @@ class InstalledScannerLightweightTests(unittest.TestCase):
             AppConfig(pnach_path=str(self.root / "missing"))
         )
         self.addCleanup(dialog.close)
+        self._wait_scan(dialog)
         self.assertIn("Scan incomplete", dialog._scan_warning.text())
         self.assertNotIn("✅", dialog._detail_label.text())
         self.assertIn("accessible locations", dialog._detail_label.text())
@@ -144,7 +164,198 @@ class InstalledScannerLightweightTests(unittest.TestCase):
     def test_empty_success_has_no_warning(self):
         dialog = widgets.InstalledScannerDialog(AppConfig(pnach_path=str(self.pnach)))
         self.addCleanup(dialog.close)
+        self._wait_scan(dialog)
         self.assertTrue(dialog._scan_warning.isHidden())
+        self.assertIn("✅ No unmanaged content", dialog._detail_label.text())
+
+    def test_worker_is_responsive_and_uses_detached_snapshot(self):
+        entered, release = threading.Event(), threading.Event()
+        original_resolve = Path.resolve
+        tracked = self.pnach / "1234ABCD.pnach"
+        tracked.write_bytes(b"patch")
+        mod = SimpleNamespace(discovered=True, path=str(tracked), deployed_files={})
+        parent = QWidget()
+        parent.db = SimpleNamespace(all=lambda: [mod])
+        config = AppConfig(pnach_path=str(self.pnach))
+        observed = {}
+        main_thread = threading.get_ident()
+
+        def resolve(path, *args, **kwargs):
+            if str(path) == str(tracked):
+                observed["resolve_thread"] = threading.get_ident()
+            return original_resolve(path, *args, **kwargs)
+
+        def scan(paths, managed_paths, **kwargs):
+            observed["paths"] = paths
+            observed["tracked"] = managed_paths
+            observed["worker_thread"] = threading.get_ident()
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("worker timed out")
+            return []
+
+        with patch.object(installed_scanner, "scan_all", side_effect=scan), \
+             patch.object(Path, "resolve", resolve):
+            dialog = widgets.InstalledScannerDialog(config, parent)
+            try:
+                self._wait_until(entered.is_set)
+                self.assertFalse(dialog._rescan_btn.isEnabled())
+                fired = []
+                QTimer.singleShot(0, lambda: fired.append(True))
+                self._wait_until(lambda: bool(fired))
+                dialog._run_scan()
+                self.assertEqual(dialog._scan_id, 1)
+                config.pnach_path = "changed"
+                mod.path = "changed"
+                mod.deployed_files["changed"] = {}
+                self.assertEqual(observed["paths"].pnach_path, str(self.pnach))
+                self.assertEqual(observed["tracked"], {str(tracked)})
+                with self.assertRaises(AttributeError):
+                    observed["paths"].pnach_path = "changed"
+                with self.assertRaises(AttributeError):
+                    observed["tracked"].add("changed")
+                self.assertNotEqual(observed["worker_thread"], main_thread)
+                self.assertEqual(observed["resolve_thread"], observed["worker_thread"])
+            finally:
+                release.set()
+                self._wait_scan(dialog)
+                dialog.close()
+                parent.close()
+
+    def test_closed_and_deleted_dialog_ignores_worker_result(self):
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        def scan(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("worker timed out")
+            return []
+
+        original = widgets._scan_installed_content
+
+        def run(*args):
+            try:
+                original(*args)
+            finally:
+                finished.set()
+
+        with patch.object(installed_scanner, "scan_all", side_effect=scan), \
+             patch.object(widgets, "_scan_installed_content", side_effect=run):
+            dialog = widgets.InstalledScannerDialog(AppConfig(pnach_path=str(self.pnach)))
+            try:
+                self._wait_until(entered.is_set)
+                dialog.close()
+                dialog.deleteLater()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                self.assertTrue(sip.isdeleted(dialog))
+            finally:
+                release.set()
+                self._wait_until(finished.is_set)
+                QTest.qWait(20)
+
+    def test_rescan_rejects_stale_results(self):
+        dialog = widgets.InstalledScannerDialog(AppConfig(pnach_path=str(self.pnach)))
+        self.addCleanup(dialog.close)
+        self._wait_scan(dialog)
+        old_id = dialog._scan_id
+        (self.pnach / "1234ABCD.pnach").write_bytes(b"patch")
+        entered, release = threading.Event(), threading.Event()
+        original = installed_scanner.scan_all
+
+        def scan(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("worker timed out")
+            return original(*args, **kwargs)
+
+        with patch.object(installed_scanner, "scan_all", side_effect=scan):
+            dialog._run_scan()
+            try:
+                self._wait_until(entered.is_set)
+                dialog._scan_finished(old_id, [], installed_scanner.ScanDiagnostics(), "")
+                self.assertTrue(dialog._scanning)
+                self.assertFalse(dialog._rescan_btn.isEnabled())
+            finally:
+                release.set()
+                self._wait_scan(dialog)
+        self.assertEqual(len(dialog._items), 1)
+        dialog._scan_finished(old_id, [], installed_scanner.ScanDiagnostics(), "")
+        self.assertEqual(len(dialog._items), 1)
+        self.assertEqual(dialog._list_widget.count(), 1)
+
+    def test_shutdown_prevents_worker_using_destroyed_relay(self):
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+        relay_holder = []
+        original_relay = widgets._InstalledScanResult
+        original_worker = widgets._scan_installed_content
+
+        def make_relay(*args):
+            relay = original_relay(*args)
+            relay_holder.append(relay)
+            return relay
+
+        def scan(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("worker timed out")
+            return []
+
+        def run(*args):
+            try:
+                original_worker(*args)
+            finally:
+                finished.set()
+
+        with patch.object(widgets, "_InstalledScanResult", side_effect=make_relay), \
+             patch.object(widgets, "_scan_installed_content", side_effect=run), \
+             patch.object(installed_scanner, "scan_all", side_effect=scan):
+            dialog = widgets.InstalledScannerDialog(AppConfig(pnach_path=str(self.pnach)))
+            try:
+                self._wait_until(entered.is_set)
+                relay = relay_holder[0]
+                relay._stop()
+                sip.delete(relay)
+            finally:
+                release.set()
+                self._wait_until(finished.is_set)
+                dialog.close()
+
+    def test_result_relay_is_destroyed_on_ui_thread(self):
+        destroyed = []
+        original = widgets._InstalledScanResult
+
+        def make_relay(*args):
+            relay = original(*args)
+            relay.destroyed.connect(lambda: destroyed.append(threading.get_ident()))
+            return relay
+
+        with patch.object(widgets, "_InstalledScanResult", side_effect=make_relay):
+            dialog = widgets.InstalledScannerDialog(AppConfig(pnach_path=str(self.pnach)))
+            self.addCleanup(dialog.close)
+            self._wait_scan(dialog)
+            self._wait_until(lambda: bool(destroyed))
+        self.assertEqual(destroyed, [threading.get_ident()])
+
+    def test_initialization_and_worker_errors_allow_rescan(self):
+        parent = QWidget()
+        parent.db = SimpleNamespace(all=lambda: (_ for _ in ()).throw(RuntimeError("database failed")))
+        dialog = widgets.InstalledScannerDialog(AppConfig(pnach_path=str(self.pnach)), parent)
+        self.addCleanup(parent.close)
+        self.addCleanup(dialog.close)
+        self.assertIn("database failed", dialog._detail_label.text())
+        self.assertTrue(dialog._rescan_btn.isEnabled())
+        parent.db.all = lambda: []
+        with patch.object(installed_scanner, "scan_all", side_effect=RuntimeError("worker failed")):
+            dialog._run_scan()
+            self._wait_scan(dialog)
+        self.assertIn("worker failed", dialog._detail_label.text())
+        self.assertTrue(dialog._rescan_btn.isEnabled())
+        with patch.object(widgets.threading.Thread, "start", side_effect=RuntimeError("start failed")):
+            dialog._run_scan()
+        self.assertIn("start failed", dialog._detail_label.text())
+        self.assertTrue(dialog._rescan_btn.isEnabled())
+        dialog._run_scan()
+        self._wait_scan(dialog)
         self.assertIn("✅ No unmanaged content", dialog._detail_label.text())
 
 

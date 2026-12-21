@@ -5,8 +5,9 @@ from copy import deepcopy
 from html import escape
 import os
 import textwrap
+import threading
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, NamedTuple, Optional
 
 from PyQt6.QtCore import QObject, Qt, QSize, pyqtSignal, pyqtSlot, QThread
 from PyQt6.QtGui import QPixmap, QFont, QIcon
@@ -2965,6 +2966,54 @@ class CustomCardDialog(QDialog):
 # InstalledScannerDialog — detect pre-existing PCSX2 content
 # ---------------------------------------------------------------------------
 
+class _InstalledScanPaths(NamedTuple):
+    textures_path: str
+    pnach_path: str
+    cheats_path: str
+    cover_art_path: str
+
+
+class _InstalledScanState:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.stopped = False
+
+
+class _InstalledScanResult(QObject):
+    finished = pyqtSignal(int, object, object, str)
+
+    def __init__(self, app, state):
+        super().__init__(app)
+        self._state = state
+        app.aboutToQuit.connect(self._stop)
+        app.destroyed.connect(self._stop)
+
+    @pyqtSlot()
+    def _stop(self):
+        with self._state.lock:
+            self._state.stopped = True
+
+
+def _scan_installed_content(result, state, scan_id, paths, tracked_paths):
+    """Run without retaining the dialog or accessing its database."""
+    try:
+        from src.core.installed_scanner import scan_all, ScanDiagnostics
+        tracked = frozenset(str(Path(path).resolve()) for path in tracked_paths)
+        diagnostics = ScanDiagnostics()
+        items = scan_all(paths, managed_paths=tracked, lightweight=True,
+                         diagnostics=diagnostics)
+        error = ""
+    except Exception as exc:
+        logger.warning("Could not scan unmanaged content: %s", exc)
+        items, diagnostics = None, None
+        error = str(exc) or type(exc).__name__
+    # Shutdown takes the same lock before Qt destroys the application-owned relay.
+    with state.lock:
+        if not state.stopped:
+            result.finished.emit(scan_id, items, diagnostics, error)
+            result.deleteLater()
+
+
 class InstalledScannerDialog(QDialog):
     """Scans the PCSX2 directory for content that was installed outside of the
     PS2 Mod Manager so it can be registered and managed.
@@ -2994,6 +3043,9 @@ class InstalledScannerDialog(QDialog):
         self._db = getattr(parent, "db", None)
         self._items = []          # list[UnmanagedItem]
         self._catalogue = []      # full catalogue for matching
+        self._scanning = False
+        self._closed = False
+        self._scan_id = 0
         self.setWindowTitle("🔍  Scan for Unmanaged PCSX2 Content")
         self.setMinimumSize(820, 560)
         self._build_ui()
@@ -3034,9 +3086,9 @@ class InstalledScannerDialog(QDialog):
         left_layout.addWidget(self._list_widget)
 
         # Re-scan button
-        rescan_btn = QPushButton("🔄 Re-scan")
-        rescan_btn.clicked.connect(self._run_scan)
-        left_layout.addWidget(rescan_btn)
+        self._rescan_btn = QPushButton("🔄 Re-scan")
+        self._rescan_btn.clicked.connect(self._run_scan)
+        left_layout.addWidget(self._rescan_btn)
 
         splitter.addWidget(left)
 
@@ -3081,6 +3133,12 @@ class InstalledScannerDialog(QDialog):
 
     # ------------------------------------------------------------------
     def _run_scan(self):
+        if self._closed or self._scanning:
+            return
+        self._scan_id += 1
+        scan_id = self._scan_id
+        self._scanning = True
+        self._rescan_btn.setEnabled(False)
         self._list_widget.clear()
         self._match_list.clear()
         self._items = []
@@ -3088,34 +3146,45 @@ class InstalledScannerDialog(QDialog):
         self._scan_warning.clear()
         self._scan_warning.hide()
         self._detail_label.setText("⏳ Scanning…")
-        QApplication.processEvents()
-
+        result = None
         try:
-            from src.core.installed_scanner import scan_all, ScanDiagnostics
             from src.core.catalogue_loader import CATALOGUE
-        except Exception as exc:
-            logger.warning("Could not import unmanaged-content scan helpers: %s", exc)
-            self._detail_label.setText(f"Scan failed: {exc}")
-            return
-
-        self._catalogue = CATALOGUE
-        tracked = set()
-        db = getattr(self, "_db", None)
-        try:
+            self._catalogue = CATALOGUE
+            paths = _InstalledScanPaths(*(
+                str(getattr(self._config, name, "") or "")
+                for name in _InstalledScanPaths._fields
+            ))
+            tracked = set()
+            db = getattr(self, "_db", None)
             if db is not None:
                 for mod in db.all():
                     if mod.discovered:
-                        tracked.add(str(Path(mod.path).resolve()))
-                    tracked.update(mod.deployed_files)
-            diagnostics = ScanDiagnostics()
-            self._items = scan_all(
-                self._config, managed_paths=tracked, lightweight=True,
-                diagnostics=diagnostics,
+                        tracked.add(str(mod.path))
+                    tracked.update(str(path) for path in mod.deployed_files)
+            state = _InstalledScanState()
+            result = _InstalledScanResult(QApplication.instance(), state)
+            result.finished.connect(self._scan_finished, Qt.ConnectionType.QueuedConnection)
+            thread = threading.Thread(
+                target=_scan_installed_content,
+                args=(result, state, scan_id, paths, frozenset(tracked)), daemon=True,
             )
+            thread.start()
         except Exception as exc:
-            logger.warning("Could not scan unmanaged content: %s", exc)
-            self._detail_label.setText(f"Scan failed: {exc}")
+            if result is not None:
+                result.deleteLater()
+            logger.warning("Could not start unmanaged-content scan: %s", exc)
+            self._scan_finished(scan_id, None, None, str(exc) or type(exc).__name__)
+
+    @pyqtSlot(int, object, object, str)
+    def _scan_finished(self, scan_id, items, diagnostics, error):
+        if self._closed or not self._scanning or scan_id != self._scan_id:
             return
+        self._scanning = False
+        self._rescan_btn.setEnabled(True)
+        if error:
+            self._detail_label.setText(f"Scan failed: {error}")
+            return
+        self._items = items
 
         if diagnostics.total_errors:
             lines = ["⚠ Scan incomplete; some content may be missing:"]
@@ -3154,6 +3223,16 @@ class InstalledScannerDialog(QDialog):
             "Select one to see suggested matches."
         )
         self._create_btn.setEnabled(False)
+
+    def done(self, result):
+        self._closed = True
+        self._scan_id += 1
+        super().done(result)
+
+    def closeEvent(self, event):
+        self._closed = True
+        self._scan_id += 1
+        super().closeEvent(event)
 
     # ------------------------------------------------------------------
     def _on_item_selected(self, row: int):
