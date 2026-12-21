@@ -318,6 +318,24 @@ class ModDatabase:
                     self._mods[mod.id] = previous
                 raise
 
+    def add_many(self, mods: List[ModInfo], enable_existing=()):
+        """Persist a discovery batch atomically, restoring memory on failure."""
+        with self._lock:
+            previous = self._mods.copy()
+            enabled = [(mod, mod.enabled) for mod in enable_existing]
+            try:
+                for mod in enable_existing:
+                    mod.enabled = True
+                for mod in mods:
+                    self._mods[mod.id] = mod
+                if mods or enabled:
+                    self.save()
+            except Exception:
+                self._mods = previous
+                for mod, state in enabled:
+                    mod.enabled = state
+                raise
+
     def remove(self, mod_id: str):
         with self._lock:
             previous = self._mods.pop(mod_id, None)
@@ -370,6 +388,7 @@ class ModManager:
         self.db = db
         self._deployment_depth = 0
         self._affected_paths = None
+        self._live_roots = ()
 
     def _begin_deployment(self):
         if self._deployment_depth == 0:
@@ -394,20 +413,46 @@ class ModManager:
 
         Returns the number of new items imported.
         """
+        snapshot = self.scan_installed_content(config, self.db.all())
+        return self.apply_installed_content(snapshot, config)
+
+    @staticmethod
+    def scan_installed_content(config, mods):
+        """Scan detached mod records without accessing the database."""
         from src.core.installed_scanner import scan_all
-        mods = self.db.all()
         tracked = {str(Path(m.path).resolve()) for m in mods if m.discovered}
         # A recorded deployment is not evidence that its entire texture
         # directory belongs to us, so only exclude individual output files.
         tracked.update(path for m in mods for path in m.deployed_files)
-        unmanaged = scan_all(config, tracked, lightweight=True)
-        imported = 0
+        return scan_all(config, tracked, lightweight=True), tracked
+
+    def apply_installed_content(self, snapshot, config) -> int:
+        """Register a scan against current records without rescanning the disk."""
+        from src.core.pcsx2_layout import get_deploy_path
+        unmanaged, scanned_tracked = snapshot
+        mods = self.db.all()
+        tracked = {str(Path(m.path).resolve()) for m in mods if m.discovered}
+        tracked.update(path for m in mods for path in m.deployed_files)
+        changed_paths = [Path(path).resolve() for path in tracked.symmetric_difference(scanned_tracked)]
+        imported = []
         for item in unmanaged:
             path = str(item.path.resolve())
             if path in tracked:
                 continue
+            configured = get_deploy_path(config, item.item_type)
+            if not configured or not Path(path).is_relative_to(Path(configured).resolve()):
+                continue
+            if item.item_type == ModType.TEXTURE_PACK:
+                if not item.path.is_dir():
+                    continue
+            elif not item.path.is_file():
+                continue
+            if item.item_type == ModType.TEXTURE_PACK and any(
+                changed.is_relative_to(Path(path)) for changed in changed_paths
+            ):
+                continue
             try:
-                self.db.add(ModInfo(
+                imported.append(ModInfo(
                     id=str(uuid.uuid4()),
                     path=path,
                     mod_type=item.item_type,
@@ -418,16 +463,42 @@ class ModManager:
                     discovered=True,
                 ))
                 tracked.add(path)
-                imported += 1
             except Exception as exc:
                 logger.warning("Auto-import failed for %s: %s", item.path, exc)
                 continue
 
-        return imported
+        live_roots = self._configured_live_roots(config)
+        to_enable = [mod for mod in mods if not mod.enabled and self._existing(mod, roots=live_roots)]
+        try:
+            self.db.add_many(imported, to_enable)
+        except Exception as exc:
+            logger.warning("Auto-import failed while saving detected content: %s", exc)
+            raise
+        return len(imported)
 
     @staticmethod
-    def _existing(mod: ModInfo) -> bool:
-        return mod.discovered or mod.author == "Existing Installation"
+    def _configured_live_roots(config):
+        if config is None:
+            return ()
+        from src.core.pcsx2_layout import get_deploy_path
+        roots = []
+        for kind in ModType:
+            path = get_deploy_path(config, kind)
+            if path:
+                root = Path(os.path.abspath(path))
+                roots.extend((root, root.resolve()))
+        return tuple(roots)
+
+    def _existing(self, mod: ModInfo, config=None, target=None, *, roots=None) -> bool:
+        if mod.discovered or mod.author == "Existing Installation":
+            return True
+        roots = (self._configured_live_roots(config) if roots is None else roots) + self._live_roots
+        if target is not None:
+            root = Path(os.path.abspath(target))
+            roots += (root, root.resolve())
+        source = Path(os.path.abspath(mod.path))
+        return any(candidate == root or candidate.is_relative_to(root)
+                   for candidate in (source, source.resolve()) for root in roots)
 
     @staticmethod
     def _signature(path: Path):
@@ -497,7 +568,7 @@ class ModManager:
             self._end_deployment()
 
     def _disable_warning_impl(self, mod: ModInfo, config) -> str:
-        if self._existing(mod):
+        if self._existing(mod, config):
             return f"Existing content '{mod.name}' cannot be disabled safely."
         if mod.mod_type == ModType.SAVE_FILE:
             return ""
@@ -644,8 +715,13 @@ class ModManager:
         if mod is None:
             return
 
-        if self._existing(mod):
+        if self._existing(mod, config):
             source = Path(mod.path)
+            if not mod.discovered and mod.author != "Existing Installation":
+                raise RuntimeError(
+                    "The mod source overlaps a configured PCSX2 folder. No files were removed; "
+                    "move the source to a separate mod-storage folder first."
+                )
             if config is None or not mod.discovered or not confirm_existing or source.is_symlink():
                 raise RuntimeError("Existing installation content is protected; confirmation and configuration are required.")
             resolved = source.resolve()
@@ -677,7 +753,11 @@ class ModManager:
                 other_path = Path(other.path).resolve()
                 if resolved == other_path or resolved.is_relative_to(other_path) or other_path.is_relative_to(resolved):
                     raise RuntimeError("Another mod source overlaps this file; nothing was removed.")
-                if is_folder and any(Path(key).resolve().is_relative_to(resolved) for key in other.deployed_files):
+                if any(
+                    Path(key).resolve() == resolved
+                    or (is_folder and Path(key).resolve().is_relative_to(resolved))
+                    for key in other.deployed_files
+                ):
                     raise RuntimeError("Managed deployments overlap this folder; nothing was removed.")
             if delete_files:
                 if is_folder:
@@ -804,15 +884,19 @@ class ModManager:
         requested = [mod for mod in self.db.all() if mod.id in states]
         blocked = {mod.id: self._disable_warning(mod, config) for mod in requested if not states[mod.id]}
         warnings = [warning for warning in blocked.values() if warning]
-        mods = [mod for mod in requested if not self._existing(mod) and not blocked.get(mod.id)]
-        previous = {mod.id: mod.enabled for mod in mods}
+        existing = [mod for mod in requested if self._existing(mod, config)]
+        existing_ids = {mod.id for mod in existing}
+        mods = [mod for mod in requested if mod.id not in existing_ids and not blocked.get(mod.id)]
+        previous = {mod.id: mod.enabled for mod in mods + existing}
+        for mod in existing:
+            mod.enabled = True
         for mod in mods:
             mod.enabled = states[mod.id]
             mod.pending_disable = bool(config is not None and not mod.enabled and previous[mod.id])
         try:
             self.db.save()
         except Exception:
-            for mod in mods:
+            for mod in mods + existing:
                 mod.enabled = previous[mod.id]
                 mod.pending_disable = False
             raise
@@ -851,6 +935,20 @@ class ModManager:
         from src.core.pnach import extract_game_crc
         from src.core.game_registry import detect_game_serial, detect_serial_from_path, normalise_serial
 
+        live_roots = self._configured_live_roots(config)
+        warnings = []
+        safe_mods = []
+        for mod in mods:
+            if self._existing(mod, roots=live_roots):
+                continue
+            source = Path(mod.path).resolve()
+            if any(root.is_relative_to(source) for root in live_roots):
+                warnings.append(f"Source for '{mod.name}' overlaps a configured PCSX2 folder.")
+            else:
+                safe_mods.append(mod)
+        mods = safe_mods
+        if not mods:
+            return 0, warnings
         affected = set()
         desired = {}
         roots = {Path(mod.path).resolve() for mod in mods}
@@ -893,9 +991,12 @@ class ModManager:
                     desired[mod.id].add(str((target / (file.relative_to(source) if source.is_dir() else file.name)).resolve()))
             affected.update(desired[mod.id])
         previous = self._affected_paths
+        previous_roots = self._live_roots
         self._affected_paths = affected
+        self._live_roots = live_roots
         try:
-            count, warnings = self._reconcile_deployment_impl(mods, config)
+            count, notices = self._reconcile_deployment_impl(mods, config)
+            warnings.extend(notices)
             for mod in mods:
                 if mod.enabled and mod.id in desired:
                     for path in mod.deployed_files:
@@ -904,6 +1005,7 @@ class ModManager:
             return count, warnings
         finally:
             self._affected_paths = previous
+            self._live_roots = previous_roots
 
     def _reconcile_deployment_impl(self, mods: List[ModInfo], config=None) -> Tuple[int, List[str]]:
         if config is None:
@@ -975,7 +1077,7 @@ class ModManager:
         mod = self.db.get(mod_id)
         if not mod:
             return 0, []
-        if self._existing(mod):
+        if self._existing(mod, config):
             return 0, [f"Existing content '{mod.name}' is protected."]
         if redeploy:
             if mod.enabled:
@@ -1304,7 +1406,7 @@ class ModManager:
         target.mkdir(parents=True, exist_ok=True)
 
         mods = sorted(
-            [m for m in self.db.by_type(mod_type) if m.enabled and not self._existing(m)],
+            [m for m in self.db.by_type(mod_type) if m.enabled and not self._existing(m, target=target)],
             key=lambda m: m.priority,
             reverse=True,
         )
@@ -1325,10 +1427,22 @@ class ModManager:
         outputs = {}
         for mod in mods:
             src = Path(mod.path)
+            if target.resolve().is_relative_to(src.resolve()):
+                warnings.append(f"Source for '{mod.name}' overlaps its PCSX2 folder.")
+                continue
             if not src.exists():
                 warnings.append(f"Missing path for mod '{mod.name}': {mod.path}")
                 continue
-            files = (f for f in src.rglob("*") if f.is_file()) if src.is_dir() else [src]
+            if self._affected_paths is not None and src.is_dir():
+                files = []
+                for path in self._affected_paths:
+                    dest = Path(path)
+                    if dest.is_relative_to(target.resolve()):
+                        candidate = src / dest.relative_to(target.resolve())
+                        if candidate.is_file():
+                            files.append(candidate)
+            else:
+                files = (f for f in src.rglob("*") if f.is_file()) if src.is_dir() else [src]
             for file in files:
                 dest = target / (file.relative_to(src) if src.is_dir() else file.name)
                 outputs.setdefault(dest, (mod, file))
@@ -1377,6 +1491,9 @@ class ModManager:
 
         for mod in mods:
             src = Path(mod.path)
+            if target.resolve().is_relative_to(src.resolve()):
+                warnings.append(f"Source for '{mod.name}' overlaps its PCSX2 folder.")
+                continue
             if not src.exists():
                 warnings.append(f"Missing path for mod '{mod.name}': {mod.path}")
                 continue
@@ -1547,9 +1664,12 @@ class ModManager:
         deployed = 0
 
         for mod in mods:
-            if self._existing(mod):
+            if self._existing(mod, target=target):
                 continue
             src = Path(mod.path)
+            if target.resolve().is_relative_to(src.resolve()):
+                warnings.append(f"Source for '{mod.name}' overlaps its PCSX2 folder.")
+                continue
             if not src.exists():
                 warnings.append(f"Missing path for mod '{mod.name}': {mod.path}")
                 continue

@@ -56,7 +56,7 @@
 - Existing profiles require overwrite confirmation, and failed saves leave saved profiles intact
 
 ### 🎮 Game Library Loading
-- Disc-image folder checks, enumeration, and title/CRC lookups run in the background; installed-content auto-import still runs on the UI thread
+- Disc-image checks and installed-content discovery run in the background; detected content is registered in place on the UI thread without copying or deleting files. Refreshes are coalesced, stale settings are ignored, and discovery does not delay app exit
 - Same-folder scans retain previous disc results and selection while refreshing tracked-mod counts; changing folders clears old cards and details
 - Loading and error feedback stays visible in either Library view; **Scan Library** retries failures, and **All Mods** remains usable independently
 - Rapid scans/settings changes keep only one running scan and the latest queued request; stale results never replace the current folder
@@ -67,6 +67,8 @@
 - Library action results remain copyable across filters and view changes. Warnings/failures offer **Retry Original Action** for the original IDs and requested states, including already-saved flags; removed mods are skipped and later imports never join
 - Retries use current Settings and require confirmation; a different action asks before replacing an earlier retry snapshot. **Dismiss Result** forgets the session's retry without undoing changes
 - Affected destinations rebuild using all enabled mods, including other games and hidden results, to preserve priorities/shared files. Save-file toggles change library flags only and never copy or remove live memory cards
+- Existing PCSX2 content is detected in place and stays enabled; it is not copied, automatically redeployed, or removed. Legacy references inside configured live folders receive the same protection. Explicitly imported mods still deploy normally
+- Removing detected content requires confirmation and the configured destination, and is refused for unsafe paths, symlinks, or overlapping managed content. Unowned files in partially managed texture folders remain discoverable
 
 ### ✏️ Mod Metadata
 - Edit names, authors, versions, Game IDs, descriptions, source links, and tags from a mod row or **Details → Edit Metadata**

@@ -8,7 +8,9 @@ the user enable / disable individual mods that target that game.
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 from pathlib import Path
+from threading import Event
 from typing import List, Optional
 
 from PyQt6.QtCore import QObject, QTimer, Qt, pyqtSignal, pyqtSlot
@@ -882,6 +884,25 @@ class _LibraryScanResult(QObject):
     finished = pyqtSignal(int, str, object, str)
 
 
+class _InstalledScanResult(QObject):
+    finished = pyqtSignal(int, object, object, str)
+
+
+def _installed_config_key(config):
+    return tuple(getattr(config, name, "") or "" for name in (
+        "pcsx2_path", "textures_path", "pnach_path", "cheats_path",
+        "cover_art_path", "memcards_path", "partial_textures_path",
+        "mods_storage_path",
+    ))
+
+
+def _installed_ownership_key(mods):
+    return frozenset(
+        (mod.id, mod.path, mod.discovered, frozenset(mod.deployed_files))
+        for mod in mods
+    )
+
+
 class LibraryPanel(BasePanel):
     """
     Shows all PS2 disc images from the user's game library folder.
@@ -913,6 +934,17 @@ class LibraryPanel(BasePanel):
         self._mod_action_busy = False
         self._mod_retry_states = {}
         self._mod_retry_scope = ""
+        self._installed_generation = 0
+        self._installed_active = None
+        self._installed_pending = None
+        self._installed_error = ""
+        self._installed_stop = Event()
+        stop = self._installed_stop
+        self.destroyed.connect(lambda *_: stop.set())
+        from PyQt6.QtWidgets import QApplication
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self._stop_installed_discovery)
         self._build()
 
     # ------------------------------------------------------------------
@@ -1105,7 +1137,7 @@ class LibraryPanel(BasePanel):
 
         content.addWidget(self._mode_stack, 1)
 
-        # Auto-detect unmanaged installed content before initial populate.
+        # Show tracked content immediately; discover live content independently.
         self._sync_installed_content()
 
         # Initial populate (By Game mode)
@@ -1600,6 +1632,14 @@ class LibraryPanel(BasePanel):
             )
         else:
             message = ""
+        if getattr(self, "_installed_error", ""):
+            message += (
+                f"\nInstalled-content scan failed: {self._installed_error}\n"
+                "Tracked mods are still available. Use Scan Library to retry."
+            )
+        elif getattr(self, "_installed_active", None) or getattr(self, "_installed_pending", None):
+            message += "\nDiscovering installed content in the background; tracked mods remain available."
+        message = message.lstrip("\n")
         self._scan_status.setText(message)
         self._scan_status.setVisible(bool(message))
 
@@ -1812,10 +1852,90 @@ class LibraryPanel(BasePanel):
                 self.emit_status("Library refreshed")
 
     def _sync_installed_content(self):
-        """Auto-import unmanaged installed content so it appears in the library."""
-        imported = self.manager.auto_import_unmanaged_content(self.config)
-        if imported > 0:
-            self.emit_status(f"Detected and added {imported} installed item(s)")
+        """Queue a read-only scan, coalescing refreshes to the latest settings."""
+        if self._installed_stop.is_set():
+            return
+        self._installed_generation += 1
+        self._installed_error = ""
+        self._installed_pending = (self._installed_generation, deepcopy(self.config))
+        self._start_next_installed_scan()
+        self._update_scan_status()
+
+    def _start_next_installed_scan(self):
+        if self._installed_stop.is_set() or self._installed_active is not None or self._installed_pending is None:
+            return
+        import threading
+        generation, config = self._installed_pending
+        self._installed_pending = None
+        key = _installed_config_key(config)
+        self._installed_active = (generation, key)
+        result = _InstalledScanResult()
+        result.finished.connect(self._on_installed_scan_finished)
+        stop = self._installed_stop
+        try:
+            mods = deepcopy(self.db.all())
+            self._installed_ownership = _installed_ownership_key(mods)
+            scan = ModManager.scan_installed_content
+
+            def run():
+                snapshot, error = None, ""
+                try:
+                    if not stop.is_set():
+                        snapshot = scan(config, mods)
+                except Exception as exc:
+                    logger.warning("Could not discover installed content: %s", exc)
+                    error = str(exc) or type(exc).__name__
+                try:
+                    if not stop.is_set():
+                        result.finished.emit(generation, key, snapshot, error)
+                    result.deleteLater()
+                except RuntimeError:
+                    # Qt may already be shutting down; the scan never writes.
+                    pass
+
+            threading.Thread(target=run, daemon=True).start()
+        except Exception as exc:
+            result.deleteLater()
+            self._installed_active = None
+            self._installed_error = str(exc) or type(exc).__name__
+            logger.warning("Could not start installed-content scan: %s", exc)
+
+    @pyqtSlot(int, object, object, str)
+    def _on_installed_scan_finished(self, generation, key, snapshot, error):
+        if self._installed_stop.is_set() or self._installed_active != (generation, key):
+            return
+        self._installed_active = None
+        if key != _installed_config_key(self.config):
+            # Settings can change without an explicit library refresh.
+            self._sync_installed_content()
+        elif generation == self._installed_generation:
+            if not error:
+                try:
+                    ownership_changed = (
+                        _installed_ownership_key(self.db.all()) != self._installed_ownership
+                    )
+                    imported = self.manager.apply_installed_content(snapshot, self.config)
+                except Exception as exc:
+                    logger.warning("Could not register installed content: %s", exc)
+                    error = str(exc) or type(exc).__name__
+                else:
+                    self._on_mod_toggled()
+                    if imported:
+                        self.emit_status(f"Detected and added {imported} installed item(s)")
+                    if ownership_changed:
+                        # Revisit trees skipped because a deployment changed
+                        # while this read-only snapshot was being collected.
+                        self._sync_installed_content()
+            self._installed_error = error
+        self._start_next_installed_scan()
+        self._update_scan_status()
+
+    @pyqtSlot()
+    def _stop_installed_discovery(self):
+        """Do not wait for read-only filesystem work when the app exits."""
+        self._installed_stop.set()
+        self._installed_generation += 1
+        self._installed_pending = None
 
     def _open_installed_scanner(self):
         """Open the Installed Content Scanner dialog (import from PCSX2 folder)."""

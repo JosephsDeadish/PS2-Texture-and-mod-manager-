@@ -21528,6 +21528,171 @@ class TestModManagerAutoImportUnmanagedContent(unittest.TestCase):
         self.assertTrue(all(loaded.get(m.id).enabled and loaded.get(m.id).discovered for m in mods))
         self.assertEqual(ModManager(loaded).auto_import_unmanaged_content(config), 0)
 
+    def test_detected_and_legacy_live_sources_are_never_redeployed(self):
+        config = self._make_pcsx2_layout()
+        self.mgr.auto_import_unmanaged_content(config)
+        detected = self.db.all()
+        replacements = Path(config.textures_path) / "SLUS-20062" / "replacements"
+        legacy = ModInfo(id="legacy-live", name="legacy", mod_type=ModType.TEXTURE_PACK,
+                         path=str(replacements), enabled=False)
+        self.db.add(legacy)
+        with patch.object(Path, "rglob", side_effect=AssertionError("walked live content")), \
+             patch("shutil.copy2", side_effect=AssertionError("copied live content")):
+            for mod in detected + [legacy]:
+                self.mgr.deploy_mod(mod.id, config)
+                self.mgr.set_priority(mod.id, 12, config)
+            self.mgr.set_enabled_many({legacy.id: True}, config)
+            self.mgr.deploy(ModType.TEXTURE_PACK, config.textures_path)
+        self.assertTrue(legacy.enabled)
+        self.assertEqual((replacements / "a.png").read_bytes(), b"PNGDATA")
+        self.assertFalse((Path(config.textures_path) / "a.png").exists())
+        self.assertTrue(self.mgr.set_enabled(legacy.id, False, config)[1])
+        with self.assertRaises(RuntimeError):
+            self.mgr.remove_mod(legacy.id, config=config, confirm_existing=True)
+
+    def test_live_legacy_code_and_cover_do_not_deploy_under_new_names(self):
+        from src.models.mod import AppConfig
+        root = Path(self.tmpdir) / "live"
+        root.mkdir()
+        code = root / "prefix-AABBCCDD.pnach"
+        code.write_text("patch=1,EE,00123456,word,00000001\n")
+        cover = root / "original.png"
+        cover.write_bytes(b"keep")
+        pnach = ModInfo(id="code", name="code", mod_type=ModType.PNACH, path=str(code))
+        art = ModInfo(id="cover", name="cover", mod_type=ModType.COVER_ART,
+                      path=str(cover), game_id="SLUS-20062")
+        self.db.add(pnach)
+        self.db.add(art)
+        config = AppConfig(pnach_path=str(root), cheats_path=str(root), cover_art_path=str(root))
+        with patch("shutil.copy2", side_effect=AssertionError("copied live content")):
+            self.mgr.deploy(ModType.PNACH, str(root))
+            self.mgr.deploy(ModType.COVER_ART, str(root))
+            self.mgr.deploy_mod(pnach.id, config)
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ["original.png", "prefix-AABBCCDD.pnach"])
+
+    def test_shared_pnach_deployment_excludes_legacy_source_in_other_live_root(self):
+        from src.models.mod import AppConfig
+        root = Path(self.tmpdir)
+        target = root / "shared"
+        textures = root / "textures"
+        target.mkdir()
+        textures.mkdir()
+        live = textures / "AABBCCDD.pnach"
+        live.write_text("patch=1,EE,00123456,word,00000001\n")
+        managed = root / "managed.pnach"
+        managed.write_text("patch=1,EE,00123457,word,00000002\n")
+        self.db.add(ModInfo(id="live", name="live", mod_type=ModType.PNACH, path=str(live)))
+        self.db.add(ModInfo(id="new", name="new", mod_type=ModType.CHEAT, path=str(managed)))
+        config = AppConfig(textures_path=str(textures), pnach_path=str(target), cheats_path=str(target))
+        self.mgr.deploy_mod("new", config)
+        self.assertEqual((target / "managed.pnach").read_text(), managed.read_text())
+        self.assertFalse((target / "AABBCCDD.pnach").exists())
+        self.assertTrue(live.exists())
+
+    def test_reconciliation_probes_only_affected_texture_paths(self):
+        from src.models.mod import AppConfig
+        root = Path(self.tmpdir)
+        target = root / "target"
+        first = root / "first"
+        other = root / "other"
+        first.mkdir()
+        other.mkdir()
+        (first / "shared.png").write_bytes(b"first")
+        (other / "shared.png").write_bytes(b"other")
+        (other / "unrelated.png").write_bytes(b"unrelated")
+        high = ModInfo(id="high", name="high", mod_type=ModType.TEXTURE_PACK,
+                       path=str(first), priority=10)
+        low = ModInfo(id="low", name="low", mod_type=ModType.TEXTURE_PACK, path=str(other))
+        self.db.add(high)
+        self.db.add(low)
+        config = AppConfig(textures_path=str(target))
+        self.mgr.deploy(ModType.TEXTURE_PACK, str(target))
+        (other / "unrelated.png").write_bytes(b"changed")
+        original = Path.rglob
+
+        def guarded(path, pattern):
+            if path == other:
+                raise AssertionError("walked unrelated mod tree")
+            return original(path, pattern)
+
+        with patch.object(Path, "rglob", guarded):
+            self.assertEqual(self.mgr.set_enabled(high.id, False, config)[1], [])
+        self.assertEqual((target / "shared.png").read_bytes(), b"other")
+        self.assertEqual((target / "unrelated.png").read_bytes(), b"unrelated")
+
+    def test_parent_source_overlap_is_rejected_not_treated_as_existing(self):
+        from src.models.mod import AppConfig
+        source = Path(self.tmpdir) / "source"
+        target = source / "textures"
+        target.mkdir(parents=True)
+        (source / "pack.png").write_bytes(b"pack")
+        (target / "live.png").write_bytes(b"live")
+        mod = ModInfo(id="parent", name="parent", mod_type=ModType.TEXTURE_PACK, path=str(source))
+        self.db.add(mod)
+        config = AppConfig(textures_path=str(target))
+        self.assertTrue(self.mgr.deploy_mod(mod.id, config)[1])
+        self.assertTrue(self.mgr.deploy(mod.mod_type, str(target))[1])
+        self.assertEqual(sorted(p.name for p in target.iterdir()), ["live.png"])
+
+    def test_legacy_symlink_under_live_folder_is_not_redeployed(self):
+        from src.models.mod import AppConfig
+        root = Path(self.tmpdir)
+        target = root / "textures"
+        target.mkdir()
+        outside = root / "outside.png"
+        outside.write_bytes(b"keep")
+        link = target / "linked.png"
+        link.symlink_to(outside)
+        mod = ModInfo(id="link", name="link", mod_type=ModType.TEXTURE_PACK, path=str(link))
+        self.db.add(mod)
+        config = AppConfig(textures_path=str(target))
+        with patch("shutil.copy2", side_effect=AssertionError("copied live link")):
+            self.mgr.deploy_mod(mod.id, config)
+            self.mgr.deploy(mod.mod_type, str(target))
+        self.assertTrue(self.mgr.set_enabled(mod.id, False, config)[1])
+        self.assertEqual(outside.read_bytes(), b"keep")
+
+    def test_import_batch_saves_once_and_rolls_back_on_failure(self):
+        config = self._make_pcsx2_layout()
+        legacy = ModInfo(id="disabled", name="disabled", mod_type=ModType.PNACH,
+                         path=str(Path(config.pnach_path) / "AABBCCDD.pnach"), enabled=False)
+        self.db.add(legacy)
+        with patch.object(self.db, "save", side_effect=OSError("failure")):
+            with self.assertLogs("src.core.mod_manager", level="WARNING"):
+                with self.assertRaisesRegex(OSError, "failure"):
+                    self.mgr.auto_import_unmanaged_content(config)
+        self.assertFalse(legacy.enabled)
+        self.assertEqual(self.db.all(), [legacy])
+        with patch.object(self.db, "save", wraps=self.db.save) as save:
+            self.assertEqual(self.mgr.auto_import_unmanaged_content(config), 4)
+        save.assert_called_once()
+        self.assertTrue(legacy.enabled)
+
+    def test_scan_snapshot_rechecks_current_ownership_without_rescanning(self):
+        config = self._make_pcsx2_layout()
+        snapshot = self.mgr.scan_installed_content(config, self.db.all())
+        live = Path(config.textures_path) / "SLUS-20062" / "replacements" / "a.png"
+        mod = ModInfo(id="owner", name="owner", mod_type=ModType.TEXTURE_PACK,
+                      path=str(Path(self.tmpdir) / "source"))
+        mod.deployed_files[str(live)] = {}
+        self.db.add(mod)
+        with patch("src.core.installed_scanner.scan_all", side_effect=AssertionError("rescanned")):
+            self.assertEqual(self.mgr.apply_installed_content(snapshot, config), 3)
+        self.assertFalse(any(m.discovered and m.mod_type == ModType.TEXTURE_PACK for m in self.db.all()))
+
+    def test_scan_snapshot_skips_deleted_or_replaced_items(self):
+        config = self._make_pcsx2_layout()
+        snapshot = self.mgr.scan_installed_content(config, self.db.all())
+        deleted = Path(config.pnach_path) / "AABBCCDD.pnach"
+        deleted.unlink()
+        folder = Path(config.textures_path) / "SLUS-20062" / "replacements"
+        shutil.rmtree(folder)
+        folder.write_bytes(b"not a directory")
+        with patch("src.core.installed_scanner.scan_all", side_effect=AssertionError("rescanned")):
+            self.assertEqual(self.mgr.apply_installed_content(snapshot, config), 2)
+        self.assertFalse(any(m.mod_type in (ModType.PNACH, ModType.TEXTURE_PACK)
+                             for m in self.db.all()))
+
     def test_detected_file_removal_requires_confirmation_and_configuration(self):
         config = self._make_pcsx2_layout()
         self.mgr.auto_import_unmanaged_content(config)
@@ -21540,6 +21705,18 @@ class TestModManagerAutoImportUnmanagedContent(unittest.TestCase):
         self.mgr.remove_mod(mod.id, config=config, confirm_existing=True)
         self.assertFalse(Path(mod.path).exists())
         self.assertEqual(self.mgr.auto_import_unmanaged_content(config), 0)
+
+    def test_confirmed_detected_file_removal_refuses_managed_output(self):
+        config = self._make_pcsx2_layout()
+        self.mgr.auto_import_unmanaged_content(config)
+        detected = next(m for m in self.db.all() if m.mod_type == ModType.PNACH)
+        owner = ModInfo(id="owner", name="owner", mod_type=ModType.PNACH,
+                        path=str(Path(self.tmpdir) / "managed-source"))
+        owner.deployed_files[detected.path] = {}
+        self.db.add(owner)
+        with self.assertRaises(RuntimeError):
+            self.mgr.remove_mod(detected.id, config=config, confirm_existing=True)
+        self.assertTrue(Path(detected.path).exists())
 
     def test_legacy_record_does_not_hide_or_claim_live_file(self):
         config = self._make_pcsx2_layout()
@@ -21741,16 +21918,16 @@ class TestModManagerAutoImportUnmanagedContent(unittest.TestCase):
         fake_item = SimpleNamespace(
             item_type=ModType.TEXTURE_PACK,
             serial="SLUS-20062",
-            path=Path(self.tmpdir) / "source",
+            path=Path(config.textures_path) / "SLUS-20062" / "replacements",
             name="Fake Pack",
         )
 
         with patch("src.core.installed_scanner.scan_all", return_value=[fake_item]):
-            with patch.object(self.db, "add", side_effect=RuntimeError("boom")):
+            with patch.object(self.db, "add_many", side_effect=RuntimeError("boom")):
                 with self.assertLogs("src.core.mod_manager", level="WARNING") as cm:
-                    imported = self.mgr.auto_import_unmanaged_content(config)
+                    with self.assertRaisesRegex(RuntimeError, "boom"):
+                        self.mgr.auto_import_unmanaged_content(config)
 
-        self.assertEqual(imported, 0)
         self.assertTrue(any("Auto-import failed" in msg for msg in cm.output))
 
 
