@@ -73,6 +73,7 @@
 - Detected-content removal saves the library change before deleting files; a deletion failure restores its entry. Failed directory deletion can leave partially removed files and reports that explicitly
 - Background texture discovery rechecks one unmanaged file before registration without walking the folder again; if that file disappeared, a later scan can rediscover any remaining unmanaged files
 - The manual installed-content scanner uses lightweight texture detection; texture sizes and file counts are shown as not calculated rather than scanning entire packs
+- Manual scans report inaccessible, missing, or invalid configured directories and encountered file-walk errors as incomplete, while retaining results from accessible locations. Unconfigured paths are skipped; diagnostics are limited to a short sample.
 
 ### ✏️ Mod Metadata
 - Edit names, authors, versions, Game IDs, descriptions, source links, and tags from a mod row or **Details → Edit Metadata**

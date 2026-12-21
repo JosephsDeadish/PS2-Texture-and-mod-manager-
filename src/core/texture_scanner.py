@@ -33,6 +33,9 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Set
+import stat
+
+from src.core.scan_diagnostics import directory_available
 
 logger = logging.getLogger(__name__)
 
@@ -49,12 +52,17 @@ def _is_ps2_serial(name: str) -> bool:
     return bool(_PS2_SERIAL_RE.match(name))
 
 
-def _dir_size_and_count(path: Path, excluded: Optional[Set[str]] = None):
+def _dir_size_and_count(path: Path, excluded: Optional[Set[str]] = None, _on_error=None):
     """Return ``(total_bytes, file_count)`` for all files under *path*."""
     total = 0
     count = 0
     try:
-        for root, _dirs, files in os.walk(path):
+        def walk_error(exc):
+            logger.warning("Could not read files under %s: %s", path, exc)
+            if _on_error:
+                _on_error(f"Could not read {exc.filename or path}: {exc}")
+
+        for root, _dirs, files in os.walk(path, onerror=walk_error):
             for fname in files:
                 try:
                     file = Path(root) / fname
@@ -62,14 +70,16 @@ def _dir_size_and_count(path: Path, excluded: Optional[Set[str]] = None):
                         continue
                     total += file.stat().st_size
                     count += 1
-                except OSError as exc:
+                except (OSError, RuntimeError) as exc:
                     logger.warning(
                         "Could not stat texture file %s: %s",
                         Path(root) / fname,
                         exc,
                     )
+                    if _on_error:
+                        _on_error(f"Could not stat texture file {Path(root) / fname}: {exc}")
     except PermissionError as exc:
-        logger.warning("Could not read files under %s: %s", path, exc)
+        walk_error(exc)
     return total, count
 
 
@@ -127,6 +137,7 @@ def scan_unmanaged_texture_packs(
     managed_paths: Optional[Set[str]] = None,
     *,
     lightweight: bool = False,
+    _on_error=None,
 ) -> List[UnmanagedPack]:
     """Scan *textures_root* for texture packs not tracked by the mod manager.
 
@@ -159,8 +170,13 @@ def scan_unmanaged_texture_packs(
         return []
 
     root = Path(textures_root)
-    if not root.is_dir():
-        logger.warning("Could not scan texture pack root %s: not a directory", root)
+
+    def report(message):
+        logger.warning("Could not scan texture pack root %s: not a directory or inaccessible: %s", root, message)
+        if _on_error:
+            _on_error(message)
+
+    if not directory_available(root, report):
         return []
 
     managed = set()
@@ -169,6 +185,8 @@ def scan_unmanaged_texture_packs(
             managed.add(str(Path(p).resolve()))
         except Exception as exc:
             logger.warning("Could not resolve managed texture path %s: %s", p, exc)
+            if _on_error:
+                _on_error(f"Could not resolve managed texture path {p}: {exc}")
 
     # Try to import game registry for title lookup
     try:
@@ -179,20 +197,33 @@ def scan_unmanaged_texture_packs(
 
     results: List[UnmanagedPack] = []
 
+    candidates = []
     try:
-        candidates = sorted(root.iterdir())
-    except PermissionError as exc:
-        logger.warning("Could not scan texture pack root %s: %s", root, exc)
-        return []
+        for candidate in root.iterdir():
+            candidates.append(candidate)
+    except OSError as exc:
+        report(f"{root}: {exc}")
+    candidates.sort()
 
     for serial_dir in candidates:
-        if not serial_dir.is_dir():
-            continue
         if not _is_ps2_serial(serial_dir.name):
+            continue
+        try:
+            if not stat.S_ISDIR(serial_dir.stat().st_mode):
+                continue
+        except OSError as exc:
+            report(f"Could not inspect {serial_dir}: {exc}")
             continue
 
         replacements = serial_dir / "replacements"
-        if not replacements.is_dir():
+        try:
+            is_dir = stat.S_ISDIR(replacements.stat().st_mode)
+        except FileNotFoundError:
+            is_dir = False
+        except OSError as exc:
+            report(f"Could not inspect {replacements}: {exc}")
+            continue
+        if not is_dir:
             # Some packs store textures directly under the serial folder
             replacements = serial_dir
 
@@ -200,6 +231,8 @@ def scan_unmanaged_texture_packs(
             resolved = str(replacements.resolve())
         except Exception as exc:
             logger.warning("Could not resolve texture pack path %s: %s", replacements, exc)
+            if _on_error:
+                _on_error(f"Could not resolve texture pack path {replacements}: {exc}")
             continue
         if resolved in managed:
             continue
@@ -208,17 +241,23 @@ def scan_unmanaged_texture_packs(
         if lightweight:
             size_bytes = 0
             file_count = 0
-            for scan_root, _dirs, files in os.walk(replacements):
-                unmanaged_file = next(
-                    (Path(scan_root) / name for name in files
-                     if str((Path(scan_root) / name).resolve()) not in managed),
-                    None,
-                )
+            def walk_error(exc):
+                report(f"Could not read {exc.filename or replacements}: {exc}")
+
+            for scan_root, _dirs, files in os.walk(replacements, onerror=walk_error):
+                for name in files:
+                    file = Path(scan_root) / name
+                    try:
+                        if str(file.resolve()) not in managed:
+                            unmanaged_file = file
+                            break
+                    except (OSError, RuntimeError) as exc:
+                        report(f"Could not resolve {file}: {exc}")
                 if unmanaged_file is not None:
                     file_count = 1
                     break
         else:
-            size_bytes, file_count = _dir_size_and_count(replacements, managed)
+            size_bytes, file_count = _dir_size_and_count(replacements, managed, _on_error)
         if file_count == 0:
             continue  # empty directory — nothing to manage
 

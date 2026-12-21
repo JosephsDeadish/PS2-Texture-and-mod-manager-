@@ -111,6 +111,42 @@ class InstalledScannerLightweightTests(unittest.TestCase):
             dialog._on_create_card()
             self.assertEqual(card.call_args.kwargs["prefill"]["size_label"], "0 B")
 
+    def test_partial_warning_survives_selection_and_clears_after_rescan(self):
+        (self.pnach / "1234ABCD.pnach").write_bytes(b"patch")
+        missing = self.root / "missing-textures"
+        dialog = widgets.InstalledScannerDialog(
+            AppConfig(textures_path=str(missing), pnach_path=str(self.pnach))
+        )
+        self.addCleanup(dialog.close)
+        self.assertEqual(len(dialog._items), 1)
+        self.assertFalse(dialog._scan_warning.isHidden())
+        self.assertIn("Scan incomplete", dialog._scan_warning.text())
+        self.assertIn("texture packs", dialog._scan_warning.text())
+        self.assertIn("does not exist", dialog._scan_warning.text())
+        dialog._list_widget.setCurrentRow(0)
+        self.assertIn("1234ABCD.pnach", dialog._detail_label.text())
+        self.assertFalse(dialog._scan_warning.isHidden())
+        self.assertIn("Scan incomplete", dialog._scan_warning.text())
+        missing.mkdir()
+        dialog._run_scan()
+        self.assertTrue(dialog._scan_warning.isHidden())
+        self.assertEqual(len(dialog._items), 1)
+
+    def test_empty_partial_scan_never_claims_success(self):
+        dialog = widgets.InstalledScannerDialog(
+            AppConfig(pnach_path=str(self.root / "missing"))
+        )
+        self.addCleanup(dialog.close)
+        self.assertIn("Scan incomplete", dialog._scan_warning.text())
+        self.assertNotIn("✅", dialog._detail_label.text())
+        self.assertIn("accessible locations", dialog._detail_label.text())
+
+    def test_empty_success_has_no_warning(self):
+        dialog = widgets.InstalledScannerDialog(AppConfig(pnach_path=str(self.pnach)))
+        self.addCleanup(dialog.close)
+        self.assertTrue(dialog._scan_warning.isHidden())
+        self.assertIn("✅ No unmanaged content", dialog._detail_label.text())
+
 
 if __name__ == "__main__":
     unittest.main()

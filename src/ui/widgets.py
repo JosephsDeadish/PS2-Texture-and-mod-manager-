@@ -3013,6 +3013,13 @@ class InstalledScannerDialog(QDialog):
         hdr.setWordWrap(True)
         layout.addWidget(hdr)
 
+        self._scan_warning = QLabel()
+        self._scan_warning.setTextFormat(Qt.TextFormat.PlainText)
+        self._scan_warning.setWordWrap(True)
+        self._scan_warning.setStyleSheet("color: #c47a00;")
+        self._scan_warning.hide()
+        layout.addWidget(self._scan_warning)
+
         # Splitter: item list (left) + detail panel (right)
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
@@ -3078,11 +3085,13 @@ class InstalledScannerDialog(QDialog):
         self._match_list.clear()
         self._items = []
         self._create_btn.setEnabled(False)
+        self._scan_warning.clear()
+        self._scan_warning.hide()
         self._detail_label.setText("⏳ Scanning…")
         QApplication.processEvents()
 
         try:
-            from src.core.installed_scanner import scan_all
+            from src.core.installed_scanner import scan_all, ScanDiagnostics
             from src.core.catalogue_loader import CATALOGUE
         except Exception as exc:
             logger.warning("Could not import unmanaged-content scan helpers: %s", exc)
@@ -3092,15 +3101,38 @@ class InstalledScannerDialog(QDialog):
         self._catalogue = CATALOGUE
         tracked = set()
         db = getattr(self, "_db", None)
-        if db is not None:
-            for mod in db.all():
-                if mod.discovered:
-                    tracked.add(str(Path(mod.path).resolve()))
-                tracked.update(mod.deployed_files)
-        self._items = scan_all(self._config, managed_paths=tracked, lightweight=True)
+        try:
+            if db is not None:
+                for mod in db.all():
+                    if mod.discovered:
+                        tracked.add(str(Path(mod.path).resolve()))
+                    tracked.update(mod.deployed_files)
+            diagnostics = ScanDiagnostics()
+            self._items = scan_all(
+                self._config, managed_paths=tracked, lightweight=True,
+                diagnostics=diagnostics,
+            )
+        except Exception as exc:
+            logger.warning("Could not scan unmanaged content: %s", exc)
+            self._detail_label.setText(f"Scan failed: {exc}")
+            return
+
+        if diagnostics.total_errors:
+            lines = ["⚠ Scan incomplete; some content may be missing:"]
+            lines.append("Affected sources: " + ", ".join(
+                f"{source} ({count})" for source, count in diagnostics.sources.items()
+            ))
+            lines.extend(f"{source}: {message}" for source, message in diagnostics.errors)
+            omitted = diagnostics.total_errors - len(diagnostics.errors)
+            if omitted:
+                lines.append(f"{omitted} additional error(s) omitted.")
+            self._scan_warning.setText("\n".join(lines))
+            self._scan_warning.show()
 
         if not self._items:
             self._detail_label.setText(
+                "No unmanaged content found in the accessible locations."
+                if diagnostics.total_errors else
                 "✅ No unmanaged content found.\n\n"
                 "All PCSX2 texture packs, PNACH files, and cover art images "
                 "appear to be managed by PS2 Mod Manager (or the relevant "
