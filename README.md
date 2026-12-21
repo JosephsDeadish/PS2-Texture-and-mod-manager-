@@ -50,13 +50,14 @@
 
 ### 📋 Mod Profiles
 - Save, search, duplicate, rename, and delete named enabled-mod setups from **Library → Profiles**
-- Preview installed/missing mods and the enable/disable changes across the whole library before applying
+- Preview installed/missing mods and the names of mods being enabled or disabled across the whole library before applying
 - Applying batches deployment/undeployment once per affected mod type and reports warnings; reapplying retries file updates even when enabled flags already match, and priorities are unchanged
 - Profiles never copy or remove live memory-card files; PNACH and cheats sharing a folder are merged together
 - Existing profiles require overwrite confirmation, and failed saves leave saved profiles intact
 
 ### 🎮 Game Library Loading
 - Disc-image checks and installed-content discovery run in the background; detected content is registered in place on the UI thread without copying or deleting files. Refreshes are coalesced, stale settings are ignored, and discovery does not delay app exit
+- An indeterminate progress indicator and status text show active or queued scans without implying a known completion percentage
 - Same-folder scans retain previous disc results and selection while refreshing tracked-mod counts; changing folders clears old cards and details
 - Loading and error feedback stays visible in either Library view; **Scan Library** retries failures, and **All Mods** remains usable independently
 - Rapid scans/settings changes keep only one running scan and the latest queued request; stale results never replace the current folder
@@ -132,6 +133,7 @@
 - List and export individual saves
 - **Import** a raw dump or **Copy** a save between cards using an exact-source/destination confirmation (defaults to No). These are best-effort raw page writes, not full save-archive operations; close PCSX2 first and use mymc when archive compatibility is needed
 - Every confirmed import/copy first creates a full destination-card image in its adjacent `backups` folder; a failed backup cancels the write. Success and write-failure messages include the backup path for manual recovery
+- Imports that would extend past the end of the card fail rather than silently truncating the save
 - Raw memory-card writes stage and sync a complete replacement image before atomically replacing the original card
 - **Backup** any card with a timestamped copy. Repeated backups use unique names and never replace existing files, including when created within the same second
 - Search save names and directory IDs, with saved sorting and selection preserved across filters
@@ -198,6 +200,7 @@
 
 ### ⚙️ Settings & Setup Wizard
 - Guided setup wizard on first launch
+- Setup pages scroll on smaller displays, and the sidebar switches to accessible icon navigation in narrow or short windows
 - Setup changes become active only after a successful Finish; closing or skipping discards the wizard's path edits. Optional folder creation also waits until settings are saved
 - Auto-detection of PCSX2 config sub-folders
 - All paths configurable individually
@@ -213,6 +216,7 @@
 - First-use guidance when no mods are installed
 
 ### 📥 Downloads & History
+- Downloads use temporary files so a failed transfer leaves an existing destination intact; incomplete unencoded transfers are rejected
 - Active transfers keep stable rows while polling, with byte totals and large-file-safe progress; unknown totals stay indeterminate
 - Downloading and installing are separate phases: a finished transfer is not yet a finished installation
 - Direct URL downloads resolve links in the background, freeze request details while running, and show retry guidance without losing your entries
@@ -295,7 +299,11 @@ pyinstaller PS2ModManager.spec --noconfirm
 # Output: dist/PS2ModManager/PS2ModManager.exe
 ```
 
-The CI workflow (`.github/workflows/build.yml`) builds automatically when a `v*` tag is pushed.
+The Windows build workflow runs for pull requests targeting `main`, pushes to
+`main`, version tags, and manual runs. Download the ZIP from the workflow run's
+**Artifacts** section; artifacts expire after 30 days. Version tags also create
+a GitHub Release. Approving the separate **CI — Tests** workflow runs tests, not
+the Windows build.
 
 ---
 
@@ -355,8 +363,7 @@ PS2-Texture-and-mod-manager-/
 │       └── settings_panel.py  # Settings panel
 ├── docs/
 │   └── screenshot_main.png
-└── tests/
-    └── test_core.py           # Unit tests for core logic (106 tests)
+└── tests/                     # Core and offscreen UI regression tests
 ```
 
 ---

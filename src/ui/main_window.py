@@ -83,14 +83,29 @@ def _selected_nav_index_from_state(state: dict, nav_count: int) -> int:
 # ---------------------------------------------------------------------------
 
 class NavButton(QPushButton):
-    """Sidebar navigation button."""
+    """Sidebar navigation button with a stable accessible label."""
 
     def __init__(self, icon: str, label: str, parent=None):
+        self.icon = icon
+        self.label = label
+        self._compact = False
         super().__init__(f"  {icon}  {label}", parent)
         self.setObjectName("nav_btn")
         self.setCheckable(True)
         self.setFixedHeight(44)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAccessibleName(label)
+        self.setAccessibleDescription(f"Show the {label} panel")
+        self.setToolTip(label)
+
+    def set_compact(self, compact: bool):
+        """Show only the icon when space is limited; retain the accessible name."""
+        self._compact = compact
+        self.setText(self.icon if compact else f"  {self.icon}  {self.label}")
+        self.setStyleSheet(
+            "QPushButton#nav_btn { text-align: center; padding: 0px; margin: 2px 4px; }"
+            if compact else ""
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -105,8 +120,9 @@ class MainWindow(QMainWindow):
         self.config = config
         self.db = ModDatabase()
         self.setWindowTitle(APP_NAME)
-        self.setMinimumSize(1100, 720)
+        self.setMinimumSize(640, 480)
         self._nav_buttons: list[NavButton] = []
+        self._compact_navigation: bool | None = None
         self._update_signals = _UpdateSignals()
         self._update_signals.updates_found.connect(self._on_updates_found)
         self._build_ui()
@@ -144,6 +160,7 @@ class MainWindow(QMainWindow):
 
         # ---- Sidebar ----
         sidebar = QWidget()
+        self._sidebar = sidebar
         sidebar.setObjectName("sidebar")
         sidebar.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
         sidebar_layout = QVBoxLayout(sidebar)
@@ -152,14 +169,17 @@ class MainWindow(QMainWindow):
 
         # Logo
         logo = QLabel("PS2")
+        self._sidebar_logo = logo
         logo.setObjectName("sidebar_logo")
         sidebar_layout.addWidget(logo)
 
         sub = QLabel("Mod Manager")
+        self._sidebar_subtitle = sub
         sub.setObjectName("sidebar_subtitle")
         sidebar_layout.addWidget(sub)
 
         sep = QFrame()
+        self._sidebar_separator = sep
         sep.setFrameShape(QFrame.Shape.HLine)
         sep.setStyleSheet("color: #0f3460; margin: 0 12px;")
         sidebar_layout.addWidget(sep)
@@ -187,13 +207,17 @@ class MainWindow(QMainWindow):
         sidebar_layout.addStretch()
 
         sep2 = QFrame()
+        self._sidebar_footer_separator = sep2
         sep2.setFrameShape(QFrame.Shape.HLine)
         sep2.setStyleSheet("color: #0f3460; margin: 0 12px;")
         sidebar_layout.addWidget(sep2)
 
         # Patreon support banner
         patreon_btn = QPushButton("❤  Support on Patreon")
+        self._patreon_button = patreon_btn
         patreon_btn.setObjectName("patreon_btn")
+        patreon_btn.setAccessibleName("Support on Patreon")
+        patreon_btn.setAccessibleDescription("Open the Patreon support page")
         patreon_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         patreon_btn.setToolTip(PATREON_URL)
         patreon_btn.clicked.connect(self._open_patreon)
@@ -292,6 +316,33 @@ class MainWindow(QMainWindow):
         state = _main_window_state(self.config)
         initial_index = _selected_nav_index_from_state(state, len(self._nav_buttons))
         self._activate_nav(initial_index, persist=False)
+        self._update_navigation_layout(self.width(), self.height())
+
+    def _update_navigation_layout(self, width: int, height: int):
+        """Collapse the sidebar on narrow or short displays without losing navigation."""
+        compact = width < 900 or height < 560
+        if compact == self._compact_navigation:
+            return
+        self._compact_navigation = compact
+        sidebar_width = 64 if compact else 220
+        self._sidebar.setStyleSheet(
+            f"#sidebar {{ min-width: {sidebar_width}px; max-width: {sidebar_width}px; }}"
+        )
+        self._sidebar.setFixedWidth(sidebar_width)
+        for button in self._nav_buttons:
+            button.set_compact(compact)
+        for widget in (
+            self._sidebar_logo,
+            self._sidebar_subtitle,
+            self._sidebar_separator,
+            self._sidebar_footer_separator,
+            self._patreon_button,
+        ):
+            widget.setVisible(not compact)
+
+    def resizeEvent(self, event):
+        self._update_navigation_layout(self.width(), self.height())
+        super().resizeEvent(event)
 
     # ------------------------------------------------------------------
     # Navigation

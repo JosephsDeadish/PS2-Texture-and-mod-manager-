@@ -1,0 +1,117 @@
+"""Offscreen checks for setup navigation and background scan feedback."""
+
+import os
+import sys
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtWidgets import QApplication, QScrollArea
+
+from src.models.mod import AppConfig
+
+
+class SetupProgressUiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.names = (
+            "src.ui.setup_wizard", "src.ui.library_panel",
+            "src.ui.base_panel", "src.ui.widgets",
+        )
+        cls.original_modules = {name: sys.modules.pop(name, None) for name in cls.names}
+        from src.ui.setup_wizard import SetupWizard
+        from src.ui.library_panel import LibraryPanel
+        cls.SetupWizard = SetupWizard
+        cls.LibraryPanel = LibraryPanel
+
+    @classmethod
+    def tearDownClass(cls):
+        for name, module in cls.original_modules.items():
+            sys.modules.pop(name, None)
+            if module is not None:
+                sys.modules[name] = module
+
+    def test_small_wizard_pages_scroll_and_navigation_stays_visible(self):
+        wizard = self.SetupWizard(AppConfig())
+        self.addCleanup(wizard.close)
+        wizard.resize(400, 320)
+        wizard.show()
+        wizard._go_next()
+        wizard._go_next()
+        self.app.processEvents()
+        self.assertLessEqual(wizard.width(), 400)
+        self.assertLessEqual(wizard.height(), 320)
+        for index in range(wizard._stack.count()):
+            self.assertIsInstance(wizard._stack.widget(index), QScrollArea)
+        scroll = wizard._stack.currentWidget()
+        self.assertGreater(scroll.verticalScrollBar().maximum(), 0)
+        scroll.ensureWidgetVisible(wizard._cheats_chooser)
+        self.app.processEvents()
+        self.assertGreater(scroll.verticalScrollBar().value(), 0)
+        self.assertTrue(wizard._next_btn.isVisible())
+        self.assertTrue(wizard._back_btn.isVisible())
+        wizard._go_next()
+        self.assertEqual(wizard._page_index, 3)
+
+    def test_wizard_scan_replaces_preview_and_ignores_stale_completion(self):
+        wizard = self.SetupWizard(AppConfig())
+        self.addCleanup(wizard.close)
+        with patch("threading.Thread") as thread:
+            wizard._game_lib_chooser.set_path("/first")
+            first = wizard._game_lib_scan_active
+            wizard._show_game_lib_scan_result(
+                [SimpleNamespace(serial="SLUS-00001", display_name="Old game")], "",
+            )
+            wizard._game_lib_chooser.set_path("/second")
+            self.assertEqual(wizard._game_lib_list_layout.count(), 1)
+            self.assertIn("Waiting", wizard._game_lib_count_lbl.text())
+            wizard._on_game_lib_scan_finished(*first, [], "")
+            self.assertEqual(thread.call_count, 2)
+            self.assertIn("Scanning", wizard._game_lib_count_lbl.text())
+            second = wizard._game_lib_scan_active
+            wizard._on_game_lib_scan_finished(
+                *second, [SimpleNamespace(serial="", display_name="New game")], "",
+            )
+            self.assertIn("1 disc", wizard._game_lib_count_lbl.text())
+            self.assertIn("New game", wizard._game_lib_list_layout.itemAt(0).widget().text())
+            self.assertTrue(wizard._game_lib_scan_btn.isEnabled())
+
+    def test_library_progress_tracks_both_scans_and_errors(self):
+        db = MagicMock()
+        db.all.return_value = []
+        with patch("threading.Thread"), patch("src.ui.library_panel.save_config"):
+            panel = self.LibraryPanel(db, AppConfig(game_library_path="/games"))
+            self.addCleanup(panel.close)
+            panel.show()
+            self.app.processEvents()
+            self.assertTrue(panel._scan_progress.isVisible())
+            self.assertEqual((panel._scan_progress.minimum(), panel._scan_progress.maximum()), (0, 0))
+            self.assertIn("Scanning disc images", panel._scan_status.text())
+            self.assertIn("Discovering installed content", panel._scan_status.text())
+            panel._sync_installed_content()
+            self.assertIn("queued", panel._scan_status.text())
+
+            panel._scan_active = None
+            panel._scan_pending = None
+            panel._library_scan_error = "permission denied"
+            panel._update_scan_status()
+            self.assertIn("permission denied", panel._scan_status.text())
+            self.assertTrue(panel._scan_progress.isVisible())
+            panel._installed_active = None
+            panel._installed_pending = None
+            panel._installed_error = "unavailable"
+            panel._update_scan_status()
+            self.assertFalse(panel._scan_progress.isVisible())
+            self.assertIn("unavailable", panel._scan_status.text())
+            self.assertIn("retry", panel._scan_status.text())
+
+            panel._library_scan_error = ""
+            panel._installed_error = ""
+            panel._scan_active = (1, "/old")
+            panel._scan_requested_path = None
+            panel._update_scan_status()
+            self.assertFalse(panel._scan_progress.isVisible())
+            self.assertFalse(panel._scan_status.isVisible())

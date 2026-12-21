@@ -5078,6 +5078,18 @@ class ModProfilesDialog(QDialog):
         to_disable = [mod for mod in mods.values() if mod.id not in enabled and mod.enabled]
         return mods, available, missing, to_enable, to_disable
 
+    @staticmethod
+    def _profile_mod_names(mods, limit=5):
+        names = [
+            f"{mod.name} [{mod.id}]" if mod.name and mod.name != mod.id else mod.id
+            for mod in mods
+        ]
+        if not names:
+            return "none"
+        if len(names) > limit:
+            return f"{', '.join(names[:limit])}, and {len(names) - limit} more"
+        return ", ".join(names)
+
     def _persist_profiles(self, operation, selected, message):
         candidate = deepcopy(self._pm)
         try:
@@ -5121,6 +5133,10 @@ class ModProfilesDialog(QDialog):
                 lines.extend((
                     f"\nSaved: {len(available)} installed, {len(missing)} missing.",
                     f"Changes: enable {len(to_enable)}, disable {len(to_disable)}.",
+                    f"Will enable {len(to_enable)}: "
+                    f"{ModProfilesDialog._profile_mod_names(to_enable)}.",
+                    f"Will disable {len(to_disable)}: "
+                    f"{ModProfilesDialog._profile_mod_names(to_disable)}.",
                     "Scope: all installed mods. Priorities are unchanged.",
                     "Save-file flags only: live memory cards are never copied or removed.",
                 ))
@@ -5195,7 +5211,10 @@ class ModProfilesDialog(QDialog):
             self,
             "Apply Profile",
             f"<p>Apply profile '{escape(name)}' across the whole library?</p>"
-            f"<p>Enable {len(to_enable)} and disable {len(to_disable)} mod(s).<br>"
+            f"<p>Enable {len(to_enable)}: "
+            f"{escape(ModProfilesDialog._profile_mod_names(to_enable))}.<br>"
+            f"Disable {len(to_disable)}: "
+            f"{escape(ModProfilesDialog._profile_mod_names(to_disable))}.<br>"
             f"{len(missing)} saved mod(s) are missing and will be skipped.</p>"
             + ("Configured PCSX2 folders will be updated. Priorities are unchanged. "
                "Live memory cards are never copied or removed."

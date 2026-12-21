@@ -102,7 +102,7 @@ class ModProfile:
         return cls(
             name=name,
             description=str(data.get("description", "")),
-            enabled_mods=[str(x) for x in enabled],
+            enabled_mods=list(dict.fromkeys(str(x) for x in enabled)),
             load_order={k: [str(x) for x in v] for k, v in lo.items()
                         if isinstance(v, list)},
         )
@@ -127,7 +127,7 @@ class ModProfile:
         Returns ``True`` if removed.
         """
         if mod_id in self.enabled_mods:
-            self.enabled_mods.remove(mod_id)
+            self.enabled_mods[:] = [item for item in self.enabled_mods if item != mod_id]
             # Also remove from any load orders
             for serial in list(self.load_order):
                 lo = self.load_order[serial]

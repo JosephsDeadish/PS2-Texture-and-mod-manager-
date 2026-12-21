@@ -299,8 +299,12 @@ def import_raw_save(src_path: str, memcard_path: str, save_name: str) -> bool:
         if pos != -1:
             # Align to page boundary and overwrite that region
             page_start = (pos // MC_PAGE_SIZE) * MC_PAGE_SIZE
-            end = min(page_start + len(save_data), len(card_data))
-            card_data[page_start : end] = save_data[: end - page_start]
+            end = page_start + len(save_data)
+            if end > len(card_data):
+                raise MemoryCardError(
+                    "Not enough space in memory card for this save"
+                )
+            card_data[page_start:end] = save_data
             found = True
         else:
             # Append to the end of the used area.

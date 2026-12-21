@@ -46,7 +46,12 @@ from PyQt6.QtWidgets import (
     QCheckBox,
 )
 
-from src.core.catalogue_loader import CATALOGUE, ALL_SOURCES, is_placeholder_author
+from src.core.catalogue_loader import (
+    CATALOGUE,
+    ALL_SOURCES,
+    catalogue_matches_query,
+    is_placeholder_author,
+)
 from src.core.browse_layout import calculate_catalogue_columns
 from src.core.config_manager import THUMBNAILS_DIR, save_config, ui_state_bucket
 from src.core.downloader import (
@@ -178,99 +183,7 @@ def _entry_copy_url(entry: dict) -> str:
 
 def _entry_matches_query(entry: dict, query: str, serial_db: Optional[object] = None) -> bool:
     """Return True when *entry* matches the browse search query."""
-    needle = query.strip().casefold()
-    if not needle:
-        return True
-
-    compact = "".join(ch for ch in needle if ch.isalnum())
-
-    def _matches_text(value: object) -> bool:
-        if not isinstance(value, str):
-            return False
-        lowered = value.casefold()
-        if needle in lowered:
-            return True
-        if compact:
-            value_compact = "".join(ch for ch in lowered if ch.isalnum())
-            if compact in value_compact:
-                return True
-        return False
-
-    for field_name in (
-        "name", "description", "author", "context", "source",
-        "download_action",
-        "upscale_tech", "size_label", "url", "source_url", "author_url",
-        "direct_download_url", "thumbnail_url",
-    ):
-        if _matches_text(entry.get(field_name, "")):
-            return True
-
-    if _matches_text(entry.get("game_serial", "")):
-        return True
-
-    tags = entry.get("tags", [])
-    if isinstance(tags, list) and any(_matches_text(tag) for tag in tags):
-        return True
-
-    game_field = entry.get("game", "")
-    if _matches_text(game_field):
-        return True
-    title_matches_query = getattr(serial_db, "title_matches_query", None)
-    get_info = getattr(serial_db, "get_info", None)
-    titles_for_serial = getattr(serial_db, "titles_for_serial", None)
-
-    def _matches_game_info(game_info: object) -> bool:
-        if game_info is None:
-            return False
-        for field_name in ("release_date", "developer", "publisher", "genre"):
-            if _matches_text(getattr(game_info, field_name, "")):
-                return True
-        return False
-
-    if (
-        callable(title_matches_query)
-        and isinstance(game_field, str)
-        and game_field
-        and title_matches_query(game_field, needle)
-    ):
-        return True
-
-    if callable(get_info) and isinstance(game_field, str) and game_field:
-        try:
-            game_info = get_info(game_field)
-        except Exception as exc:
-            logger.warning("Could not inspect browse game metadata for %s: %s", game_field, exc)
-        else:
-            if _matches_game_info(game_info):
-                return True
-
-    serial = entry.get("game_serial", "")
-    if callable(titles_for_serial) and isinstance(serial, str) and serial.strip():
-        try:
-            serial_titles = titles_for_serial(serial)
-        except Exception as exc:
-            logger.warning("Could not resolve browse game titles for serial %s: %s", serial, exc)
-        else:
-            for title in serial_titles:
-                if _matches_text(title):
-                    return True
-                if (
-                    callable(title_matches_query)
-                    and isinstance(title, str)
-                    and title
-                    and title_matches_query(title, needle)
-                ):
-                    return True
-                if callable(get_info) and isinstance(title, str) and title:
-                    try:
-                        game_info = get_info(title)
-                    except Exception as exc:
-                        logger.warning("Could not inspect browse game metadata for %s: %s", title, exc)
-                        continue
-                    if _matches_game_info(game_info):
-                        return True
-
-    return False
+    return catalogue_matches_query(entry, query, serial_db)
 
 
 class _BrowseSerialLookupCache:

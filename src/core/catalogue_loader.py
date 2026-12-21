@@ -168,6 +168,134 @@ def _normalise_source(source: str) -> str:
     return _SOURCE_ALIASES.get(key, source)
 
 
+def _catalogue_search_key(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.casefold().split())
+
+
+def catalogue_matches_query(entry: object, query: object, serial_db: Optional[object] = None) -> bool:
+    """Return whether a catalogue entry matches a user search query.
+
+    This intentionally performs no I/O and tolerates malformed entries.  Text
+    matching is case-insensitive and also ignores punctuation for compact
+    serial/title searches.
+    """
+    if not isinstance(entry, dict):
+        return False
+    if not isinstance(query, str):
+        return False
+    needle = " ".join(query.casefold().split())
+    if not needle:
+        return True
+
+    compact = "".join(ch for ch in needle if ch.isalnum())
+    searchable: List[str] = []
+    for field_name in (
+        "name", "description", "author", "context", "source", "game",
+        "game_serial", "download_action", "upscale_tech", "size_label",
+        "url", "source_url", "author_url", "direct_download_url",
+        "thumbnail_url",
+    ):
+        value = entry.get(field_name)
+        if isinstance(value, str):
+            searchable.append(_catalogue_search_key(value))
+    tags = entry.get("tags")
+    if isinstance(tags, list):
+        searchable.extend(
+            _catalogue_search_key(tag)
+            for tag in tags
+            if isinstance(tag, str)
+        )
+    combined = "\n".join(searchable)
+    if needle in combined:
+        return True
+    if compact:
+        combined_compact = "".join(ch for ch in combined if ch.isalnum())
+        if compact in combined_compact:
+            return True
+
+    title_matches_query = getattr(serial_db, "title_matches_query", None)
+    get_info = getattr(serial_db, "get_info", None)
+    game_field = entry.get("game")
+
+    def _matches_game_info(game_info: object) -> bool:
+        if game_info is None:
+            return False
+        for field_name in ("release_date", "developer", "publisher", "genre"):
+            value = getattr(game_info, field_name, "")
+            if isinstance(value, str):
+                value_key = _catalogue_search_key(value)
+                if needle in value_key:
+                    return True
+                if compact and compact in "".join(ch for ch in value_key if ch.isalnum()):
+                    return True
+        return False
+
+    if callable(title_matches_query) and isinstance(game_field, str) and game_field:
+        try:
+            if title_matches_query(game_field, needle):
+                return True
+        except Exception as exc:
+            log.warning("Could not inspect game title search metadata: %s", exc)
+
+    if callable(get_info) and isinstance(game_field, str) and game_field:
+        try:
+            if _matches_game_info(get_info(game_field)):
+                return True
+        except Exception as exc:
+            log.warning("Could not inspect browse game metadata for %s: %s", game_field, exc)
+
+    serial = entry.get("game_serial")
+    titles_for_serial = getattr(serial_db, "titles_for_serial", None)
+    if callable(titles_for_serial) and isinstance(serial, str) and serial.strip():
+        try:
+            titles = titles_for_serial(serial)
+        except Exception as exc:
+            log.warning("Could not resolve catalogue titles for serial %r: %s", serial, exc)
+        else:
+            if isinstance(titles, (list, tuple)):
+                for title in titles:
+                    if isinstance(title, str) and (
+                        needle in title.casefold()
+                        or (
+                            compact
+                            and compact in "".join(
+                                ch for ch in title.casefold() if ch.isalnum()
+                            )
+                        )
+                    ):
+                        return True
+                    if callable(title_matches_query) and isinstance(title, str):
+                        try:
+                            if title_matches_query(title, needle):
+                                return True
+                        except Exception as exc:
+                            log.warning("Could not inspect catalogue title metadata: %s", exc)
+                    if callable(get_info) and isinstance(title, str) and title:
+                        try:
+                            if _matches_game_info(get_info(title)):
+                                return True
+                        except Exception as exc:
+                            log.warning("Could not inspect browse game metadata for %s: %s", title, exc)
+    return False
+
+
+def search_catalogue(
+    entries: object,
+    query: object,
+    serial_db: Optional[object] = None,
+) -> List[dict]:
+    """Return catalogue entries matching *query*, preserving their input order."""
+    if not isinstance(entries, (list, tuple)):
+        return []
+    return [
+        entry
+        for entry in entries
+        if catalogue_matches_query(entry, query, serial_db)
+    ]
+
+
 def _normalise_url(url: str, *, preserve_fragment: bool = False) -> str:
     url = url.strip()
     if not url:

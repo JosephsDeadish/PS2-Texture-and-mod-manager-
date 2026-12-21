@@ -58,7 +58,7 @@ class SetupWizard(QDialog):
         self._original_config = config
         self.config = replace(config)
         self.setWindowTitle(f"{APP_NAME} — Setup")
-        self.setMinimumSize(680, 520)
+        self.setMinimumSize(400, 320)
         self.setModal(True)
         self._page_index = 0
         self._game_lib_scan_generation = 0
@@ -72,6 +72,7 @@ class SetupWizard(QDialog):
     # ------------------------------------------------------------------
 
     def _build_ui(self):
+        self.resize(680, 520)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
@@ -98,12 +99,16 @@ class SetupWizard(QDialog):
 
         # ---- Page stack ----
         self._stack = QStackedWidget()
-        self._stack.addWidget(self._page_welcome())
-        self._stack.addWidget(self._page_pcsx2())
-        self._stack.addWidget(self._page_advanced())
-        self._stack.addWidget(self._page_storage())
-        self._stack.addWidget(self._page_game_library())
-        self._stack.addWidget(self._page_done())
+        for page in (
+            self._page_welcome(), self._page_pcsx2(), self._page_advanced(),
+            self._page_storage(), self._page_game_library(), self._page_done(),
+        ):
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            scroll.setAccessibleName("Setup page content")
+            scroll.setWidget(page)
+            self._stack.addWidget(scroll)
         root.addWidget(self._stack, 1)
 
         # ---- Navigation ----
@@ -202,7 +207,7 @@ class SetupWizard(QDialog):
         layout.addWidget(_h("PCSX2 Folder Paths"))
         layout.addWidget(_p(
             "These paths are auto-filled if you selected a PCSX2 directory.\n"
-            "You can adjust them individually here."
+            "You can adjust them individually here. Scroll down to see every folder."
         ))
 
         self._tex_chooser = PathChooser("Textures:", "textures folder")
@@ -290,7 +295,8 @@ class SetupWizard(QDialog):
             f"Point {APP_NAME} to the folder where your PS2 disc images are stored\n"
             "(ISO, CHD, BIN, IMG …).  The app will scan for game serials so you can\n"
             "filter your mods to show only what's compatible with games you own.\n\n"
-            "You can skip this step and configure the folder later in Settings."
+            "You can skip this step and configure the folder later in Settings. "
+            "Scanning runs in the background; you can continue without waiting."
         ))
 
         self._game_lib_chooser = PathChooser("Game Library:", "folder containing .iso / .chd files")
@@ -306,6 +312,8 @@ class SetupWizard(QDialog):
         preview_row.addWidget(scan_btn)
         self._game_lib_count_lbl = QLabel("")
         self._game_lib_count_lbl.setStyleSheet("color: #7070a0; font-size: 12px;")
+        self._game_lib_count_lbl.setWordWrap(True)
+        self._game_lib_count_lbl.setTextFormat(Qt.TextFormat.PlainText)
         preview_row.addWidget(self._game_lib_count_lbl)
         preview_row.addStretch()
         layout.addLayout(preview_row)
@@ -327,16 +335,17 @@ class SetupWizard(QDialog):
 
     def _on_game_lib_changed(self, path: str):
         self._game_lib_scan_generation += 1
+        self._clear_game_lib_preview()
         if path:
             self._game_lib_scan_pending = (
                 self._game_lib_scan_generation, path
             )
-            self._game_lib_count_lbl.setText("  Waiting to scan selected folder…")
+            self._game_lib_count_lbl.setText("  Waiting for the previous scan to finish…")
+            self._update_setup_game_library_summary("🎮 Game Library: scan in progress…")
             self._start_game_lib_scan()
         else:
             self._game_lib_scan_pending = None
             self._game_lib_count_lbl.setText("  No folder selected")
-            self._clear_game_lib_preview()
             self._update_setup_game_library_summary("🎮 Game Library: not configured")
 
     def _scan_game_library(self):
@@ -362,7 +371,7 @@ class SetupWizard(QDialog):
         self._game_lib_scan_pending = None
         self._game_lib_scan_active = (generation, path)
         self._game_lib_scan_btn.setEnabled(False)
-        self._game_lib_count_lbl.setText("  Scanning disc images…")
+        self._game_lib_count_lbl.setText("  Scanning disc images in the background…")
         result = _SetupLibraryScanResult()
         result.finished.connect(self._on_game_lib_scan_finished)
 

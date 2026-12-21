@@ -110,24 +110,46 @@ def download_file(
     """
     if not isinstance(url, str) or not url.strip():
         raise DownloadError(f"Invalid download URL: {url!r}")
+    url = url.strip()
 
-    dest = Path(dest_path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        dest = Path(dest_path)
+    except (TypeError, ValueError, OSError) as exc:
+        raise DownloadError(f"Invalid download destination: {dest_path!r}") from exc
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise DownloadError(f"Could not create destination directory: {exc}") from exc
 
-    parsed = urllib.parse.urlparse(url)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        raise DownloadError(f"Invalid download timeout: {timeout!r}")
+
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except (TypeError, ValueError) as exc:
+        raise DownloadError(f"Invalid download URL: {url!r}") from exc
     if parsed.scheme not in ("http", "https"):
         raise DownloadError(f"Only http/https URLs are supported, got: {url!r}")
     if not parsed.netloc:
         raise DownloadError(f"Download URL must include a host, got: {url!r}")
 
+    staging_path: Optional[Path] = None
+
     def _remove_partial_file() -> None:
+        if staging_path is not None:
+            try:
+                staging_path.unlink(missing_ok=True)
+            except OSError as cleanup_exc:
+                logger.warning("Could not remove staging download %s: %s", staging_path, cleanup_exc)
+        # Retain backwards-compatible cleanup of a destination left by older
+        # callers or interrupted downloads (never remove an existing file).
         try:
-            dest.unlink(missing_ok=True)
+            if not dest.exists():
+                dest.unlink(missing_ok=True)
         except OSError as cleanup_exc:
             logger.warning("Could not remove partial download %s: %s", dest, cleanup_exc)
 
     try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
         with requests.get(
             url,
             stream=True,
@@ -147,8 +169,20 @@ def download_file(
             except (TypeError, ValueError) as exc:
                 logger.warning("Invalid Content-Length for %s: %r (%s)", url, content_length, exc)
                 total = 0
+            if total < 0:
+                total = 0
             received = 0
-            with open(dest, "wb") as f:
+            try:
+                fd, staging_name = tempfile.mkstemp(
+                    prefix=f".{dest.name}.",
+                    suffix=".part",
+                    dir=dest.parent,
+                )
+                os.close(fd)
+            except OSError as exc:
+                raise DownloadError(f"Could not create staging file: {exc}") from exc
+            staging_path = Path(staging_name)
+            with open(staging_path, "wb") as f:
                 first_chunk = True
                 for chunk in resp.iter_content(chunk_size=65536):
                     if not chunk:
@@ -169,6 +203,24 @@ def download_file(
                 raise DownloadError(
                     f"Server returned an empty response instead of a file.\nURL: {url}"
                 )
+            response_headers = {
+                str(key).lower(): str(value).lower()
+                for key, value in resp.headers.items()
+            }
+            content_encoding = response_headers.get("content-encoding", "").strip()
+            transfer_encoding = response_headers.get("transfer-encoding", "").strip()
+            if (
+                total
+                and received != total
+                and not content_encoding
+                and not transfer_encoding
+            ):
+                raise DownloadError(
+                    f"Download incomplete: received {received} bytes, expected {total} bytes.\n"
+                    f"URL: {url}"
+                )
+            os.replace(staging_path, dest)
+            staging_path = None
     except requests.RequestException as exc:
         logger.warning("Download failed for %s: %s", url, exc)
         _remove_partial_file()

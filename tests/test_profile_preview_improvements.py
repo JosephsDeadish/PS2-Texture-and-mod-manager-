@@ -1,0 +1,91 @@
+"""Focused tests for safer profile data and actionable apply previews."""
+
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from src.core.mod_profile import ModProfile
+from src.ui.widgets import ModProfilesDialog
+
+
+class TestProfileEnabledMods(unittest.TestCase):
+    def test_duplicate_enabled_ids_are_normalized_and_removed_completely(self):
+        profile = ModProfile.from_dict(
+            "HD",
+            {"enabled_mods": ["pack-a", "pack-a", "pack-b"]},
+        )
+        self.assertEqual(profile.enabled_mods, ["pack-a", "pack-b"])
+
+        profile.enabled_mods.extend(["pack-a", "pack-a"])
+        self.assertTrue(profile.remove_mod("pack-a"))
+        self.assertFalse(profile.is_mod_enabled("pack-a"))
+        self.assertEqual(profile.enabled_mods, ["pack-b"])
+
+
+class TestProfileApplyPreview(unittest.TestCase):
+    def test_details_name_mods_that_will_change(self):
+        dialog = ModProfilesDialog.__new__(ModProfilesDialog)
+        dialog._selected_profile = MagicMock(return_value="HD")
+        dialog._pm = MagicMock()
+        dialog._pm.get_profile.return_value = SimpleNamespace(
+            name="HD", description="", enabled_mods=["new"],
+        )
+        dialog._profile_preview = MagicMock(return_value=(
+            {
+                "new": SimpleNamespace(id="new", name="New Pack"),
+                "old": SimpleNamespace(id="old", name="Old Pack"),
+            },
+            {"new"},
+            set(),
+            [SimpleNamespace(id="new", name="New Pack")],
+            [SimpleNamespace(id="old", name="Old Pack")],
+        ))
+        dialog._apply_btn = MagicMock()
+        dialog._rename_btn = MagicMock()
+        dialog._dup_btn = MagicMock()
+        dialog._del_btn = MagicMock()
+        dialog._detail_text = MagicMock()
+        dialog._config = object()
+
+        ModProfilesDialog._on_selection_changed(dialog, 0)
+
+        preview = dialog._detail_text.setPlainText.call_args.args[0]
+        self.assertIn("Will enable 1: New Pack [new].", preview)
+        self.assertIn("Will disable 1: Old Pack [old].", preview)
+
+    def test_confirmation_lists_named_changes_and_escapes_markup(self):
+        dialog = ModProfilesDialog.__new__(ModProfilesDialog)
+        dialog._selected_profile = MagicMock(return_value="HD")
+        dialog._pm = MagicMock()
+        dialog._pm.get_profile.return_value = SimpleNamespace(enabled_mods=["new"])
+        dialog._profile_preview = MagicMock(return_value=(
+            {"new": object()},
+            {"new"},
+            set(),
+            [SimpleNamespace(id="new", name="New <Pack>")],
+            [SimpleNamespace(id="old", name="Old Pack")],
+        ))
+        dialog._config = object()
+
+        with patch("src.ui.widgets.QMessageBox.question", return_value=0) as question:
+            dialog._on_apply()
+
+        message = question.call_args.args[2]
+        self.assertIn("New &lt;Pack&gt; [new]", message)
+        self.assertIn("Old Pack [old]", message)
+        self.assertIn("Enable 1:", message)
+        self.assertIn("Disable 1:", message)
+
+    def test_change_list_is_bounded_and_reports_remaining_count(self):
+        mods = [SimpleNamespace(id=f"id-{i}", name=f"Mod {i}") for i in range(7)]
+        summary = ModProfilesDialog._profile_mod_names(mods)
+        self.assertEqual(
+            summary,
+            "Mod 0 [id-0], Mod 1 [id-1], Mod 2 [id-2], Mod 3 [id-3], "
+            "Mod 4 [id-4], and 2 more",
+        )
+        self.assertEqual(ModProfilesDialog._profile_mod_names([]), "none")
+
+
+if __name__ == "__main__":
+    unittest.main()

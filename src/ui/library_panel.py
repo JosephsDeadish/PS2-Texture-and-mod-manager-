@@ -1015,8 +1015,17 @@ class LibraryPanel(BasePanel):
         self._scan_status = QLabel()
         self._scan_status.setWordWrap(True)
         self._scan_status.setTextFormat(Qt.TextFormat.PlainText)
+        self._scan_status.setAccessibleName("Library scan status")
         self._scan_status.hide()
         content.addWidget(self._scan_status)
+        from PyQt6.QtWidgets import QProgressBar
+        self._scan_progress = QProgressBar()
+        self._scan_progress.setRange(0, 0)
+        self._scan_progress.setTextVisible(False)
+        self._scan_progress.setAccessibleName("Background scan in progress")
+        self._scan_progress.setToolTip("Scan duration is unknown; no percentage is available.")
+        self._scan_progress.hide()
+        content.addWidget(self._scan_progress)
         self._mod_feedback = QTextEdit()
         self._mod_feedback.setReadOnly(True)
         self._mod_feedback.setMaximumHeight(110)
@@ -1619,17 +1628,28 @@ class LibraryPanel(BasePanel):
             self.emit_status("Game library scan failed; use Scan Library to retry.")
 
     def _update_scan_status(self):
+        disc_active = bool(
+            self._scan_pending or (
+                self._scan_active
+                and self._scan_active[1] == getattr(self, "_scan_requested_path", None)
+            )
+        )
+        installed_active = bool(
+            getattr(self, "_installed_active", None) or getattr(self, "_installed_pending", None)
+        )
         if self._library_scan_error:
             message = (
                 f"Disc-image scan failed: {self._library_scan_error}\n"
                 "Showing previous results for this folder when available, plus tracked mods. "
                 "Check Settings and use Scan Library to retry."
             )
-        elif self._scan_active or self._scan_pending:
+        elif disc_active:
             message = (
                 "Scanning disc images in the background; you can use the library or switch views. "
-                "Existing cards remain available while this folder refreshes."
+                "Previous results for the same folder and tracked mods remain available."
             )
+            if self._scan_pending:
+                message += " The latest folder is queued until the current scan finishes."
         else:
             message = ""
         if getattr(self, "_installed_error", ""):
@@ -1637,11 +1657,16 @@ class LibraryPanel(BasePanel):
                 f"\nInstalled-content scan failed: {self._installed_error}\n"
                 "Tracked mods are still available. Use Scan Library to retry."
             )
-        elif getattr(self, "_installed_active", None) or getattr(self, "_installed_pending", None):
+        elif installed_active:
             message += "\nDiscovering installed content in the background; tracked mods remain available."
+            if self._installed_pending:
+                message += " The latest refresh is queued until the current scan finishes."
         message = message.lstrip("\n")
         self._scan_status.setText(message)
         self._scan_status.setVisible(bool(message))
+        progress = getattr(self, "_scan_progress", None)
+        if progress is not None:
+            progress.setVisible(disc_active or installed_active)
 
     # ------------------------------------------------------------------
     # DB-game helpers

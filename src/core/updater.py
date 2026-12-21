@@ -38,7 +38,7 @@ def _check_single_mod(mod: ModInfo) -> Tuple[str, Optional[bool]]:
 
     Only numeric dotted versions from GitHub's latest release are compared.
     """
-    if not mod.source_url:
+    if not isinstance(mod.source_url, str) or not mod.source_url.strip():
         return mod.id, None
 
     url = mod.source_url.strip()
@@ -51,7 +51,7 @@ def _check_single_mod(mod: ModInfo) -> Tuple[str, Optional[bool]]:
         is_github = (
             parsed.scheme in ("https", "http")
             and parsed.hostname is not None
-            and parsed.hostname == "github.com"
+            and parsed.hostname.lower() in ("github.com", "www.github.com")
         )
     except Exception as exc:
         logger.warning("Failed to inspect source URL for %s: %s", mod.id, exc)
@@ -65,16 +65,28 @@ def _check_single_mod(mod: ModInfo) -> Tuple[str, Optional[bool]]:
             # e.g. https://github.com/OWNER/REPO/… → API call
             parts = parsed.path.strip("/").split("/")
             if len(parts) >= 2:
-                owner = parts[0]
-                repo = parts[1]
+                owner = parts[0].strip()
+                repo = parts[1].strip()
+                if repo.endswith(".git"):
+                    repo = repo[:-4]
+                if not re.fullmatch(r"[A-Za-z0-9_.-]+", owner) or not re.fullmatch(r"[A-Za-z0-9_.-]+", repo):
+                    return mod.id, None
                 api_url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
                 req = urllib.request.Request(
                     api_url,
                     headers={"User-Agent": "PS2ModManager/1.0", "Accept": "application/json"},
                 )
                 with urllib.request.urlopen(req, timeout=8) as resp:
-                    data = json.loads(resp.read())
-                latest = _numeric_version(data.get("tag_name", ""))
+                    payload = resp.read()
+                if isinstance(payload, bytes):
+                    data = json.loads(payload.decode("utf-8"))
+                elif isinstance(payload, str):
+                    data = json.loads(payload)
+                else:
+                    data = None
+                if not isinstance(data, dict):
+                    return mod.id, None
+                latest = _numeric_version(data.get("tag_name"))
                 current = _numeric_version(mod.version)
                 if latest is not None and current is not None:
                     width = max(len(latest), len(current))
