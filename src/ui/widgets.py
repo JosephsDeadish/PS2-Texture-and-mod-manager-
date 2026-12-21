@@ -1107,6 +1107,7 @@ class TextureFilePickerDialog(QDialog):
         import ntpath
         import shutil
         import stat
+        import unicodedata
 
         def relative_path(value):
             if not isinstance(value, str) or not value or "\0" in value:
@@ -1124,7 +1125,8 @@ class TextureFilePickerDialog(QDialog):
             return Path(*parts)
 
         def key(path):
-            return os.path.normcase(str(path))
+            # Conservatively detect aliases even on case-sensitive filesystems.
+            return unicodedata.normalize("NFC", str(path).casefold())
 
         def check_components(path):
             path = Path(os.path.abspath(path))
@@ -1226,7 +1228,8 @@ class TextureFilePickerDialog(QDialog):
         for path_key, entries in groups.items():
             mod_ids = [item[0] for item in entries]
             label = str(entries[0][1])
-            if len(set(mod_ids)) != len(mod_ids):
+            if (len(set(mod_ids)) != len(mod_ids) or
+                    len({str(rel) for _, rel in entries}) != 1):
                 skip(label, "ambiguous duplicate destination")
                 continue
             path_decisions = decisions.get(path_key, [])

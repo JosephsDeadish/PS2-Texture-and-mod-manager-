@@ -72,6 +72,39 @@ class TextureExportTests(unittest.TestCase):
         self.assertEqual(len(result["errors"]), 50)
         self.assertEqual(result["errors_omitted"], 70)
 
+    def test_case_and_unicode_destination_aliases_are_ambiguous(self):
+        for first, second in (("Texture.png", "texture.png"),
+                              ("caf\u00e9.png", "cafe\u0301.png"),
+                              ("Stra\u00dfe.png", "STRASSE.png")):
+            with self.subTest(first=first, second=second):
+                self.mods["a"].files = []
+                self.mods["b"].files = []
+                self.put("a", first, b"a")
+                self.put("b", second, b"b")
+                self.choices = {("a", "b", first): "a"}
+                result = self.export()
+                self.assertEqual((result["copied"], result["skipped"]), (0, 1))
+                self.assertIn("ambiguous", result["errors"][0])
+                self.assertFalse(self.dest.exists())
+
+    def test_case_and_unicode_choices_map_to_the_same_destination(self):
+        self.put("a", "caf\u00e9.png", b"a")
+        self.put("b", "caf\u00e9.png", b"b")
+        self.choices = {("a", "b", "CAFE\u0301.PNG"): "b"}
+        result = self.export()
+        self.assertEqual((result["copied"], result["skipped"]), (1, 0))
+        self.assertEqual((self.dest / "caf\u00e9.png").read_bytes(), b"b")
+
+    def test_contradictory_alias_choices_are_not_silently_selected(self):
+        self.put("a", "caf\u00e9.png", b"a")
+        self.put("b", "caf\u00e9.png", b"b")
+        self.choices = {("a", "b", "caf\u00e9.png"): "a",
+                        ("a", "b", "CAFE\u0301.PNG"): "b"}
+        result = self.export()
+        self.assertEqual((result["copied"], result["skipped"]), (0, 1))
+        self.assertIn("conflicting winners", result["errors"][0])
+        self.assertFalse(self.dest.exists())
+
     def test_ambiguous_duplicates_and_three_way_cycles(self):
         for mod in "abc":
             self.put(mod, "shared.png", mod.encode())
