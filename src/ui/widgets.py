@@ -3992,7 +3992,7 @@ class BackupManagerDialog(QDialog):
         self._operation_details = details
         labels = {"list": "Reading backup archives…", "create": "Creating backup…",
                   "preview": "Checking restore destinations…",
-                  "restore": "Restoring backup…", "delete": "Deleting backup…"}
+                  "restore": "Preparing recovery snapshot and restoring backup…", "delete": "Deleting backup…"}
         self._status_label.setText(labels[kind])
         self._update_actions()
 
@@ -4070,13 +4070,16 @@ class BackupManagerDialog(QDialog):
                 "Non-file destinations may prevent restoration. "
                 "Preview is advisory: files and archive may change, and contents are not checked. "
                 "Mappings and path safety are checked again during restore. "
-                "Close PCSX2 first. There is no automatic undo; create a backup first if needed. "
+                "Close PCSX2 first. A recovery snapshot of existing mapped files is created "
+                "before restoring and requires extra disk space. Newly created files are listed "
+                "but not automatically removed. There is no automatic undo; a crash or later changes "
+                "may prevent a complete recovery. "
                 "Mod library flags and memory cards are not restored.",
                 details,
             ):
                 from src.core.backup_manager import restore_backup
                 self._start_operation(
-                    "restore", lambda: restore_backup(entry, config, detailed=True),
+                    "restore", lambda: restore_backup(entry, config, detailed=True, recovery=True),
                     f"Archive:\n{entry.path}\n\nDestination settings used:\n{destinations}",
                 )
             else:
@@ -4108,13 +4111,20 @@ class BackupManagerDialog(QDialog):
                 "\nFailed paths (up to 5):\n" + "\n".join(result.failed_paths)
                 if result.failed_paths else ""
             )
+            snapshot = (
+                f"\nRecovery snapshot: {result.recovery_path}\n"
+                "To recover manually, use manifest.json to copy each recovery file to its "
+                "destination. Entries marked absent did not exist before restore; review "
+                "them manually. No automatic rollback is performed."
+                if result.recovery_path else ""
+            )
             self._set_result(
                 f"Restore finished: {result.restored} restored, {result.failed} failed, "
                 f"{result.skipped} skipped.\n"
                 f"{recovery_note}"
                 "Skipped files include unknown destination folders and unsafe paths. "
                 "This does not change mod enabled flags."
-                f"{failed_paths}"
+                f"{failed_paths}{snapshot}"
             )
         elif result:
             self._set_result("Backup archive deleted.")

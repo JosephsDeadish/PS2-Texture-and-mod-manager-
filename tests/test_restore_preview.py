@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from src.core.backup_manager import (
-    BackupEntry, RestorePreview, _BACKUP_MANIFEST_COMMENT, preview_restore, restore_backup,
+    BackupEntry, RestorePreview, RestoreReport, _BACKUP_MANIFEST_COMMENT, preview_restore, restore_backup,
 )
 
 
@@ -142,6 +142,74 @@ class RestorePreviewTests(unittest.TestCase):
         self.assertFalse(original.exists())
         self.assertFalse(changed.exists())
 
+    def test_snapshot_preserves_overwritten_files_after_later_write_failure(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/existing", "renamed/new"])
+        original_replace = __import__("os").replace
+
+        def fail_second(source, destination):
+            if Path(destination) == self.dest / "new":
+                raise OSError("disk full")
+            return original_replace(source, destination)
+
+        with patch.dict(restore_backup.__globals__, {
+            "get_backup_dir": lambda config: self.root,
+        }), patch("os.replace", side_effect=fail_second):
+            report = restore_backup(self.entry, self.config, detailed=True, recovery=True)
+        self.assertEqual((report.restored, report.failed), (1, 1))
+        snapshot = Path(report.recovery_path)
+        manifest = json.loads((snapshot / "manifest.json").read_text())
+        first, second = manifest["files"]
+        self.assertEqual(first["destination"], str(existing))
+        self.assertEqual((snapshot / first["recovery_file"]).read_bytes(), b"old")
+        self.assertEqual(second["state"], "absent")
+        self.assertEqual(existing.read_bytes(), b"data")
+        self.assertFalse((self.dest / "new").exists())
+
+    def test_snapshot_failure_aborts_before_destination_writes(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/new", "renamed/existing"])
+        with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
+             patch("shutil.copy2", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                restore_backup(self.entry, self.config, recovery=True)
+        self.assertEqual(existing.read_bytes(), b"old")
+        self.assertFalse((self.dest / "new").exists())
+        self.assertFalse(list(self.root.glob("restore-recovery-*")))
+
+    def test_snapshot_verification_failure_aborts_before_writes(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/existing"])
+        with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
+             patch("filecmp.cmp", return_value=False):
+            with self.assertRaisesRegex(OSError, "verify recovery copy"):
+                restore_backup(self.entry, self.config, recovery=True)
+        self.assertEqual(existing.read_bytes(), b"old")
+        self.assertFalse(list(self.root.glob("restore-recovery-*")))
+
+    def test_destination_changed_after_snapshot_is_not_overwritten(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/existing"])
+        snapshot = restore_backup.__globals__["_create_restore_snapshot"]
+
+        def mutate(mappings, config):
+            result = snapshot(mappings, config)
+            existing.write_bytes(b"new external data")
+            return result
+
+        with patch.dict(restore_backup.__globals__, {
+            "get_backup_dir": lambda config: self.root,
+            "_create_restore_snapshot": mutate,
+        }):
+            report = restore_backup(self.entry, self.config, detailed=True, recovery=True)
+        self.assertEqual((report.restored, report.failed), (0, 1))
+        self.assertEqual(existing.read_bytes(), b"new external data")
+        self.assertTrue(Path(report.recovery_path, "manifest.json").is_file())
+
     def test_duplicates_in_unmapped_roots_do_not_block_safe_files(self):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
@@ -196,6 +264,22 @@ class RestorePreviewTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("PyQt6"), "PyQt6 is not installed")
 class RestorePreviewUiTests(unittest.TestCase):
+    def test_restore_result_shows_recovery_location(self):
+        from src.ui.widgets import BackupManagerDialog
+
+        dialog = BackupManagerDialog.__new__(BackupManagerDialog)
+        dialog._set_result = MagicMock()
+        dialog._update_actions = MagicMock()
+        dialog._refresh_list = MagicMock()
+        dialog._operation_details = ""
+        dialog._operation_finished(
+            "restore", RestoreReport(1, 1, 0, [], "/backups/restore-recovery-test"), "",
+        )
+        text = dialog._set_result.call_args.args[0]
+        self.assertIn("/backups/restore-recovery-test", text)
+        self.assertIn("manifest.json", text)
+        self.assertIn("No automatic rollback", text)
+
     def test_duplicate_destination_preview_blocks_confirmation(self):
         from src.ui.widgets import BackupManagerDialog
 
@@ -253,6 +337,7 @@ class RestorePreviewUiTests(unittest.TestCase):
             work()
         self.assertIs(restore.call_args.args[0], entry)
         self.assertEqual(restore.call_args.args[1].textures_path, "/original")
+        self.assertTrue(restore.call_args.kwargs["recovery"])
 
     def test_preview_failure_or_decline_never_restores(self):
         from src.ui.widgets import BackupManagerDialog

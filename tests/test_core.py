@@ -22847,7 +22847,7 @@ class TestBackupBrowser(unittest.TestCase):
             restore_work()
             self.assertIs(restore.call_args.args[0], self.first)
             self.assertEqual(restore.call_args.args[1].textures_path, "/pcsx2/textures")
-            self.assertEqual(restore.call_args.kwargs, {"detailed": True})
+            self.assertEqual(restore.call_args.kwargs, {"detailed": True, "recovery": True})
         self.assertIn(self.first.path, details)
         text, samples = self.d._confirm_action.call_args.args[1:]
         self.assertIn("no automatic undo", text)

@@ -250,6 +250,7 @@
 - Restore/delete require default-No confirmation. New backups record destination categories so restores follow current settings after folder renames; legacy archives match folder names. Ambiguous, unmatched, and unsafe paths are skipped
 - Restore validates every archive entry before changing destinations, including duplicate-name entries, then reports restored, failed, and skipped files. Failed entries leave existing destination files intact; successful restores may overwrite them, with no automatic undo. Close PCSX2 first; mod library flags and memory cards are not restored
 - Restore rejects archives when multiple entries map to the same destination; preview shows affected destinations. Choose another backup or inspect the archive before retrying.
+- Restores started in Backup Manager first create a recovery directory under `backups` with verified copies of existing mapped files and a `manifest.json` listing original destinations and previously absent files. This needs extra disk space; if snapshot creation fails, restore does not start. Recovery is manual: use the manifest to copy saved files back and review newly created files. It is not automatic rollback and cannot guarantee recovery after a crash or concurrent changes. Programmatic `restore_backup` callers must request `recovery=True` explicitly.
 - Keep the app open until file operations finish; closing the dialog is blocked during create/restore/delete. Restore integrity validation reads all archived payloads and may take time for large backups
 
 ---

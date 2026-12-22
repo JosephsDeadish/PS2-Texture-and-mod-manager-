@@ -32,9 +32,11 @@ from __future__ import annotations
 
 import logging
 import datetime
+import filecmp
 import json
 import os
 import shutil
+import stat
 import tempfile
 import zipfile
 from dataclasses import dataclass, field
@@ -100,6 +102,7 @@ class RestoreReport:
     failed: int = 0
     skipped: int = 0
     failed_paths: list[str] = field(default_factory=list)
+    recovery_path: str = ""
 
 
 @dataclass
@@ -467,6 +470,53 @@ def _duplicate_restore_destinations(mappings):
     return duplicates
 
 
+def _destination_identity(path):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _create_restore_snapshot(mappings, config):
+    """Save the pre-restore state and a manual recovery manifest."""
+    directory = Path(tempfile.mkdtemp(prefix="restore-recovery-", dir=get_backup_dir(config)))
+    identities = {}
+    records = []
+    try:
+        for index, (info, destination) in enumerate(mappings):
+            if destination is None:
+                continue
+            before = _destination_identity(destination)
+            identities[destination] = before
+            record = {"archive_entry": info.filename, "destination": str(destination)}
+            if before is None:
+                record["state"] = "absent"
+            elif stat.S_ISREG(before[2]):
+                name = f"{index:08d}.backup"
+                copy = directory / name
+                shutil.copy2(destination, copy)
+                if (not filecmp.cmp(destination, copy, shallow=False)
+                        or _destination_identity(destination) != before):
+                    raise OSError(f"Could not verify recovery copy of {destination}")
+                record.update(state="file", recovery_file=name)
+            else:
+                record["state"] = "non-file"
+            records.append(record)
+        with (directory / "manifest.json").open("x", encoding="utf-8") as manifest:
+            json.dump({"version": 1, "files": records}, manifest, indent=2)
+            manifest.flush()
+            os.fsync(manifest.fileno())
+        return str(directory), identities
+    except Exception:
+        try:
+            shutil.rmtree(directory)
+        except OSError as cleanup_exc:
+            logger.warning("Could not remove incomplete restore snapshot %s: %s", directory, cleanup_exc)
+        raise
+
+
 def preview_restore(entry: BackupEntry, config) -> RestorePreview:
     """Inspect ZIP metadata and destination state without reading file payloads.
 
@@ -499,7 +549,9 @@ def preview_restore(entry: BackupEntry, config) -> RestorePreview:
     return preview
 
 
-def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int | RestoreReport:
+def restore_backup(
+    entry: BackupEntry, config, *, detailed: bool = False, recovery: bool = False,
+) -> int | RestoreReport:
     """Restore mapped files, rechecking archive mappings and path safety.
 
     Returns the number restored, or a RestoreReport when detailed is True.
@@ -513,6 +565,7 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
     failures = 0
     skipped = 0
     failed_paths: list[str] = []
+    recovery_path = ""
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
             # Validate each ZipInfo separately: testzip() opens entries by
@@ -528,6 +581,9 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
                     f"Backup contains multiple entries targeting {len(duplicates)} "
                     "destination(s); restore aborted before changing files."
                 )
+            identities = {}
+            if recovery and any(destination is not None for _, destination in mappings):
+                recovery_path, identities = _create_restore_snapshot(mappings, config)
             for (info, planned_dest), (_current_info, dest_file) in zip(
                 mappings, _restore_mappings(zf, config)
             ):
@@ -540,6 +596,9 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
                     continue
                 temp_path = None
                 try:
+                    if (recovery and identities[dest_file] is not None
+                            and not stat.S_ISREG(identities[dest_file][2])):
+                        raise OSError("Destination is not a regular file; not overwritten")
                     dest_file.parent.mkdir(parents=True, exist_ok=True)
                     with zf.open(info) as src:
                         with tempfile.NamedTemporaryFile(
@@ -547,6 +606,8 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
                         ) as dst:
                             temp_path = Path(dst.name)
                             shutil.copyfileobj(src, dst)
+                    if recovery and _destination_identity(dest_file) != identities[dest_file]:
+                        raise OSError("Destination changed after the recovery snapshot; not overwritten")
                     os.replace(temp_path, dest_file)
                 except Exception as exc:
                     failures += 1
@@ -568,6 +629,8 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
                 restored += 1
     except Exception as exc:
         logger.warning("Failed to restore backup archive %s: %s", zip_path, exc)
+        if recovery_path:
+            raise RuntimeError(f"{exc}\nRecovery snapshot: {recovery_path}") from exc
         raise
 
     if failures:
@@ -578,7 +641,7 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
             failures,
         )
 
-    return RestoreReport(restored, failures, skipped, failed_paths) if detailed else restored
+    return RestoreReport(restored, failures, skipped, failed_paths, recovery_path) if detailed else restored
 
 
 def delete_backup(entry: BackupEntry) -> bool:
