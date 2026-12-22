@@ -76,13 +76,110 @@ jobs:
                            -DestinationPath dist\PS2ModManager-Windows.zip
 
       # ────────────────────────────────────────────────────────────────
-      # 7. Upload build artifact (always available in Actions tab)
+      # 7. Smoke-test the extracted distribution with disposable application data
+      # ────────────────────────────────────────────────────────────────
+      - name: Smoke test packaged GUI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP ("ps2-smoke-" + [guid]::NewGuid().ToString('N'))
+          $appDir = Join-Path $root 'app'
+          $homeDir = Join-Path $root 'home'
+          $process = $null
+          try {
+            New-Item -ItemType Directory -Path $appDir, $homeDir,
+              (Join-Path $homeDir 'AppData\Roaming'),
+              (Join-Path $homeDir 'AppData\Local'),
+              (Join-Path $root 'temp') -Force | Out-Null
+            Expand-Archive -LiteralPath 'dist\PS2ModManager-Windows.zip' -DestinationPath $appDir
+            # Avoid the interactive setup wizard, PCSX2 discovery, and update checks.
+            '{"first_run":false,"check_updates_on_start":false}' |
+              Set-Content -LiteralPath (Join-Path $appDir 'config.json') -Encoding utf8
+            $env:USERPROFILE = $homeDir
+            $env:HOME = $homeDir
+            $env:HOMEDRIVE = [IO.Path]::GetPathRoot($homeDir).TrimEnd('\')
+            $env:HOMEPATH = $homeDir.Substring($env:HOMEDRIVE.Length)
+            $env:HOMESHARE = ''
+            $env:APPDATA = Join-Path $homeDir 'AppData\Roaming'
+            $env:LOCALAPPDATA = Join-Path $homeDir 'AppData\Local'
+            $env:PUBLIC = Join-Path $homeDir 'Public'
+            $env:PROGRAMDATA = Join-Path $homeDir 'ProgramData'
+            $env:ALLUSERSPROFILE = $env:PROGRAMDATA
+            $env:OneDrive = Join-Path $homeDir 'OneDrive'
+            $env:OneDriveConsumer = $env:OneDrive
+            $env:OneDriveCommercial = $env:OneDrive
+            $env:XDG_CONFIG_HOME = Join-Path $homeDir '.config'
+            $env:XDG_DATA_HOME = Join-Path $homeDir '.local\share'
+            $env:XDG_CACHE_HOME = Join-Path $homeDir '.cache'
+            $env:TEMP = Join-Path $root 'temp'
+            $env:TMP = $env:TEMP
+            $env:QT_QPA_PLATFORM = 'windows'
+
+            $exe = Join-Path $appDir 'PS2ModManager.exe'
+            $process = Start-Process -FilePath $exe -WorkingDirectory $appDir -PassThru
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $visibleSince = $null
+            while ($clock.Elapsed.TotalSeconds -lt 120) {
+              if ($process.WaitForExit(250)) {
+                throw "Packaged EXE exited before the smoke test completed (exit code $($process.ExitCode))."
+              }
+              $process.Refresh()
+              if ($process.MainWindowHandle -ne [IntPtr]::Zero -and
+                  $process.MainWindowTitle -eq 'PS2 Mod Manager') {
+                if ($null -eq $visibleSince) { $visibleSince = $clock.Elapsed }
+                if (($clock.Elapsed - $visibleSince).TotalSeconds -ge 5) { break }
+              } else {
+                $visibleSince = $null
+              }
+            }
+            if ($null -eq $visibleSince -or
+                ($clock.Elapsed - $visibleSince).TotalSeconds -lt 5) {
+              throw 'Timed out waiting for the packaged main window to remain visible.'
+            }
+            if (-not $process.CloseMainWindow()) {
+              throw 'Could not request the packaged main window to close.'
+            }
+            if (-not $process.WaitForExit(15000)) {
+              throw 'Timed out waiting for the packaged EXE to exit.'
+            }
+            if ($process.ExitCode -ne 0) {
+              throw "Packaged EXE exited with code $($process.ExitCode)."
+            }
+            Write-Host 'Packaged main window started and closed successfully.'
+          } finally {
+            if ($null -ne $process) {
+              $process.Refresh()
+              if (-not $process.HasExited) {
+                $process.Kill($true)
+                $process.WaitForExit()
+              }
+              $process.Dispose()
+            }
+            if (Test-Path -LiteralPath $root) {
+              Remove-Item -LiteralPath $root -Recurse -Force
+            }
+          }
+
+      # ────────────────────────────────────────────────────────────────
+      # 8. Generate a checksum for the exact ZIP being uploaded
+      # ────────────────────────────────────────────────────────────────
+      - name: Generate SHA256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -LiteralPath 'dist\PS2ModManager-Windows.zip' -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  PS2ModManager-Windows.zip" |
+            Set-Content -LiteralPath 'dist\PS2ModManager-Windows.zip.sha256' -Encoding ascii
+
+      # ────────────────────────────────────────────────────────────────
+      # 9. Upload build artifact (always available in Actions tab)
       # ────────────────────────────────────────────────────────────────
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: PS2ModManager-Windows
-          path: dist/PS2ModManager-Windows.zip
+          path: |
+            dist/PS2ModManager-Windows.zip
+            dist/PS2ModManager-Windows.zip.sha256
           if-no-files-found: error
           retention-days: 30
 
@@ -122,6 +219,8 @@ jobs:
 
             ---
             ❤ [Support the developer on Patreon](https://www.patreon.com/c/DeadOnTheInside)
-          files: dist/PS2ModManager-Windows.zip
+          files: |
+            dist/PS2ModManager-Windows.zip
+            dist/PS2ModManager-Windows.zip.sha256
           draft: false
           prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}

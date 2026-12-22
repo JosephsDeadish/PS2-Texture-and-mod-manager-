@@ -15,6 +15,7 @@ Public API::
         list_backups,
         preview_restore,
         restore_backup,
+        recover_restore_snapshot,
         delete_backup,
     )
 
@@ -25,6 +26,11 @@ Public API::
         print(e.created_at, e.label)
 
     restore_backup(entry, config)
+
+    # There is no GUI action for interrupted restore recovery yet. Callers can
+    # find a durable snapshot and invoke the guarded API explicitly:
+    # for snapshot_path in get_backup_dir(config).glob("restore-recovery-*"):
+    # recover_restore_snapshot(snapshot_path, entry, config)
     delete_backup(entry)
 """
 
@@ -33,11 +39,13 @@ from __future__ import annotations
 import logging
 import datetime
 import errno
+import hashlib
 import json
 import os
 import secrets
 import shutil
 import stat
+import sys
 import tempfile
 import zipfile
 from dataclasses import dataclass, field
@@ -622,6 +630,7 @@ def _parent_still_matches(path, parent_fd):
 
 def _stage_restore_file(
     destination, expected_identity, write_contents, finalize_output=None, verify_output=None,
+    before_publish=None,
 ):
     """Stage and atomically publish a restore file without following parent links."""
     destination = Path(destination)
@@ -661,6 +670,8 @@ def _stage_restore_file(
             if finalize_output is not None:
                 finalize_output(output)
             os.fsync(output.fileno())
+            if before_publish is not None:
+                before_publish(output)
 
         if not _parent_still_matches(destination.parent, parent_fd):
             raise OSError("Destination parent changed during restore")
@@ -771,6 +782,72 @@ def _sync_directory(path):
         logger.warning("Directory sync is not supported for %s: %s", path, exc)
 
 
+def _sha256_file(path):
+    """Hash a regular file without following its final path component."""
+    descriptor = os.open(
+        path,
+        os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0),
+    )
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"Expected a regular file: {path}")
+        digest = hashlib.sha256()
+        with os.fdopen(descriptor, "rb") as source:
+            descriptor = None
+            while True:
+                chunk = source.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+            if _stat_identity(os.fstat(source.fileno())) != _stat_identity(info):
+                raise OSError(f"File changed while being verified: {path}")
+        return digest.hexdigest()
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def _destination_sha256(path, expected_identity):
+    """Hash a destination through its opened parent, refusing links and races."""
+    path = Path(path)
+    parent_fd = _open_restore_parent(path.parent)
+    source_fd = None
+    try:
+        if _identity_at(parent_fd, path.name, path) != expected_identity:
+            raise OSError(f"Destination changed during recovery: {path}")
+        if expected_identity is None:
+            return None
+        if not stat.S_ISREG(expected_identity[2]):
+            raise OSError(f"Destination is not a regular file: {path}")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        source_fd = (
+            os.open(path.name, flags, dir_fd=parent_fd)
+            if parent_fd is not None else os.open(path, flags)
+        )
+        source_stat = os.fstat(source_fd)
+        if not stat.S_ISREG(source_stat.st_mode) or _stat_identity(source_stat) != expected_identity:
+            raise OSError(f"Destination changed during recovery: {path}")
+        digest = hashlib.sha256()
+        with os.fdopen(source_fd, "rb") as source:
+            source_fd = None
+            while True:
+                chunk = source.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+            if _stat_identity(os.fstat(source.fileno())) != expected_identity:
+                raise OSError(f"Destination changed during recovery: {path}")
+        if not _parent_still_matches(path.parent, parent_fd):
+            raise OSError(f"Destination parent changed during recovery: {path}")
+        return digest.hexdigest()
+    finally:
+        if source_fd is not None:
+            os.close(source_fd)
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
 def _rollback_restore_file(destination, before, restored_identity, recovery_file=None):
     if restored_identity is None:
         raise OSError("Cannot verify destination state after restore; manual recovery is required")
@@ -814,7 +891,7 @@ def _rollback_restore_file(destination, before, restored_identity, recovery_file
     )
 
 
-def _create_restore_snapshot(mappings, config):
+def _create_restore_snapshot(mappings, config, restore_digests):
     """Save the pre-restore state and a manual recovery manifest."""
     directory = Path(tempfile.mkdtemp(prefix="restore-recovery-", dir=get_backup_dir(config)))
     identities = {}
@@ -825,7 +902,13 @@ def _create_restore_snapshot(mappings, config):
                 continue
             before = _destination_identity(destination)
             identities[destination] = before
-            record = {"archive_entry": info.filename, "destination": str(destination)}
+            record = {
+                "archive_entry": info.filename,
+                "destination": str(destination),
+                "restore_sha256": (
+                    restore_digests[id(info)] if restore_digests is not None else ""
+                ),
+            }
             if before is None:
                 record["state"] = "absent"
             elif stat.S_ISREG(before[2]):
@@ -835,13 +918,16 @@ def _create_restore_snapshot(mappings, config):
                 with copy.open("rb") as recovery_file:
                     os.fsync(recovery_file.fileno())
                 record.update(state="file", recovery_file=name)
+                if restore_digests is not None:
+                    record["before_sha256"] = _sha256_file(copy)
             else:
                 record["state"] = "non-file"
             records.append(record)
         with (directory / "manifest.json").open("x", encoding="utf-8") as manifest:
-            json.dump({"version": 1, "files": records}, manifest, indent=2)
+            json.dump({"version": 3, "files": records}, manifest, indent=2)
             manifest.flush()
             os.fsync(manifest.fileno())
+        (directory / "commits.jsonl").open("x").close()
         _sync_directory(directory)
         _sync_directory(directory.parent)
         return str(directory), identities
@@ -851,6 +937,309 @@ def _create_restore_snapshot(mappings, config):
         except OSError as cleanup_exc:
             logger.warning("Could not remove incomplete restore snapshot %s: %s", directory, cleanup_exc)
         raise
+
+
+def _recovery_file_identity(info):
+    """Return identity fields stable across the staged file's atomic rename."""
+    if not isinstance(info.st_ino, int) or info.st_ino <= 0:
+        return None
+    return [info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns]
+
+
+def _matches_recovery_file_identity(expected, current):
+    return (
+        isinstance(expected, list)
+        and len(expected) == 5
+        and all(type(value) is int for value in expected)
+        and expected[1] > 0
+        and current[1] > 0
+        and expected == _recovery_file_identity_from_stat(current)
+    )
+
+
+def _recovery_file_identity_from_stat(identity):
+    return [identity[0], identity[1], identity[2], identity[3], identity[4]]
+
+
+def _append_recovery_journal(snapshot_dir, archive_entry, destination, identity):
+    """Durably record ownership before publishing a staged restore file."""
+    path = Path(snapshot_dir) / "commits.jsonl"
+    flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError("Restore recovery journal is not a regular file")
+        encoded = (
+            json.dumps(
+                {"archive_entry": archive_entry, "destination": destination, "identity": identity},
+                separators=(",", ":"),
+            ).encode("utf-8") + b"\n"
+        )
+        remaining = memoryview(encoded)
+        while remaining:
+            written = os.write(descriptor, remaining)
+            if written <= 0:
+                raise OSError("Could not write restore recovery journal")
+            remaining = remaining[written:]
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _supports_interrupted_restore_recovery():
+    return (
+        sys.platform.startswith("linux")
+        and os.name == "posix"
+        and hasattr(os, "O_NOFOLLOW")
+        and os.open in os.supports_dir_fd
+    )
+
+
+def _read_recovery_journal(snapshot_dir, mapped):
+    path = Path(snapshot_dir) / "commits.jsonl"
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or path.is_symlink():
+        raise ValueError("Restore recovery journal is not a regular file")
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        if _stat_identity(os.fstat(descriptor)) != _stat_identity(info):
+            raise OSError("Restore recovery journal changed while being opened")
+        journal = {}
+        with os.fdopen(descriptor, "rb") as source:
+            descriptor = None
+            while True:
+                line = source.readline()
+                if not line or not line.endswith(b"\n"):
+                    break
+                try:
+                    record = json.loads(line)
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ValueError("Restore recovery journal contains an invalid entry") from exc
+                if not isinstance(record, dict):
+                    raise ValueError("Restore recovery journal contains an invalid entry")
+                key = (record.get("archive_entry"), record.get("destination"))
+                identity = record.get("identity")
+                if (
+                    not all(isinstance(part, str) for part in key)
+                    or key not in mapped
+                    or key in journal
+                    or (
+                        identity is not None
+                        and (
+                            not isinstance(identity, list)
+                            or len(identity) != 5
+                            or not all(type(value) is int for value in identity)
+                            or identity[1] <= 0
+                        )
+                    )
+                ):
+                    raise ValueError("Restore recovery journal contains an invalid or duplicate identity")
+                journal[key] = identity
+            if _stat_identity(os.fstat(source.fileno())) != _stat_identity(info):
+                raise OSError("Restore recovery journal changed while being read")
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    return journal
+
+
+def recover_restore_snapshot(snapshot_path, entry: BackupEntry, config) -> int:
+    """Roll back an interrupted restore from its durable recovery snapshot.
+
+    Use a ``restore-recovery-*`` directory under ``get_backup_dir(config)``,
+    along with the same archive entry and configuration used for the restore.
+    Version-3 snapshots append and sync each staged file's identity before
+    publishing it. Only a destination matching that identity and the archived
+    payload is considered owned by the interrupted restore; already recovered
+    files are left alone, and unexpected concurrent changes are preserved
+    with an error. Re-running this operation after another interruption is
+    safe. Older snapshots remain untouched for existing manual recovery
+    workflows, but lack the journal needed for this guarded operation.
+
+    On Linux, recovery-mode restore hashes the archive and durably journals
+    each staged file before publication. This is O(total archive bytes +
+    mapped files), with one additional journal fsync per restored file;
+    storage latency can therefore be significant for very large archives.
+    Ordinary ``recovery=False`` restores do not hash payloads or write a
+    journal. Other platforms retain the manual snapshot but automatic
+    interrupted recovery is disabled until separately tested.
+    There is currently no GUI workflow for this helper: callers must locate
+    the snapshot directory and invoke this API explicitly.
+
+    The snapshot is retained for inspection/manual recovery. Returns the
+    number of files changed.
+    """
+    if not _supports_interrupted_restore_recovery():
+        raise NotImplementedError(
+            "Automatic interrupted-restore recovery is currently validated only on Linux; "
+            "the durable snapshot remains available for manual recovery."
+        )
+    snapshot_dir = Path(snapshot_path)
+    backup_dir = Path(get_backup_dir(config)).resolve()
+    snapshot_info = snapshot_dir.lstat()
+    if (
+        not stat.S_ISDIR(snapshot_info.st_mode)
+        or snapshot_dir.is_symlink()
+        or not snapshot_dir.name.startswith("restore-recovery-")
+        or snapshot_dir.resolve().parent != backup_dir
+    ):
+        raise ValueError(
+            "Restore snapshot must be a plain restore-recovery-* directory "
+            "in the backup directory"
+        )
+
+    manifest_path = snapshot_dir / "manifest.json"
+    if not stat.S_ISREG(manifest_path.lstat().st_mode) or manifest_path.is_symlink():
+        raise ValueError("Restore snapshot manifest is not a regular file")
+    with manifest_path.open("r", encoding="utf-8") as source:
+        manifest = json.load(source)
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("version") != 3
+        or not isinstance(manifest.get("files"), list)
+    ):
+        raise ValueError("Snapshot is not a supported, verifiable version-3 restore snapshot")
+    if not Path(entry.path).is_file():
+        raise FileNotFoundError(f"Backup archive not found: {entry.path}")
+
+    with zipfile.ZipFile(entry.path, "r") as zf:
+        archive_digests = {}
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            digest = hashlib.sha256()
+            with zf.open(info) as source:
+                while True:
+                    chunk = source.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+            archive_digests[id(info)] = digest.hexdigest()
+        mappings = list(_restore_mappings(zf, config))
+        if _duplicate_restore_destinations(mappings):
+            raise ValueError("Backup has duplicate restore destinations; snapshot recovery is unsafe")
+        mapped = {
+            (info.filename, str(destination)): archive_digests[id(info)]
+            for info, destination in mappings
+            if destination is not None
+        }
+    journal = _read_recovery_journal(snapshot_dir, mapped)
+
+    records = manifest["files"]
+    if not all(
+        isinstance(record, dict)
+        and isinstance(record.get("archive_entry"), str)
+        and isinstance(record.get("destination"), str)
+        for record in records
+    ):
+        raise ValueError("Restore snapshot contains an invalid file record")
+    manifest_keys = [
+        (record["archive_entry"], record["destination"])
+        for record in records
+    ]
+    if len(set(manifest_keys)) != len(manifest_keys) or set(manifest_keys) != set(mapped):
+        raise ValueError("Snapshot destinations no longer match the archive and configuration")
+
+    actions = []
+    for record in records:
+        key = (record["archive_entry"], record["destination"])
+        archive_digest = mapped[key]
+        if record.get("restore_sha256") != archive_digest:
+            raise ValueError("Backup payload changed since the recovery snapshot was created")
+
+        destination = Path(record["destination"])
+        current_identity = _destination_identity(destination)
+        current_digest = (
+            _destination_sha256(destination, current_identity)
+            if current_identity is not None and stat.S_ISREG(current_identity[2])
+            else None
+        )
+        state = record.get("state")
+        if state == "absent":
+            if current_identity is None:
+                continue
+            if (
+                current_digest != archive_digest
+                or not _matches_recovery_file_identity(
+                    journal.get(key), current_identity,
+                )
+            ):
+                raise OSError(f"Destination changed after interruption; not removed: {destination}")
+            actions.append(("remove", destination, current_identity, None))
+        elif state == "file":
+            name = record.get("recovery_file")
+            if not isinstance(name, str) or Path(name).name != name or not name.endswith(".backup"):
+                raise ValueError("Restore snapshot contains an unsafe recovery file name")
+            recovery_file = snapshot_dir / name
+            recovery_info = recovery_file.lstat()
+            if not stat.S_ISREG(recovery_info.st_mode) or recovery_file.is_symlink():
+                raise ValueError("Restore snapshot recovery copy is not a regular file")
+            before_digest = record.get("before_sha256")
+            if _sha256_file(recovery_file) != before_digest:
+                raise ValueError(f"Recovery copy failed verification: {recovery_file}")
+            if current_identity is None:
+                raise OSError(f"Destination changed after interruption; not restored: {destination}")
+            journal_identity = journal.get(key)
+            identity_matches = _matches_recovery_file_identity(journal_identity, current_identity)
+            if current_digest == before_digest and not identity_matches:
+                if key not in journal:
+                    continue
+                if (
+                    isinstance(journal_identity, list)
+                    and journal_identity[1] > 0
+                    and current_identity[1] > 0
+                ):
+                    continue
+                raise OSError(f"Cannot establish destination ownership after interruption: {destination}")
+            if current_digest != archive_digest or not identity_matches:
+                raise OSError(f"Destination changed after interruption; not overwritten: {destination}")
+            actions.append(("restore", destination, current_identity, recovery_file))
+        elif state == "non-file":
+            if current_identity is None or stat.S_ISREG(current_identity[2]):
+                raise OSError(f"Non-file destination changed after interruption: {destination}")
+        else:
+            raise ValueError(f"Snapshot contains an unknown state for {destination}")
+
+    changed = 0
+    for action, destination, expected_identity, recovery_file in actions:
+        if action == "remove":
+            _remove_restored_file(destination, expected_identity)
+        else:
+            recovery_info = recovery_file.stat()
+
+            def write_snapshot(staged):
+                with recovery_file.open("rb") as source:
+                    shutil.copyfileobj(source, staged)
+
+            def finalize_snapshot(staged):
+                if hasattr(os, "fchmod"):
+                    os.fchmod(staged.fileno(), recovery_info.st_mode & 0o7777)
+                if os.utime in os.supports_fd:
+                    os.utime(
+                        staged.fileno(),
+                        ns=(recovery_info.st_atime_ns, recovery_info.st_mtime_ns),
+                    )
+
+            def verify_snapshot(staged):
+                staged.seek(0)
+                with recovery_file.open("rb") as source:
+                    while True:
+                        staged_chunk = staged.read(1024 * 1024)
+                        source_chunk = source.read(1024 * 1024)
+                        if staged_chunk != source_chunk:
+                            raise OSError(f"Could not verify recovery copy for {destination}")
+                        if not source_chunk:
+                            break
+
+            _stage_restore_file(
+                destination,
+                expected_identity,
+                write_snapshot,
+                finalize_output=finalize_snapshot,
+                verify_output=verify_snapshot,
+            )
+        changed += 1
+    return changed
 
 
 def preview_restore(entry: BackupEntry, config) -> RestorePreview:
@@ -910,10 +1299,19 @@ def restore_backup(
         with zipfile.ZipFile(zip_path, "r") as zf:
             # Validate each ZipInfo separately: testzip() opens entries by
             # filename and can miss a corrupt entry when names are duplicated.
+            journal_enabled = recovery and _supports_interrupted_restore_recovery()
+            restore_digests = {} if journal_enabled else None
             for info in zf.infolist():
+                digest = hashlib.sha256() if journal_enabled else None
                 with zf.open(info) as source:
-                    while source.read(1024 * 1024):
-                        pass
+                    while True:
+                        chunk = source.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        if digest is not None:
+                            digest.update(chunk)
+                if digest is not None:
+                    restore_digests[id(info)] = digest.hexdigest()
             mappings = list(_restore_mappings(zf, config))
             duplicates = _duplicate_restore_destinations(mappings)
             if duplicates:
@@ -924,7 +1322,9 @@ def restore_backup(
             _check_restore_space(mappings, config, recovery=recovery)
             identities = {}
             if recovery and any(destination is not None for _, destination in mappings):
-                recovery_path, identities = _create_restore_snapshot(mappings, config)
+                recovery_path, identities = _create_restore_snapshot(
+                    mappings, config, restore_digests,
+                )
                 snapshot_files = {
                     destination: Path(recovery_path) / f"{index:08d}.backup"
                     for index, (_info, destination) in enumerate(mappings)
@@ -950,7 +1350,21 @@ def restore_backup(
                     def write_member(dst):
                         with zf.open(info) as src:
                             shutil.copyfileobj(src, dst)
-                    restored_identity = _stage_restore_file(dest_file, expected, write_member)
+                    def journal_staged_output(staged):
+                        if journal_enabled:
+                            _append_recovery_journal(
+                                recovery_path,
+                                info.filename,
+                                str(dest_file),
+                                _recovery_file_identity(os.fstat(staged.fileno())),
+                            )
+
+                    restored_identity = _stage_restore_file(
+                        dest_file,
+                        expected,
+                        write_member,
+                        before_publish=journal_staged_output if recovery else None,
+                    )
                     if recovery:
                         committed.append((dest_file, restored_identity))
                     restored += 1

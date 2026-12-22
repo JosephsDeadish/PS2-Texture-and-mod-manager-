@@ -1,12 +1,19 @@
 """Whole-card restore safety checks."""
 
+import errno
+import stat
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from src.core.memory_card import MC_SUPERBLOCK_MAGIC, MemoryCardError, restore_memcard
+from src.core.memory_card import (
+    MC_SUPERBLOCK_MAGIC,
+    MemoryCardError,
+    backup_memcard,
+    restore_memcard,
+)
 
 
 class MemoryCardRestoreTests(unittest.TestCase):
@@ -23,6 +30,196 @@ class MemoryCardRestoreTests(unittest.TestCase):
 
     def restore(self):
         return restore_memcard(str(self.source), str(self.destination))
+
+    def test_backup_memcard_verifies_complete_copy_before_returning(self):
+        from src.core import memory_card
+
+        events = []
+        original_compare = memory_card._card_copies_match
+
+        def verify(first, second):
+            events.append("verify")
+            return original_compare(first, second)
+
+        def record_fsync(fd):
+            events.append(
+                "directory-fsync"
+                if stat.S_ISDIR(memory_card.os.fstat(fd).st_mode)
+                else "file-fsync"
+            )
+
+        with patch("src.core.memory_card.os.fsync", side_effect=record_fsync), \
+             patch("src.core.memory_card._card_copies_match", side_effect=verify):
+            recovery = Path(backup_memcard(str(self.destination), str(self.root / "backups")))
+        self.assertEqual(recovery.read_bytes(), self.old)
+        expected_events = ["file-fsync"]
+        if memory_card.os.name == "posix":
+            expected_events.extend(["directory-fsync", "directory-fsync"])
+        expected_events.append("verify")
+        self.assertEqual(events, expected_events)
+
+    def test_backup_memcard_reports_and_preserves_a_corrupt_unverified_copy(self):
+        from src.core import memory_card
+
+        original_copy = memory_card.shutil.copyfileobj
+
+        def corrupt_copy(source, output, *args, **kwargs):
+            original_copy(source, output, *args, **kwargs)
+            output.seek(0)
+            output.write(b"X")
+
+        with patch("src.core.memory_card.shutil.copyfileobj", side_effect=corrupt_copy):
+            with self.assertRaisesRegex(MemoryCardError, "unverified backup, do not rely on it") as error:
+                backup_memcard(str(self.destination), str(self.root / "backups"))
+        backups = list((self.root / "backups").iterdir())
+        self.assertEqual(len(backups), 1)
+        self.assertIn(str(backups[0]), str(error.exception))
+        self.assertNotEqual(backups[0].read_bytes(), self.old)
+
+    def test_backup_memcard_rejects_source_changed_during_copy(self):
+        from src.core import memory_card
+
+        original_copy = memory_card.shutil.copyfileobj
+
+        def change_source_after_copy(source, output, *args, **kwargs):
+            original_copy(source, output, *args, **kwargs)
+            self.destination.write_bytes(self.new)
+
+        with patch("src.core.memory_card.shutil.copyfileobj", side_effect=change_source_after_copy):
+            with self.assertRaisesRegex(MemoryCardError, "unverified backup, do not rely on it"):
+                backup_memcard(str(self.destination), str(self.root / "backups"))
+
+    def test_backup_fsync_failure_aborts_before_verification_and_removes_partial_copy(self):
+        with patch("src.core.memory_card.os.fsync", side_effect=OSError("disk full")), \
+             patch("src.core.memory_card._card_copies_match") as compare:
+            with self.assertRaisesRegex(MemoryCardError, "Backup failed: disk full"):
+                backup_memcard(str(self.destination), str(self.root / "backups"))
+        compare.assert_not_called()
+        self.assertEqual(list((self.root / "backups").iterdir()), [])
+        self.assertEqual(self.destination.read_bytes(), self.old)
+
+    def test_backup_directory_sync_failure_aborts_on_io_error(self):
+        from src.core import memory_card
+
+        if memory_card.os.name != "posix":
+            self.skipTest("Directory fsync is only performed on POSIX")
+        original_fsync = memory_card.os.fsync
+
+        def fail_directory_sync(fd):
+            if stat.S_ISDIR(memory_card.os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, "directory sync failed")
+            return original_fsync(fd)
+
+        with patch("src.core.memory_card.os.fsync", side_effect=fail_directory_sync), \
+             patch("src.core.memory_card._card_copies_match") as compare:
+            with self.assertRaisesRegex(MemoryCardError, "Backup failed: \\[Errno 5\\] directory sync failed"):
+                backup_memcard(str(self.destination), str(self.root / "backups"))
+        compare.assert_not_called()
+        self.assertEqual(list((self.root / "backups").iterdir()), [])
+        self.assertEqual(self.destination.read_bytes(), self.old)
+
+    def test_backup_directory_sync_unsupported_error_falls_back(self):
+        from src.core import memory_card
+
+        if memory_card.os.name != "posix":
+            self.skipTest("Directory fsync is only performed on POSIX")
+        original_fsync = memory_card.os.fsync
+
+        def unsupported_directory_sync(fd):
+            if stat.S_ISDIR(memory_card.os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "directory fsync unsupported")
+            return original_fsync(fd)
+
+        with patch("src.core.memory_card.os.fsync", side_effect=unsupported_directory_sync), \
+             self.assertLogs("src.core.memory_card", level="WARNING"):
+            recovery = Path(backup_memcard(str(self.destination), str(self.root / "backups")))
+        self.assertEqual(recovery.read_bytes(), self.old)
+
+    def test_import_rejects_stale_expected_destination_before_reading_card(self):
+        from src.core import memory_card
+
+        expected = memory_card.card_file_identity(str(self.destination))
+        self.destination.write_bytes(self.new)
+        with patch("src.core.memory_card.is_valid_memcard") as valid:
+            with self.assertRaisesRegex(MemoryCardError, "changed before save import"):
+                memory_card.import_raw_save(
+                    str(self.source),
+                    str(self.destination),
+                    "SAVE",
+                    expected_destination_identity=expected,
+                )
+        valid.assert_not_called()
+        self.assertEqual(self.destination.read_bytes(), self.new)
+
+    def test_copy_rejects_stale_expected_destination_before_export(self):
+        from src.core import memory_card
+
+        expected = memory_card.card_file_identity(str(self.destination))
+        self.destination.write_bytes(self.new)
+        with tempfile.TemporaryDirectory() as temp_dir, \
+             patch("src.core.memory_card.export_save") as export:
+            with self.assertRaisesRegex(MemoryCardError, "changed before save copy"):
+                memory_card.copy_save_between_cards(
+                    str(self.source),
+                    "SAVE",
+                    str(self.destination),
+                    temp_dir,
+                    expected_destination_identity=expected,
+                )
+        export.assert_not_called()
+        self.assertEqual(self.destination.read_bytes(), self.new)
+
+    def test_copy_rejects_destination_changed_during_source_export(self):
+        from src.core import memory_card
+
+        expected = memory_card.card_file_identity(str(self.destination))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            export_path = Path(temp_dir) / "save.bin"
+
+            def mutate_during_export(*args):
+                export_path.write_bytes(b"save data")
+                self.destination.write_bytes(self.new)
+                return str(export_path)
+
+            with patch("src.core.memory_card.export_save", side_effect=mutate_during_export), \
+                 patch("src.core.memory_card.is_valid_memcard") as valid, \
+                 patch("src.core.memory_card.os.replace") as replace:
+                with self.assertRaisesRegex(MemoryCardError, "changed before save import"):
+                    memory_card.copy_save_between_cards(
+                        str(self.source),
+                        "SAVE",
+                        str(self.destination),
+                        temp_dir,
+                        expected_destination_identity=expected,
+                    )
+            valid.assert_not_called()
+            replace.assert_not_called()
+            self.assertEqual(self.destination.read_bytes(), self.new)
+
+    def test_import_does_not_replace_destination_changed_during_staging(self):
+        from src.core import memory_card
+
+        card = self.root / "import-target.ps2"
+        memory_card.create_memcard(str(card), size_mb=1)
+        original_data = bytearray(card.read_bytes())
+        original_data[128:134] = b"SAVEID"
+        card.write_bytes(original_data)
+        changed_data = bytearray(original_data)
+        changed_data[300] ^= 0xFF
+        original_copystat = memory_card.shutil.copystat
+
+        def mutate_after_staging(source, staged, *args, **kwargs):
+            result = original_copystat(source, staged, *args, **kwargs)
+            card.write_bytes(changed_data)
+            return result
+
+        with patch("src.core.memory_card.shutil.copystat", side_effect=mutate_after_staging), \
+             patch("src.core.memory_card.os.replace") as replace:
+            with self.assertRaisesRegex(MemoryCardError, "changed while save was being staged"):
+                memory_card.import_raw_save(str(self.source), str(card), "SAVEID")
+        replace.assert_not_called()
+        self.assertEqual(card.read_bytes(), bytes(changed_data))
+        self.assertEqual(list(self.root.glob(".import-target.ps2.*.tmp")), [])
 
     def test_restores_image_and_preserves_original_in_backup(self):
         recovery = Path(self.restore())
@@ -115,9 +312,24 @@ class MemoryCardRestoreTests(unittest.TestCase):
         self.assertEqual({p.name for p in self.root.iterdir()}, {"backup.ps2", "card.ps2", "backups"})
 
     def test_staging_failure_preserves_card_and_reports_backup(self):
-        with patch("src.core.memory_card.os.fsync", side_effect=OSError("disk full")):
+        from src.core import memory_card
+
+        original_fsync = memory_card.os.fsync
+        regular_file_calls = 0
+
+        def fail_restore_staging(fd):
+            nonlocal regular_file_calls
+            if stat.S_ISDIR(memory_card.os.fstat(fd).st_mode):
+                return original_fsync(fd)
+            regular_file_calls += 1
+            if regular_file_calls == 2:
+                raise OSError("disk full")
+            return original_fsync(fd)
+
+        with patch("src.core.memory_card.os.fsync", side_effect=fail_restore_staging) as fsync:
             with self.assertRaisesRegex(MemoryCardError, "Pre-restore backup:"):
                 self.restore()
+        self.assertEqual(regular_file_calls, 2)
         self.assertEqual(self.destination.read_bytes(), self.old)
         recovery, = (self.root / "backups").iterdir()
         self.assertEqual(recovery.read_bytes(), self.old)
@@ -207,6 +419,77 @@ class MemoryCardRestoreTests(unittest.TestCase):
         restore.assert_not_called()
         self.assertIn("changed", panel._show_card_result.call_args.args[1])
         self.assertEqual(self.destination.read_bytes(), self.old)
+
+    def test_ui_refuses_destination_changed_during_backup(self):
+        from tests.test_core import TestMemoryCardPanelStatePersistence
+
+        fixture = TestMemoryCardPanelStatePersistence()
+        module = fixture._import_memcard_panel()
+        panel = fixture._make_panel(module)
+        panel._current_card = str(self.destination)
+        panel._card_valid = True
+        panel._show_card_result = MagicMock()
+        panel._load_saves = MagicMock()
+        panel.emit_status = MagicMock()
+        dialog = MagicMock()
+        dialog.exec.return_value = 1
+        message_box = MagicMock(return_value=dialog)
+        message_box.StandardButton = SimpleNamespace(Yes=1, No=2)
+        message_box.Icon = SimpleNamespace(Warning=1)
+
+        def mutate_after_backup(*args):
+            self.destination.write_bytes(self.new)
+            return "/backups/verified.ps2"
+
+        with patch.object(module, "QMessageBox", message_box), \
+             patch.object(module, "backup_memcard", side_effect=mutate_after_backup), \
+             patch.object(module, "import_raw_save") as write, \
+             patch.object(module, "copy_save_between_cards") as copy:
+            panel._write_save_with_backup(str(self.source), str(self.destination), "SAVE", copying=False)
+        write.assert_not_called()
+        copy.assert_not_called()
+        result = panel._show_card_result.call_args.args[1]
+        self.assertIn("changed after backup", result)
+        self.assertIn("/backups/verified.ps2", result)
+        self.assertIn("restore", result)
+
+    def test_ui_does_not_write_when_real_backup_verification_fails(self):
+        from src.core import memory_card
+        from tests.test_core import TestMemoryCardPanelStatePersistence
+
+        fixture = TestMemoryCardPanelStatePersistence()
+        module = fixture._import_memcard_panel()
+        panel = fixture._make_panel(module)
+        panel._current_card = str(self.destination)
+        panel._card_valid = True
+        panel._show_card_result = MagicMock()
+        panel._load_saves = MagicMock()
+        panel.emit_status = MagicMock()
+        dialog = MagicMock()
+        dialog.exec.return_value = 1
+        message_box = MagicMock(return_value=dialog)
+        message_box.StandardButton = SimpleNamespace(Yes=1, No=2)
+        message_box.Icon = SimpleNamespace(Warning=1)
+        backup = memory_card.backup_memcard
+        original_copy = memory_card.shutil.copyfileobj
+
+        def corrupt_copy(source, output, *args, **kwargs):
+            original_copy(source, output, *args, **kwargs)
+            output.seek(0)
+            output.write(b"X")
+
+        with patch.object(module, "QMessageBox", message_box), \
+             patch.object(module, "backup_memcard", side_effect=lambda *a: backup(*a)), \
+             patch("src.core.memory_card.shutil.copyfileobj", side_effect=corrupt_copy), \
+             patch.object(module, "import_raw_save") as write, \
+             patch.object(module, "copy_save_between_cards") as copy:
+            panel._write_save_with_backup(str(self.source), str(self.destination), "SAVE", copying=False)
+        write.assert_not_called()
+        copy.assert_not_called()
+        result = panel._show_card_result.call_args.args[1]
+        self.assertIn("unverified backup, do not rely on it", result)
+        self.assertIn("No save write was attempted", result)
+        self.assertTrue(list((self.root / "backups").iterdir()))
 
 
 if __name__ == "__main__":

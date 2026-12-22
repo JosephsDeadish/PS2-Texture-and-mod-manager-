@@ -4603,9 +4603,11 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
             sys.modules.pop("src.ui.setup_wizard", None)
             from src.ui.setup_wizard import SetupWizard
 
+            pcsx2_path = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, pcsx2_path)
             active = AppConfig()
             fake = SimpleNamespace(
-                config=AppConfig(pcsx2_path="/pcsx2"), _original_config=active,
+                config=AppConfig(pcsx2_path=pcsx2_path), _original_config=active,
                 _collect_current_page=MagicMock(), setup_complete=MagicMock(),
                 accept=MagicMock(), _done_summary=MagicMock(),
                 _auto_create_dirs_check=MagicMock(),
@@ -4623,16 +4625,47 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
                 self.assertEqual(active.pcsx2_path, "")
                 with patch("src.ui.setup_wizard.save_config"):
                     SetupWizard._finish(fake)
-                create.assert_called_once_with("/pcsx2")
+                create.assert_called_once_with(pcsx2_path)
+
+    def test_setup_does_not_create_folders_under_missing_pcsx2_path(self):
+        import sys
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as temp_dir, self._stub_ui_modules():
+            sys.modules.pop("src.ui.setup_wizard", None)
+            from src.ui.setup_wizard import SetupWizard
+
+            missing_path = str(Path(temp_dir) / "mistyped-pcsx2")
+            fake = SimpleNamespace(
+                config=AppConfig(pcsx2_path=missing_path),
+                _original_config=AppConfig(),
+                _collect_current_page=MagicMock(),
+                setup_complete=MagicMock(),
+                accept=MagicMock(),
+                _auto_create_dirs_check=MagicMock(),
+            )
+            fake._auto_create_dirs_check.isChecked.return_value = True
+            with patch("src.ui.setup_wizard.save_config"), \
+                    patch("src.core.pcsx2_layout.create_pcsx2_directories") as create, \
+                    patch("src.ui.setup_wizard.QMessageBox.warning") as warning:
+                SetupWizard._finish(fake)
+
+            create.assert_not_called()
+            self.assertIn("does not exist", warning.call_args.args[2])
+            self.assertFalse(Path(missing_path).exists())
+            fake.setup_complete.emit.assert_called_once_with(fake._original_config)
+            fake.accept.assert_called_once()
 
     def test_setup_reports_folder_failure_after_saving_settings(self):
         with self._stub_ui_modules():
             sys.modules.pop("src.ui.setup_wizard", None)
             from src.ui.setup_wizard import SetupWizard
 
+            pcsx2_path = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, pcsx2_path)
             active = AppConfig()
             fake = SimpleNamespace(
-                config=AppConfig(pcsx2_path="/pcsx2"), _original_config=active,
+                config=AppConfig(pcsx2_path=pcsx2_path), _original_config=active,
                 _collect_current_page=MagicMock(), setup_complete=MagicMock(),
                 accept=MagicMock(), _auto_create_dirs_check=MagicMock(),
             )
@@ -4642,7 +4675,7 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
                     patch("src.ui.setup_wizard.QMessageBox.warning") as warning:
                 with self.assertLogs("src.ui.setup_wizard", level="WARNING"):
                     SetupWizard._finish(fake)
-            self.assertEqual(active.pcsx2_path, "/pcsx2")
+            self.assertEqual(active.pcsx2_path, pcsx2_path)
             self.assertIn("Settings were saved", warning.call_args.args[2])
             fake.setup_complete.emit.assert_called_once_with(active)
             fake.accept.assert_called_once()
@@ -14449,16 +14482,19 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
                 events = []
                 with patch.object(module, "QMessageBox", message), \
                      patch.object(module, "backup_memcard", side_effect=lambda *a: events.append("backup") or "/backup.ps2") as backup, \
-                     patch.object(module, "import_raw_save", side_effect=lambda *a: events.append("import") or False) as write, \
-                     patch.object(module, "copy_save_between_cards", side_effect=lambda *a: events.append("copy") or True) as copy:
+                     patch.object(module, "import_raw_save", side_effect=lambda *a, **k: events.append("import") or False) as write, \
+                     patch.object(module, "copy_save_between_cards", side_effect=lambda *a, **k: events.append("copy") or True) as copy:
                     panel._write_save_with_backup(source, destination, "<ALPHA>", copying=copying)
                 self.assertEqual(events, ["backup", "copy" if copying else "import"])
                 backup.assert_called_once_with(destination, str(Path(tmp) / "backups"))
+                expected_identity = module.card_file_identity(destination)
                 if copying:
                     self.assertEqual(copy.call_args.args[:3], (source, "<ALPHA>", destination))
+                    self.assertEqual(copy.call_args.kwargs["expected_destination_identity"], expected_identity)
                     write.assert_not_called()
                 else:
-                    write.assert_called_once_with(source, destination, "<ALPHA>")
+                    self.assertEqual(write.call_args.args, (source, destination, "<ALPHA>"))
+                    self.assertEqual(write.call_args.kwargs["expected_destination_identity"], expected_identity)
                     copy.assert_not_called()
                 question = message.return_value
                 question.setDefaultButton.assert_called_once_with(2)
@@ -14567,7 +14603,7 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
             panel, source, destination, message = self._card_write_fixture(module, tmp)
             before = Path(destination).read_bytes()
 
-            def corrupt(*args):
+            def corrupt(*args, **kwargs):
                 Path(destination).write_bytes(b"bad header")
                 return True
 

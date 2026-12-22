@@ -241,7 +241,7 @@ class MainWindow(QMainWindow):
         ]
 
         for position, (icon, label) in enumerate(nav_items, start=1):
-            btn = NavButton(icon, label, position=position, total=len(nav_items))
+            btn = NavButton(icon, label, position=position, total=len(nav_items) + 1)
             btn.clicked.connect(self._make_nav_handler(len(self._nav_buttons)))
             sidebar_layout.addWidget(btn)
             self._nav_buttons.append(btn)
@@ -268,7 +268,9 @@ class MainWindow(QMainWindow):
         sidebar_layout.addSpacing(4)
 
         # Settings button
-        settings_btn = NavButton("⚙️", "Settings")
+        settings_btn = NavButton(
+            "⚙️", "Settings", position=len(nav_items) + 1, total=len(nav_items) + 1,
+        )
         settings_btn.clicked.connect(self._make_nav_handler(len(self._nav_buttons)))
         sidebar_layout.addWidget(settings_btn)
         self._nav_buttons.append(settings_btn)

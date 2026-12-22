@@ -144,21 +144,23 @@ class InstalledScanDiagnosticsTests(unittest.TestCase):
         self.assertLessEqual(len(diagnostics.sources), 5)
 
     def test_full_texture_scan_continues_after_resolve_runtime_error(self):
+        from src.core import texture_scanner
+
         replacements = self.root / "SLUS-00001" / "replacements"
         replacements.mkdir(parents=True)
         bad = replacements / "bad.png"
         good = replacements / "good.png"
         bad.write_bytes(b"bad")
         good.write_bytes(b"good")
-        original = Path.resolve
+        original = texture_scanner._resolved_path
 
-        def resolve(path, *args, **kwargs):
+        def resolve(path, parents):
             if path == bad:
                 raise RuntimeError("symlink loop")
-            return original(path, *args, **kwargs)
+            return original(path, parents)
 
         diagnostics = ScanDiagnostics()
-        with patch.object(Path, "resolve", resolve):
+        with patch.object(texture_scanner, "_resolved_path", resolve):
             items = scan_all(AppConfig(textures_path=str(self.root)), {str(self.root / "owned")},
                              diagnostics=diagnostics)
         self.assertEqual(len(items), 1)

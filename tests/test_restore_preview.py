@@ -531,8 +531,8 @@ class RestorePreviewTests(unittest.TestCase):
         self.write_archive(["renamed/existing"])
         snapshot = restore_backup.__globals__["_create_restore_snapshot"]
 
-        def mutate(mappings, config):
-            result = snapshot(mappings, config)
+        def mutate(mappings, config, restore_digests):
+            result = snapshot(mappings, config, restore_digests)
             existing.write_bytes(b"new external data")
             return result
 
@@ -544,6 +544,165 @@ class RestorePreviewTests(unittest.TestCase):
         self.assertEqual((report.restored, report.failed), (0, 1))
         self.assertEqual(existing.read_bytes(), b"new external data")
         self.assertTrue(Path(report.recovery_path, "manifest.json").is_file())
+
+    def test_interrupted_restore_can_be_safely_rolled_back_from_snapshot(self):
+        from src.core.backup_manager import recover_restore_snapshot
+
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        new_file = self.dest / "new"
+        self.write_archive(["renamed/existing", "renamed/new"])
+        original_stage = restore_backup.__globals__["_stage_restore_file"]
+        staged = 0
+
+        def interrupt_after_commit(*args, **kwargs):
+            nonlocal staged
+            result = original_stage(*args, **kwargs)
+            staged += 1
+            if staged == 2:
+                raise KeyboardInterrupt
+            return result
+
+        with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
+             patch.dict(recover_restore_snapshot.__globals__, {"get_backup_dir": lambda config: self.root}), \
+             patch.dict(restore_backup.__globals__, {"_stage_restore_file": interrupt_after_commit}):
+            with self.assertRaises(KeyboardInterrupt):
+                restore_backup(self.entry, self.config, recovery=True)
+            snapshots = list(self.root.glob("restore-recovery-*"))
+            self.assertEqual(len(snapshots), 1)
+            self.assertEqual((existing.read_bytes(), new_file.read_bytes()), (b"data", b"data"))
+            self.assertEqual(
+                recover_restore_snapshot(snapshots[0], self.entry, self.config),
+                2,
+            )
+            self.assertEqual(
+                recover_restore_snapshot(snapshots[0], self.entry, self.config),
+                0,
+            )
+
+        self.assertEqual(existing.read_bytes(), b"old")
+        self.assertFalse(new_file.exists())
+        self.assertTrue((snapshots[0] / "manifest.json").is_file())
+
+    def test_interrupted_restore_recovery_preserves_unexpected_external_edits(self):
+        from src.core.backup_manager import recover_restore_snapshot
+
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/existing"])
+        original_stage = restore_backup.__globals__["_stage_restore_file"]
+        interrupted = False
+
+        def interrupt_after_commit(*args, **kwargs):
+            nonlocal interrupted
+            original_stage(*args, **kwargs)
+            if not interrupted:
+                interrupted = True
+                raise KeyboardInterrupt
+
+        with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
+             patch.dict(recover_restore_snapshot.__globals__, {"get_backup_dir": lambda config: self.root}), \
+             patch.dict(restore_backup.__globals__, {"_stage_restore_file": interrupt_after_commit}):
+            with self.assertRaises(KeyboardInterrupt):
+                restore_backup(self.entry, self.config, recovery=True)
+            snapshot = next(self.root.glob("restore-recovery-*"))
+
+        replacement = self.root / "replacement"
+        replacement.write_bytes(b"data")
+        os.replace(replacement, existing)
+        with patch.dict(recover_restore_snapshot.__globals__, {"get_backup_dir": lambda config: self.root}):
+            with self.assertRaisesRegex(OSError, "not overwritten"):
+                recover_restore_snapshot(snapshot, self.entry, self.config)
+        self.assertEqual(existing.read_bytes(), b"data")
+
+    def test_interrupted_restore_does_not_remove_identical_post_crash_file(self):
+        from src.core.backup_manager import recover_restore_snapshot
+
+        new_file = self.dest / "new"
+        self.write_archive(["renamed/new"])
+        original_stage = restore_backup.__globals__["_stage_restore_file"]
+
+        def interrupt_after_commit(*args, **kwargs):
+            original_stage(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
+             patch.dict(recover_restore_snapshot.__globals__, {"get_backup_dir": lambda config: self.root}), \
+             patch.dict(restore_backup.__globals__, {"_stage_restore_file": interrupt_after_commit}):
+            with self.assertRaises(KeyboardInterrupt):
+                restore_backup(self.entry, self.config, recovery=True)
+            snapshot = next(self.root.glob("restore-recovery-*"))
+
+        replacement = self.root / "replacement"
+        replacement.write_bytes(b"data")
+        os.replace(replacement, new_file)
+        with patch.dict(recover_restore_snapshot.__globals__, {"get_backup_dir": lambda config: self.root}):
+            with self.assertRaisesRegex(OSError, "not removed"):
+                recover_restore_snapshot(snapshot, self.entry, self.config)
+        self.assertEqual(new_file.read_bytes(), b"data")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file metadata is required")
+    def test_interrupted_restore_restores_metadata_when_contents_were_identical(self):
+        from src.core.backup_manager import recover_restore_snapshot
+
+        existing = self.dest / "existing"
+        existing.write_bytes(b"data")
+        existing.chmod(0o640)
+        original_mtime = 1_600_000_000_000_000_000
+        os.utime(existing, ns=(original_mtime, original_mtime))
+        original_stat = existing.stat()
+        self.write_archive(["renamed/existing"])
+        original_stage = restore_backup.__globals__["_stage_restore_file"]
+        interrupted = False
+
+        def interrupt_after_commit(*args, **kwargs):
+            nonlocal interrupted
+            original_stage(*args, **kwargs)
+            if not interrupted:
+                interrupted = True
+                raise KeyboardInterrupt
+
+        with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
+             patch.dict(recover_restore_snapshot.__globals__, {"get_backup_dir": lambda config: self.root}), \
+             patch.dict(restore_backup.__globals__, {"_stage_restore_file": interrupt_after_commit}):
+            with self.assertRaises(KeyboardInterrupt):
+                restore_backup(self.entry, self.config, recovery=True)
+            snapshot = next(self.root.glob("restore-recovery-*"))
+            self.assertEqual(existing.read_bytes(), b"data")
+            self.assertEqual(existing.stat().st_mode & 0o777, 0o600)
+            self.assertNotEqual(existing.stat().st_mtime_ns, original_stat.st_mtime_ns)
+            self.assertEqual(
+                recover_restore_snapshot(snapshot, self.entry, self.config),
+                1,
+            )
+
+        recovered = existing.stat()
+        self.assertEqual(existing.read_bytes(), b"data")
+        self.assertEqual(recovered.st_mode & 0o777, original_stat.st_mode & 0o777)
+        self.assertEqual(recovered.st_mtime_ns, original_stat.st_mtime_ns)
+
+    def test_interrupted_recovery_refuses_filesystem_without_stable_inode(self):
+        from src.core.backup_manager import recover_restore_snapshot
+
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/existing"])
+        with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
+             patch.dict(recover_restore_snapshot.__globals__, {"get_backup_dir": lambda config: self.root}), \
+             patch("src.core.backup_manager._recovery_file_identity", return_value=None):
+            report = restore_backup(self.entry, self.config, detailed=True, recovery=True)
+            self.assertEqual((report.restored, report.failed), (1, 0))
+            with self.assertRaisesRegex(OSError, "not overwritten"):
+                recover_restore_snapshot(report.recovery_path, self.entry, self.config)
+        self.assertEqual(existing.read_bytes(), b"data")
+
+    def test_non_recovery_restore_does_not_hash_or_create_recovery_journal(self):
+        self.write_archive(["renamed/new"])
+        with patch("src.core.backup_manager.hashlib.sha256",
+                   side_effect=AssertionError("non-recovery restore must not hash payloads")):
+            report = restore_backup(self.entry, self.config, detailed=True)
+        self.assertEqual((report.restored, report.failed), (1, 0))
+        self.assertFalse(list(self.root.glob("restore-recovery-*")))
 
     @unittest.skipUnless(os.name == "posix", "POSIX directory descriptors are required")
     def test_restore_parent_swapped_to_symlink_during_staging_is_not_followed(self):

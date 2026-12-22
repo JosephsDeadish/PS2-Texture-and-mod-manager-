@@ -138,7 +138,8 @@
 - Exports are best-effort raw page dumps of up to 64 KiB, not complete save archives. Use **Backup Card** for a full card image or mymc for compatible save archives
 - List and export individual saves
 - **Import** a raw dump or **Copy** a save between cards using an exact-source/destination confirmation (defaults to No). These are best-effort raw page writes, not full save-archive operations; close PCSX2 first and use mymc when archive compatibility is needed
-- Every confirmed import/copy first creates a full destination-card image in its adjacent `backups` folder; a failed backup cancels the write. Success and write-failure messages include the backup path for manual recovery
+- Raw save import and copy do not understand the card's full filesystem and can damage other saves or produce unusable data. Keep a separate verified full-card backup and use a dedicated memory-card tool for reliable individual-save transfers. PSU/MAX archives and folder-based cards are not supported.
+- Every confirmed import/copy first creates and byte-verifies a full destination-card image in its adjacent `backups` folder; a failed backup cancels the write. Success and write-failure messages include the backup path for manual recovery. Close PCSX2 first: concurrent changes can still race with replacement.
 - Imports that would extend past the end of the card fail rather than silently truncating the save
 - Raw memory-card writes stage and sync a complete replacement image before atomically replacing the original card
 - **Backup** any card with a timestamped copy. Repeated backups use unique names and never replace existing files, including when created within the same second
@@ -255,6 +256,7 @@
 - Restore rejects archives when multiple entries map to the same destination; preview shows affected destinations. Choose another backup or inspect the archive before retrying.
 - Restores started in Backup Manager first create a recovery directory under `backups` with verified copies of existing mapped files and a `manifest.json` listing original destinations and previously absent files. The app checks available space for the recovery snapshot and largest per-destination staged file before writing; allow space for all existing mapped files in `backups` and a temporary restore file beside the destination. These estimates are best-effort and cannot account for quotas or concurrent disk use. If a check, snapshot creation, or synchronization fails, restore does not start. On a write failure, the app stops and attempts to roll back files already replaced, without overwriting destinations changed by another process. Check the result and retain the recovery directory until the restore is verified; rollback failures require manual recovery from its manifest. Snapshot files are synchronized before restore; directory synchronization is attempted where supported. In-process rollback cannot guarantee recovery from a crash, power loss, storage failure, or concurrent changes. Programmatic `restore_backup` callers must request `recovery=True` explicitly.
 - **After an interrupted restore:** close PCSX2 and the manager before inspecting files. In the application's `backups` folder, locate the relevant `restore-recovery-*` directory and keep it and the original ZIP. Review its `manifest.json`: `file` entries name the saved copy and original destination; `absent` means no file existed there when the snapshot was made. Compare the current files before taking action, preserve any newer or uncertain data separately, and manually copy back only the saved files you intend to recover. Do not automatically delete files listed as absent: they may have been created or changed after the interruption. A missing or unreadable manifest means the snapshot may be incomplete; keep it and seek help rather than guessing which files to replace. After confirming the game and restored content work and no further recovery is needed, you may manually delete that specific recovery directory. This does not delete the original ZIP; retain any other snapshots still needed.
+- Recovery-enabled restores on Linux also record a per-file journal for the `recover_restore_snapshot` API. It requires the original archive, matching configuration and verifiable file identities, and refuses uncertain changes. There is no recovery UI yet; other platforms and older snapshots still require manual recovery. Journaling adds an extra disk sync per file.
 - Keep the app open until file operations finish; closing the dialog is blocked during create/restore/delete. Restore integrity validation reads all archived payloads and may take time for large backups
 
 ---
@@ -278,9 +280,10 @@
 | py7zr | ≥ 0.20.0 |
 | rarfile | ≥ 4.0 |
 
-The declared Python minimum is 3.10. Automated tests currently run on Ubuntu
-with Python 3.10, 3.11, and 3.12; Windows and macOS source execution are not
-covered by the test matrix. Packaged builds are Windows-only.
+The declared Python minimum is 3.10. The CI configuration targets Ubuntu
+with Python 3.10, 3.11, and 3.12, plus Windows and macOS with Python 3.11.
+Check the workflow results for actual platform status; configuring a job does
+not establish compatibility. Packaged builds are Windows-only.
 
 Install all runtime dependencies:
 
@@ -323,6 +326,24 @@ The Windows build workflow runs for pull requests targeting `main`, pushes to
 a GitHub Release. Approving the separate **CI — Tests** workflow runs tests, not
 the Windows build. Tag builds publish a durable release ZIP; non-tag workflow
 artifacts are temporary and expire after 30 days.
+The build workflow is configured to launch the extracted executable with
+disposable data before upload and include a SHA-256 checksum alongside the ZIP.
+Check the specific run to confirm the smoke test and artifact succeeded.
+
+### Unreleased readiness notes
+
+- Memory-card backups are synchronized and verified before save writes; raw
+  individual-save transfers remain experimental and may damage card data.
+- Linux recovery-enabled backup restores record an interruption journal for
+  guarded API recovery; no automatic recovery UI is available.
+- The test matrix and Windows packaged-app smoke test require successful
+  Actions runs before cross-platform or release readiness can be claimed.
+- A Linux/Python 3.12.3 warm-cache scan benchmark with 100,000 temporary
+  4 KiB files across 1,000 game folders measured median lightweight scans
+  of 6.58 → 2.54 seconds and full scans of 7.72 → 2.87 seconds (five runs).
+  This measures scanning only, not a 1,000-mod database or Windows performance.
+  Reproduce with `python -m tests.test_texture_scanner_performance --benchmark --compare --repeats 5 --profile`
+  before committing scanner changes; the comparison uses the current `HEAD`.
 
 ---
 

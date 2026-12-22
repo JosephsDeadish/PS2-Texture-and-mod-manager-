@@ -15,6 +15,7 @@ References:
   mymc source (open source PS2 memory card manager, GPL-2.0)
 """
 
+import errno
 import logging
 import os
 import shutil
@@ -53,6 +54,27 @@ class SaveEntry:
 
 class MemoryCardError(Exception):
     pass
+
+
+def _sync_directory(path: Path) -> None:
+    """Persist directory entries where POSIX directory fsync is supported."""
+    if os.name != "posix":
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        unsupported = {
+            errno.EINVAL,
+            getattr(errno, "ENOTSUP", errno.EINVAL),
+            getattr(errno, "ENOSYS", errno.EINVAL),
+        }
+        if exc.errno not in unsupported:
+            raise
+        logger.warning("Directory sync is not supported for %s: %s", path, exc)
 
 
 def is_valid_memcard(path: str) -> bool:
@@ -223,6 +245,14 @@ def backup_memcard(src_path: str, backup_dir: str) -> str:
     try:
         if not src.is_file():
             raise MemoryCardError(f"Source card not found: {src_path}")
+        source_identity = card_file_identity(str(src))
+        missing_directories = []
+        ancestor = dest
+        while not ancestor.exists():
+            missing_directories.append(ancestor)
+            if ancestor.parent == ancestor:
+                break
+            ancestor = ancestor.parent
         dest.mkdir(parents=True, exist_ok=True)
         with src.open("rb") as source:
             for attempt in range(10000):
@@ -235,7 +265,22 @@ def backup_memcard(src_path: str, backup_dir: str) -> str:
                 created = True
                 with output:
                     shutil.copyfileobj(source, output)
+                    output.flush()
+                    os.fsync(output.fileno())
                 shutil.copystat(src, backup_path)
+                directories_to_sync = [dest]
+                directories_to_sync.extend(directory.parent for directory in missing_directories)
+                for directory in dict.fromkeys(directories_to_sync):
+                    _sync_directory(directory)
+                copies_match = (
+                    card_file_identity(str(src)) == source_identity
+                    and _card_copies_match(src, backup_path)
+                )
+                if not copies_match or card_file_identity(str(src)) != source_identity:
+                    raise MemoryCardError(
+                        "Backup verification failed; unverified backup, do not rely on it: "
+                        f"{backup_path}"
+                    )
                 return str(backup_path)
         raise MemoryCardError("Too many backup filename collisions; choose another folder")
     except OSError as exc:
@@ -335,7 +380,13 @@ def restore_memcard(backup_path: str, destination_path: str) -> str:
                 logger.warning("Could not remove temporary card restore %s: %s", temp_path, exc)
 
 
-def import_raw_save(src_path: str, memcard_path: str, save_name: str) -> bool:
+def import_raw_save(
+    src_path: str,
+    memcard_path: str,
+    save_name: str,
+    *,
+    expected_destination_identity: Optional[tuple] = None,
+) -> bool:
     """
     Write a raw save dump (produced by :func:`export_save`) back into a
     memory card image, overwriting the region that contains *save_name*.
@@ -345,10 +396,13 @@ def import_raw_save(src_path: str, memcard_path: str, save_name: str) -> bool:
 
     .. note::
         Full, byte-perfect round-trip injection requires implementing the
-        complete PS2 FAT format (see mymc, GPL-2.0).  This function performs
-        a practical page-replacement that works for cards managed by PCSX2
-        because PCSX2 re-initialises the directory structures on next launch.
-        Always back up your memory card before using this function.
+        complete PS2 FAT format. This is a best-effort raw-page operation
+        that may replace unrelated data, append data, or corrupt the card;
+        it does not validate save compatibility. Always back up your memory
+        card before using this function.
+
+    If *expected_destination_identity* is provided, the import aborts if the
+    destination has changed since that identity was captured.
     """
     src = Path(src_path)
     if not src.is_file():
@@ -368,14 +422,30 @@ def import_raw_save(src_path: str, memcard_path: str, save_name: str) -> bool:
     except OSError as exc:
         raise MemoryCardError(f"Could not verify source and destination files: {exc}") from exc
 
+    try:
+        destination_identity = card_file_identity(memcard_path)
+    except OSError as exc:
+        raise MemoryCardError(f"Could not inspect destination memory card: {exc}") from exc
+    if (expected_destination_identity is not None
+            and destination_identity != expected_destination_identity):
+        raise MemoryCardError("Destination memory card changed before save import; no write was attempted.")
+
     if not is_valid_memcard(memcard_path):
         logger.warning("Destination is not a valid PS2 memory card image: %s", memcard_path)
         raise MemoryCardError("Destination is not a valid PS2 memory card image")
 
     try:
+        if card_file_identity(memcard_path) != destination_identity:
+            raise MemoryCardError(
+                "Destination memory card changed before save import; no write was attempted."
+            )
         with open(src_path, "rb") as f:
             save_data = f.read()
 
+        if card_file_identity(memcard_path) != destination_identity:
+            raise MemoryCardError(
+                "Destination memory card changed before save import; no write was attempted."
+            )
         with open(memcard_path, "r+b") as f:
             card_data = bytearray(f.read())
 
@@ -420,6 +490,11 @@ def import_raw_save(src_path: str, memcard_path: str, save_name: str) -> bool:
                 f.flush()
                 os.fsync(f.fileno())
             shutil.copystat(memcard_path, staged_path)
+            if card_file_identity(memcard_path) != destination_identity:
+                raise MemoryCardError(
+                    "Destination memory card changed while save was being staged; "
+                    "no write was attempted."
+                )
             os.replace(staged_path, memcard_path)
         except BaseException:
             try:
@@ -439,6 +514,8 @@ def copy_save_between_cards(
     save_name: str,
     dest_card: str,
     temp_dir: str,
+    *,
+    expected_destination_identity: Optional[tuple] = None,
 ) -> bool:
     """
     Copy a save from *src_card* to *dest_card*.
@@ -447,6 +524,9 @@ def copy_save_between_cards(
     1. Exports the save from the source card to a temporary file.
     2. Imports it into the destination card.
 
+    If *expected_destination_identity* is provided, it is checked before
+    exporting and passed through to the import.
+
     Returns True if the save was found and written to the destination.
     Raises :class:`MemoryCardError` on any failure.
     """
@@ -454,6 +534,14 @@ def copy_save_between_cards(
 
     source = Path(src_card)
     destination = Path(dest_card)
+    if expected_destination_identity is not None:
+        try:
+            if card_file_identity(str(destination)) != expected_destination_identity:
+                raise MemoryCardError(
+                    "Destination memory card changed before save copy; no write was attempted."
+                )
+        except OSError as exc:
+            raise MemoryCardError(f"Could not inspect destination memory card: {exc}") from exc
     if source.is_file() and destination.is_file():
         try:
             if source.samefile(destination):
@@ -473,7 +561,12 @@ def copy_save_between_cards(
         raise MemoryCardError(f"Copy failed: {exc}") from exc
 
     export_path = export_save(src_card, save_name, str(tmp))
-    result = import_raw_save(export_path, dest_card, save_name)
+    result = import_raw_save(
+        export_path,
+        dest_card,
+        save_name,
+        expected_destination_identity=expected_destination_identity,
+    )
 
     # Clean up temp file
     try:

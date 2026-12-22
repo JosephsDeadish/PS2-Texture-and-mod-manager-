@@ -634,15 +634,27 @@ class SetupWizard(QDialog):
             and self._auto_create_dirs_check.isChecked()
             and candidate.pcsx2_path
         ):
-            try:
-                from src.core.pcsx2_layout import create_pcsx2_directories
-                create_pcsx2_directories(candidate.pcsx2_path)
-            except Exception as exc:
-                logger.warning("Could not create PCSX2 folders during setup: %s", exc)
+            if not Path(candidate.pcsx2_path).is_dir():
+                logger.warning(
+                    "Could not create PCSX2 folders: selected directory is unavailable: %s",
+                    candidate.pcsx2_path,
+                )
                 QMessageBox.warning(
                     self, "Folder Creation Failed",
-                    f"Settings were saved, but PCSX2 folders could not all be created: {exc}",
+                    "Settings were saved, but PCSX2 folders were not created because "
+                    "the selected PCSX2 directory does not exist or is not accessible:\n"
+                    f"{candidate.pcsx2_path}",
                 )
+            else:
+                try:
+                    from src.core.pcsx2_layout import create_pcsx2_directories
+                    create_pcsx2_directories(candidate.pcsx2_path)
+                except Exception as exc:
+                    logger.warning("Could not create PCSX2 folders during setup: %s", exc)
+                    QMessageBox.warning(
+                        self, "Folder Creation Failed",
+                        f"Settings were saved, but PCSX2 folders could not all be created: {exc}",
+                    )
         self.setup_complete.emit(self._original_config)
         self.accept()
 

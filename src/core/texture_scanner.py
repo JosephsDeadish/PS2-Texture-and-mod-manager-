@@ -52,12 +52,32 @@ def _is_ps2_serial(name: str) -> bool:
     return bool(_PS2_SERIAL_RE.match(name))
 
 
+def _resolved_path(path: Path, parents: dict) -> str:
+    """Resolve ordinary siblings once per parent, never cache a symlink target."""
+    # Windows realpath also canonicalizes leaf casing and other reparse points.
+    if os.name == "nt" or not path.name or path.name == "..":
+        return str(path.resolve())
+    try:
+        mode = path.lstat().st_mode
+    except OSError:
+        # Preserve non-strict resolution of missing managed paths and its errors.
+        return str(path.resolve())
+    if not stat.S_ISREG(mode):
+        return str(path.resolve())
+    parent = path.parent
+    if parent not in parents:
+        parents[parent] = str(parent.resolve())
+    return os.path.join(parents[parent], path.name)
+
+
 def _dir_size_and_count(
     path: Path, excluded: Optional[Set[str]] = None, _on_error=None, cancel_event=None,
+    *, _resolved_parents=None,
 ):
     """Return ``(total_bytes, file_count)`` for all files under *path*."""
     total = 0
     count = 0
+    parents = {} if _resolved_parents is None else _resolved_parents
     try:
         def walk_error(exc):
             logger.warning("Could not read files under %s: %s", path, exc)
@@ -70,7 +90,7 @@ def _dir_size_and_count(
                 check_cancelled(cancel_event)
                 try:
                     file = Path(root) / fname
-                    if excluded and str(file.resolve()) in excluded:
+                    if excluded and _resolved_path(file, parents) in excluded:
                         continue
                     total += file.stat().st_size
                     count += 1
@@ -185,9 +205,11 @@ def scan_unmanaged_texture_packs(
         return []
 
     managed = set()
+    resolved_parents = {}
     for p in (managed_paths or set()):
+        check_cancelled(cancel_event)
         try:
-            managed.add(str(Path(p).resolve()))
+            managed.add(_resolved_path(Path(p), resolved_parents))
         except Exception as exc:
             logger.warning("Could not resolve managed texture path %s: %s", p, exc)
             if _on_error:
@@ -257,7 +279,7 @@ def scan_unmanaged_texture_packs(
                     check_cancelled(cancel_event)
                     file = Path(scan_root) / name
                     try:
-                        if str(file.resolve()) not in managed:
+                        if _resolved_path(file, resolved_parents) not in managed:
                             unmanaged_file = file
                             break
                     except (OSError, RuntimeError) as exc:
@@ -268,6 +290,7 @@ def scan_unmanaged_texture_packs(
         else:
             size_bytes, file_count = _dir_size_and_count(
                 replacements, managed, _on_error, cancel_event,
+                _resolved_parents=resolved_parents,
             )
         if file_count == 0:
             continue  # empty directory — nothing to manage

@@ -903,6 +903,7 @@ class MemoryCardPanel(BasePanel):
                 raise MemoryCardError("Source and destination are the same file (or aliases of it).")
             if not is_valid_memcard(destination):
                 raise MemoryCardError("Destination is not a valid PS2 memory card image.")
+            destination_identity = card_file_identity(destination)
             backup_dir = str(Path(destination).parent / "backups")
             question = QMessageBox(self)
             question.setWindowTitle(f"{action} Save — Back Up and Write")
@@ -923,15 +924,31 @@ class MemoryCardPanel(BasePanel):
             if question.exec() != QMessageBox.StandardButton.Yes:
                 return
             # Recheck after the confirmation's nested event loop, before backup/write.
-            if Path(source).samefile(destination) or not is_valid_memcard(destination):
+            if (Path(source).samefile(destination) or not is_valid_memcard(destination)
+                    or card_file_identity(destination) != destination_identity):
                 raise MemoryCardError("Source or destination changed; no write was attempted.")
             backup_path = backup_memcard(destination, backup_dir)
+            if card_file_identity(destination) != destination_identity:
+                raise MemoryCardError(
+                    "Destination card changed after backup; no save write was attempted."
+                )
             if copying:
                 import tempfile
                 with tempfile.TemporaryDirectory() as tmp:
-                    found = copy_save_between_cards(source, directory, destination, tmp)
+                    found = copy_save_between_cards(
+                        source,
+                        directory,
+                        destination,
+                        tmp,
+                        expected_destination_identity=destination_identity,
+                    )
             else:
-                found = import_raw_save(source, destination, directory)
+                found = import_raw_save(
+                    source,
+                    destination,
+                    directory,
+                    expected_destination_identity=destination_identity,
+                )
             if not is_valid_memcard(destination):
                 raise MemoryCardError("The destination no longer has a valid memory-card header after writing.")
             self._show_card_result(
