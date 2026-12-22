@@ -53,7 +53,7 @@ import os
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -148,9 +148,70 @@ class ModProfile:
                 deduped.append(item)
         self.load_order[serial] = deduped
 
+    def remap_mod_ids(self, mapping: Dict[str, str]) -> int:
+        """Replace explicitly mapped IDs throughout this profile.
+
+        Targets must be unique so two unrelated source mods cannot silently
+        collapse into one local mod. Unmapped IDs are retained for review.
+        """
+        if not isinstance(mapping, dict) or any(
+            not isinstance(source, str) or not source
+            or not isinstance(target, str) or not target
+            for source, target in mapping.items()
+        ):
+            raise ValueError("Mod ID mappings must contain non-empty string IDs")
+        if len(set(mapping.values())) != len(mapping):
+            raise ValueError("Each source mod must map to a different installed mod")
+
+        remapped_enabled = [mapping.get(mid, mid) for mid in self.enabled_mods]
+        if len(set(remapped_enabled)) != len(remapped_enabled):
+            raise ValueError("A mapping would collide with another mod already in the profile")
+        changed = sum(
+            1 for mod_id in self.enabled_mods
+            if mod_id in mapping and mapping[mod_id] != mod_id
+        )
+        self.enabled_mods = remapped_enabled
+        self.load_order = {
+            serial: list(dict.fromkeys(mapping.get(mid, mid) for mid in order))
+            for serial, order in self.load_order.items()
+        }
+        return changed
+
     def get_load_order(self, serial: str) -> List[str]:
         """Return the load order for *serial* (copy, or ``[]`` if unset)."""
         return list(self.load_order.get(serial, []))
+
+
+def map_unmatched_profile_mods(
+    profile: ModProfile,
+    installed_ids: List[str],
+    choose_target: Callable[[str, List[str]], Optional[str]],
+) -> int:
+    """Map missing profile IDs only through explicit, unique user choices.
+
+    ``choose_target`` receives the missing ID and currently available local IDs,
+    returning one choice or ``None`` to leave the remaining IDs unmatched.
+    """
+    available = list(dict.fromkeys(
+        mod_id for mod_id in installed_ids if isinstance(mod_id, str) and mod_id
+    ))
+    missing = [mod_id for mod_id in profile.enabled_mods if mod_id not in available]
+    used = set(profile.enabled_mods).intersection(available)
+    mapping = {}
+    for missing_id in missing:
+        choices = [mod_id for mod_id in available if mod_id not in used]
+        if not choices:
+            break
+        target = choose_target(missing_id, choices)
+        if target is None:
+            break
+        if target == "":
+            continue
+        if target not in choices:
+            raise ValueError("Selected profile mapping is not an available local mod")
+        mapping[missing_id] = target
+        used.add(target)
+    return profile.remap_mod_ids(mapping)
 
 
 # ---------------------------------------------------------------------------

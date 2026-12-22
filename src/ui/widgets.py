@@ -5627,6 +5627,7 @@ class ModProfilesDialog(QDialog):
         try:
             candidate = deepcopy(self._pm)
             profile = candidate.import_profile(path)
+            mapped = self._map_missing_profile_mods(profile)
             candidate.save()
         except Exception as exc:
             logger.warning("Could not import profile from %s: %s", path, exc)
@@ -5635,9 +5636,49 @@ class ModProfilesDialog(QDialog):
             return
         self._pm = candidate
         self._refresh(profile.name)
+        installed_ids = {mod.id for mod in self._db.all()}
+        missing_count = len(set(profile.enabled_mods).difference(installed_ids))
         self._status_lbl.setText(
-            f"Imported '{profile.name}'. Apply it to preview missing mods before changing installed state."
+            f"Imported '{profile.name}'. Explicitly mapped {mapped} mod(s); "
+            f"{missing_count} saved mod(s) remain unmatched. Review the profile before applying."
         )
+
+    def _map_missing_profile_mods(self, profile):
+        """Offer explicit per-ID choices for profile mods absent on this install."""
+        from PyQt6.QtWidgets import QInputDialog
+        from src.core.mod_profile import map_unmatched_profile_mods
+
+        installed = {
+            mod.id: mod for mod in self._db.all()
+            if not getattr(mod, "discovered", False)
+            and getattr(mod, "author", "") != "Existing Installation"
+        }
+        options = {
+            f"{mod.name or mod.id} [{mod.id}]": mod.id
+            for mod in sorted(installed.values(), key=lambda item: (item.name.casefold(), item.id))
+        }
+
+        def choose_target(missing_id, local_ids):
+            local_options = {
+                label: mod_id for label, mod_id in options.items()
+                if mod_id in local_ids
+            }
+            choice, accepted = QInputDialog.getItem(
+                self, "Map Profile Mod",
+                f"No installed mod has ID '{missing_id}'. Select its local equivalent, "
+                "skip this ID, or cancel the remaining mappings. This does not apply "
+                "or enable the profile.",
+                ["Skip this ID", "Cancel remaining", *local_options], 0, False,
+            )
+            if not accepted:
+                return None
+            if choice == "Skip this ID":
+                return ""
+            if choice == "Cancel remaining":
+                return None
+            return local_options.get(choice)
+
+        return map_unmatched_profile_mods(profile, list(installed), choose_target)
 
     def _on_apply(self):
         name = self._selected_profile()

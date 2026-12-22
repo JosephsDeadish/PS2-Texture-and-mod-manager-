@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from src.core.mod_profile import ModProfileManager
+from src.core.mod_profile import ModProfileManager, map_unmatched_profile_mods
 
 
 class ProfilePortabilityTests(unittest.TestCase):
@@ -78,6 +78,55 @@ class ProfilePortabilityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unsupported"):
             self.manager.import_profile(str(invalid))
         self.assertEqual(self.manager.list_profiles(), [])
+
+    def test_explicit_id_mapping_updates_enabled_mods_and_load_order(self):
+        profile = self.manager.create_profile(
+            "Portable",
+            enabled_mods=["source-a", "missing", "source-b"],
+        )
+        profile.set_load_order("SLUS-00001", ["source-a", "source-b", "source-a"])
+        self.assertEqual(profile.remap_mod_ids({"source-a": "local-a"}), 1)
+        self.assertEqual(profile.enabled_mods, ["local-a", "missing", "source-b"])
+        self.assertEqual(profile.get_load_order("SLUS-00001"), ["local-a", "source-b"])
+
+    def test_id_mapping_rejects_colliding_targets_without_mutation(self):
+        profile = self.manager.create_profile("Portable", enabled_mods=["source-a", "source-b"])
+        with self.assertRaisesRegex(ValueError, "different installed mod"):
+            profile.remap_mod_ids({"source-a": "local", "source-b": "local"})
+        self.assertEqual(profile.enabled_mods, ["source-a", "source-b"])
+
+    def test_id_mapping_rejects_target_already_enabled_in_profile(self):
+        profile = self.manager.create_profile("Portable", enabled_mods=["source", "local"])
+        with self.assertRaisesRegex(ValueError, "already in the profile"):
+            profile.remap_mod_ids({"source": "local"})
+        self.assertEqual(profile.enabled_mods, ["source", "local"])
+
+    def test_user_choices_map_unique_ids_skip_or_preserve_unmatched_without_applying(self):
+        profile = self.manager.create_profile(
+            "Portable",
+            enabled_mods=["source-a", "source-b", "source-c"],
+        )
+        profile.set_load_order("SLUS-00001", ["source-a", "source-b", "source-c"])
+        choices = []
+
+        def choose(source, candidates):
+            choices.append((source, list(candidates)))
+            if source == "source-a":
+                return "local-a"
+            if source == "source-b":
+                return ""
+            return None
+
+        self.assertEqual(
+            map_unmatched_profile_mods(profile, ["local-a", "local-b"], choose),
+            1,
+        )
+        self.assertEqual(profile.enabled_mods, ["local-a", "source-b", "source-c"])
+        self.assertEqual(profile.get_load_order("SLUS-00001"), ["local-a", "source-b", "source-c"])
+        self.assertEqual(choices[0][1], ["local-a", "local-b"])
+        self.assertEqual(choices[1][1], ["local-b"])
+        self.assertEqual(choices[2][1], ["local-b"])
+        self.assertEqual(len(choices), 3)
 
 
 if __name__ == "__main__":
