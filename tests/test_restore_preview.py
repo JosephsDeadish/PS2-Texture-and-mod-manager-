@@ -2,6 +2,8 @@
 
 import json
 import importlib.util
+import errno
+import os
 import shutil
 import unittest
 import uuid
@@ -201,6 +203,26 @@ class RestorePreviewTests(unittest.TestCase):
         self.assertEqual(existing.read_bytes(), b"old")
         self.assertFalse((self.dest / "new").exists())
         self.assertFalse(list(self.root.glob("restore-recovery-*")))
+
+    def test_manifest_sync_failure_aborts_before_writes(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/existing"])
+        with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
+             patch("os.fsync", side_effect=[None, OSError("manifest sync failed")]):
+            with self.assertRaisesRegex(OSError, "manifest sync failed"):
+                restore_backup(self.entry, self.config, recovery=True)
+        self.assertEqual(existing.read_bytes(), b"old")
+        self.assertFalse(list(self.root.glob("restore-recovery-*")))
+
+    @unittest.skipUnless(os.name == "posix", "directory sync is POSIX-specific")
+    def test_directory_sync_handles_only_unsupported_errors(self):
+        sync_directory = restore_backup.__globals__["_sync_directory"]
+        with patch("os.open", side_effect=OSError(errno.EINVAL, "unsupported")):
+            sync_directory(self.root)
+        with patch("os.open", side_effect=OSError(errno.EIO, "I/O error")):
+            with self.assertRaises(OSError):
+                sync_directory(self.root)
 
     def test_snapshot_directories_are_synced_before_restore_writes(self):
         existing = self.dest / "existing"
