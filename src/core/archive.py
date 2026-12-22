@@ -21,8 +21,10 @@ Usage:
 """
 
 import logging
+import errno
 import os
 import re as _re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -483,34 +485,202 @@ def _safe_name(member_path: str) -> bool:
     return True
 
 
+def _open_publish_parent(path: Path):
+    """Open or create a publication parent without following POSIX links."""
+    path = Path(os.path.abspath(path))
+    if (os.name != "posix" or not hasattr(os, "O_NOFOLLOW")
+            or os.open not in os.supports_dir_fd or os.mkdir not in os.supports_dir_fd):
+        current = Path(path.anchor)
+        for component in path.parts[1:]:
+            current /= component
+            if current.is_symlink() or getattr(current, "is_junction", lambda: False)():
+                raise ArchiveError(f"Destination contains a link: {current}")
+            try:
+                current.mkdir()
+            except FileExistsError:
+                pass
+            if not current.is_dir():
+                raise ArchiveError(f"Destination is not a directory: {current}")
+        return None
+
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+    descriptor = os.open(path.anchor, flags)
+    try:
+        for component in path.parts[1:]:
+            try:
+                next_descriptor = os.open(component, flags, dir_fd=descriptor)
+            except FileNotFoundError:
+                os.mkdir(component, dir_fd=descriptor)
+                next_descriptor = os.open(component, flags, dir_fd=descriptor)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ArchiveError(f"Destination contains a link or non-directory: {component}") from exc
+                raise
+            os.close(descriptor)
+            descriptor = next_descriptor
+        return descriptor
+    except Exception:
+        os.close(descriptor)
+        raise
+
+
+def _publish_parent_matches(path: Path, parent_fd) -> bool:
+    check_fd = None
+    try:
+        check_fd = _open_publish_parent(path)
+        if parent_fd is None:
+            return True
+        expected, actual = os.fstat(parent_fd), os.fstat(check_fd)
+        return (expected.st_dev, expected.st_ino) == (actual.st_dev, actual.st_ino)
+    except (OSError, ArchiveError):
+        return False
+    finally:
+        if check_fd is not None:
+            os.close(check_fd)
+
+
+def _publish_file(staged: Path, target: Path) -> None:
+    parent_fd = _open_publish_parent(target.parent)
+    temp_name = None
+    temp_path = None
+    try:
+        if parent_fd is not None:
+            try:
+                before = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                before = None
+        else:
+            try:
+                before = target.lstat()
+            except FileNotFoundError:
+                before = None
+        if before is not None and not stat.S_ISREG(before.st_mode):
+            raise ArchiveError(f"Destination type conflicts with archive entry: {target}")
+
+        if parent_fd is not None:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            for _attempt in range(10):
+                temp_name = f".{target.name}.{secrets.token_hex(8)}.tmp"
+                try:
+                    fd = os.open(temp_name, flags, 0o600, dir_fd=parent_fd)
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                raise ArchiveError("Could not allocate a temporary extraction file")
+            output = os.fdopen(fd, "wb")
+        else:
+            fd, temp_path = tempfile.mkstemp(dir=target.parent, suffix=".tmp")
+            temp_name = Path(temp_path).name
+            output = os.fdopen(fd, "wb")
+        with output, staged.open("rb") as source:
+            shutil.copyfileobj(source, output)
+            output.flush()
+            source_stat = staged.stat()
+            if hasattr(os, "fchmod"):
+                os.fchmod(output.fileno(), source_stat.st_mode & 0o7777)
+            if os.utime in os.supports_fd:
+                os.utime(output.fileno(), ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
+            elif temp_path:
+                os.utime(temp_path, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
+            os.fsync(output.fileno())
+
+        if not _publish_parent_matches(target.parent, parent_fd):
+            raise ArchiveError(f"Destination parent changed during extraction: {target.parent}")
+        if parent_fd is not None:
+            try:
+                current = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
+                current_identity = (current.st_dev, current.st_ino, current.st_mode,
+                                   current.st_size, current.st_mtime_ns, current.st_ctime_ns)
+            except FileNotFoundError:
+                current_identity = None
+            before_identity = None if before is None else (
+                before.st_dev, before.st_ino, before.st_mode,
+                before.st_size, before.st_mtime_ns, before.st_ctime_ns,
+            )
+        else:
+            try:
+                current = target.lstat()
+                current_identity = (current.st_dev, current.st_ino, current.st_mode,
+                                    current.st_size, current.st_mtime_ns, current.st_ctime_ns)
+            except FileNotFoundError:
+                current_identity = None
+            before_identity = None if before is None else (
+                before.st_dev, before.st_ino, before.st_mode,
+                before.st_size, before.st_mtime_ns, before.st_ctime_ns,
+            )
+        if current_identity != before_identity:
+            raise ArchiveError(f"Destination changed during extraction: {target}")
+        if parent_fd is not None:
+            os.replace(temp_name, target.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            try:
+                os.fsync(parent_fd)
+            except OSError:
+                pass
+        else:
+            os.replace(temp_path, target)
+    finally:
+        if temp_name is not None:
+            try:
+                if parent_fd is not None:
+                    os.unlink(temp_name, dir_fd=parent_fd)
+                elif temp_path:
+                    Path(temp_path).unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
+def _publish_directory(target: Path) -> None:
+    parent_fd = _open_publish_parent(target.parent)
+    try:
+        if parent_fd is not None:
+            try:
+                os.mkdir(target.name, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+            try:
+                directory_fd = os.open(
+                    target.name,
+                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW,
+                    dir_fd=parent_fd,
+                )
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ArchiveError(f"Destination contains a link or non-directory: {target}") from exc
+                raise
+            os.close(directory_fd)
+            if not _publish_parent_matches(target.parent, parent_fd):
+                raise ArchiveError(f"Destination parent changed during extraction: {target.parent}")
+        else:
+            if target.is_symlink() or getattr(target, "is_junction", lambda: False)():
+                raise ArchiveError(f"Destination contains a link: {target}")
+            target.mkdir(exist_ok=True)
+            if not target.is_dir():
+                raise ArchiveError(f"Destination type conflicts with archive entry: {target}")
+    finally:
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
 def _publish_regular_extraction(staging: Path, dest: Path) -> None:
     """Publish a validated staging tree without following existing destination links."""
+    dest = Path(os.path.abspath(dest))
     items = sorted(staging.rglob("*"), key=lambda item: len(item.parts))
     for item in items:
         mode = item.lstat().st_mode
         if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
             raise ArchiveError(f"Archive contains a non-regular entry: {item.relative_to(staging)}")
         target = dest / item.relative_to(staging)
-        for component in (target, *target.parents):
-            if component == dest.parent:
-                break
-            if component.is_symlink() or getattr(component, "is_junction", lambda: False)():
-                raise ArchiveError(f"Destination contains a link: {component}")
-        if target.exists() and item.is_dir() != target.is_dir():
+        if target.exists() and stat.S_ISDIR(mode) != target.is_dir():
             raise ArchiveError(f"Destination type conflicts with archive entry: {target}")
     for item in items:
         target = dest / item.relative_to(staging)
-        if item.is_dir():
-            target.mkdir(parents=True, exist_ok=True)
+        if stat.S_ISDIR(item.lstat().st_mode):
+            _publish_directory(target)
             continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        fd, temporary = tempfile.mkstemp(dir=target.parent, suffix=".tmp")
-        os.close(fd)
-        try:
-            shutil.copy2(item, temporary)
-            os.replace(temporary, target)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
+        _publish_file(item, target)
 
 
 def _extract_zip(src: Path, dest: Path) -> List[str]:

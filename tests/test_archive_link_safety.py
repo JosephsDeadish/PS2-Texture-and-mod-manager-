@@ -136,6 +136,29 @@ class ArchiveLinkSafetyTests(unittest.TestCase):
             _extract_zip(archive, self.dest)
         self.assertEqual((outside / "file").read_bytes(), b"original")
 
+    @unittest.skipUnless(os.name == "posix", "POSIX directory descriptors are required")
+    def test_archive_parent_swapped_to_symlink_during_publication_is_not_followed(self):
+        from src.core.archive import _publish_regular_extraction
+        staging = self.root / "staging"
+        staging.mkdir()
+        (staging / "file").write_bytes(b"new")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "file").write_bytes(b"external")
+        moved = self.root / "moved-destination"
+        original_copy = __import__("shutil").copyfileobj
+
+        def swap_destination(source, target):
+            original_copy(source, target)
+            self.dest.rename(moved)
+            self.dest.symlink_to(outside, target_is_directory=True)
+
+        with patch("src.core.archive.shutil.copyfileobj", side_effect=swap_destination):
+            with self.assertRaisesRegex(ArchiveError, "parent changed"):
+                _publish_regular_extraction(staging, self.dest)
+        self.assertEqual((outside / "file").read_bytes(), b"external")
+        self.assertFalse((moved / "file").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -52,6 +52,10 @@ _BACKUP_MANIFEST_COMMENT = b"PS2ModManager backup manifest v1:"
 _BACKUP_CONFIG_PATHS = ("pnach_path", "cheats_path", "cover_art_path", "textures_path")
 
 
+class _BackupSourceChangedError(OSError):
+    """A backup input changed identity or contents while being archived."""
+
+
 # ---------------------------------------------------------------------------
 # BackupEntry dataclass
 # ---------------------------------------------------------------------------
@@ -164,12 +168,12 @@ def _write_backup_file(zf, item: Path, arcname: str) -> int:
         opened = os.fstat(source.fileno())
         if (not stat.S_ISREG(opened.st_mode)
                 or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)):
-            raise OSError(f"Backup source changed while opening: {item}")
+            raise _BackupSourceChangedError(f"Backup source changed while opening: {item}")
         with zf.open(arcname, "w") as destination:
             shutil.copyfileobj(source, destination)
         after = os.fstat(source.fileno())
         if (opened.st_size, opened.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-            raise OSError(f"Backup source changed while reading: {item}")
+            raise _BackupSourceChangedError(f"Backup source changed while reading: {item}")
         return after.st_size
 
 
@@ -290,6 +294,8 @@ def create_backup(config, note: str = "") -> BackupEntry:
                         size = _write_backup_file(zf, item, arcname)
                         written_files += 1
                         total_size += size
+                    except _BackupSourceChangedError:
+                        raise
                     except OSError as exc:
                         failures += 1
                         if first_error is None:
@@ -569,7 +575,9 @@ def _parent_still_matches(path, parent_fd):
             os.close(check_fd)
 
 
-def _stage_restore_file(destination, expected_identity, write_contents, finalize_output=None):
+def _stage_restore_file(
+    destination, expected_identity, write_contents, finalize_output=None, verify_output=None,
+):
     """Stage and atomically publish a restore file without following parent links."""
     destination = Path(destination)
     parent_fd = _open_restore_parent(destination.parent)
@@ -583,7 +591,7 @@ def _stage_restore_file(destination, expected_identity, write_contents, finalize
             raise OSError("Destination is not a regular file; not overwritten")
 
         if parent_fd is not None:
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
             for _attempt in range(10):
                 temp_name = f".{destination.name}.{secrets.token_hex(8)}.tmp"
                 try:
@@ -595,14 +603,16 @@ def _stage_restore_file(destination, expected_identity, write_contents, finalize
                     continue
             else:
                 raise FileExistsError("Could not allocate a temporary restore file")
-            output = os.fdopen(descriptor, "wb")
+            output = os.fdopen(descriptor, "w+b")
         else:
             fd, temp_path = tempfile.mkstemp(dir=destination.parent, suffix=".tmp")
             temp_name = Path(temp_path).name
-            output = os.fdopen(fd, "wb")
+            output = os.fdopen(fd, "w+b")
         with output:
             write_contents(output)
             output.flush()
+            if verify_output is not None:
+                verify_output(output)
             if finalize_output is not None:
                 finalize_output(output)
             os.fsync(output.fileno())
@@ -639,6 +649,8 @@ def _remove_restored_file(destination, expected_identity):
     destination = Path(destination)
     parent_fd = _open_restore_parent(destination.parent)
     try:
+        if not _parent_still_matches(destination.parent, parent_fd):
+            raise OSError("Destination parent changed after restore; not removed during rollback")
         if _identity_at(parent_fd, destination.name, destination) != expected_identity:
             raise OSError("Destination changed after restore; not removed during rollback")
         if parent_fd is not None:
@@ -672,10 +684,11 @@ def _copy_destination_to_snapshot(destination, snapshot, expected_identity):
                 target.flush()
                 if hasattr(os, "fchmod"):
                     os.fchmod(target.fileno(), source_stat.st_mode & 0o7777)
-                os.utime(
-                    target.fileno(),
-                    ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns),
-                )
+                if os.utime in os.supports_fd:
+                    os.utime(
+                        target.fileno(),
+                        ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns),
+                    )
                 os.fsync(target.fileno())
             after = os.fstat(source.fileno())
             if _stat_identity(after) != expected_identity:
@@ -733,13 +746,26 @@ def _rollback_restore_file(destination, before, restored_identity, recovery_file
         if hasattr(os, "fchmod"):
             os.fchmod(staged.fileno(), before[2] & 0o7777)
 
+    def verify_snapshot(staged):
+        staged.seek(0)
+        with recovery_file.open("rb") as source:
+            while True:
+                staged_chunk = staged.read(1024 * 1024)
+                source_chunk = source.read(1024 * 1024)
+                if staged_chunk != source_chunk:
+                    raise OSError(f"Could not verify rollback copy for {destination}")
+                if not source_chunk:
+                    break
+
     _stage_restore_file(
         destination,
         restored_identity,
         write_snapshot,
-        finalize_output=lambda staged: os.utime(
-            staged.fileno(), ns=(before[4], before[4]),
+        finalize_output=(
+            (lambda staged: os.utime(staged.fileno(), ns=(before[4], before[4])))
+            if os.utime in os.supports_fd else None
         ),
+        verify_output=verify_snapshot,
     )
 
 

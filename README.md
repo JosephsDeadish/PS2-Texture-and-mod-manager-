@@ -154,7 +154,7 @@
 - **🔍 Scan GBAtemp/PS2-Home Post** button — paste any GBAtemp thread, GBAtemp Downloads page, or PS2-Home forum topic URL to auto-discover the author, game serial, and all download links; every link offers a one-click install
 - **15 specific save file entries** — Sly 2 (PAL, GameSavedFiles), Bully (moataz / MediaFire RAR), ATV Off-Road Fury (jumper cable / PS2-Home), plus 12 popular PS2 games (Kingdom Hearts, FFX, God of War, GTA:SA, MGS3, RE4, SotC, Jak, R&C, DBZ BT3, Tekken 5, Persona 4) — all via GBAtemp Downloads with one-click scan support
 - **RAR archive support** — `.rar` files are automatically extracted using the optional `rarfile` package + `unrar` tool; a clear installation guide is shown if the package is missing
-- 7z and RAR imports reject link and special-file entries and stage extracted files before publishing. Allow temporary disk space for the extracted archive and destination copies; keep extraction destinations private while an import is running.
+- ZIP, 7z, and RAR imports reject link and special-file entries and stage extracted files before publishing. On platforms with descriptor-relative filesystem operations, publication also guards against parent-directory swaps. Allow temporary disk space for the extracted archive and destination copies; keep extraction destinations private while an import is running.
 - **MediaFire auto-resolve** — MediaFire file-page links are automatically resolved to direct download URLs so they work with the built-in downloader
 - **Browse** is the first panel after Dashboard for quick access
 - Every catalogue card shows both **🌐 Visit Source** and **⬇ Download from URL** buttons
