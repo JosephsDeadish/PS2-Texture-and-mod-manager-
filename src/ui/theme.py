@@ -57,6 +57,10 @@ QPushButton#nav_btn:checked {
     font-weight: bold;
 }
 
+QPushButton#nav_btn:focus {
+    border: 2px solid #ffffff;
+}
+
 /* ===== Content area ===== */
 #content_area {
     background-color: #1a1a2e;
@@ -522,6 +526,14 @@ QPushButton#nav_btn:checked {
     background-color: #00b8d4;
     color: #010409;
     font-weight: bold;
+}
+
+QPushButton#nav_btn:focus {
+    border: 2px solid #ffffff;
+}
+
+QPushButton#nav_btn:focus:checked {
+    border-color: #010409;
 }
 
 /* ===== Content area ===== */
@@ -990,6 +1002,14 @@ QPushButton#nav_btn:checked {
     font-weight: bold;
 }
 
+QPushButton#nav_btn:focus {
+    border: 2px solid #ffffff;
+}
+
+QPushButton#nav_btn:focus:checked {
+    border-color: #050805;
+}
+
 /* ===== Content area ===== */
 #content_area {
     background-color: #0a0e0a;
@@ -1454,6 +1474,10 @@ QPushButton#nav_btn:checked {
     background-color: #9c27b0;
     color: #ffffff;
     font-weight: bold;
+}
+
+QPushButton#nav_btn:focus {
+    border: 2px solid #ffffff;
 }
 
 /* ===== Content area ===== */
@@ -1921,6 +1945,14 @@ QPushButton#nav_btn:checked {
     font-weight: bold;
 }
 
+QPushButton#nav_btn:focus {
+    border: 2px solid #0f0f2a;
+}
+
+QPushButton#nav_btn:focus:checked {
+    border-color: #ffffff;
+}
+
 /* ===== Content area ===== */
 #content_area {
     background-color: #f5f5f7;
@@ -2222,6 +2254,10 @@ QPushButton#nav_btn:checked {
     background-color: #007ab8;
     color: #ffffff;
     font-weight: bold;
+}
+
+QPushButton#nav_btn:focus {
+    border: 2px solid #ffffff;
 }
 
 /* ===== Content area ===== */
