@@ -271,6 +271,10 @@
 | py7zr | ≥ 0.20.0 |
 | rarfile | ≥ 4.0 |
 
+The declared Python minimum is 3.10. Automated tests currently run on Ubuntu
+with Python 3.10, 3.11, and 3.12; Windows and macOS source execution are not
+covered by the test matrix. Packaged builds are Windows-only.
+
 Install all runtime dependencies:
 
 ```bash
@@ -292,7 +296,10 @@ python main.py
 
 ## 📦 Building a Windows Executable
 
-A pre-built Windows `.exe` is attached to every [GitHub Release](https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/releases).
+A pre-built Windows `.exe` is attached to each published
+[GitHub Release](https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/releases).
+Download and extract `PS2ModManager-Windows.zip`, then run
+`PS2ModManager.exe` from the extracted `PS2ModManager` folder.
 
 To build locally:
 
@@ -307,7 +314,8 @@ The Windows build workflow runs for pull requests targeting `main`, pushes to
 `main`, version tags, and manual runs. Download the ZIP from the workflow run's
 **Artifacts** section; artifacts expire after 30 days. Version tags also create
 a GitHub Release. Approving the separate **CI — Tests** workflow runs tests, not
-the Windows build.
+the Windows build. Tag builds publish a durable release ZIP; non-tag workflow
+artifacts are temporary and expire after 30 days.
 
 ---
 
