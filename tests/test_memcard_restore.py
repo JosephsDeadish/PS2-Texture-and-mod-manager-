@@ -50,6 +50,70 @@ class MemoryCardRestoreTests(unittest.TestCase):
                 self.restore()
         self.assertEqual(self.destination.read_bytes(), self.old)
 
+    def test_bad_recovery_copy_aborts_before_replacement(self):
+        recovery = self.root / "bad-recovery.ps2"
+        for data in (self.old[:-1], self.old[:-1] + b"Z"):
+            with self.subTest(length=len(data)):
+                recovery.write_bytes(data)
+                with patch("src.core.memory_card.backup_memcard", return_value=str(recovery)), \
+                     patch("src.core.memory_card.os.replace") as replace:
+                    with self.assertRaisesRegex(MemoryCardError, "backup verification failed") as error:
+                        self.restore()
+                self.assertIn(str(recovery), str(error.exception))
+                self.assertIn("Unverified pre-restore backup", str(error.exception))
+                replace.assert_not_called()
+                self.assertEqual(self.destination.read_bytes(), self.old)
+
+    def test_comparison_checks_beyond_first_chunk(self):
+        recovery = self.root / "bad-recovery.ps2"
+        self.old += b"A" * (1024 * 1024)
+        self.new += b"B" * (1024 * 1024)
+        self.destination.write_bytes(self.old)
+        self.source.write_bytes(self.new)
+        recovery.write_bytes(self.old[:-1] + b"Z")
+        with patch("src.core.memory_card.backup_memcard", return_value=str(recovery)):
+            with self.assertRaisesRegex(MemoryCardError, "backup verification failed"):
+                self.restore()
+        self.assertEqual(self.destination.read_bytes(), self.old)
+
+    def test_corrupted_staged_image_aborts_before_replacement(self):
+        from src.core import memory_card
+
+        original_copy = memory_card.shutil.copyfileobj
+
+        def corrupt_staging(source, destination, *args, **kwargs):
+            original_copy(source, destination, *args, **kwargs)
+            if Path(destination.name).parent == self.root:
+                destination.seek(-1, 2)
+                destination.write(b"Z")
+
+        with patch("src.core.memory_card.shutil.copyfileobj", side_effect=corrupt_staging), \
+             patch("src.core.memory_card.os.replace") as replace:
+            with self.assertRaisesRegex(MemoryCardError, "Staged card image verification failed"):
+                self.restore()
+        replace.assert_not_called()
+        self.assertEqual(self.destination.read_bytes(), self.old)
+        recovery, = (self.root / "backups").iterdir()
+        self.assertEqual(recovery.read_bytes(), self.old)
+
+    def test_metadata_copy_failure_preserves_card(self):
+        from src.core import memory_card
+
+        original_copystat = memory_card.shutil.copystat
+
+        def fail_staged_metadata(source, destination, *args, **kwargs):
+            if Path(destination).parent == self.root:
+                raise OSError("metadata write failed")
+            return original_copystat(source, destination, *args, **kwargs)
+
+        with patch("src.core.memory_card.shutil.copystat", side_effect=fail_staged_metadata):
+            with self.assertRaisesRegex(MemoryCardError, "Pre-restore backup:"):
+                self.restore()
+        self.assertEqual(self.destination.read_bytes(), self.old)
+        recovery, = (self.root / "backups").iterdir()
+        self.assertEqual(recovery.read_bytes(), self.old)
+        self.assertEqual({p.name for p in self.root.iterdir()}, {"backup.ps2", "card.ps2", "backups"})
+
     def test_staging_failure_preserves_card_and_reports_backup(self):
         with patch("src.core.memory_card.os.fsync", side_effect=OSError("disk full")):
             with self.assertRaisesRegex(MemoryCardError, "Pre-restore backup:"):

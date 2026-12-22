@@ -140,7 +140,7 @@
 - Imports that would extend past the end of the card fail rather than silently truncating the save
 - Raw memory-card writes stage and sync a complete replacement image before atomically replacing the original card
 - **Backup** any card with a timestamped copy. Repeated backups use unique names and never replace existing files, including when created within the same second
-- **Restore Full Card** replaces the selected card only after confirmation and a fresh destination backup. It checks matching image sizes and PS2 headers, but these checks do not prove image integrity; close PCSX2 first and verify the restored card.
+- **Restore Full Card** replaces the selected card only after confirmation and a fresh destination backup. It compares the recovery and staged copies byte-for-byte before replacement, requiring extra read time and space for two card images. Matching image sizes and PS2 headers do not prove image integrity; close PCSX2 first and verify the restored card.
 - Search save names and directory IDs, with saved sorting and selection preserved across filters
 - Clear empty-state actions and selection-aware controls; browsed cards survive refresh and new cards open automatically
 

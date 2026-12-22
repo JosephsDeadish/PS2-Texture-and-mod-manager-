@@ -273,9 +273,22 @@ def validate_card_restore(backup_path: str, destination_path: str) -> int:
         raise MemoryCardError(f"Cannot inspect card images: {exc}") from exc
 
 
+def _card_copies_match(first: Path, second: Path) -> bool:
+    """Compare complete images without loading them into memory."""
+    with first.open("rb") as left, second.open("rb") as right:
+        while True:
+            left_chunk = left.read(1024 * 1024)
+            right_chunk = right.read(1024 * 1024)
+            if left_chunk != right_chunk:
+                return False
+            if not left_chunk:
+                return True
+
+
 def restore_memcard(backup_path: str, destination_path: str) -> str:
     """Replace a whole card after backing it up; return the pre-restore backup."""
     recovery_path = ""
+    recovery_verified = False
     temp_path = None
     try:
         destination = Path(destination_path).resolve(strict=True)
@@ -284,6 +297,13 @@ def restore_memcard(backup_path: str, destination_path: str) -> str:
         source_stat = card_file_identity(str(source))
         destination_stat = card_file_identity(str(destination))
         recovery_path = backup_memcard(str(destination), str(destination.parent / "backups"))
+        if card_file_identity(str(destination)) != destination_stat:
+            raise MemoryCardError("A card image changed during restore; no replacement was attempted.")
+        if not _card_copies_match(destination, Path(recovery_path)):
+            raise MemoryCardError("Pre-restore backup verification failed; do not rely on this copy.")
+        if card_file_identity(str(destination)) != destination_stat:
+            raise MemoryCardError("A card image changed during restore; no replacement was attempted.")
+        recovery_verified = True
         with source.open("rb") as src:
             with tempfile.NamedTemporaryFile(mode="wb", dir=destination.parent, delete=False) as dst:
                 temp_path = Path(dst.name)
@@ -292,6 +312,8 @@ def restore_memcard(backup_path: str, destination_path: str) -> str:
                 os.fsync(dst.fileno())
         if temp_path.stat().st_size != size or not is_valid_memcard(str(temp_path)):
             raise MemoryCardError("Staged backup image is incomplete or invalid.")
+        if not _card_copies_match(source, temp_path):
+            raise MemoryCardError("Staged card image verification failed; no replacement was attempted.")
         if (card_file_identity(str(source)) != source_stat
                 or card_file_identity(str(destination)) != destination_stat):
             raise MemoryCardError("A card image changed during restore; no replacement was attempted.")
@@ -299,7 +321,11 @@ def restore_memcard(backup_path: str, destination_path: str) -> str:
         os.replace(temp_path, destination)
         return recovery_path
     except (OSError, MemoryCardError) as exc:
-        recovery = f"\nPre-restore backup: {recovery_path}" if recovery_path else ""
+        if recovery_path:
+            label = "Pre-restore backup" if recovery_verified else "Unverified pre-restore backup; do not rely on it"
+            recovery = f"\n{label}: {recovery_path}"
+        else:
+            recovery = ""
         raise MemoryCardError(f"Card restore failed: {exc}{recovery}") from exc
     finally:
         if temp_path is not None:
