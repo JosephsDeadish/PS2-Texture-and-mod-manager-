@@ -108,6 +108,14 @@ class NavButton(QPushButton):
             if compact else ""
         )
 
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        parent = self.parentWidget()
+        while parent is not None and not isinstance(parent, QScrollArea):
+            parent = parent.parentWidget()
+        if parent is not None:
+            parent.ensureWidgetVisible(self, 0, 0)
+
 
 # ---------------------------------------------------------------------------
 # Main Window
@@ -179,7 +187,24 @@ class MainWindow(QMainWindow):
         self._sidebar = sidebar
         sidebar.setObjectName("sidebar")
         sidebar.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
-        sidebar_layout = QVBoxLayout(sidebar)
+        sidebar_outer_layout = QVBoxLayout(sidebar)
+        sidebar_outer_layout.setContentsMargins(0, 0, 0, 0)
+        sidebar_outer_layout.setSpacing(0)
+        sidebar_scroll = QScrollArea()
+        self._sidebar_scroll = sidebar_scroll
+        sidebar_scroll.setObjectName("sidebar_scroll")
+        sidebar_scroll.setWidgetResizable(True)
+        sidebar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        sidebar_scroll.viewport().setObjectName("sidebar_viewport")
+        sidebar_scroll.setStyleSheet(
+            "#sidebar_scroll { background: transparent; border: none; }"
+            "#sidebar_viewport, #sidebar_body { background: transparent; }"
+        )
+        sidebar_body = QWidget()
+        sidebar_body.setObjectName("sidebar_body")
+        sidebar_scroll.setWidget(sidebar_body)
+        sidebar_outer_layout.addWidget(sidebar_scroll)
+        sidebar_layout = QVBoxLayout(sidebar_body)
         sidebar_layout.setContentsMargins(0, 0, 0, 0)
         sidebar_layout.setSpacing(0)
 

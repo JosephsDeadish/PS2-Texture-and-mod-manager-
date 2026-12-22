@@ -1,9 +1,11 @@
 """Offscreen keyboard focus checks for sidebar navigation."""
 
 import importlib.util
+import importlib
 import os
 import sys
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -63,6 +65,73 @@ class NavigationFocusUiTests(unittest.TestCase):
                             ), "Focus must change the button's top border")
             finally:
                 container.close()
+
+    def test_short_main_window_can_scroll_and_focus_every_navigation_button(self):
+        from PyQt6.QtCore import QPoint, Qt, pyqtSignal
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QWidget
+        from src.models.mod import AppConfig
+        from src.ui.theme import DARK_THEME
+
+        main_window = importlib.import_module("src.ui.main_window")
+
+        class Panel(QWidget):
+            action_requested = pyqtSignal(str)
+            mod_installed = pyqtSignal()
+            browse_game = pyqtSignal(str)
+            navigate_to_author_type = pyqtSignal(str, object)
+            settings_saved = pyqtSignal()
+            rerun_wizard = pyqtSignal()
+            status_message = pyqtSignal(str)
+
+            def __init__(self, *args, **kwargs):
+                super().__init__()
+
+            def set_db(self, db):
+                pass
+
+        names = (
+            "DashboardPanel", "BrowsePanel", "LibraryPanel", "DownloadsPanel",
+            "ModPanel", "MemoryCardPanel", "SettingsPanel",
+        )
+        old_stylesheet = self.app.styleSheet()
+        self.addCleanup(self.app.setStyleSheet, old_stylesheet)
+        self.app.setStyleSheet(DARK_THEME)
+        with patch.multiple(main_window, **{name: Panel for name in names}), \
+             patch.object(main_window, "ModDatabase"), \
+             patch.object(main_window.MainWindow, "_check_first_run"), \
+             patch.object(main_window.MainWindow, "_maybe_start_update_checker"), \
+             patch.object(main_window.MainWindow, "_activate_nav") as activate:
+            window = main_window.MainWindow(AppConfig())
+            self.addCleanup(window.close)
+            window.setMinimumSize(400, 200)
+            window.resize(400, 240)
+            window.show()
+            window.activateWindow()
+            self.app.processEvents()
+
+            scroll = window._sidebar_scroll
+            self.assertTrue(window._compact_navigation)
+            self.assertGreater(scroll.verticalScrollBar().maximum(), 0)
+            self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
+            for index, button in enumerate(window._nav_buttons):
+                with self.subTest(button=button.accessibleName()):
+                    if index == 0:
+                        button.setFocus(Qt.FocusReason.TabFocusReason)
+                    else:
+                        QTest.keyClick(self.app.focusWidget(), Qt.Key.Key_Tab)
+                    self.app.processEvents()
+                    self.assertTrue(button.hasFocus())
+                    position = button.mapTo(scroll.viewport(), QPoint(0, 0))
+                    self.assertGreaterEqual(position.y(), 0)
+                    self.assertLessEqual(position.y() + button.height(), scroll.viewport().height())
+                    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+                    activate.assert_called_with(index)
+
+            window.resize(1100, 800)
+            self.app.processEvents()
+            self.assertFalse(window._compact_navigation)
+            self.assertEqual(scroll.verticalScrollBar().maximum(), 0)
 
 
 if __name__ == "__main__":
