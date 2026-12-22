@@ -120,7 +120,7 @@ def extract_game_crc(pnach_path: str) -> str:
 # Parse
 # ---------------------------------------------------------------------------
 
-def parse_pnach(path: str) -> PnachFile:
+def parse_pnach(path: str, *, strict: bool = False) -> PnachFile:
     """
     Parse a PNACH file.  Returns a :class:`PnachFile`.
     Raises :class:`ValueError` if the file cannot be read.
@@ -133,11 +133,11 @@ def parse_pnach(path: str) -> PnachFile:
     result = PnachFile(game_crc=game_crc)
 
     try:
-        text = p.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
+        text = p.read_text(encoding="utf-8", errors="strict" if strict else "replace")
+    except (OSError, UnicodeError) as exc:
         raise ValueError(f"Cannot read PNACH file: {exc}") from exc
 
-    for raw_line in text.splitlines():
+    for line_number, raw_line in enumerate(text.splitlines(), 1):
         line = raw_line.strip()
         if not line:
             continue
@@ -161,6 +161,8 @@ def parse_pnach(path: str) -> PnachFile:
                 value=m.group(5).upper(),
                 comment=m.group(6) or "",
             ))
+        elif strict:
+            raise ValueError(f"Unsupported PNACH line {line_number} in {path}")
 
     return result
 
@@ -189,6 +191,8 @@ def merge_pnach_files(
     dest_dir: str,
     game_crc: str = "",
     game_title: str = "",
+    *,
+    strict: bool = False,
 ) -> str:
     """
     Combine patch lines from multiple PNACH files into a single output file.
@@ -210,8 +214,10 @@ def merge_pnach_files(
     parsed: List[PnachFile] = []
     for path in pnach_paths:
         try:
-            parsed.append(parse_pnach(path))
+            parsed.append(parse_pnach(path, strict=strict))
         except ValueError as exc:
+            if strict:
+                raise
             logger.warning("Skipping unreadable PNACH file during merge: %s (%s)", path, exc)
 
     if not parsed:

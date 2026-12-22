@@ -98,7 +98,7 @@ class PatchDeploymentRecoveryTests(unittest.TestCase):
         self.add_patch("ABCDEF12.pnach", b"first", priority=1)
         self.add_patch("ABCDEF12.pnach", b"second")
 
-        def merge(paths, tmp, game_crc):
+        def merge(paths, tmp, game_crc, *, strict):
             merged = Path(tmp) / "merged"
             merged.write_bytes(b"merged")
             return str(merged)
@@ -123,7 +123,7 @@ class PatchDeploymentRecoveryTests(unittest.TestCase):
         self.assertTrue(warnings)
         self.assertEqual((self.target / "ABCDEF12.pnach").read_bytes(), b"first")
 
-        def merge(paths, tmp, game_crc):
+        def merge(paths, tmp, game_crc, *, strict):
             merged = Path(tmp) / "merged"
             merged.write_bytes(b"merged")
             return str(merged)
@@ -131,6 +131,37 @@ class PatchDeploymentRecoveryTests(unittest.TestCase):
         with patch("src.core.pnach.merge_pnach_files", side_effect=merge):
             self.assertEqual(self.deploy(), (1, []))
         self.assertEqual((self.target / "ABCDEF12.pnach").read_bytes(), b"merged")
+
+    def test_unsupported_merge_input_falls_back_without_silent_data_loss(self):
+        first = b"patch=1,EE,00000001,word,11111111\n"
+        second = b"patch=1,EE,00000002,word,22222222\n"
+        for invalid in (b"patch=1,EE,not-an-address,word,22222222\n",
+                        b"unsupported=directive\n", b"// invalid utf8: \xff\n"):
+            for invalid_first in (True, False):
+                with self.subTest(invalid=invalid, invalid_first=invalid_first), \
+                     tempfile.TemporaryDirectory() as root:
+                    self.root = Path(root)
+                    self.target = self.root / "target"
+                    self.mods.clear()
+                    _, source = self.add_patch(
+                        "ABCDEF12.pnach", invalid if invalid_first else first, priority=1,
+                    )
+                    _, other = self.add_patch(
+                        "ABCDEF12.pnach", second if invalid_first else invalid,
+                    )
+                    count, warnings = self.deploy()
+                    self.assertEqual(count, 1)
+                    self.assertTrue(any("Failed to merge" in warning for warning in warnings))
+                    self.assertEqual(
+                        (self.target / "ABCDEF12.pnach").read_bytes(),
+                        invalid if invalid_first else first,
+                    )
+                    source.write_bytes(first)
+                    other.write_bytes(second)
+                    self.assertEqual(self.deploy(), (1, []))
+                    output = (self.target / "ABCDEF12.pnach").read_bytes()
+                    self.assertIn(first.strip(), output)
+                    self.assertIn(second.strip(), output)
 
     def test_merge_fallback_partial_copy_preserves_previous_output(self):
         self.add_patch("ABCDEF12.pnach", b"first", priority=1)
@@ -239,7 +270,7 @@ class PatchDeploymentRecoveryTests(unittest.TestCase):
         _, first = self.add_patch("ABCDEF12.pnach", b"first", priority=1)
         _, second = self.add_patch("ABCDEF12.pnach", b"second")
 
-        def merge_then_change(paths, tmp, game_crc):
+        def merge_then_change(paths, tmp, game_crc, *, strict):
             merged = Path(tmp) / "merged"
             merged.write_bytes(first.read_bytes() + second.read_bytes())
             second.write_bytes(b"updated second")
@@ -250,7 +281,7 @@ class PatchDeploymentRecoveryTests(unittest.TestCase):
         destination = self.target / "ABCDEF12.pnach"
         self.assertEqual(destination.read_bytes(), b"firstsecond")
 
-        def merge(paths, tmp, game_crc):
+        def merge(paths, tmp, game_crc, *, strict):
             merged = Path(tmp) / "merged"
             merged.write_bytes(first.read_bytes() + second.read_bytes())
             return str(merged)

@@ -1772,7 +1772,7 @@ class ModManager:
             else:
                 with tempfile.TemporaryDirectory(dir=target) as tmp:
                     try:
-                        merged = merge_pnach_files(paths, tmp, game_crc=crc)
+                        merged = merge_pnach_files(paths, tmp, game_crc=crc, strict=True)
                     except Exception as exc:
                         logger.warning(
                             "Failed to merge PNACH for CRC %s: %s. Using highest-priority file instead.",

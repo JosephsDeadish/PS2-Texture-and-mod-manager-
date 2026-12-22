@@ -31,7 +31,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -485,7 +485,7 @@ def _safe_name(member_path: str) -> bool:
         # Normalise backslashes to forward slashes and re-check
         member_path = member_path.replace("\\", "/")
     p = Path(member_path)
-    if p.is_absolute() or PureWindowsPath(member_path).drive:
+    if PurePosixPath(member_path).is_absolute() or PureWindowsPath(member_path).root or PureWindowsPath(member_path).drive:
         return False
     for part in p.parts:
         if part in ("..", "."):
@@ -512,7 +512,7 @@ def _normalise_macos_system_alias(path: Path, aliases=None) -> Path:
         except ValueError:
             continue
         try:
-            if alias.is_symlink() and alias.resolve(strict=True) == target:
+            if alias.is_symlink() and alias.resolve(strict=True) == target.resolve(strict=True):
                 return target / relative
         except OSError:
             continue

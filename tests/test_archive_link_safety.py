@@ -181,6 +181,21 @@ class ArchiveLinkSafetyTests(unittest.TestCase):
             aliased_path,
         )
 
+    def test_system_alias_accepts_target_with_aliased_parent(self):
+        from src.core.archive import _normalise_macos_system_alias
+        real_parent = self.root / "real"
+        real_parent.mkdir()
+        (real_parent / "target").mkdir()
+        parent_alias = self.root / "parent-alias"
+        parent_alias.symlink_to(real_parent, target_is_directory=True)
+        alias = self.root / "alias"
+        alias.symlink_to(real_parent / "target", target_is_directory=True)
+        target = parent_alias / "target"
+        self.assertEqual(
+            _normalise_macos_system_alias(alias / "file", aliases=((alias, target),)),
+            target / "file",
+        )
+
     @unittest.skipUnless(os.name == "posix", "POSIX directory descriptors are required")
     def test_archive_parent_swapped_to_symlink_during_publication_is_not_followed(self):
         from src.core.archive import _publish_regular_extraction
