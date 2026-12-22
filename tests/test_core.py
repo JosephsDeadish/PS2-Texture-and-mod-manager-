@@ -13569,6 +13569,10 @@ class TestDashboardWorkflows(unittest.TestCase):
             buttons[text].clicked.connect.call_args.args[0]()
             panel.action_requested.emit.assert_called_with(action)
         self.assertTrue(any(call.args[1:3] == ("PNACH / Cheats", "2") for call in stat.call_args_list))
+        self.assertTrue(any(call.args[1:3] == ("Save Mods", "0") for call in stat.call_args_list))
+        stat.return_value.setToolTip.assert_any_call(
+            "Installed save-file mods only; actual PCSX2 memory-card saves are managed separately."
+        )
         panel._content_layout.addWidget.assert_called_once()
         grid.return_value.addWidget.assert_any_call(stat.return_value, 1, 2)
 

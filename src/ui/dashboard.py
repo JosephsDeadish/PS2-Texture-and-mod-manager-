@@ -119,8 +119,11 @@ class DashboardPanel(BasePanel):
             str(sum(1 for mod in all_mods if mod.mod_type in (ModType.PNACH, ModType.CHEAT))), "#e09030"
         )
         self._card_saves = StatCard(
-            "💾", "Save Files",
+            "💾", "Save Mods",
             str(len(self.db.by_type(ModType.SAVE_FILE))), "#30a0c0"
+        )
+        self._card_saves.setToolTip(
+            "Installed save-file mods only; actual PCSX2 memory-card saves are managed separately."
         )
         self._card_conflicts = StatCard(
             "⚠", "Conflicts",
