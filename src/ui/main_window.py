@@ -126,10 +126,25 @@ class MainWindow(QMainWindow):
         self._update_signals = _UpdateSignals()
         self._update_signals.updates_found.connect(self._on_updates_found)
         self._build_ui()
+        self._fit_to_available_screen()
         self._check_first_run()
         self._maybe_start_update_checker()
         # Validate geometry against screen bounds so window never opens off-screen (issue #19)
         self._clamp_to_screen()
+
+    def _fit_to_available_screen(self):
+        """Allow the window to shrink to the usable area on small displays."""
+        try:
+            screen = self.screen()
+            if screen is None:
+                return
+            available = screen.availableGeometry()
+            width = max(1, available.width())
+            height = max(1, available.height())
+            self.setMinimumSize(min(640, width), min(480, height))
+            self.resize(min(self.width(), width), min(self.height(), height))
+        except Exception as exc:
+            logger.warning("Failed to fit main window to screen: %s", exc)
 
     def _clamp_to_screen(self):
         """Ensure the window is fully visible on the current screen."""

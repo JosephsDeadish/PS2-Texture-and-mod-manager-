@@ -98,6 +98,38 @@ class TestMainNavigationUI(unittest.TestCase):
         self.module.MainWindow._update_navigation_layout(window, 1200, 500)
         window._sidebar.setFixedWidth.assert_called_once_with(64)
 
+    def test_main_window_minimum_and_size_fit_small_available_screen(self):
+        screen = MagicMock()
+        screen.availableGeometry.return_value.width.return_value = 480
+        screen.availableGeometry.return_value.height.return_value = 360
+        window = self.module.MainWindow.__new__(self.module.MainWindow)
+        window.screen = lambda: screen
+        window.width = lambda: 640
+        window.height = lambda: 480
+        window.setMinimumSize = MagicMock()
+        window.resize = MagicMock()
+
+        self.module.MainWindow._fit_to_available_screen(window)
+
+        window.setMinimumSize.assert_called_once_with(480, 360)
+        window.resize.assert_called_once_with(480, 360)
+
+    def test_main_window_keeps_current_size_when_screen_is_large_enough(self):
+        screen = MagicMock()
+        screen.availableGeometry.return_value.width.return_value = 1280
+        screen.availableGeometry.return_value.height.return_value = 800
+        window = self.module.MainWindow.__new__(self.module.MainWindow)
+        window.screen = lambda: screen
+        window.width = lambda: 1000
+        window.height = lambda: 700
+        window.setMinimumSize = MagicMock()
+        window.resize = MagicMock()
+
+        self.module.MainWindow._fit_to_available_screen(window)
+
+        window.setMinimumSize.assert_called_once_with(640, 480)
+        window.resize.assert_called_once_with(1000, 700)
+
 
 if __name__ == "__main__":
     unittest.main()
