@@ -104,6 +104,8 @@ class RestoreReport:
     skipped: int = 0
     failed_paths: list[str] = field(default_factory=list)
     recovery_path: str = ""
+    rolled_back: int = 0
+    rollback_failures: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -473,7 +475,7 @@ def _duplicate_restore_destinations(mappings):
 
 def _destination_identity(path):
     try:
-        info = path.stat()
+        info = path.lstat()
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -495,6 +497,37 @@ def _sync_directory(path):
         if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.ENOSYS):
             raise
         logger.warning("Directory sync is not supported for %s: %s", path, exc)
+
+
+def _rollback_restore_file(destination, before, restored_identity, recovery_file=None):
+    if restored_identity is None:
+        raise OSError("Cannot verify destination state after restore; manual recovery is required")
+    if _destination_identity(destination) != restored_identity:
+        raise OSError("Destination changed after restore; not overwritten during rollback")
+    if before is None:
+        destination.unlink()
+        _sync_directory(destination.parent)
+        return
+    if not stat.S_ISREG(before[2]) or recovery_file is None:
+        raise OSError("Destination was not a regular file before restore")
+
+    staged_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=destination.parent, delete=False) as staged:
+            staged_path = Path(staged.name)
+            with recovery_file.open("rb") as source:
+                shutil.copyfileobj(source, staged)
+            staged.flush()
+            os.fsync(staged.fileno())
+        if not filecmp.cmp(recovery_file, staged_path, shallow=False):
+            raise OSError(f"Could not verify rollback copy for {destination}")
+        if _destination_identity(destination) != restored_identity:
+            raise OSError("Destination changed during rollback; original content preserved")
+        os.replace(staged_path, destination)
+        _sync_directory(destination.parent)
+    finally:
+        if staged_path is not None:
+            staged_path.unlink(missing_ok=True)
 
 
 def _create_restore_snapshot(mappings, config):
@@ -587,7 +620,11 @@ def restore_backup(
     failures = 0
     skipped = 0
     failed_paths: list[str] = []
+    rollback_failures: list[str] = []
     recovery_path = ""
+    committed: list[tuple[Path, tuple | None]] = []
+    snapshot_files = {}
+    rolled_back = 0
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
             # Validate each ZipInfo separately: testzip() opens entries by
@@ -606,6 +643,12 @@ def restore_backup(
             identities = {}
             if recovery and any(destination is not None for _, destination in mappings):
                 recovery_path, identities = _create_restore_snapshot(mappings, config)
+                snapshot_files = {
+                    destination: Path(recovery_path) / f"{index:08d}.backup"
+                    for index, (_info, destination) in enumerate(mappings)
+                    if destination is not None and identities[destination] is not None
+                    and stat.S_ISREG(identities[destination][2])
+                }
             for (info, planned_dest), (_current_info, dest_file) in zip(
                 mappings, _restore_mappings(zf, config)
             ):
@@ -633,6 +676,11 @@ def restore_backup(
                     if recovery and _destination_identity(dest_file) != identities[dest_file]:
                         raise OSError("Destination changed after the recovery snapshot; not overwritten")
                     os.replace(temp_path, dest_file)
+                    if recovery:
+                        committed.append((dest_file, None))
+                    restored += 1
+                    if recovery:
+                        committed[-1] = (dest_file, _destination_identity(dest_file))
                 except Exception as exc:
                     failures += 1
                     if len(failed_paths) < 5:
@@ -643,6 +691,8 @@ def restore_backup(
                         dest_file,
                         exc,
                     )
+                    if recovery:
+                        break
                     continue
                 finally:
                     if temp_path is not None:
@@ -650,7 +700,21 @@ def restore_backup(
                             temp_path.unlink(missing_ok=True)
                         except OSError as exc:
                             logger.warning("Could not remove temporary restore file %s: %s", temp_path, exc)
-                restored += 1
+            if recovery and failures and committed:
+                for destination, restored_identity in reversed(committed):
+                    try:
+                        before = identities[destination]
+                        _rollback_restore_file(
+                            destination, before, restored_identity, snapshot_files.get(destination),
+                        )
+                        restored -= 1
+                        rolled_back += 1
+                    except Exception as exc:
+                        if len(failed_paths) < 5:
+                            failed_paths.append(f"Rollback → {destination}")
+                        logger.warning("Failed to roll back restored destination %s: %s", destination, exc)
+                        # The failure details are kept separately from restore failures.
+                        rollback_failures.append(f"{destination}: {exc}")
     except Exception as exc:
         logger.warning("Failed to restore backup archive %s: %s", zip_path, exc)
         if recovery_path:
@@ -665,7 +729,10 @@ def restore_backup(
             failures,
         )
 
-    return RestoreReport(restored, failures, skipped, failed_paths, recovery_path) if detailed else restored
+    return RestoreReport(
+        restored, failures, skipped, failed_paths, recovery_path,
+        rolled_back, rollback_failures,
+    ) if detailed else restored
 
 
 def delete_backup(entry: BackupEntry) -> bool:

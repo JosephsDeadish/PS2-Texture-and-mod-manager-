@@ -144,7 +144,7 @@ class RestorePreviewTests(unittest.TestCase):
         self.assertFalse(original.exists())
         self.assertFalse(changed.exists())
 
-    def test_snapshot_preserves_overwritten_files_after_later_write_failure(self):
+    def test_later_write_failure_rolls_back_previous_overwrite(self):
         existing = self.dest / "existing"
         existing.write_bytes(b"old")
         self.write_archive(["renamed/existing", "renamed/new"])
@@ -159,15 +159,78 @@ class RestorePreviewTests(unittest.TestCase):
             "get_backup_dir": lambda config: self.root,
         }), patch("os.replace", side_effect=fail_second):
             report = restore_backup(self.entry, self.config, detailed=True, recovery=True)
-        self.assertEqual((report.restored, report.failed), (1, 1))
+        self.assertEqual((report.restored, report.failed, report.rolled_back), (0, 1, 1))
+        self.assertEqual(report.rollback_failures, [])
         snapshot = Path(report.recovery_path)
         manifest = json.loads((snapshot / "manifest.json").read_text())
         first, second = manifest["files"]
         self.assertEqual(first["destination"], str(existing))
         self.assertEqual((snapshot / first["recovery_file"]).read_bytes(), b"old")
         self.assertEqual(second["state"], "absent")
-        self.assertEqual(existing.read_bytes(), b"data")
+        self.assertEqual(existing.read_bytes(), b"old")
         self.assertFalse((self.dest / "new").exists())
+
+    def test_later_write_failure_removes_files_that_were_absent_before_restore(self):
+        self.write_archive(["renamed/new", "renamed/later"])
+        later = self.dest / "later"
+        original_replace = os.replace
+
+        def fail_later(source, destination):
+            if Path(destination) == later:
+                raise OSError("disk full")
+            return original_replace(source, destination)
+
+        with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
+             patch("os.replace", side_effect=fail_later):
+            report = restore_backup(self.entry, self.config, detailed=True, recovery=True)
+        self.assertEqual((report.restored, report.failed, report.rolled_back), (0, 1, 1))
+        self.assertFalse((self.dest / "new").exists())
+
+    def test_rollback_failure_is_reported_and_snapshot_retained(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/existing", "renamed/new"])
+        original_replace = os.replace
+        existing_replacements = 0
+
+        def fail_during_restore_and_rollback(source, destination):
+            nonlocal existing_replacements
+            destination = Path(destination)
+            if destination == existing:
+                existing_replacements += 1
+                if existing_replacements == 2:
+                    raise OSError("rollback locked")
+            elif destination == self.dest / "new":
+                raise OSError("disk full")
+            return original_replace(source, destination)
+
+        with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
+             patch("os.replace", side_effect=fail_during_restore_and_rollback):
+            report = restore_backup(self.entry, self.config, detailed=True, recovery=True)
+        self.assertEqual((report.restored, report.failed, report.rolled_back), (1, 1, 0))
+        self.assertEqual(len(report.rollback_failures), 1)
+        self.assertIn("rollback locked", report.rollback_failures[0])
+        self.assertTrue(Path(report.recovery_path, "manifest.json").is_file())
+        self.assertEqual(existing.read_bytes(), b"data")
+
+    def test_rollback_does_not_replace_destination_changed_concurrently(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/existing", "renamed/new"])
+        original_replace = os.replace
+
+        def mutate_and_fail(source, destination):
+            if Path(destination) == self.dest / "new":
+                existing.write_bytes(b"external update")
+                raise OSError("disk full")
+            return original_replace(source, destination)
+
+        with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
+             patch("os.replace", side_effect=mutate_and_fail):
+            report = restore_backup(self.entry, self.config, detailed=True, recovery=True)
+        self.assertEqual((report.restored, report.failed, report.rolled_back), (1, 1, 0))
+        self.assertEqual(existing.read_bytes(), b"external update")
+        self.assertTrue(any("changed after restore" in item for item in report.rollback_failures))
 
     def test_partial_staging_failure_preserves_destination_and_allows_retry(self):
         existing = self.dest / "existing"
@@ -401,7 +464,27 @@ class RestorePreviewUiTests(unittest.TestCase):
         text = dialog._set_result.call_args.args[0]
         self.assertIn("/backups/restore-recovery-test", text)
         self.assertIn("manifest.json", text)
-        self.assertIn("No automatic rollback", text)
+        self.assertIn("Keep this snapshot", text)
+
+    def test_restore_result_surfaces_rollback_failures(self):
+        from src.ui.widgets import BackupManagerDialog
+
+        dialog = BackupManagerDialog.__new__(BackupManagerDialog)
+        dialog._set_result = MagicMock()
+        dialog._update_actions = MagicMock()
+        dialog._refresh_list = MagicMock()
+        dialog._operation_details = ""
+        dialog._operation_finished(
+            "restore",
+            RestoreReport(
+                1, 1, 0, [], "/backups/restore-recovery-test", 0,
+                ["/pcsx2/textures/a.png: destination locked"],
+            ),
+            "",
+        )
+        text = dialog._set_result.call_args.args[0]
+        self.assertIn("Rollback failures (manual recovery required)", text)
+        self.assertIn("destination locked", text)
 
     def test_duplicate_destination_preview_blocks_confirmation(self):
         from src.ui.widgets import BackupManagerDialog

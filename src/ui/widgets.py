@@ -4105,7 +4105,7 @@ class BackupManagerDialog(QDialog):
             )
         elif kind == "restore":
             recovery_note = (
-                "Some files may already have changed; check the listed paths before retrying. "
+                "Restore stopped after a write failure. "
                 if result.failed else ""
             )
             failed_paths = (
@@ -4116,8 +4116,17 @@ class BackupManagerDialog(QDialog):
                 f"\nRecovery snapshot: {result.recovery_path}\n"
                 "To recover manually, use manifest.json to copy entries with a recovery_file to their "
                 "destination. Entries marked absent did not exist before restore; review "
-                "them manually. No automatic rollback is performed."
+                "them manually. Keep this snapshot until you have verified the restored files."
                 if result.recovery_path else ""
+            )
+            rollback = (
+                f"\nAutomatic rollback restored {result.rolled_back} previously changed file(s)."
+                if result.rolled_back else ""
+            )
+            rollback_failures = (
+                "\nRollback failures (manual recovery required):\n"
+                + "\n".join(result.rollback_failures[:5])
+                if result.rollback_failures else ""
             )
             self._set_result(
                 f"Restore finished: {result.restored} restored, {result.failed} failed, "
@@ -4125,7 +4134,7 @@ class BackupManagerDialog(QDialog):
                 f"{recovery_note}"
                 "Skipped files include unknown destination folders and unsafe paths. "
                 "This does not change mod enabled flags."
-                f"{failed_paths}{snapshot}"
+                f"{failed_paths}{rollback}{rollback_failures}{snapshot}"
             )
         elif result:
             self._set_result("Backup archive deleted.")
