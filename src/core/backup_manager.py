@@ -494,6 +494,11 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
     skipped = 0
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
+            corrupt_member = zf.testzip()
+            if corrupt_member is not None:
+                raise zipfile.BadZipFile(
+                    f"Backup entry failed integrity check: {corrupt_member}"
+                )
             for info, dest_file in _restore_mappings(zf, config):
                 if dest_file is None:
                     skipped += 1

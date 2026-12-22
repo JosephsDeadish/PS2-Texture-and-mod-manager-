@@ -75,6 +75,25 @@ class RestorePreviewTests(unittest.TestCase):
         self.assertEqual((report.restored, report.skipped), (0, 1))
         self.assertFalse((outside / "file").exists())
 
+    def test_corrupt_archive_is_rejected_before_any_destination_is_changed(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"keep original")
+        self.write_archive(["renamed/existing", "renamed/new"], comment=b"")
+        with zipfile.ZipFile(self.archive, "r") as archive:
+            corrupt_name = "renamed/new"
+            info = archive.getinfo(corrupt_name)
+            data_offset = info.header_offset + 30 + len(info.filename.encode("utf-8")) + len(info.extra)
+        with self.archive.open("r+b") as archive:
+            archive.seek(data_offset)
+            byte = archive.read(1)
+            archive.seek(data_offset)
+            archive.write(bytes([byte[0] ^ 0xFF]))
+
+        with self.assertRaisesRegex(zipfile.BadZipFile, "integrity check"):
+            restore_backup(self.entry, self.config)
+        self.assertEqual(existing.read_bytes(), b"keep original")
+        self.assertFalse((self.dest / "new").exists())
+
     def test_manifest_categories_and_changed_archive_are_rechecked(self):
         first = self.root / "one" / "mods"
         second = self.root / "two" / "mods"
