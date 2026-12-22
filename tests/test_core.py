@@ -23441,7 +23441,7 @@ class TestBackupManager(unittest.TestCase):
         self.assertTrue(any("Failed to restore backup entry" in msg for msg in logs.output))
         self.assertTrue(any("with 1 failure(s)" in msg for msg in logs.output))
 
-    def test_restore_corrupt_entry_preserves_existing_file_and_continues(self):
+    def test_restore_corrupt_entry_aborts_before_changing_any_file(self):
         import zipfile
         from src.core.backup_manager import BackupEntry, restore_backup, get_backup_dir
 
@@ -23458,12 +23458,33 @@ class TestBackupManager(unittest.TestCase):
         existing.write_bytes(b"existing contents")
         entry = BackupEntry(str(archive), archive.name, "", 0)
         with self.assertLogs("src.core.backup_manager", level="WARNING"):
-            report = restore_backup(entry, self.cfg, detailed=True)
+            with self.assertRaisesRegex(zipfile.BadZipFile, "Bad CRC"):
+                restore_backup(entry, self.cfg, detailed=True)
 
-        self.assertEqual((report.restored, report.failed, report.skipped), (1, 1, 0))
         self.assertEqual(existing.read_bytes(), b"existing contents")
-        self.assertEqual(Path(self.cheats_dir, "good.pnach").read_bytes(), b"good")
-        self.assertEqual({p.name for p in Path(self.cheats_dir).iterdir()}, {"bad.pnach", "good.pnach"})
+        self.assertFalse(Path(self.cheats_dir, "good.pnach").exists())
+        self.assertEqual({p.name for p in Path(self.cheats_dir).iterdir()}, {"bad.pnach"})
+
+    def test_restore_validates_duplicate_zip_entries_individually(self):
+        import zipfile
+        from src.core.backup_manager import BackupEntry, restore_backup, get_backup_dir
+
+        archive = get_backup_dir(self.cfg) / "backup_duplicate_corrupt.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as zf:
+            zf.writestr("cheats/bad.pnach", b"corrupt first")
+            first = zf.infolist()[0]
+            zf.writestr("cheats/bad.pnach", b"valid last")
+        with archive.open("r+b") as f:
+            f.seek(first.header_offset + 30 + len(first.filename.encode()) + len(first.extra))
+            f.write(b"X")
+
+        existing = Path(self.cheats_dir, "bad.pnach")
+        existing.write_bytes(b"existing contents")
+        entry = BackupEntry(str(archive), archive.name, "", 0)
+        with self.assertLogs("src.core.backup_manager", level="WARNING"):
+            with self.assertRaisesRegex(zipfile.BadZipFile, "Bad CRC"):
+                restore_backup(entry, self.cfg)
+        self.assertEqual(existing.read_bytes(), b"existing contents")
 
     def test_detailed_restore_reports_unmatched_unsafe_and_failed_files(self):
         import zipfile
