@@ -5091,7 +5091,13 @@ class LoadOrderDialog(QDialog):
 
     # ------------------------------------------------------------------
     def _build(self):
-        root = QVBoxLayout(self)
+        dialog_layout = QVBoxLayout(self)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setAccessibleName("Profile manager content")
+        content = QWidget(scroll)
+        root = QVBoxLayout(content)
         root.setSpacing(10)
 
         # Info label
@@ -5287,6 +5293,7 @@ class ModProfilesDialog(QDialog):
         self._pm = ModProfileManager(str(PROFILES_FILE))
 
         self._build()
+        self._fit_to_available_screen()
         self._refresh()
         if self._pm.load_error:
             self._save_btn.setEnabled(False)
@@ -5297,6 +5304,25 @@ class ModProfilesDialog(QDialog):
             )
 
     # ------------------------------------------------------------------
+    def _fit_to_available_screen(self):
+        """Keep the profile dialog usable on compact displays."""
+        try:
+            screen = self.screen()
+            if screen is None:
+                return
+            available = screen.availableGeometry()
+            width = max(1, available.width())
+            height = max(1, available.height())
+            min_width = min(420, width)
+            min_height = min(300, height)
+            self.setMinimumSize(min_width, min_height)
+            self.resize(
+                max(min_width, min(self.width(), width)),
+                max(min_height, min(self.height(), height)),
+            )
+        except Exception as exc:
+            logger.warning("Failed to fit profile dialog to screen: %s", exc)
+
     def _build(self):
         root = QVBoxLayout(self)
         root.setSpacing(10)
@@ -5429,6 +5455,8 @@ class ModProfilesDialog(QDialog):
         bbox = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         bbox.rejected.connect(self.accept)
         root.addWidget(bbox)
+        dialog_layout.addWidget(scroll)
+        scroll.setWidget(content)
 
     # ------------------------------------------------------------------
     def _refresh(self, selected=None):

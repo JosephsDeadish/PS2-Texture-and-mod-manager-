@@ -23,6 +23,22 @@ class TestProfileEnabledMods(unittest.TestCase):
 
 
 class TestProfileApplyPreview(unittest.TestCase):
+    def test_profile_dialog_size_is_clamped_to_available_geometry(self):
+        dialog = ModProfilesDialog.__new__(ModProfilesDialog)
+        screen = MagicMock()
+        screen.availableGeometry.return_value.width.return_value = 480
+        screen.availableGeometry.return_value.height.return_value = 360
+        dialog.screen = MagicMock(return_value=screen)
+        dialog.width = MagicMock(return_value=580)
+        dialog.height = MagicMock(return_value=520)
+        dialog.setMinimumSize = MagicMock()
+        dialog.resize = MagicMock()
+
+        ModProfilesDialog._fit_to_available_screen(dialog)
+
+        dialog.setMinimumSize.assert_called_once_with(420, 300)
+        dialog.resize.assert_called_once_with(480, 360)
+
     def test_details_name_mods_that_will_change(self):
         dialog = ModProfilesDialog.__new__(ModProfilesDialog)
         dialog._selected_profile = MagicMock(return_value="HD")
