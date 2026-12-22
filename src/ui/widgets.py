@@ -1673,15 +1673,23 @@ class PathChooser(QWidget):
         lbl.setFixedWidth(130)
         layout.addWidget(lbl)
 
+        field_name = label.rstrip(":").strip() or "Path"
         self.edit = QLineEdit()
         self.edit.setPlaceholderText(placeholder)
+        self.edit.setAccessibleName(field_name)
+        if placeholder:
+            self.edit.setAccessibleDescription(placeholder)
         self.edit.textChanged.connect(self.path_changed.emit)
         layout.addWidget(self.edit, 1)
+        lbl.setBuddy(self.edit)
 
         browse = QPushButton("Browse…")
         browse.setFixedWidth(90)
+        browse.setAccessibleName(f"Browse for {field_name}")
+        browse.setToolTip(f"Browse for {field_name}")
         browse.clicked.connect(self._browse)
         layout.addWidget(browse)
+        self.browse_button = browse
 
     def _browse(self):
         d = QFileDialog.getExistingDirectory(self, "Select Folder", self.edit.text())

@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication, QLabel, QScrollArea
+from PyQt6.QtWidgets import QApplication, QLabel, QLineEdit, QScrollArea
 
 from src.models.mod import AppConfig
 
@@ -108,6 +108,19 @@ class SetupProgressUiTests(unittest.TestCase):
         self.assertIn("Existing content detected in PCSX2 stays in place", note.text())
         self.assertIn("not copied or automatically removed", note.text())
         self.assertIn("do not change live memory cards", note.text())
+
+    def test_path_chooser_has_associated_and_named_accessible_controls(self):
+        from src.ui.widgets import PathChooser
+
+        chooser = PathChooser("PCSX2 Config Dir:", "Select PCSX2 folder")
+        self.addCleanup(chooser.close)
+        edit = chooser.findChild(QLineEdit)
+        label = chooser.findChild(QLabel)
+        self.assertIs(label.buddy(), edit)
+        self.assertEqual(edit.accessibleName(), "PCSX2 Config Dir")
+        self.assertEqual(edit.accessibleDescription(), "Select PCSX2 folder")
+        self.assertEqual(chooser.browse_button.accessibleName(), "Browse for PCSX2 Config Dir")
+        self.assertEqual(chooser.browse_button.toolTip(), "Browse for PCSX2 Config Dir")
 
     def test_library_progress_tracks_both_scans_and_errors(self):
         db = MagicMock()
