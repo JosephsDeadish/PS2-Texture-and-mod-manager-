@@ -43,7 +43,7 @@ def convert_share_url(url: str) -> str:
     try:
         parsed = urllib.parse.urlparse(url)
     except Exception as exc:
-        logger.warning("Failed to inspect share URL %s: %s", url, exc)
+        logger.warning("Failed to inspect share URL (%s)", type(exc).__name__)
         return url
 
     netloc = parsed.netloc.lower()
@@ -159,7 +159,7 @@ def download_file(
             try:
                 total = int(content_length)
             except (TypeError, ValueError) as exc:
-                logger.warning("Invalid Content-Length for %s: %r (%s)", url, content_length, exc)
+                logger.warning("Invalid Content-Length in download response (%s)", type(exc).__name__)
                 total = 0
             if total < 0:
                 total = 0
@@ -184,8 +184,7 @@ def download_file(
                         if not has_attachment and _looks_like_html(chunk):
                             raise DownloadError(
                                 f"Server returned an HTML page instead of a file.\n"
-                                f"The URL may require a login or the file may no longer be available.\n"
-                                f"URL: {url}"
+                                "The URL may require a login or the file may no longer be available."
                             )
                     f.write(chunk)
                     received += len(chunk)
@@ -193,7 +192,7 @@ def download_file(
                         progress_callback(received, total)
             if received == 0:
                 raise DownloadError(
-                    f"Server returned an empty response instead of a file.\nURL: {url}"
+                    "Server returned an empty response instead of a file."
                 )
             response_headers = {
                 str(key).lower(): str(value).lower()
@@ -208,17 +207,19 @@ def download_file(
                 and not transfer_encoding
             ):
                 raise DownloadError(
-                    f"Download incomplete: received {received} bytes, expected {total} bytes.\n"
-                    f"URL: {url}"
+                    f"Download incomplete: received {received} bytes, expected {total} bytes."
                 )
             os.replace(staging_path, dest)
             staging_path = None
     except requests.RequestException as exc:
-        logger.warning("Download failed for %s: %s", url, exc)
+        logger.warning("Download failed (%s)", type(exc).__name__)
         _remove_partial_file()
-        raise DownloadError(f"Download failed: {exc}") from exc
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+        detail = f"HTTP {status}" if isinstance(status, int) else type(exc).__name__
+        raise DownloadError(f"Download failed: {detail}") from exc
     except Exception as exc:
-        logger.warning("Download failed for %s: %s", url, exc)
+        logger.warning("Download failed (%s)", type(exc).__name__)
         _remove_partial_file()
         if isinstance(exc, DownloadError):
             raise
@@ -264,11 +265,11 @@ class AsyncDownloader:
                 if on_complete:
                     on_complete(path)
             except DownloadError as exc:
-                logger.warning("Async download failed for %s: %s", url, exc)
+                logger.warning("Async download failed (%s)", type(exc).__name__)
                 if on_error:
                     on_error(str(exc))
             except Exception as exc:
-                logger.warning("Unexpected async download failure for %s: %s", url, exc)
+                logger.warning("Unexpected async download failure (%s)", type(exc).__name__)
                 if on_error:
                     on_error(str(exc))
 

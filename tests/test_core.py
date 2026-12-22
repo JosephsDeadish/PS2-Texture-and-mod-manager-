@@ -1430,7 +1430,7 @@ class TestDownloaderLogging(unittest.TestCase):
                     download_file("https://example.com/file.bin", dest)
             self.assertFalse(Path(dest).exists())
 
-        self.assertTrue(any("Download failed for https://example.com/file.bin" in msg for msg in logs.output))
+        self.assertTrue(any("Download failed (RuntimeError)" in msg for msg in logs.output))
 
     @patch("src.core.downloader.download_file")
     def test_fetch_gametdb_art_logs_failure(self, mock_download):
