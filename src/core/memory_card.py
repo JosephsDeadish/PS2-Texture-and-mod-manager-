@@ -334,6 +334,7 @@ def restore_memcard(backup_path: str, destination_path: str) -> str:
     """Replace a whole card after backing it up; return the pre-restore backup."""
     recovery_path = ""
     recovery_verified = False
+    replacement_complete = False
     temp_path = None
     try:
         destination = Path(destination_path).resolve(strict=True)
@@ -364,6 +365,8 @@ def restore_memcard(backup_path: str, destination_path: str) -> str:
             raise MemoryCardError("A card image changed during restore; no replacement was attempted.")
         shutil.copystat(destination, temp_path)
         os.replace(temp_path, destination)
+        replacement_complete = True
+        _sync_directory(destination.parent)
         return recovery_path
     except (OSError, MemoryCardError) as exc:
         if recovery_path:
@@ -371,6 +374,11 @@ def restore_memcard(backup_path: str, destination_path: str) -> str:
             recovery = f"\n{label}: {recovery_path}"
         else:
             recovery = ""
+        if replacement_complete:
+            raise MemoryCardError(
+                f"Card restore was applied, but its directory entry could not be confirmed durable: "
+                f"{exc}{recovery}"
+            ) from exc
         raise MemoryCardError(f"Card restore failed: {exc}{recovery}") from exc
     finally:
         if temp_path is not None:

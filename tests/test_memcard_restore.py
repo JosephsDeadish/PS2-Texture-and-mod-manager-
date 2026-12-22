@@ -340,6 +340,63 @@ class MemoryCardRestoreTests(unittest.TestCase):
         self.assertEqual(recovery.read_bytes(), self.old)
         self.assertEqual(self.source.read_bytes(), self.new)
 
+    def test_restore_syncs_destination_directory_after_replacement(self):
+        from src.core import memory_card
+
+        events = []
+        original_sync = memory_card._sync_directory
+        original_replace = memory_card.os.replace
+
+        def record_sync(path):
+            events.append(("sync", Path(path)))
+            return original_sync(path)
+
+        def record_replace(source, destination):
+            result = original_replace(source, destination)
+            events.append(("replace", Path(destination)))
+            return result
+
+        with patch("src.core.memory_card._sync_directory", side_effect=record_sync), \
+             patch("src.core.memory_card.os.replace", side_effect=record_replace):
+            recovery = Path(self.restore())
+
+        self.assertEqual(events[-2:], [
+            ("replace", self.destination),
+            ("sync", self.destination.parent),
+        ])
+        self.assertEqual(self.destination.read_bytes(), self.new)
+        self.assertEqual(recovery.read_bytes(), self.old)
+
+    def test_restore_reports_directory_sync_failure_after_applied_replacement(self):
+        from src.core import memory_card
+
+        original_sync = memory_card._sync_directory
+        original_replace = memory_card.os.replace
+        replacement_done = False
+
+        def fail_destination_sync(path):
+            if replacement_done and Path(path) == self.destination.parent:
+                raise OSError(errno.EIO, "directory sync failed")
+            return original_sync(path)
+
+        def mark_replacement(source, destination):
+            nonlocal replacement_done
+            result = original_replace(source, destination)
+            replacement_done = True
+            return result
+
+        with patch("src.core.memory_card._sync_directory", side_effect=fail_destination_sync), \
+             patch("src.core.memory_card.os.replace", side_effect=mark_replacement):
+            with self.assertRaisesRegex(
+                MemoryCardError, "restore was applied, but its directory entry could not be confirmed durable"
+            ) as error:
+                self.restore()
+
+        self.assertIn("Pre-restore backup:", str(error.exception))
+        self.assertEqual(self.destination.read_bytes(), self.new)
+        recovery, = (self.root / "backups").iterdir()
+        self.assertEqual(recovery.read_bytes(), self.old)
+
     def test_rejects_bad_header_size_and_aliases_without_writing(self):
         for data in (b"not a card", self.new + b"x"):
             with self.subTest(data=data[:30]):
