@@ -475,6 +475,8 @@ def _destination_identity(path):
         info = path.stat()
     except FileNotFoundError:
         return None
+    except OSError as exc:
+        raise OSError(f"Cannot inspect restore destination {path}: {exc}") from exc
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
             info.st_mtime_ns, info.st_ctime_ns)
 

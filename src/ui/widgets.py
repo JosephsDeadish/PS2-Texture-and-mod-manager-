@@ -4071,8 +4071,9 @@ class BackupManagerDialog(QDialog):
                 "Preview is advisory: files and archive may change, and contents are not checked. "
                 "Mappings and path safety are checked again during restore. "
                 "Close PCSX2 first. A recovery snapshot of existing mapped files is created "
-                "before restoring and requires extra disk space. Newly created files are listed "
-                "but not automatically removed. There is no automatic undo; a crash or later changes "
+                "before restoring and requires extra disk space. Previously absent destinations "
+                "are recorded in manifest.json but not automatically removed. "
+                "There is no automatic undo; a crash or later changes "
                 "may prevent a complete recovery. "
                 "Mod library flags and memory cards are not restored.",
                 details,
@@ -4113,7 +4114,7 @@ class BackupManagerDialog(QDialog):
             )
             snapshot = (
                 f"\nRecovery snapshot: {result.recovery_path}\n"
-                "To recover manually, use manifest.json to copy each recovery file to its "
+                "To recover manually, use manifest.json to copy entries with a recovery_file to their "
                 "destination. Entries marked absent did not exist before restore; review "
                 "them manually. No automatic rollback is performed."
                 if result.recovery_path else ""
