@@ -1745,26 +1745,25 @@ class ModManager:
                 continue
 
             if len(paths) == 1:
-                shutil.copy2(paths[0], str(dest))
-                deployed += 1
+                _atomic_copy_file(sources[0], dest)
             else:
-                try:
-                    with tempfile.TemporaryDirectory(dir=target) as tmp:
+                with tempfile.TemporaryDirectory(dir=target) as tmp:
+                    try:
                         merged = merge_pnach_files(paths, tmp, game_crc=crc)
-                        shutil.copy2(merged, str(target / f"{crc}.pnach"))
-                    deployed += 1
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to merge PNACH for CRC %s: %s. Using highest-priority file instead.",
-                        crc,
-                        exc,
-                    )
-                    warnings.append(
-                        f"Failed to merge PNACH for CRC {crc}: {exc}. "
-                        "Using highest-priority file instead."
-                    )
-                    shutil.copy2(paths[0], str(target / f"{crc}.pnach"))
-                    deployed += 1
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to merge PNACH for CRC %s: %s. Using highest-priority file instead.",
+                            crc,
+                            exc,
+                        )
+                        warnings.append(
+                            f"Failed to merge PNACH for CRC {crc}: {exc}. "
+                            "Using highest-priority file instead."
+                        )
+                        merged = sources[0]
+                        sources = sources[:1]
+                    _atomic_copy_file(Path(merged), dest)
+            deployed += 1
             self._record_write(entries[0][2], dest, sources)
 
         # Copy no-CRC files directly
@@ -1777,7 +1776,7 @@ class ModManager:
                 continue
             if self._unchanged(dest, [Path(path)]) or not self._can_write(dest, [Path(path)], warnings):
                 continue
-            shutil.copy2(path, str(dest))
+            _atomic_copy_file(Path(path), dest)
             self._record_write(mod, dest, [Path(path)])
             deployed += 1
 
