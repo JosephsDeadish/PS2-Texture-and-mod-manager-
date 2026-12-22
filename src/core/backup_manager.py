@@ -153,6 +153,26 @@ def _collect_paths(config) -> List[Path]:
     ]
 
 
+def _write_backup_file(zf, item: Path, arcname: str) -> int:
+    """Archive a regular file opened without following a final-component link."""
+    before = item.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise OSError(f"Not a regular file: {item}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(item, flags)
+    with os.fdopen(fd, "rb") as source:
+        opened = os.fstat(source.fileno())
+        if (not stat.S_ISREG(opened.st_mode)
+                or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)):
+            raise OSError(f"Backup source changed while opening: {item}")
+        with zf.open(arcname, "w") as destination:
+            shutil.copyfileobj(source, destination)
+        after = os.fstat(source.fileno())
+        if (opened.st_size, opened.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise OSError(f"Backup source changed while reading: {item}")
+        return after.st_size
+
+
 def _configured_archive_roots(config) -> List[tuple[Path, str, str]]:
     """Return unique configured directories and their unambiguous archive roots."""
     paths: List[Path] = []
@@ -265,24 +285,17 @@ def create_backup(config, note: str = "") -> BackupEntry:
                     logger.warning("Failed to enumerate backup folder %s: %s", folder, exc)
                     continue
                 for item in items:
-                    if item.is_file():
-                        arcname = folder_name + "/" + str(item.relative_to(folder))
-                        try:
-                            zf.write(item, arcname)
-                            written_files += 1
-                        except OSError as exc:
-                            failures += 1
-                            if first_error is None:
-                                first_error = exc
-                            logger.warning("Failed to add backup file %s: %s", item, exc)
-                            continue
-                        try:
-                            total_size += item.stat().st_size
-                        except OSError as exc:
-                            failures += 1
-                            if first_error is None:
-                                first_error = exc
-                            logger.warning("Failed to inspect backup file %s after archiving: %s", item, exc)
+                    arcname = folder_name + "/" + str(item.relative_to(folder))
+                    try:
+                        size = _write_backup_file(zf, item, arcname)
+                        written_files += 1
+                        total_size += size
+                    except OSError as exc:
+                        failures += 1
+                        if first_error is None:
+                            first_error = exc
+                        logger.warning("Failed to add backup file %s: %s", item, exc)
+                        continue
             zf.comment = _BACKUP_MANIFEST_COMMENT + json.dumps(
                 manifest, separators=(",", ":"), ensure_ascii=True
             ).encode("ascii")

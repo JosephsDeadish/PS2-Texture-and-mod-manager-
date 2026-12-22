@@ -23326,7 +23326,7 @@ class TestBackupManager(unittest.TestCase):
 
         Path(os.path.join(self.cheats_dir, "AABBCCDD.pnach")).write_text("patch=1,EE,0,word,0")
 
-        with patch("zipfile.ZipFile.write", side_effect=OSError("disk full")):
+        with patch("src.core.backup_manager._write_backup_file", side_effect=OSError("disk full")):
             with self.assertLogs("src.core.backup_manager", level="WARNING") as logs:
                 with self.assertRaises(OSError):
                     create_backup(self.cfg)
@@ -23343,14 +23343,14 @@ class TestBackupManager(unittest.TestCase):
         bad_path = Path(os.path.join(self.cheats_dir, "AABBCCDD.pnach"))
         good_path.write_bytes(b"PNG")
         bad_path.write_text("patch=1,EE,0,word,0")
-        orig_write = zipfile.ZipFile.write
+        original_write = __import__("src.core.backup_manager", fromlist=["_write_backup_file"])._write_backup_file
 
-        def _write(zf, filename, arcname=None, *args, **kwargs):
-            if Path(filename).name == bad_path.name:
+        def _write(zf, filename, arcname):
+            if Path(filename) == bad_path:
                 raise OSError("disk full")
-            return orig_write(zf, filename, arcname, *args, **kwargs)
+            return original_write(zf, filename, arcname)
 
-        with patch("zipfile.ZipFile.write", autospec=True, side_effect=_write):
+        with patch("src.core.backup_manager._write_backup_file", side_effect=_write):
             with self.assertLogs("src.core.backup_manager", level="WARNING") as logs:
                 entry = create_backup(self.cfg)
 
