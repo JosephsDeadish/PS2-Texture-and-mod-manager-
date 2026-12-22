@@ -42,7 +42,12 @@ from pathlib import Path
 from typing import List, Optional, Set
 
 from src.models.mod import ModType
-from src.core.scan_diagnostics import ScanDiagnostics, directory_available
+from src.core.scan_diagnostics import (
+    ScanCancelled,
+    ScanDiagnostics,
+    check_cancelled,
+    directory_available,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +97,7 @@ def _file_size(path: Path, on_error=None) -> int:
         return 0
 
 
-def _scan_directory(path, label, on_error):
+def _scan_directory(path, label, on_error, cancel_event=None):
     def report(message):
         logger.warning("Could not scan installed %s directory: not a directory or inaccessible: %s", label, message)
         if on_error:
@@ -103,6 +108,7 @@ def _scan_directory(path, label, on_error):
     files = []
     try:
         for item in path.iterdir():
+            check_cancelled(cancel_event)
             files.append(item)
     except OSError as exc:
         report(f"{path}: {exc}")
@@ -208,6 +214,7 @@ def scan_pnach(
     managed_paths: Optional[Set[str]] = None,
     *,
     _on_error=None,
+    cancel_event=None,
 ) -> List[UnmanagedItem]:
     """Scan *pnach_path* (PCSX2 ``cheats/`` folder) for unmanaged ``.pnach`` files.
 
@@ -233,9 +240,10 @@ def scan_pnach(
     managed = {str(Path(p).resolve()) for p in (managed_paths or set())}
     results: List[UnmanagedItem] = []
 
-    files = _scan_directory(root, "PNACH", _on_error)
+    files = _scan_directory(root, "PNACH", _on_error, cancel_event)
 
     for f in files:
+        check_cancelled(cancel_event)
         if not _CRC_PNACH_RE.match(f.name):
             continue
         if not _is_file(f, _on_error):
@@ -268,6 +276,7 @@ def scan_cheats(
     managed_paths: Optional[Set[str]] = None,
     *,
     _on_error=None,
+    cancel_event=None,
 ) -> List[UnmanagedItem]:
     """Scan *cheats_path* (PCSX2 ``cheats_ws/`` folder) for unmanaged widescreen/cheat
     ``.pnach`` files.
@@ -292,9 +301,10 @@ def scan_cheats(
     managed = {str(Path(p).resolve()) for p in (managed_paths or set())}
     results: List[UnmanagedItem] = []
 
-    files = _scan_directory(root, "cheats", _on_error)
+    files = _scan_directory(root, "cheats", _on_error, cancel_event)
 
     for f in files:
+        check_cancelled(cancel_event)
         if not _CRC_PNACH_RE.match(f.name):
             continue
         if not _is_file(f, _on_error):
@@ -327,6 +337,7 @@ def scan_cover_art(
     managed_paths: Optional[Set[str]] = None,
     *,
     _on_error=None,
+    cancel_event=None,
 ) -> List[UnmanagedItem]:
     """Scan *cover_art_path* (PCSX2 ``covers/`` folder) for unmanaged cover images.
 
@@ -351,9 +362,10 @@ def scan_cover_art(
     managed = {str(Path(p).resolve()) for p in (managed_paths or set())}
     results: List[UnmanagedItem] = []
 
-    files = _scan_directory(root, "cover art", _on_error)
+    files = _scan_directory(root, "cover art", _on_error, cancel_event)
 
     for f in files:
+        check_cancelled(cancel_event)
         if f.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
             continue
         serial = f.stem.upper()
@@ -391,6 +403,7 @@ def scan_textures(
     *,
     lightweight: bool = False,
     _on_error=None,
+    cancel_event=None,
 ) -> List[UnmanagedItem]:
     """Scan *textures_path* for unmanaged texture packs.
 
@@ -410,9 +423,13 @@ def scan_textures(
         One entry per unmanaged texture pack directory, sorted by serial.
     """
     from src.core.texture_scanner import scan_unmanaged_texture_packs
-    packs = scan_unmanaged_texture_packs(textures_path, managed_paths, lightweight=lightweight, _on_error=_on_error)
+    packs = scan_unmanaged_texture_packs(
+        textures_path, managed_paths, lightweight=lightweight,
+        _on_error=_on_error, cancel_event=cancel_event,
+    )
     results: List[UnmanagedItem] = []
     for pack in packs:
+        check_cancelled(cancel_event)
         results.append(UnmanagedItem(
             item_type=ModType.TEXTURE_PACK,
             name=f"{pack.serial} Texture Pack",
@@ -427,7 +444,7 @@ def scan_textures(
 
 
 def scan_all(config, managed_paths: Optional[Set[str]] = None, *, lightweight: bool = False,
-             diagnostics: Optional[ScanDiagnostics] = None) -> List[UnmanagedItem]:
+             diagnostics: Optional[ScanDiagnostics] = None, cancel_event=None) -> List[UnmanagedItem]:
     """Scan all PCSX2 content directories for unmanaged items.
 
     Runs all individual scanners (:func:`scan_textures`, :func:`scan_pnach`,
@@ -466,12 +483,19 @@ def scan_all(config, managed_paths: Optional[Set[str]] = None, *, lightweight: b
                 diagnostics.add(label, message)
 
         try:
+            check_cancelled(cancel_event)
+            kwargs["cancel_event"] = cancel_event
             results.extend(scanner(*args, _on_error=report, **kwargs))
+        except ScanCancelled:
+            raise
         except Exception as exc:
             logger.warning("Could not scan unmanaged %s: %s", label, exc)
             report(str(exc))
 
-    _extend_scan("texture packs", scan_textures, textures_path, managed_paths, lightweight=lightweight)
+    _extend_scan(
+        "texture packs", scan_textures, textures_path, managed_paths,
+        lightweight=lightweight,
+    )
     _extend_scan("PNACH files", scan_pnach, pnach_path, managed_paths)
     _extend_scan("cheats", scan_cheats, cheats_path, managed_paths)
     _extend_scan("cover art", scan_cover_art, cover_art_path, managed_paths)

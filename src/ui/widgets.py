@@ -2977,6 +2977,7 @@ class _InstalledScanState:
     def __init__(self):
         self.lock = threading.Lock()
         self.stopped = False
+        self.cancel_event = threading.Event()
 
 
 class _InstalledScanResult(QObject):
@@ -2992,17 +2993,25 @@ class _InstalledScanResult(QObject):
     def _stop(self):
         with self._state.lock:
             self._state.stopped = True
+            self._state.cancel_event.set()
 
 
 def _scan_installed_content(result, state, scan_id, paths, tracked_paths):
     """Run without retaining the dialog or accessing its database."""
+    from src.core.scan_diagnostics import ScanCancelled, ScanDiagnostics, check_cancelled
     try:
-        from src.core.installed_scanner import scan_all, ScanDiagnostics
+        from src.core.installed_scanner import scan_all
         tracked = frozenset(str(Path(path).resolve()) for path in tracked_paths)
         diagnostics = ScanDiagnostics()
-        items = scan_all(paths, managed_paths=tracked, lightweight=True,
-                         diagnostics=diagnostics)
+        items = scan_all(
+            paths, managed_paths=tracked, lightweight=True,
+            diagnostics=diagnostics, cancel_event=state.cancel_event,
+        )
+        from src.core.scan_diagnostics import check_cancelled
+        check_cancelled(state.cancel_event)
         error = ""
+    except ScanCancelled:
+        items, diagnostics, error = None, None, "cancelled"
     except Exception as exc:
         logger.warning("Could not scan unmanaged content: %s", exc)
         items, diagnostics = None, None
@@ -3046,6 +3055,7 @@ class InstalledScannerDialog(QDialog):
         self._scanning = False
         self._closed = False
         self._scan_id = 0
+        self._scan_state = None
         self.setWindowTitle("🔍  Scan for Unmanaged PCSX2 Content")
         self.setMinimumSize(820, 560)
         self._build_ui()
@@ -3084,6 +3094,12 @@ class InstalledScannerDialog(QDialog):
         self._list_widget.setAlternatingRowColors(True)
         self._list_widget.currentRowChanged.connect(self._on_item_selected)
         left_layout.addWidget(self._list_widget)
+
+        self._cancel_scan_btn = QPushButton("Cancel scan")
+        self._cancel_scan_btn.setToolTip("Stop the current installed-content scan")
+        self._cancel_scan_btn.setEnabled(False)
+        self._cancel_scan_btn.clicked.connect(self._cancel_scan)
+        left_layout.addWidget(self._cancel_scan_btn)
 
         # Re-scan button
         self._rescan_btn = QPushButton("🔄 Re-scan")
@@ -3138,6 +3154,7 @@ class InstalledScannerDialog(QDialog):
         self._scan_id += 1
         scan_id = self._scan_id
         self._scanning = True
+        self._cancel_scan_btn.setEnabled(True)
         self._rescan_btn.setEnabled(False)
         self._list_widget.clear()
         self._match_list.clear()
@@ -3162,6 +3179,7 @@ class InstalledScannerDialog(QDialog):
                         tracked.add(str(mod.path))
                     tracked.update(str(path) for path in mod.deployed_files)
             state = _InstalledScanState()
+            self._scan_state = state
             result = _InstalledScanResult(QApplication.instance(), state)
             result.finished.connect(self._scan_finished, Qt.ConnectionType.QueuedConnection)
             thread = threading.Thread(
@@ -3180,7 +3198,12 @@ class InstalledScannerDialog(QDialog):
         if self._closed or not self._scanning or scan_id != self._scan_id:
             return
         self._scanning = False
+        self._scan_state = None
+        self._cancel_scan_btn.setEnabled(False)
         self._rescan_btn.setEnabled(True)
+        if error == "cancelled":
+            self._detail_label.setText("Scan cancelled. Select Re-scan to try again.")
+            return
         if error:
             self._detail_label.setText(f"Scan failed: {error}")
             return
@@ -3224,12 +3247,22 @@ class InstalledScannerDialog(QDialog):
         )
         self._create_btn.setEnabled(False)
 
+    def _cancel_scan(self):
+        state = self._scan_state
+        if not self._scanning or state is None or state.cancel_event.is_set():
+            return
+        state.cancel_event.set()
+        self._cancel_scan_btn.setEnabled(False)
+        self._detail_label.setText("Cancelling scan…")
+
     def done(self, result):
+        self._cancel_scan()
         self._closed = True
         self._scan_id += 1
         super().done(result)
 
     def closeEvent(self, event):
+        self._cancel_scan()
         self._closed = True
         self._scan_id += 1
         super().closeEvent(event)

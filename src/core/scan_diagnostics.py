@@ -4,6 +4,15 @@ import stat
 from dataclasses import dataclass, field
 
 
+class ScanCancelled(Exception):
+    """Raised when a caller requests cooperative cancellation of a scan."""
+
+
+def check_cancelled(cancel_event):
+    if cancel_event is not None and cancel_event.is_set():
+        raise ScanCancelled("Scan cancelled")
+
+
 @dataclass
 class ScanDiagnostics:
     """Collect a bounded sample of scan failures without retaining scan state globally."""

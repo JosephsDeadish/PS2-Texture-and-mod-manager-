@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import List, Optional, Set
 import stat
 
-from src.core.scan_diagnostics import directory_available
+from src.core.scan_diagnostics import check_cancelled, directory_available
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +52,9 @@ def _is_ps2_serial(name: str) -> bool:
     return bool(_PS2_SERIAL_RE.match(name))
 
 
-def _dir_size_and_count(path: Path, excluded: Optional[Set[str]] = None, _on_error=None):
+def _dir_size_and_count(
+    path: Path, excluded: Optional[Set[str]] = None, _on_error=None, cancel_event=None,
+):
     """Return ``(total_bytes, file_count)`` for all files under *path*."""
     total = 0
     count = 0
@@ -63,7 +65,9 @@ def _dir_size_and_count(path: Path, excluded: Optional[Set[str]] = None, _on_err
                 _on_error(f"Could not read {exc.filename or path}: {exc}")
 
         for root, _dirs, files in os.walk(path, onerror=walk_error):
+            check_cancelled(cancel_event)
             for fname in files:
+                check_cancelled(cancel_event)
                 try:
                     file = Path(root) / fname
                     if excluded and str(file.resolve()) in excluded:
@@ -138,6 +142,7 @@ def scan_unmanaged_texture_packs(
     *,
     lightweight: bool = False,
     _on_error=None,
+    cancel_event=None,
 ) -> List[UnmanagedPack]:
     """Scan *textures_root* for texture packs not tracked by the mod manager.
 
@@ -200,12 +205,14 @@ def scan_unmanaged_texture_packs(
     candidates = []
     try:
         for candidate in root.iterdir():
+            check_cancelled(cancel_event)
             candidates.append(candidate)
     except OSError as exc:
         report(f"{root}: {exc}")
     candidates.sort()
 
     for serial_dir in candidates:
+        check_cancelled(cancel_event)
         if not _is_ps2_serial(serial_dir.name):
             continue
         try:
@@ -245,7 +252,9 @@ def scan_unmanaged_texture_packs(
                 report(f"Could not read {exc.filename or replacements}: {exc}")
 
             for scan_root, _dirs, files in os.walk(replacements, onerror=walk_error):
+                check_cancelled(cancel_event)
                 for name in files:
+                    check_cancelled(cancel_event)
                     file = Path(scan_root) / name
                     try:
                         if str(file.resolve()) not in managed:
@@ -257,7 +266,9 @@ def scan_unmanaged_texture_packs(
                     file_count = 1
                     break
         else:
-            size_bytes, file_count = _dir_size_and_count(replacements, managed, _on_error)
+            size_bytes, file_count = _dir_size_and_count(
+                replacements, managed, _on_error, cancel_event,
+            )
         if file_count == 0:
             continue  # empty directory — nothing to manage
 

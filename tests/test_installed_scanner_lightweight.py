@@ -12,7 +12,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6 import sip
-from PyQt6.QtCore import QCoreApplication, QEvent, QTimer
+from PyQt6.QtCore import QCoreApplication, QEvent, Qt, QTimer
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QWidget
 
@@ -282,6 +282,32 @@ class InstalledScannerLightweightTests(unittest.TestCase):
         dialog._scan_finished(old_id, [], installed_scanner.ScanDiagnostics(), "")
         self.assertEqual(len(dialog._items), 1)
         self.assertEqual(dialog._list_widget.count(), 1)
+
+    def test_cancel_stops_scan_and_restores_retry_controls(self):
+        entered, cancelled = threading.Event(), threading.Event()
+
+        def scan(*args, **kwargs):
+            entered.set()
+            cancel_event = kwargs["cancel_event"]
+            while not cancel_event.wait(0.01):
+                pass
+            cancelled.set()
+            raise installed_scanner.ScanCancelled()
+
+        with patch.object(installed_scanner, "scan_all", side_effect=scan):
+            dialog = widgets.InstalledScannerDialog(AppConfig(pnach_path=str(self.pnach)))
+            self.addCleanup(dialog.close)
+            self._wait_until(entered.is_set)
+            self.assertTrue(dialog._cancel_scan_btn.isEnabled())
+            self.assertFalse(dialog._rescan_btn.isEnabled())
+            QTest.mouseClick(dialog._cancel_scan_btn, Qt.MouseButton.LeftButton)
+            self._wait_scan(dialog)
+
+        self.assertTrue(cancelled.is_set())
+        self.assertIn("Scan cancelled", dialog._detail_label.text())
+        self.assertFalse(dialog._cancel_scan_btn.isEnabled())
+        self.assertTrue(dialog._rescan_btn.isEnabled())
+        self.assertEqual(dialog._items, [])
 
     def test_shutdown_prevents_worker_using_destroyed_relay(self):
         entered, release, finished = threading.Event(), threading.Event(), threading.Event()
