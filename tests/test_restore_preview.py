@@ -186,6 +186,56 @@ class RestorePreviewTests(unittest.TestCase):
         self.assertEqual((report.restored, report.failed, report.rolled_back), (0, 1, 1))
         self.assertFalse((self.dest / "new").exists())
 
+    @unittest.skipUnless(os.name == "posix", "POSIX file modes are required")
+    def test_rollback_restores_original_mode_and_modification_time(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        existing.chmod(0o640)
+        os.utime(existing, ns=(1_600_000_000_000_000_000, 1_600_000_000_000_000_000))
+        before = existing.stat()
+        self.write_archive(["renamed/existing", "renamed/new"])
+        original_replace = os.replace
+
+        def fail_second(source, destination):
+            if Path(destination) == self.dest / "new":
+                raise OSError("disk full")
+            return original_replace(source, destination)
+
+        with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
+             patch("os.replace", side_effect=fail_second):
+            report = restore_backup(self.entry, self.config, detailed=True, recovery=True)
+        self.assertEqual((report.rolled_back, report.rollback_failures), (1, []))
+        self.assertEqual(existing.read_bytes(), b"old")
+        self.assertEqual(existing.stat().st_mode & 0o777, before.st_mode & 0o777)
+        self.assertEqual(existing.stat().st_mtime_ns, before.st_mtime_ns)
+
+    def test_rollback_metadata_failure_preserves_snapshot_and_reports_error(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/existing", "renamed/new"])
+        original_replace = os.replace
+        original_copystat = shutil.copystat
+
+        def fail_second(source, destination):
+            if Path(destination) == self.dest / "new":
+                raise OSError("disk full")
+            return original_replace(source, destination)
+
+        def fail_rollback_metadata(source, destination, *args, **kwargs):
+            if Path(destination).parent == self.dest:
+                raise OSError("metadata unavailable")
+            return original_copystat(source, destination, *args, **kwargs)
+
+        with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
+             patch("os.replace", side_effect=fail_second), \
+             patch("shutil.copystat", side_effect=fail_rollback_metadata):
+            report = restore_backup(self.entry, self.config, detailed=True, recovery=True)
+        self.assertEqual((report.restored, report.failed, report.rolled_back), (1, 1, 0))
+        self.assertTrue(any("metadata unavailable" in item for item in report.rollback_failures))
+        self.assertEqual(existing.read_bytes(), b"data")
+        self.assertTrue(Path(report.recovery_path, "manifest.json").is_file())
+        self.assertEqual(sorted(path.name for path in self.dest.iterdir()), ["existing"])
+
     def test_rollback_failure_is_reported_and_snapshot_retained(self):
         existing = self.dest / "existing"
         existing.write_bytes(b"old")

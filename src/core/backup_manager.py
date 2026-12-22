@@ -518,6 +518,7 @@ def _rollback_restore_file(destination, before, restored_identity, recovery_file
             with recovery_file.open("rb") as source:
                 shutil.copyfileobj(source, staged)
             staged.flush()
+            shutil.copystat(recovery_file, staged_path)
             os.fsync(staged.fileno())
         if not filecmp.cmp(recovery_file, staged_path, shallow=False):
             raise OSError(f"Could not verify rollback copy for {destination}")
