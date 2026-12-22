@@ -22882,10 +22882,23 @@ class TestBackupBrowser(unittest.TestCase):
         from src.core.backup_manager import RestoreReport
         self.d._refresh_list = MagicMock()
         self.d._operation_details = "Archive: /backups/a.zip\nDestination: /pcsx2/textures"
-        self.d._operation_finished("restore", RestoreReport(2, 1, 3), "")
+        self.d._operation_finished(
+            "restore", RestoreReport(2, 1, 3, ["cheats/a.pnach → /pcsx2/cheats/a.pnach"]), "",
+        )
         self.assertIn("2 restored, 1 failed, 3 skipped", self.d._result_text)
+        self.assertIn("Failed paths (up to 5)", self.d._result_text)
+        self.assertIn("cheats/a.pnach", self.d._result_text)
+        self.assertIn("check the listed paths before retrying", self.d._result_text)
         self.assertIn(self.d._operation_details, self.d._result_text)
         self.d._copy_result_btn.setEnabled.assert_called_with(True)
+
+    def test_successful_restore_does_not_show_partial_failure_warning(self):
+        from src.core.backup_manager import RestoreReport
+        self.d._refresh_list = MagicMock()
+        self.d._operation_details = ""
+        self.d._operation_finished("restore", RestoreReport(2, 0, 0), "")
+        self.assertIn("2 restored, 0 failed, 0 skipped", self.d._result_text)
+        self.assertNotIn("before retrying", self.d._result_text)
 
     def test_delete_is_confirmed_and_never_targets_a_new_selection(self):
         self.select_first()

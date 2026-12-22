@@ -99,6 +99,7 @@ class RestoreReport:
     restored: int = 0
     failed: int = 0
     skipped: int = 0
+    failed_paths: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -492,6 +493,7 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
     restored = 0
     failures = 0
     skipped = 0
+    failed_paths: list[str] = []
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
             # Validate each ZipInfo separately: testzip() opens entries by
@@ -516,6 +518,8 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
                     os.replace(temp_path, dest_file)
                 except Exception as exc:
                     failures += 1
+                    if len(failed_paths) < 5:
+                        failed_paths.append(f"{info.filename} → {dest_file}")
                     logger.warning(
                         "Failed to restore backup entry %s to %s: %s",
                         info.filename,
@@ -542,7 +546,7 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
             failures,
         )
 
-    return RestoreReport(restored, failures, skipped) if detailed else restored
+    return RestoreReport(restored, failures, skipped, failed_paths) if detailed else restored
 
 
 def delete_backup(entry: BackupEntry) -> bool:

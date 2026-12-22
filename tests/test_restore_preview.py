@@ -133,6 +133,8 @@ class RestorePreviewTests(unittest.TestCase):
         self.assertTrue((self.dest / "dir-0").is_dir())
         report = restore_backup(self.entry, self.config, detailed=True)
         self.assertEqual((report.restored, report.failed), (2, 7))
+        self.assertEqual(len(report.failed_paths), 5)
+        self.assertTrue(all(path.startswith("renamed/dir-") for path in report.failed_paths))
         self.assertTrue((self.dest / "dir-0").is_dir())
 
 

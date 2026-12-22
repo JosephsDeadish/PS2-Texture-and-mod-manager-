@@ -4089,11 +4089,21 @@ class BackupManagerDialog(QDialog):
                    "Existing archives were not replaced.")
             )
         elif kind == "restore":
+            recovery_note = (
+                "Some files may already have changed; check the listed paths before retrying. "
+                if result.failed else ""
+            )
+            failed_paths = (
+                "\nFailed paths (up to 5):\n" + "\n".join(result.failed_paths)
+                if result.failed_paths else ""
+            )
             self._set_result(
                 f"Restore finished: {result.restored} restored, {result.failed} failed, "
                 f"{result.skipped} skipped.\n"
+                f"{recovery_note}"
                 "Skipped files include unknown destination folders and unsafe paths. "
-                "See the application log for failures. This does not change mod enabled flags."
+                "This does not change mod enabled flags."
+                f"{failed_paths}"
             )
         elif result:
             self._set_result("Backup archive deleted.")
