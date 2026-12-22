@@ -190,6 +190,52 @@ class RestorePreviewTests(unittest.TestCase):
         self.assertEqual(existing.read_bytes(), b"old")
         self.assertFalse(list(self.root.glob("restore-recovery-*")))
 
+    def test_snapshot_sync_failure_aborts_before_writes(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/new", "renamed/existing"])
+        with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
+             patch("os.fsync", side_effect=OSError("sync failed")):
+            with self.assertRaisesRegex(OSError, "sync failed"):
+                restore_backup(self.entry, self.config, recovery=True)
+        self.assertEqual(existing.read_bytes(), b"old")
+        self.assertFalse((self.dest / "new").exists())
+        self.assertFalse(list(self.root.glob("restore-recovery-*")))
+
+    def test_snapshot_directories_are_synced_before_restore_writes(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/existing"])
+        events = []
+        original_replace = __import__("os").replace
+
+        def replace(source, destination):
+            events.append(("replace", Path(destination)))
+            return original_replace(source, destination)
+
+        with patch.dict(restore_backup.__globals__, {
+            "get_backup_dir": lambda config: self.root,
+            "_sync_directory": lambda path: events.append(("sync", path)),
+        }), patch("os.replace", side_effect=replace):
+            report = restore_backup(self.entry, self.config, detailed=True, recovery=True)
+        self.assertEqual(events, [
+            ("sync", Path(report.recovery_path)), ("sync", self.root),
+            ("replace", existing),
+        ])
+
+    def test_snapshot_directory_sync_failure_aborts_before_writes(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/existing"])
+        with patch.dict(restore_backup.__globals__, {
+            "get_backup_dir": lambda config: self.root,
+            "_sync_directory": MagicMock(side_effect=OSError("directory sync failed")),
+        }):
+            with self.assertRaisesRegex(OSError, "directory sync failed"):
+                restore_backup(self.entry, self.config, recovery=True)
+        self.assertEqual(existing.read_bytes(), b"old")
+        self.assertFalse(list(self.root.glob("restore-recovery-*")))
+
     def test_destination_changed_after_snapshot_is_not_overwritten(self):
         existing = self.dest / "existing"
         existing.write_bytes(b"old")

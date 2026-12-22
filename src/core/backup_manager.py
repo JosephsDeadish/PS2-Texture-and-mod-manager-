@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import logging
 import datetime
+import errno
 import filecmp
 import json
 import os
@@ -481,6 +482,21 @@ def _destination_identity(path):
             info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _sync_directory(path):
+    if os.name != "posix":
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.ENOSYS):
+            raise
+        logger.warning("Directory sync is not supported for %s: %s", path, exc)
+
+
 def _create_restore_snapshot(mappings, config):
     """Save the pre-restore state and a manual recovery manifest."""
     directory = Path(tempfile.mkdtemp(prefix="restore-recovery-", dir=get_backup_dir(config)))
@@ -502,6 +518,8 @@ def _create_restore_snapshot(mappings, config):
                 if (not filecmp.cmp(destination, copy, shallow=False)
                         or _destination_identity(destination) != before):
                     raise OSError(f"Could not verify recovery copy of {destination}")
+                with copy.open("rb") as recovery_file:
+                    os.fsync(recovery_file.fileno())
                 record.update(state="file", recovery_file=name)
             else:
                 record["state"] = "non-file"
@@ -510,6 +528,8 @@ def _create_restore_snapshot(mappings, config):
             json.dump({"version": 1, "files": records}, manifest, indent=2)
             manifest.flush()
             os.fsync(manifest.fileno())
+        _sync_directory(directory)
+        _sync_directory(directory.parent)
         return str(directory), identities
     except Exception:
         try:
