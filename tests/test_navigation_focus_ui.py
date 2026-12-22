@@ -66,6 +66,42 @@ class NavigationFocusUiTests(unittest.TestCase):
             finally:
                 container.close()
 
+    def test_combo_box_keyboard_focus_is_visible_in_each_theme(self):
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtWidgets import QComboBox, QVBoxLayout, QWidget
+        from src.ui.theme import THEMES
+
+        old_stylesheet = self.app.styleSheet()
+        self.addCleanup(self.app.setStyleSheet, old_stylesheet)
+        for theme_name, stylesheet in THEMES.items():
+            self.app.setStyleSheet(stylesheet)
+            container = QWidget()
+            layout = QVBoxLayout(container)
+            combo = QComboBox()
+            combo.addItems(["First option", "Second option"])
+            other = QComboBox()
+            other.addItems(["Other option"])
+            layout.addWidget(combo)
+            layout.addWidget(other)
+            container.show()
+            container.activateWindow()
+            try:
+                other.setFocus(Qt.FocusReason.TabFocusReason)
+                self.app.processEvents()
+                before = combo.grab().toImage()
+                combo.setFocus(Qt.FocusReason.TabFocusReason)
+                self.app.processEvents()
+                after = combo.grab().toImage()
+                with self.subTest(theme=theme_name):
+                    self.assertTrue(combo.hasFocus())
+                    self.assertTrue(any(
+                        before.pixel(x, y) != after.pixel(x, y)
+                        for x in range(after.width())
+                        for y in range(after.height())
+                    ), "Keyboard focus must visibly change the combo box")
+            finally:
+                container.close()
+
     def test_short_main_window_can_scroll_and_focus_every_navigation_button(self):
         from PyQt6.QtCore import QPoint, Qt, pyqtSignal
         from PyQt6.QtTest import QTest

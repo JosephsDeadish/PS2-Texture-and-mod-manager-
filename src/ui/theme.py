@@ -249,6 +249,10 @@ QComboBox {
     min-width: 120px;
 }
 
+QComboBox:focus {
+    border: 1px solid #e94560;
+}
+
 QComboBox::drop-down {
     border: none;
     width: 24px;
@@ -721,6 +725,10 @@ QComboBox {
     border-radius: 6px;
     padding: 6px 12px;
     min-width: 120px;
+}
+
+QComboBox:focus {
+    border: 1px solid #00b8d4;
 }
 
 QComboBox::drop-down {
@@ -1197,6 +1205,10 @@ QComboBox {
     min-width: 120px;
 }
 
+QComboBox:focus {
+    border: 1px solid #4caf50;
+}
+
 QComboBox::drop-down {
     border: none;
     width: 24px;
@@ -1665,6 +1677,10 @@ QComboBox {
     border-radius: 6px;
     padding: 6px 12px;
     min-width: 120px;
+}
+
+QComboBox:focus {
+    border: 1px solid #9c27b0;
 }
 
 QComboBox::drop-down {
