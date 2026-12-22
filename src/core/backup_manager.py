@@ -492,6 +492,51 @@ def _duplicate_restore_destinations(mappings):
     return duplicates
 
 
+def _check_restore_space(mappings, config, *, recovery):
+    """Fail before writes when snapshot or per-file staging space is unavailable."""
+    snapshot_bytes = 0
+    destination_requirements = {}
+    for info, destination in mappings:
+        if destination is None:
+            continue
+        before = _destination_identity(destination)
+        if recovery and before is not None and stat.S_ISREG(before[2]):
+            snapshot_bytes += before[3]
+
+        current = destination.parent
+        while not current.is_dir():
+            parent = current.parent
+            if parent == current:
+                raise OSError(f"Cannot find a directory for restore destination: {destination}")
+            current = parent
+        device = current.stat().st_dev
+        staged_bytes = max(info.file_size, before[3] if (
+            recovery and before is not None and stat.S_ISREG(before[2])
+        ) else 0)
+        required, paths = destination_requirements.get(device, (0, []))
+        destination_requirements[device] = (max(required, staged_bytes), paths + [current])
+
+    reserve = 1024 * 1024
+    if recovery and any(destination is not None for _, destination in mappings):
+        backup_dir = get_backup_dir(config)
+        snapshot_free = shutil.disk_usage(backup_dir).free
+        if snapshot_free < snapshot_bytes + reserve:
+            raise OSError(
+                "Insufficient disk space for the restore recovery snapshot: "
+                f"approximately {snapshot_bytes + reserve} bytes required, "
+                f"{snapshot_free} bytes available."
+            )
+
+    for required, paths in destination_requirements.values():
+        available = min(shutil.disk_usage(path).free for path in paths)
+        if available < required + reserve:
+            raise OSError(
+                "Insufficient disk space to stage a restore file: "
+                f"approximately {required + reserve} bytes required, "
+                f"{available} bytes available."
+            )
+
+
 def _destination_identity(path):
     try:
         info = path.lstat()
@@ -876,6 +921,7 @@ def restore_backup(
                     f"Backup contains multiple entries targeting {len(duplicates)} "
                     "destination(s); restore aborted before changing files."
                 )
+            _check_restore_space(mappings, config, recovery=recovery)
             identities = {}
             if recovery and any(destination is not None for _, destination in mappings):
                 recovery_path, identities = _create_restore_snapshot(mappings, config)

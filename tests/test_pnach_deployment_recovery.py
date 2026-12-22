@@ -3,6 +3,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from src.core.mod_manager import ModManager
@@ -75,6 +76,20 @@ class PatchDeploymentRecoveryTests(unittest.TestCase):
         self.assertFalse((self.target / "custom.pnach").exists())
         self.assertEqual(list(self.target.glob("*.tmp")), [])
         self.assertEqual(self.deploy(), (1, []))
+
+    def test_insufficient_space_preserves_existing_patch_and_allows_retry(self):
+        _, source = self.add_patch("custom.pnach", b"old")
+        self.deploy()
+        destination = self.target / "custom.pnach"
+        source.write_bytes(b"updated content")
+        with patch("src.core.mod_manager.shutil.disk_usage",
+                   return_value=SimpleNamespace(free=0)):
+            with self.assertRaisesRegex(OSError, "Insufficient disk space"):
+                self.deploy()
+        self.assertEqual(destination.read_bytes(), b"old")
+        self.assertEqual(list(self.target.glob("*.tmp")), [])
+        self.assertEqual(self.deploy(), (1, []))
+        self.assertEqual(destination.read_bytes(), b"updated content")
 
     def test_merged_output_write_failure_does_not_fall_back(self):
         self.add_patch("ABCDEF12.pnach", b"first", priority=1)

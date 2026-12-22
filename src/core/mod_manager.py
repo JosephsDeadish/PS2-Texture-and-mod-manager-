@@ -88,6 +88,14 @@ def _atomic_json_write(path: Path, data) -> None:
 
 
 def _atomic_copy_file(source: Path, destination: Path, *, validate_png: bool = False) -> None:
+    source_size = Path(source).stat().st_size
+    available = shutil.disk_usage(destination.parent).free
+    if available < source_size + 1024 * 1024:
+        raise OSError(
+            "Insufficient disk space to stage deployment file: "
+            f"approximately {source_size + 1024 * 1024} bytes required, "
+            f"{available} bytes available."
+        )
     fd, temporary = tempfile.mkstemp(dir=destination.parent, suffix=".tmp")
     os.close(fd)
     try:

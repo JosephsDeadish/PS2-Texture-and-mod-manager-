@@ -368,6 +368,40 @@ class RestorePreviewTests(unittest.TestCase):
         self.assertFalse((self.dest / "new").exists())
         self.assertFalse(list(self.root.glob("restore-recovery-*")))
 
+    def test_insufficient_snapshot_space_aborts_before_destination_writes(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/existing", "renamed/new"])
+        with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
+             patch("src.core.backup_manager.shutil.disk_usage",
+                   return_value=SimpleNamespace(free=0, total=0, used=0)):
+            with self.assertRaisesRegex(OSError, "recovery snapshot"):
+                restore_backup(self.entry, self.config, recovery=True)
+        self.assertEqual(existing.read_bytes(), b"old")
+        self.assertFalse((self.dest / "new").exists())
+        self.assertFalse(list(self.root.glob("restore-recovery-*")))
+
+    def test_insufficient_destination_space_aborts_before_snapshot_or_writes(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/existing"])
+        backup_dir = self.root / "backups"
+        backup_dir.mkdir()
+        calls = []
+
+        def usage(path):
+            calls.append(Path(path))
+            free = 10**9 if Path(path) == backup_dir else 0
+            return SimpleNamespace(free=free, total=free, used=0)
+
+        with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: backup_dir}), \
+             patch("src.core.backup_manager.shutil.disk_usage", side_effect=usage):
+            with self.assertRaisesRegex(OSError, "stage a restore file"):
+                restore_backup(self.entry, self.config, recovery=True)
+        self.assertEqual(existing.read_bytes(), b"old")
+        self.assertFalse(list(backup_dir.glob("restore-recovery-*")))
+        self.assertEqual(len(calls), 2)
+
     def test_snapshot_verification_failure_aborts_before_writes(self):
         existing = self.dest / "existing"
         existing.write_bytes(b"old")
