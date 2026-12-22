@@ -2524,13 +2524,39 @@ QToolTip {
 # ---------------------------------------------------------------------------
 
 #: Map of display name → stylesheet string for all available themes.
+_FOCUS_COLORS = {
+    "Dark": "#ffffff",
+    "Midnight": "#ffffff",
+    "Retro Green": "#afff00",
+    "Purple": "#e0b0ff",
+    "Light": "#202020",
+    "Ocean Blue": "#00c8f8",
+}
+
+_THEME_STYLES = {
+    "Dark": DARK_THEME,
+    "Midnight": MIDNIGHT_THEME,
+    "Retro Green": RETRO_GREEN_THEME,
+    "Purple": PURPLE_THEME,
+    "Light": LIGHT_THEME,
+    "Ocean Blue": OCEAN_BLUE_THEME,
+}
+
 THEMES = {
-    "Dark":         DARK_THEME,
-    "Midnight":     MIDNIGHT_THEME,
-    "Retro Green":  RETRO_GREEN_THEME,
-    "Purple":       PURPLE_THEME,
-    "Light":        LIGHT_THEME,
-    "Ocean Blue":   OCEAN_BLUE_THEME,
+    name: (
+        stylesheet
+        + f"""
+QPushButton:focus {{
+    border: 2px solid {_FOCUS_COLORS[name]};
+}}
+
+QCheckBox:focus {{
+    border: 1px solid {_FOCUS_COLORS[name]};
+    border-radius: 3px;
+}}
+"""
+    )
+    for name, stylesheet in _THEME_STYLES.items()
 }
 
 #: Internal config key → display name mapping (lowercase keys stored in config).

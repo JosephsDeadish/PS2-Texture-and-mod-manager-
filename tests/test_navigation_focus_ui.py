@@ -102,6 +102,47 @@ class NavigationFocusUiTests(unittest.TestCase):
             finally:
                 container.close()
 
+    def test_buttons_and_checkboxes_have_visible_focus_in_each_theme(self):
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtWidgets import QCheckBox, QPushButton, QVBoxLayout, QWidget
+        from src.ui.theme import THEMES
+
+        old_stylesheet = self.app.styleSheet()
+        self.addCleanup(self.app.setStyleSheet, old_stylesheet)
+        for theme_name, stylesheet in THEMES.items():
+            self.app.setStyleSheet(stylesheet)
+            container = QWidget()
+            layout = QVBoxLayout(container)
+            button = QPushButton("Apply")
+            other_button = QPushButton("Cancel")
+            checkbox = QCheckBox("Enable mod")
+            other_checkbox = QCheckBox("Keep disabled")
+            for widget in (button, other_button, checkbox, other_checkbox):
+                layout.addWidget(widget)
+            container.show()
+            container.activateWindow()
+            self.app.processEvents()
+            try:
+                for widget, other in (
+                    (button, other_button),
+                    (checkbox, other_checkbox),
+                ):
+                    other.setFocus(Qt.FocusReason.TabFocusReason)
+                    self.app.processEvents()
+                    before = widget.grab().toImage()
+                    widget.setFocus(Qt.FocusReason.TabFocusReason)
+                    self.app.processEvents()
+                    after = widget.grab().toImage()
+                    with self.subTest(theme=theme_name, control=type(widget).__name__):
+                        self.assertTrue(widget.hasFocus())
+                        self.assertTrue(any(
+                            before.pixel(x, y) != after.pixel(x, y)
+                            for x in range(after.width())
+                            for y in range(after.height())
+                        ), "Keyboard focus must visibly change the control")
+            finally:
+                container.close()
+
     def test_short_main_window_can_scroll_and_focus_every_navigation_button(self):
         from PyQt6.QtCore import QPoint, Qt, pyqtSignal
         from PyQt6.QtTest import QTest
