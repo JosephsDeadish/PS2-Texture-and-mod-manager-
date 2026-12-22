@@ -30,9 +30,12 @@ class TestMainNavigationUI(unittest.TestCase):
         base_button.setText = lambda button, value: setattr(button, "text", value)
         base_button.setStyleSheet = lambda button, value: setattr(button, "stylesheet", value)
 
-        button = module.NavButton("🏠", "Dashboard")
+        button = module.NavButton("🏠", "Dashboard", position=1, total=8)
         self.assertEqual(button.accessible_name, "Dashboard")
-        self.assertEqual(button.accessible_description, "Show the Dashboard panel")
+        self.assertEqual(
+            button.accessible_description,
+            "Navigation item 1 of 8. Show the Dashboard panel",
+        )
         self.assertEqual(button.tooltip, "Dashboard")
         self.assertEqual(button.status_tip, "Open the Dashboard panel")
         button.set_compact(True)
@@ -40,6 +43,10 @@ class TestMainNavigationUI(unittest.TestCase):
         self.assertIn("padding: 0px", button.stylesheet)
         self.assertIn("margin: 2px 4px", button.stylesheet)
         self.assertEqual(button.accessible_name, "Dashboard")
+        self.assertEqual(
+            button.accessible_description,
+            "Navigation item 1 of 8. Show the Dashboard panel",
+        )
         button.set_compact(False)
         self.assertEqual(button.text, "  🏠  Dashboard")
         self.assertEqual(button.stylesheet, "")

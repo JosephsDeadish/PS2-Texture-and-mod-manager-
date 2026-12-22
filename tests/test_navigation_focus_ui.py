@@ -193,6 +193,10 @@ class NavigationFocusUiTests(unittest.TestCase):
             self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
             for index, button in enumerate(window._nav_buttons):
                 with self.subTest(button=button.accessibleName()):
+                    self.assertIn(
+                        f"Navigation item {index + 1} of {len(window._nav_buttons)}",
+                        button.accessibleDescription(),
+                    )
                     if index == 0:
                         button.setFocus(Qt.FocusReason.TabFocusReason)
                     else:

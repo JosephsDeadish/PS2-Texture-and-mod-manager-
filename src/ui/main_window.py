@@ -85,7 +85,7 @@ def _selected_nav_index_from_state(state: dict, nav_count: int) -> int:
 class NavButton(QPushButton):
     """Sidebar navigation button with a stable accessible label."""
 
-    def __init__(self, icon: str, label: str, parent=None):
+    def __init__(self, icon: str, label: str, parent=None, *, position=None, total=None):
         self.icon = icon
         self.label = label
         self._compact = False
@@ -95,7 +95,8 @@ class NavButton(QPushButton):
         self.setFixedHeight(44)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(label)
-        self.setAccessibleDescription(f"Show the {label} panel")
+        position_hint = f"Navigation item {position} of {total}. " if position and total else ""
+        self.setAccessibleDescription(f"{position_hint}Show the {label} panel")
         self.setToolTip(label)
         self.setStatusTip(f"Open the {label} panel")
 
@@ -239,8 +240,8 @@ class MainWindow(QMainWindow):
             ("💾", "Memory Cards"),
         ]
 
-        for icon, label in nav_items:
-            btn = NavButton(icon, label)
+        for position, (icon, label) in enumerate(nav_items, start=1):
+            btn = NavButton(icon, label, position=position, total=len(nav_items))
             btn.clicked.connect(self._make_nav_handler(len(self._nav_buttons)))
             sidebar_layout.addWidget(btn)
             self._nav_buttons.append(btn)
