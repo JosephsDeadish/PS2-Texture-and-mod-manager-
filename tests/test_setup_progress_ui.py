@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication, QScrollArea
+from PyQt6.QtWidgets import QApplication, QLabel, QScrollArea
 
 from src.models.mod import AppConfig
 
@@ -95,6 +95,19 @@ class SetupProgressUiTests(unittest.TestCase):
             self.assertIn("1 disc", wizard._game_lib_count_lbl.text())
             self.assertIn("New game", wizard._game_lib_list_layout.itemAt(0).widget().text())
             self.assertTrue(wizard._game_lib_scan_btn.isEnabled())
+
+    def test_settings_explains_existing_content_and_memory_card_protection(self):
+        from src.ui.settings_panel import SettingsPanel
+
+        panel = SettingsPanel(AppConfig())
+        self.addCleanup(panel.close)
+        note = panel.findChild(QLabel, "deployment_guidance")
+        self.assertIsNotNone(note)
+        self.assertTrue(note.wordWrap())
+        self.assertIn("imported mods", note.text())
+        self.assertIn("Existing content detected in PCSX2 stays in place", note.text())
+        self.assertIn("not copied or automatically removed", note.text())
+        self.assertIn("do not change live memory cards", note.text())
 
     def test_library_progress_tracks_both_scans_and_errors(self):
         db = MagicMock()

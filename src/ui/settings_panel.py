@@ -199,9 +199,12 @@ class SettingsPanel(BasePanel):
         layout.addWidget(self._updates_check)
 
         deploy_note = QLabel(
-            "ℹ  Mods are deployed to PCSX2 automatically — enabling a mod\n"
-            "copies it to PCSX2; disabling removes it."
+            "ℹ  Enabling or disabling imported mods updates their PCSX2 files. "
+            "Existing content detected in PCSX2 stays in place and is not copied "
+            "or automatically removed. Save-file mod toggles do not change "
+            "live memory cards. Check action warnings for files that could not be updated."
         )
+        deploy_note.setObjectName("deployment_guidance")
         deploy_note.setStyleSheet("color: #7070a0; font-size: 12px;")
         deploy_note.setWordWrap(True)
         layout.addWidget(deploy_note)
