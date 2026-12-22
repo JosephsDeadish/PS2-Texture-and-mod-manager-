@@ -7833,6 +7833,22 @@ class TestPcsx2Layout(unittest.TestCase):
             # Should prefer existing "Covers" over non-existing "covers"
             self.assertIn("Covers", result["cover_art_path"])
 
+    def test_detect_subfolder_preserves_spelling_on_case_insensitive_filesystem(self):
+        from src.core.pcsx2_layout import detect_pcsx2_subfolders
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "Covers").mkdir()
+            original_exists = Path.exists
+
+            def case_insensitive_exists(path):
+                if path == root / "covers":
+                    return True
+                return original_exists(path)
+
+            with patch.object(Path, "exists", case_insensitive_exists):
+                result = detect_pcsx2_subfolders(tmpdir)
+            self.assertEqual(result["cover_art_path"], str(root / "Covers"))
+
     def test_detect_pcsx2_subfolders_canonical_default(self):
         from src.core.pcsx2_layout import detect_pcsx2_subfolders
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -23553,11 +23569,7 @@ class TestBackupManager(unittest.TestCase):
         original_replace = os.replace
 
         def flaky_replace(src, dest, *args, **kwargs):
-            actual_dest = (
-                Path(os.readlink(f"/proc/self/fd/{kwargs['dst_dir_fd']}")) / dest
-                if "dst_dir_fd" in kwargs else Path(dest)
-            )
-            if os.fspath(actual_dest) == failing_dest:
+            if Path(dest).name == Path(failing_dest).name:
                 raise OSError("disk full")
             return original_replace(src, dest, *args, **kwargs)
 
@@ -23631,11 +23643,7 @@ class TestBackupManager(unittest.TestCase):
         original_replace = os.replace
 
         def failing_replace(src, dest, *args, **kwargs):
-            actual_dest = (
-                Path(os.readlink(f"/proc/self/fd/{kwargs['dst_dir_fd']}")) / dest
-                if "dst_dir_fd" in kwargs else Path(dest)
-            )
-            if str(actual_dest).endswith("fail.pnach"):
+            if Path(dest).name == "fail.pnach":
                 raise OSError("disk full")
             return original_replace(src, dest, *args, **kwargs)
 

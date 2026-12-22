@@ -392,7 +392,7 @@ def import_raw_save(
     memory card image, overwriting the region that contains *save_name*.
 
     Returns True if the data was written, False if the save directory
-    entry was not found and the data was appended with a best-effort header.
+    entry was not found and the data was placed after the used area.
 
     .. note::
         Full, byte-perfect round-trip injection requires implementing the
@@ -403,7 +403,16 @@ def import_raw_save(
 
     If *expected_destination_identity* is provided, the import aborts if the
     destination has changed since that identity was captured.
+    Empty dumps, invalid directory IDs, and matches in the first two reserved
+    pages are rejected before staging; this is not filesystem validation.
     """
+    if (
+        not isinstance(save_name, str) or not save_name.strip()
+        or len(save_name) > 32 or save_name in (".", "..")
+        or any(not 32 <= ord(char) <= 126 or char in "/\\" for char in save_name)
+    ):
+        raise MemoryCardError("Save directory ID must be 1–32 printable ASCII characters without slashes")
+
     src = Path(src_path)
     if not src.is_file():
         logger.warning("Source save file not found: %s", src_path)
@@ -442,6 +451,9 @@ def import_raw_save(
         with open(src_path, "rb") as f:
             save_data = f.read()
 
+        if not save_data:
+            raise MemoryCardError("Source save file is empty; no write was attempted.")
+
         if card_file_identity(memcard_path) != destination_identity:
             raise MemoryCardError(
                 "Destination memory card changed before save import; no write was attempted."
@@ -450,12 +462,16 @@ def import_raw_save(
             card_data = bytearray(f.read())
 
         # Try to find existing entry to overwrite
-        needle = save_name.encode("ascii", errors="replace")
+        needle = save_name.encode("ascii")
         pos = card_data.find(needle)
 
         if pos != -1:
             # Align to page boundary and overwrite that region
             page_start = (pos // MC_PAGE_SIZE) * MC_PAGE_SIZE
+            if page_start < MC_PAGE_SIZE * MC_PAGES_PER_CLUSTER:
+                raise MemoryCardError(
+                    "Save directory ID matched the memory card superblock; no write was attempted."
+                )
             end = page_start + len(save_data)
             if end > len(card_data):
                 raise MemoryCardError(

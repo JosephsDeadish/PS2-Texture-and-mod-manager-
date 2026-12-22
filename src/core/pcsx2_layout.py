@@ -592,13 +592,25 @@ def detect_pcsx2_subfolders(pcsx2_root: str) -> Dict[str, str]:
         "partial_textures_path": ["textures", "Textures"],  # same root, sub-structured by serial
     }
 
+    try:
+        actual_names = {entry.name for entry in root.iterdir()}
+    except OSError:
+        actual_names = set()
+
     result: Dict[str, str] = {}
     for key, names in folder_candidates.items():
         found = ""
         for name in names:
             p = root / name
             if p.exists():
-                found = str(p)
+                # On case-insensitive filesystems, exists() can match a
+                # differently cased name; return the directory's real spelling.
+                actual = name if name in actual_names else next(
+                    (entry for entry in sorted(actual_names)
+                     if entry.casefold() == name.casefold()),
+                    name,
+                )
+                found = str(root / actual)
                 break
         if not found:
             # Use the first (canonical) name as the default even if it doesn't exist

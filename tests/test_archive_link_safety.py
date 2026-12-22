@@ -155,6 +155,32 @@ class ArchiveLinkSafetyTests(unittest.TestCase):
             _extract_zip(archive, self.dest)
         self.assertEqual((outside / "file").read_bytes(), b"original")
 
+    def test_macos_system_alias_normalisation_requires_expected_target(self):
+        from src.core.archive import _normalise_macos_system_alias
+        canonical = self.root / "private-var"
+        canonical.mkdir()
+        alias = self.root / "var"
+        try:
+            alias.symlink_to(canonical, target_is_directory=True)
+        except (NotImplementedError, OSError) as exc:
+            self.skipTest(f"symlink creation is unavailable: {exc}")
+        aliased_path = alias / "folders" / "destination"
+
+        self.assertEqual(
+            _normalise_macos_system_alias(
+                aliased_path,
+                aliases=((alias, canonical),),
+            ),
+            canonical / "folders" / "destination",
+        )
+        self.assertEqual(
+            _normalise_macos_system_alias(
+                aliased_path,
+                aliases=((alias, self.root / "other"),),
+            ),
+            aliased_path,
+        )
+
     @unittest.skipUnless(os.name == "posix", "POSIX directory descriptors are required")
     def test_archive_parent_swapped_to_symlink_during_publication_is_not_followed(self):
         from src.core.archive import _publish_regular_extraction

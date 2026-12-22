@@ -20,7 +20,7 @@ class MemoryCardRestoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.source = self.root / "backup.ps2"
         self.destination = self.root / "card.ps2"
         self.old = MC_SUPERBLOCK_MAGIC + b"A" * (512 - len(MC_SUPERBLOCK_MAGIC))
@@ -199,8 +199,8 @@ class MemoryCardRestoreTests(unittest.TestCase):
     def test_copy_preserves_existing_export_and_removes_private_staging(self):
         from src.core import memory_card
 
-        source_data = self.old + b"SAVE" + b"S" * 508
-        destination_data = self.old + b"SAVE" + b"D" * 508
+        source_data = self.old + b"\x00" * 512 + b"SAVE" + b"S" * 508
+        destination_data = self.old + b"\x00" * 512 + b"SAVE" + b"D" * 508
         self.source.write_bytes(source_data)
         self.destination.write_bytes(destination_data)
         existing_export = self.root / "SAVE.bin"
@@ -219,8 +219,8 @@ class MemoryCardRestoreTests(unittest.TestCase):
         from src.core import memory_card
 
         destination = self.root / "SAVE.bin"
-        source_data = self.old + b"SAVE" + b"S" * 508
-        destination_data = self.old + b"SAVE" + b"D" * 508
+        source_data = self.old + b"\x00" * 512 + b"SAVE" + b"S" * 508
+        destination_data = self.old + b"\x00" * 512 + b"SAVE" + b"D" * 508
         self.source.write_bytes(source_data)
         destination.write_bytes(destination_data)
         identity = memory_card.card_file_identity(str(destination))
@@ -255,7 +255,7 @@ class MemoryCardRestoreTests(unittest.TestCase):
         card = self.root / "import-target.ps2"
         memory_card.create_memcard(str(card), size_mb=1)
         original_data = bytearray(card.read_bytes())
-        original_data[128:134] = b"SAVEID"
+        original_data[1152:1158] = b"SAVEID"
         card.write_bytes(original_data)
         changed_data = bytearray(original_data)
         changed_data[300] ^= 0xFF
@@ -273,6 +273,66 @@ class MemoryCardRestoreTests(unittest.TestCase):
         replace.assert_not_called()
         self.assertEqual(card.read_bytes(), bytes(changed_data))
         self.assertEqual(list(self.root.glob(".import-target.ps2.*.tmp")), [])
+
+    def test_import_rejects_invalid_directory_ids_without_writing(self):
+        from src.core import memory_card
+
+        for name in ("", " ", ".", "..", "A" * 33, "SA/VE", "SA\\VE", "SA\nVE", "SAVÉ", None):
+            with self.subTest(name=name), \
+                 patch("src.core.memory_card.os.replace") as replace:
+                with self.assertRaisesRegex(MemoryCardError, "Save directory ID"):
+                    memory_card.import_raw_save(str(self.source), str(self.destination), name)
+                replace.assert_not_called()
+                self.assertEqual(self.destination.read_bytes(), self.old)
+
+    def test_import_rejects_superblock_match_even_with_later_match(self):
+        from src.core import memory_card
+
+        original = self.old + b"Sony PS2" + b"\x00" * 504
+        self.destination.write_bytes(original)
+        with patch("src.core.memory_card.os.replace") as replace:
+            with self.assertRaisesRegex(MemoryCardError, "matched the memory card superblock"):
+                memory_card.import_raw_save(str(self.source), str(self.destination), "Sony PS2")
+        replace.assert_not_called()
+        self.assertEqual(self.destination.read_bytes(), original)
+        self.assertEqual(list(self.root.glob(".card.ps2.*.tmp")), [])
+
+    def test_import_rejects_empty_save_without_replacing_card(self):
+        from src.core import memory_card
+
+        self.source.write_bytes(b"")
+        original = self.old + b"SAVE" + b"\x00" * 508
+        self.destination.write_bytes(original)
+        for name in ("SAVE", "NOT-FOUND"):
+            with self.subTest(name=name), patch("src.core.memory_card.os.replace") as replace:
+                with self.assertRaisesRegex(MemoryCardError, "Source save file is empty"):
+                    memory_card.import_raw_save(str(self.source), str(self.destination), name)
+                replace.assert_not_called()
+                self.assertEqual(self.destination.read_bytes(), original)
+
+    def test_import_rejects_match_only_in_second_reserved_page(self):
+        from src.core import memory_card
+
+        original = self.old + b"SAVE" + b"\x00" * 508 + b"\x00" * 1024
+        self.destination.write_bytes(original)
+        with patch("src.core.memory_card.os.replace") as replace:
+            with self.assertRaisesRegex(MemoryCardError, "matched the memory card superblock"):
+                memory_card.import_raw_save(str(self.source), str(self.destination), "SAVE")
+        replace.assert_not_called()
+        self.assertEqual(self.destination.read_bytes(), original)
+        self.assertEqual(list(self.root.glob(".card.ps2.*.tmp")), [])
+
+    def test_import_preserves_valid_spaces_and_allows_first_unreserved_page(self):
+        from src.core import memory_card
+
+        name = " SAVE "
+        header = self.old + b"\x00" * 512
+        self.destination.write_bytes(header + name.encode("ascii") + b"D" * (512 - len(name)))
+        payload = name.encode("ascii") + b"S" * (512 - len(name))
+        self.source.write_bytes(payload)
+
+        self.assertTrue(memory_card.import_raw_save(str(self.source), str(self.destination), name))
+        self.assertEqual(self.destination.read_bytes(), header + payload)
 
     def test_restores_image_and_preserves_original_in_backup(self):
         recovery = Path(self.restore())

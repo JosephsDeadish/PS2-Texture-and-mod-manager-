@@ -165,7 +165,7 @@ class TextureResolutionTests(unittest.TestCase):
         original = Path.resolve
 
         def resolve(path, *args, **kwargs):
-            if path == denied:
+            if path == (denied / "bad.dds" if os.name == "nt" else denied):
                 raise PermissionError("parent access denied")
             return original(path, *args, **kwargs)
 

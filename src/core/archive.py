@@ -28,6 +28,7 @@ import secrets
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import zipfile
 from pathlib import Path, PureWindowsPath
@@ -277,17 +278,26 @@ def extract_archive(source_path: str, dest_dir: str) -> List[str]:
                     "Ensure all parts are in the same folder before importing."
                 )
             all_extracted: List[str] = []
-            for part in parts:
-                part_path = Path(part)
-                if not part_path.exists():
-                    raise ArchiveError(
-                        f"Multi-part archive piece not found: {part_path.name}\n"
-                        "Ensure all parts are in the same folder before importing."
-                    )
-                if part_path.suffix.lower() == ".zip":
-                    all_extracted.extend(_extract_zip(part_path, dest))
-                elif part_path.suffix.lower() == ".7z":
-                    all_extracted.extend(_extract_7z(part_path, dest))
+            # Validate and extract every piece into a private staging tree first.
+            # Publishing each archive as it is processed can leave an installed
+            # texture pack partially overwritten if a later piece is corrupt.
+            with tempfile.TemporaryDirectory(prefix="ps2mod_multipart_") as staging:
+                staging_path = Path(staging)
+                for part in parts:
+                    part_path = Path(part)
+                    if not part_path.exists():
+                        raise ArchiveError(
+                            f"Multi-part archive piece not found: {part_path.name}\n"
+                            "Ensure all parts are in the same folder before importing."
+                        )
+                    if part_path.suffix.lower() == ".zip":
+                        all_extracted.extend(_extract_zip(part_path, staging_path))
+                    elif part_path.suffix.lower() == ".7z":
+                        all_extracted.extend(_extract_7z(part_path, staging_path))
+                try:
+                    _publish_regular_extraction(staging_path, dest)
+                except OSError as exc:
+                    raise ArchiveError(f"Could not publish multi-part archive contents: {exc}") from exc
             return all_extracted
 
     # ── Standard single-file archives ───────────────────────────────────────
@@ -485,9 +495,38 @@ def _safe_name(member_path: str) -> bool:
     return True
 
 
+def _normalise_macos_system_alias(path: Path, aliases=None) -> Path:
+    """Translate only known macOS root aliases to their canonical directories."""
+    if aliases is None:
+        aliases = (
+            (Path("/var"), Path("/private/var")),
+            (Path("/tmp"), Path("/private/tmp")),
+            (Path("/etc"), Path("/private/etc")),
+        )
+    path = Path(path)
+    for alias, target in aliases:
+        alias = Path(alias)
+        target = Path(target)
+        try:
+            relative = path.relative_to(alias)
+        except ValueError:
+            continue
+        try:
+            if alias.is_symlink() and alias.resolve(strict=True) == target:
+                return target / relative
+        except OSError:
+            continue
+    return path
+
+
 def _open_publish_parent(path: Path):
     """Open or create a publication parent without following POSIX links."""
     path = Path(os.path.abspath(path))
+    if sys.platform == "darwin":
+        # macOS exposes trusted system directories through root-level symlinks
+        # (notably /var -> /private/var); traverse their canonical targets while
+        # retaining no-follow checks for every user-controlled path component.
+        path = _normalise_macos_system_alias(path)
     if (os.name != "posix" or not hasattr(os, "O_NOFOLLOW")
             or os.open not in os.supports_dir_fd or os.mkdir not in os.supports_dir_fd):
         current = Path(path.anchor)

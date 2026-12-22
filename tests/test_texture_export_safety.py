@@ -1,10 +1,12 @@
+import importlib.util
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -241,9 +243,10 @@ class TextureExportTests(unittest.TestCase):
     def test_ui_reports_partial_and_unexpected_failure(self):
         pair = self.conflicts[0]
         parent = SimpleNamespace(_texture_conflicts=[pair], db=self.db)
-        with patch("src.ui.widgets.TextureFilePickerDialog") as picker, \
-             patch("src.ui.widgets.QMessageBox.warning") as warning, \
-             patch("src.ui.widgets.QMessageBox.information") as information:
+        message_box = ConflictDialog._open_texture_picker.__globals__["QMessageBox"]
+        with patch.object(sys.modules["src.ui.widgets"], "TextureFilePickerDialog") as picker, \
+             patch.object(message_box, "warning") as warning, \
+             patch.object(message_box, "information") as information:
             dialog = picker.return_value
             dialog.exec.return_value = QDialog.DialogCode.Accepted
             dialog.write_merged.return_value = {
@@ -256,6 +259,26 @@ class TextureExportTests(unittest.TestCase):
             dialog.dest_dir.return_value = str(self.dest)
             ConflictDialog._open_texture_picker(parent)
             self.assertIn("Some files may already have been copied", warning.call_args.args[2])
+
+    def test_ui_picker_uses_reimported_widgets_module(self):
+        method = ConflictDialog._open_texture_picker
+        spec = importlib.util.spec_from_file_location("src.ui.widgets", method.__globals__["__file__"])
+        reimported = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reimported)
+        self.assertIsNot(method.__globals__, reimported.__dict__)
+        parent = SimpleNamespace(_texture_conflicts=self.conflicts, db=self.db)
+        original_picker = MagicMock()
+        message_box = method.__globals__["QMessageBox"]
+        with patch.dict(sys.modules, {"src.ui.widgets": reimported}), \
+             patch.dict(method.__globals__, {"TextureFilePickerDialog": original_picker}), \
+             patch.object(reimported, "TextureFilePickerDialog") as picker, \
+             patch.object(message_box, "warning"):
+            picker.return_value.exec.return_value = QDialog.DialogCode.Accepted
+            picker.return_value.write_merged.return_value = {
+                "dest": str(self.dest), "copied": 0, "skipped": 1, "errors": ["file: exists"]}
+            method(parent)
+        picker.assert_called_once_with(self.conflicts, self.db, parent)
+        original_picker.assert_not_called()
 
 
 if __name__ == "__main__":

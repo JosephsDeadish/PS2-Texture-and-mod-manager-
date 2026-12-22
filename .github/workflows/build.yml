@@ -86,6 +86,62 @@ jobs:
           $appDir = Join-Path $root 'app'
           $homeDir = Join-Path $root 'home'
           $process = $null
+          function Show-SmokeTimeoutDiagnostics($process, $targetHandle) {
+            try {
+              $process.Refresh()
+              Write-Host "Smoke timeout process: PID=$($process.Id) HasExited=$($process.HasExited) TargetHWND=$targetHandle MainHWND=$($process.MainWindowHandle) Title='$($process.MainWindowTitle)'"
+              if ($process.HasExited) { return }
+              try {
+                Write-Host "Process responding: $($process.Responding)"
+                foreach ($thread in $process.Threads) {
+                  try {
+                    $wait = if ($thread.ThreadState -eq 'Wait') { $thread.WaitReason } else { 'n/a' }
+                    Write-Host "Thread: ID=$($thread.Id) State=$($thread.ThreadState) WaitReason=$wait"
+                  } catch {
+                    Write-Host "Thread diagnostics unavailable: $($_.Exception.Message)"
+                  }
+                }
+              } catch {
+                Write-Host "Process responsiveness or thread diagnostics unavailable: $($_.Exception.Message)"
+              }
+              Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class SmokeWindowDiagnostics {
+              private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr param);
+              [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr param);
+              [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+              [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+              [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr hwnd);
+              [DllImport("user32.dll")] private static extern bool IsHungAppWindow(IntPtr hwnd);
+              [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int maxCount);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, StringBuilder text, int maxCount);
+
+              public static void Dump(uint processId) {
+                  EnumWindows((hwnd, param) => {
+                      uint pid;
+                      uint tid = GetWindowThreadProcessId(hwnd, out pid);
+                      if (pid != processId) return true;
+                      var title = new StringBuilder(1024);
+                      var name = new StringBuilder(256);
+                      GetWindowText(hwnd, title, title.Capacity);
+                      GetClassName(hwnd, name, name.Capacity);
+                      Console.WriteLine("Window: HWND={0} ThreadID={1} OwnerHWND={2} Visible={3} Enabled={4} Hung={5} Class='{6}' Title='{7}'",
+                          hwnd, tid, GetWindow(hwnd, 4), IsWindowVisible(hwnd), IsWindowEnabled(hwnd),
+                          IsHungAppWindow(hwnd), name, title);
+                      return true;
+                  }, IntPtr.Zero);
+              }
+          }
+          '@
+              Write-Host 'Top-level windows belonging to the smoke process:'
+              [SmokeWindowDiagnostics]::Dump([uint32]$process.Id)
+            } catch {
+              Write-Host "Smoke timeout diagnostics unavailable: $($_.Exception.Message)"
+            }
+          }
           try {
             New-Item -ItemType Directory -Path $appDir, $homeDir,
               (Join-Path $homeDir 'AppData\Roaming'),
@@ -134,12 +190,15 @@ jobs:
             }
             if ($null -eq $visibleSince -or
                 ($clock.Elapsed - $visibleSince).TotalSeconds -lt 5) {
+              Show-SmokeTimeoutDiagnostics $process ([IntPtr]::Zero)
               throw 'Timed out waiting for the packaged main window to remain visible.'
             }
+            $targetHandle = $process.MainWindowHandle
             if (-not $process.CloseMainWindow()) {
               throw 'Could not request the packaged main window to close.'
             }
             if (-not $process.WaitForExit(15000)) {
+              Show-SmokeTimeoutDiagnostics $process $targetHandle
               throw 'Timed out waiting for the packaged EXE to exit.'
             }
             if ($process.ExitCode -ne 0) {

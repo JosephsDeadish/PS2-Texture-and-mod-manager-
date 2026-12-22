@@ -84,7 +84,8 @@ class TestProfileApplyPreview(unittest.TestCase):
         ))
         dialog._config = object()
 
-        with patch("src.ui.widgets.QMessageBox.question", return_value=0) as question:
+        message_box = ModProfilesDialog._on_apply.__globals__["QMessageBox"]
+        with patch.object(message_box, "question", return_value=0) as question:
             dialog._on_apply()
 
         message = question.call_args.args[2]
