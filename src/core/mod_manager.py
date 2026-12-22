@@ -553,15 +553,21 @@ class ModManager:
                 return False
         return True
 
-    def _record_write(self, mod: ModInfo, dest: Path, sources: List[Path]):
+    def _source_signatures(self, sources: List[Path]):
+        # Snapshot before staging so a concurrent edit cannot make stale output
+        # appear current, or prevent ownership being recorded after replacement.
+        return [[str(src.resolve()), self._signature(src)] for src in sources]
+
+    def _record_write(self, mod: ModInfo, dest: Path, source_signatures):
         key = str(dest.resolve())
         previous = self._deployment_owners.get(key)
+        record = {
+            "stat": self._signature(dest),
+            "sources": source_signatures,
+        }
         if previous is not None:
             previous.deployed_files.pop(key, None)
-        mod.deployed_files[key] = {
-            "stat": self._signature(dest),
-            "sources": [[str(src.resolve()), self._signature(src)] for src in sources],
-        }
+        mod.deployed_files[key] = record
         self._deployment_owners[key] = mod
         self._pending_deployments += 1
 
@@ -1508,8 +1514,9 @@ class ModManager:
             if not self._can_write(dest, [file], warnings):
                 continue
             dest.parent.mkdir(parents=True, exist_ok=True)
+            source_signatures = self._source_signatures([file])
             _atomic_copy_file(file, dest)
-            self._record_write(mod, dest, [file])
+            self._record_write(mod, dest, source_signatures)
             deployed_mods.add(mod.id)
 
         return len(deployed_mods), warnings
@@ -1572,6 +1579,7 @@ class ModManager:
                 if not self._can_write(dest, [src], warnings):
                     continue
                 try:
+                    source_signatures = self._source_signatures([src])
                     _atomic_copy_file(
                         src, target / src.name, validate_png=src.suffix.lower() == ".png",
                     )
@@ -1587,7 +1595,7 @@ class ModManager:
                     f"Cover art '{mod.name}' has no game serial set; "
                     "copied with original filename. PCSX2 may not find it."
                 )
-                self._record_write(mod, dest, [src])
+                self._record_write(mod, dest, source_signatures)
                 deployed += 1
                 continue
 
@@ -1622,6 +1630,12 @@ class ModManager:
                 continue
             if not self._can_write(dest, [img_src], warnings):
                 deployed_serials.add(serial)
+                continue
+            try:
+                source_signatures = self._source_signatures([img_src])
+            except OSError as exc:
+                logger.warning("Could not deploy cover art %s: %s", img_src, exc)
+                warnings.append(f"Cover art '{mod.name}' could not be copied: {exc}")
                 continue
             if img_src.suffix.lower() == ".png":
                 try:
@@ -1661,7 +1675,7 @@ class ModManager:
                             logger.warning("Could not remove temporary cover %s: %s", tmp_path, exc)
 
             deployed_serials.add(serial)
-            self._record_write(mod, dest, [img_src])
+            self._record_write(mod, dest, source_signatures)
             deployed += 1
 
         return deployed, warnings
@@ -1752,6 +1766,7 @@ class ModManager:
             if not self._can_write(dest, sources, warnings):
                 continue
 
+            source_signatures = self._source_signatures(sources)
             if len(paths) == 1:
                 _atomic_copy_file(sources[0], dest)
             else:
@@ -1769,10 +1784,10 @@ class ModManager:
                             "Using highest-priority file instead."
                         )
                         merged = sources[0]
-                        sources = sources[:1]
+                        source_signatures = source_signatures[:1]
                     _atomic_copy_file(Path(merged), dest)
             deployed += 1
-            self._record_write(entries[0][2], dest, sources)
+            self._record_write(entries[0][2], dest, source_signatures)
 
         # Copy no-CRC files directly
         unique_no_crc = {}
@@ -1784,8 +1799,9 @@ class ModManager:
                 continue
             if self._unchanged(dest, [Path(path)]) or not self._can_write(dest, [Path(path)], warnings):
                 continue
+            source_signatures = self._source_signatures([Path(path)])
             _atomic_copy_file(Path(path), dest)
-            self._record_write(mod, dest, [Path(path)])
+            self._record_write(mod, dest, source_signatures)
             deployed += 1
 
         return deployed, warnings

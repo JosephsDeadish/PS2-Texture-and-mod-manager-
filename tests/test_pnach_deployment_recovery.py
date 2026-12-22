@@ -1,7 +1,10 @@
 """Recovery and retry behavior for managed patch deployments."""
 
+import shutil
+import struct
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -188,6 +191,108 @@ class PatchDeploymentRecoveryTests(unittest.TestCase):
         self.assertEqual(count, 0)
         self.assertTrue(any("unowned or modified" in warning for warning in warnings))
         self.assertEqual(destination.read_bytes(), b"external content")
+
+    def test_source_changed_during_copy_is_retried(self):
+        for kind, name in ((ModType.PNACH, "ABCDEF12.pnach"),
+                           (ModType.PNACH, "custom.pnach"),
+                           (ModType.TEXTURE_PACK, "texture.png")):
+            with self.subTest(kind=kind, name=name), tempfile.TemporaryDirectory() as root:
+                self.root = Path(root)
+                self.target = self.root / "target"
+                self.mods.clear()
+                mod, source = self.add_patch(name, b"old", kind)
+                original_copy = shutil.copy2
+
+                def copy_then_change(src, dst, *args, **kwargs):
+                    result = original_copy(src, dst, *args, **kwargs)
+                    source.write_bytes(b"new content")
+                    return result
+
+                with patch("src.core.mod_manager.shutil.copy2", side_effect=copy_then_change):
+                    self.assertEqual(self.deploy(kind), (1, []))
+                destination = self.target / name
+                self.assertEqual(destination.read_bytes(), b"old")
+                self.assertIs(self.manager._owner(destination)[0], mod)
+                self.assertEqual(self.deploy(kind), (1, []))
+                self.assertEqual(destination.read_bytes(), b"new content")
+
+    def test_source_removed_after_copy_does_not_lose_ownership(self):
+        mod, source = self.add_patch("custom.pnach", b"old")
+        original_copy = shutil.copy2
+
+        def copy_then_remove(src, dst, *args, **kwargs):
+            result = original_copy(src, dst, *args, **kwargs)
+            source.unlink()
+            return result
+
+        with patch("src.core.mod_manager.shutil.copy2", side_effect=copy_then_remove):
+            self.assertEqual(self.deploy(), (1, []))
+        destination = self.target / "custom.pnach"
+        self.assertEqual(destination.read_bytes(), b"old")
+        self.assertIs(self.manager._owner(destination)[0], mod)
+        self.manager.db.save.assert_called()
+        source.write_bytes(b"new content")
+        self.assertEqual(self.deploy(), (1, []))
+        self.assertEqual(destination.read_bytes(), b"new content")
+
+    def test_source_changed_during_merge_is_retried(self):
+        _, first = self.add_patch("ABCDEF12.pnach", b"first", priority=1)
+        _, second = self.add_patch("ABCDEF12.pnach", b"second")
+
+        def merge_then_change(paths, tmp, game_crc):
+            merged = Path(tmp) / "merged"
+            merged.write_bytes(first.read_bytes() + second.read_bytes())
+            second.write_bytes(b"updated second")
+            return str(merged)
+
+        with patch("src.core.pnach.merge_pnach_files", side_effect=merge_then_change):
+            self.assertEqual(self.deploy(), (1, []))
+        destination = self.target / "ABCDEF12.pnach"
+        self.assertEqual(destination.read_bytes(), b"firstsecond")
+
+        def merge(paths, tmp, game_crc):
+            merged = Path(tmp) / "merged"
+            merged.write_bytes(first.read_bytes() + second.read_bytes())
+            return str(merged)
+
+        with patch("src.core.pnach.merge_pnach_files", side_effect=merge):
+            self.assertEqual(self.deploy(), (1, []))
+        self.assertEqual(destination.read_bytes(), b"firstupdated second")
+
+    def test_cover_source_changed_during_copy_is_retried(self):
+        def image(color):
+            def chunk(kind, data):
+                return (struct.pack(">I", len(data)) + kind + data
+                        + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff))
+            return (b"\x89PNG\r\n\x1a\n"
+                    + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+                    + chunk(b"IDAT", zlib.compress(b"\x00" + color))
+                    + chunk(b"IEND", b""))
+
+        for serial in ("", "SLUS-20062"):
+            with self.subTest(serial=serial), tempfile.TemporaryDirectory() as root:
+                self.root = Path(root)
+                self.target = self.root / "target"
+                self.mods.clear()
+                old, new = image(b"\xff\xff\xff"), image(b"\x00\x00\x00")
+                mod, source = self.add_patch("cover.png", old, ModType.COVER_ART)
+                mod.path = str(source)
+                mod.game_id = serial
+                original_copy = shutil.copy2
+
+                def copy_then_change(src, dst, *args, **kwargs):
+                    result = original_copy(src, dst, *args, **kwargs)
+                    source.write_bytes(new)
+                    return result
+
+                with patch("src.core.mod_manager.shutil.copy2", side_effect=copy_then_change):
+                    count, _ = self.deploy(ModType.COVER_ART)
+                self.assertEqual(count, 1)
+                destination = self.target / (f"{serial}.png" if serial else "cover.png")
+                self.assertEqual(destination.read_bytes(), old)
+                count, _ = self.deploy(ModType.COVER_ART)
+                self.assertEqual(count, 1)
+                self.assertEqual(destination.read_bytes(), new)
 
 
 if __name__ == "__main__":

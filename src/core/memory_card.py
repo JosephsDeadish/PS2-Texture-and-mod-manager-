@@ -521,7 +521,7 @@ def copy_save_between_cards(
     Copy a save from *src_card* to *dest_card*.
 
     Internally:
-    1. Exports the save from the source card to a temporary file.
+    1. Exports the save into a private temporary directory under *temp_dir*.
     2. Imports it into the destination card.
 
     If *expected_destination_identity* is provided, it is checked before
@@ -530,8 +530,6 @@ def copy_save_between_cards(
     Returns True if the save was found and written to the destination.
     Raises :class:`MemoryCardError` on any failure.
     """
-    import tempfile, shutil
-
     source = Path(src_card)
     destination = Path(dest_card)
     if expected_destination_identity is not None:
@@ -556,25 +554,24 @@ def copy_save_between_cards(
     tmp = Path(temp_dir)
     try:
         tmp.mkdir(parents=True, exist_ok=True)
+        work_dir = Path(tempfile.mkdtemp(prefix=".memcard-copy-", dir=str(tmp)))
     except OSError as exc:
         logger.warning("Could not create temporary directory for save copy %s: %s", temp_dir, exc)
         raise MemoryCardError(f"Copy failed: {exc}") from exc
 
-    export_path = export_save(src_card, save_name, str(tmp))
-    result = import_raw_save(
-        export_path,
-        dest_card,
-        save_name,
-        expected_destination_identity=expected_destination_identity,
-    )
-
-    # Clean up temp file
     try:
-        Path(export_path).unlink(missing_ok=True)
-    except OSError as exc:
-        logger.warning("Could not remove temporary exported save %s: %s", export_path, exc)
-
-    return result
+        export_path = export_save(src_card, save_name, str(work_dir), overwrite=False)
+        return import_raw_save(
+            export_path,
+            dest_card,
+            save_name,
+            expected_destination_identity=expected_destination_identity,
+        )
+    finally:
+        try:
+            shutil.rmtree(work_dir)
+        except OSError as exc:
+            logger.warning("Could not remove temporary save copy directory %s: %s", work_dir, exc)
 
 
 def list_memcard_files(memcards_dir: str) -> List[str]:

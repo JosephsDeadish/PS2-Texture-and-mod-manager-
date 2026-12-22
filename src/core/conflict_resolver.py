@@ -52,6 +52,11 @@ PatchSignature = Tuple[str, str, str, str]
 
 def _atomic_write_text(path: Path, text: str) -> None:
     """Replace a text file only after its complete contents have been written."""
+    _atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def _atomic_write_bytes(path: Path, content: bytes) -> None:
+    """Replace a file only after its complete contents have been written."""
     mode = stat.S_IMODE(path.stat().st_mode)
     fd, temp_path = tempfile.mkstemp(
         dir=str(path.parent),
@@ -59,8 +64,8 @@ def _atomic_write_text(path: Path, text: str) -> None:
         suffix=".tmp",
     )
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(text)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
             stream.flush()
             os.chmod(temp_path, mode)
             os.fsync(stream.fileno())
@@ -285,36 +290,37 @@ def _remove_pnach_addresses(path: Path, addresses: Set[str]) -> Tuple[int, int]:
 
 
 def _merge_pnach_files(keep_path: Path, remove_path: Path) -> Tuple[bool, str]:
-    """Merge PNACH lines from *remove_path* into *keep_path* and delete source."""
+    """Append the complete source in order, then delete it after a successful write."""
     try:
-        keep_lines = keep_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        remove_lines = remove_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        keep_content = keep_path.read_bytes()
+        remove_content = remove_path.read_bytes()
     except OSError as exc:
         return False, f"Could not read PNACH files for merge: {exc}"
 
-    existing = set(keep_lines)
-    merged_lines = keep_lines
-    added = 0
-    for line in remove_lines:
-        if line not in existing:
-            merged_lines.append(line)
-            existing.add(line)
-            added += 1
+    separator = (
+        b"\n"
+        if keep_content and remove_content and not keep_content.endswith((b"\n", b"\r"))
+        else b""
+    )
 
     try:
-        _atomic_write_text(
-            keep_path,
-            "\n".join(merged_lines) + ("\n" if merged_lines else ""),
-        )
+        _atomic_write_bytes(keep_path, keep_content + separator + remove_content)
     except OSError as exc:
         return False, f"Could not write merged PNACH file {keep_path.name}: {exc}"
 
     try:
         remove_path.unlink()
     except OSError as exc:
-        return False, f"Merged codes but could not delete {remove_path.name}: {exc}"
+        try:
+            _atomic_write_bytes(keep_path, keep_content)
+        except OSError as rollback_exc:
+            return False, (
+                f"Merged codes but could not delete {remove_path.name}: {exc}. "
+                f"Could not restore {keep_path.name}: {rollback_exc}; review both files before retrying."
+            )
+        return False, f"Could not delete {remove_path.name}: {exc}. Merge was rolled back."
 
-    return True, f"Merged {added} code line(s) into {keep_path.name} and deleted {remove_path.name}."
+    return True, f"Appended {remove_path.name} to {keep_path.name} and deleted {remove_path.name}."
 
 
 def _files_identical(p_file: Path, c_file: Path) -> bool:
@@ -478,8 +484,9 @@ def resolve_pnach_conflicts(
                 ),
                 items=[p_file, c_file],
                 resolution=(
-                    "Auto-fix can merge unique code lines into cheats/ and remove "
-                    "the duplicate cheats_ws file."
+                    "Auto-fix appends the entire cheats_ws file to cheats/ and removes "
+                    "the cheats_ws file, retaining repeated lines. Review the merged "
+                    "codes afterward; repeated codes may execute more than once."
                 ),
                 can_auto_fix=True,
             ))
@@ -1186,7 +1193,7 @@ def auto_fix_conflict(conflict: Conflict) -> Tuple[bool, str]:
 
     * ``cover_art_duplicate`` – deletes all non-``.png`` duplicates (keeps the
       ``.png`` file).
-    * ``pnach_duplicate_crc`` – merges unique lines into ``cheats/`` and deletes
+    * ``pnach_duplicate_crc`` – appends the entire file into ``cheats/`` and deletes
       the duplicate ``cheats_ws/`` file.
     * ``pnach_address_clash`` – removes overlapping address lines from
       ``cheats_ws/`` so only one value is applied.

@@ -185,29 +185,33 @@ def _backup_unreadable_config() -> None:
     global _CONFIG_RECOVERY_BACKUP
     if not _CONFIG_LOAD_FAILED or _CONFIG_RECOVERY_BACKUP is not None or not CONFIG_FILE.exists():
         return
-    suffix = 0
-    while True:
-        extra = "" if suffix == 0 else f".{suffix}"
-        backup = CONFIG_FILE.with_name(f"{CONFIG_FILE.name}.corrupt{extra}")
-        try:
-            with CONFIG_FILE.open("rb") as source, backup.open("xb") as destination:
-                shutil.copyfileobj(source, destination)
-                destination.flush()
-                os.fsync(destination.fileno())
+    with CONFIG_FILE.open("rb") as source:
+        suffix = 0
+        while True:
+            extra = "" if suffix == 0 else f".{suffix}"
+            backup = CONFIG_FILE.with_name(f"{CONFIG_FILE.name}.corrupt{extra}")
+            try:
+                destination = backup.open("xb")
+            except FileExistsError:
+                suffix += 1
+                continue
+            try:
+                with destination:
+                    shutil.copyfileobj(source, destination)
+                    destination.flush()
+                    os.fsync(destination.fileno())
+            except BaseException:
+                try:
+                    backup.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
             _CONFIG_RECOVERY_BACKUP = backup
             logger.warning(
                 "Preserved unreadable configuration as %s before replacing it",
                 backup,
             )
             return
-        except FileExistsError:
-            suffix += 1
-        except OSError:
-            try:
-                backup.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
 
 
 def save_config(config: AppConfig):

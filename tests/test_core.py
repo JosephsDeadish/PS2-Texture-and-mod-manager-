@@ -2805,11 +2805,11 @@ class TestMemoryCardWrite(unittest.TestCase):
 
         with patch("src.core.memory_card.export_save", return_value=str(Path(self.tmpdir) / "export.bin")), \
              patch("src.core.memory_card.import_raw_save", return_value=True), \
-             patch("src.core.memory_card.Path.unlink", side_effect=OSError("permission denied")):
+             patch("src.core.memory_card.shutil.rmtree", side_effect=OSError("permission denied")):
             with self.assertLogs("src.core.memory_card", level="WARNING") as logs:
                 self.assertTrue(copy_save_between_cards("/src.ps2", "SAVE-00001", "/dst.ps2", self.tmpdir))
 
-        self.assertTrue(any("Could not remove temporary exported save" in msg for msg in logs.output))
+        self.assertTrue(any("Could not remove temporary save copy directory" in msg for msg in logs.output))
 
 
 class TestUpdateChecker(unittest.TestCase):

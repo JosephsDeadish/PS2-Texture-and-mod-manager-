@@ -176,7 +176,7 @@ class MemoryCardRestoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             export_path = Path(temp_dir) / "save.bin"
 
-            def mutate_during_export(*args):
+            def mutate_during_export(*args, **kwargs):
                 export_path.write_bytes(b"save data")
                 self.destination.write_bytes(self.new)
                 return str(export_path)
@@ -195,6 +195,59 @@ class MemoryCardRestoreTests(unittest.TestCase):
             valid.assert_not_called()
             replace.assert_not_called()
             self.assertEqual(self.destination.read_bytes(), self.new)
+
+    def test_copy_preserves_existing_export_and_removes_private_staging(self):
+        from src.core import memory_card
+
+        source_data = self.old + b"SAVE" + b"S" * 508
+        destination_data = self.old + b"SAVE" + b"D" * 508
+        self.source.write_bytes(source_data)
+        self.destination.write_bytes(destination_data)
+        existing_export = self.root / "SAVE.bin"
+        existing_export.write_bytes(b"existing export")
+
+        self.assertTrue(memory_card.copy_save_between_cards(
+            str(self.source), "SAVE", str(self.destination), str(self.root)
+        ))
+
+        self.assertEqual(self.destination.read_bytes(), source_data)
+        self.assertEqual(self.source.read_bytes(), source_data)
+        self.assertEqual(existing_export.read_bytes(), b"existing export")
+        self.assertEqual(list(self.root.glob(".memcard-copy-*")), [])
+
+    def test_copy_does_not_export_over_destination_named_like_save(self):
+        from src.core import memory_card
+
+        destination = self.root / "SAVE.bin"
+        source_data = self.old + b"SAVE" + b"S" * 508
+        destination_data = self.old + b"SAVE" + b"D" * 508
+        self.source.write_bytes(source_data)
+        destination.write_bytes(destination_data)
+        identity = memory_card.card_file_identity(str(destination))
+
+        self.assertTrue(memory_card.copy_save_between_cards(
+            str(self.source), "SAVE", str(destination), str(self.root),
+            expected_destination_identity=identity,
+        ))
+
+        self.assertEqual(destination.read_bytes(), source_data)
+        self.assertEqual(self.source.read_bytes(), source_data)
+        self.assertEqual(list(self.root.glob(".memcard-copy-*")), [])
+
+    def test_copy_cleans_private_staging_when_import_fails(self):
+        from src.core import memory_card
+
+        self.source.write_bytes(self.old + b"SAVE" + b"S" * 508)
+        existing_export = self.root / "SAVE.bin"
+        existing_export.write_bytes(b"existing export")
+        with patch("src.core.memory_card.import_raw_save", side_effect=MemoryCardError("import failed")):
+            with self.assertRaisesRegex(MemoryCardError, "import failed"):
+                memory_card.copy_save_between_cards(
+                    str(self.source), "SAVE", str(self.destination), str(self.root)
+                )
+        self.assertEqual(self.destination.read_bytes(), self.old)
+        self.assertEqual(existing_export.read_bytes(), b"existing export")
+        self.assertEqual(list(self.root.glob(".memcard-copy-*")), [])
 
     def test_import_does_not_replace_destination_changed_during_staging(self):
         from src.core import memory_card

@@ -184,8 +184,8 @@
 
 ### 🔍 Conflict Detection & Resolution
 - Automatically detects file-level conflicts between enabled mods
-- **Per-file resolution** — expand a conflict to pick A or B winner for each individual file
-- "A wins all / B wins all / Allow both" quick-resolve buttons
+- **Per-file resolution** — export selections with Texture Picker or Code Picker
+- Prioritize or disable either whole mod; there is no persisted "Allow both" resolution
 - Address-level PNACH conflict detection for overlapping patch addresses
 - Visual conflict indicator per mod item
 - PNACH address overlaps share cached detection results with inline indicators and the conflict review dialog; summary counts distinguish file-conflict pairs from address overlaps
@@ -344,6 +344,11 @@ Check the specific run to confirm the smoke test and artifact succeeded.
   This measures scanning only, not a 1,000-mod database or Windows performance.
   Reproduce with `python -m tests.test_texture_scanner_performance --benchmark --compare --repeats 5 --profile`
   before committing scanner changes; the comparison uses the current `HEAD`.
+- A separate Linux/Python 3.12.3 run on the same-size disposable fixture, with
+  84,800 managed files and no mod database records, measured warm-cache median
+  lightweight and full scans of 1.79 and 2.01 seconds respectively (two runs).
+  No scanner optimization was measured in that run; timings are not directly
+  comparable across machines or runs.
 
 ---
 

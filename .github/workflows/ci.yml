@@ -71,14 +71,37 @@ jobs:
           pip install -r requirements.txt
 
       - name: Verify real Qt runtime
-        run: python -c "from PyQt6.QtWidgets import QApplication; app = QApplication([]); assert app is not None; print('Qt platform:', app.platformName())"
+        run: python -c "from PyQt6.QtWidgets import QApplication; app = QApplication([]); assert app.platformName() == 'offscreen', app.platformName(); print('Qt platform:', app.platformName())"
 
-      - name: Run Qt and UI tests in isolated processes
+      # Some other tests install Qt stubs in sys.modules. Keep real-widget
+      # suites in fresh interpreters and fail if any of them are skipped.
+      - name: Run real Qt widget tests in isolated processes
         shell: bash
         run: |
-          python -m unittest -v tests.test_setup_progress_ui
-          python -m unittest -v tests.test_installed_scanner_lightweight
-          python -m unittest -v tests.test_navigation_focus_ui
+          python - <<'PY'
+          import subprocess
+          import sys
+
+          runner = """
+          import sys
+          import unittest
+
+          suite = unittest.defaultTestLoader.loadTestsFromName(sys.argv[1])
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or not result.testsRun or result.skipped:
+              sys.exit(1)
+          """
+          for suite in (
+              "tests.test_setup_progress_ui.SetupProgressUiTests",
+              "tests.test_installed_scanner_lightweight.InstalledScannerLightweightTests",
+              "tests.test_navigation_focus_ui.NavigationFocusUiTests",
+          ):
+              subprocess.run([sys.executable, "-c", runner, suite], check=True)
+          PY
+
+      - name: Run other UI tests in isolated processes
+        shell: bash
+        run: |
           python -m unittest -v tests.test_main_navigation_ui
           python -m unittest -v tests.test_texture_export_safety
           python -m unittest -v tests.test_restore_preview
