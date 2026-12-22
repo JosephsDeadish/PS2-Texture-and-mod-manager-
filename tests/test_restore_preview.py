@@ -1,6 +1,7 @@
 """Restore preview uses the same mapping and safety rules as restore."""
 
 import json
+import io
 import importlib.util
 import errno
 import os
@@ -127,6 +128,16 @@ class RestorePreviewTests(unittest.TestCase):
             restore_backup(self.entry, self.config)
         self.assertFalse((self.dest / "a").exists())
 
+    def test_case_insensitive_aliases_block_restore_with_windows_path_semantics(self):
+        self.write_archive(["renamed/A", "renamed/a"])
+        with patch("src.core.backup_manager.os.path.normcase", side_effect=str.casefold):
+            preview = preview_restore(self.entry, self.config)
+            self.assertEqual(preview.duplicate_destinations, 1)
+            with self.assertRaisesRegex(ValueError, "multiple entries targeting"):
+                restore_backup(self.entry, self.config)
+        self.assertFalse((self.dest / "A").exists())
+        self.assertFalse((self.dest / "a").exists())
+
     def test_changed_archive_is_rechecked_for_duplicates_after_preview(self):
         self.write_archive(["renamed/existing"])
         self.assertEqual(preview_restore(self.entry, self.config).duplicate_destinations, 0)
@@ -193,6 +204,40 @@ class RestorePreviewTests(unittest.TestCase):
             report = restore_backup(self.entry, self.config, detailed=True, recovery=True)
         self.assertEqual((report.restored, report.failed, report.rolled_back), (0, 1, 1))
         self.assertFalse((self.dest / "new").exists())
+
+    def test_archive_source_change_after_validation_rolls_back_prior_writes(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/existing", "renamed/later"])
+        original_open = zipfile.ZipFile.open
+        open_counts = {}
+
+        class ChangedSource(io.BytesIO):
+            def __init__(self):
+                super().__init__(b"changed archive payload")
+                self.read_count = 0
+
+            def read(self, size=-1):
+                self.read_count += 1
+                if self.read_count > 1:
+                    raise zipfile.BadZipFile("archive source changed during restore")
+                return super().read(size)
+
+        def open_member(archive, name, mode="r"):
+            info = name if isinstance(name, zipfile.ZipInfo) else archive.getinfo(name)
+            open_counts[info.filename] = open_counts.get(info.filename, 0) + 1
+            if info.filename == "renamed/later" and open_counts[info.filename] == 2:
+                return ChangedSource()
+            return original_open(archive, name, mode)
+
+        with patch.dict(restore_backup.__globals__, {
+            "get_backup_dir": lambda config: self.root,
+        }), patch.object(zipfile.ZipFile, "open", new=open_member):
+            report = restore_backup(self.entry, self.config, detailed=True, recovery=True)
+        self.assertEqual((report.restored, report.failed, report.rolled_back), (0, 1, 1))
+        self.assertEqual(existing.read_bytes(), b"old")
+        self.assertFalse((self.dest / "later").exists())
+        self.assertEqual(open_counts["renamed/later"], 2)
 
     @unittest.skipUnless(os.name == "posix", "POSIX file modes are required")
     def test_rollback_restores_original_mode_and_modification_time(self):
@@ -519,6 +564,24 @@ class RestorePreviewTests(unittest.TestCase):
         self.assertEqual((report.restored, report.failed), (0, 1))
         self.assertEqual((outside / "new").read_bytes(), b"external")
         self.assertFalse((moved / "new").exists())
+
+    def test_path_based_destination_race_is_detected_before_replace(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/existing"])
+        original_copy = shutil.copyfileobj
+
+        def mutate_after_staging(source, staged):
+            original_copy(source, staged)
+            existing.write_bytes(b"concurrent external update")
+
+        # Windows does not provide the POSIX dir_fd path; exercise its
+        # path-based identity-check fallback without changing pathlib behavior.
+        with patch.object(os, "supports_dir_fd", set()), \
+             patch("shutil.copyfileobj", side_effect=mutate_after_staging):
+            report = restore_backup(self.entry, self.config, detailed=True)
+        self.assertEqual((report.restored, report.failed), (0, 1))
+        self.assertEqual(existing.read_bytes(), b"concurrent external update")
 
     def test_duplicates_in_unmapped_roots_do_not_block_safe_files(self):
         with warnings.catch_warnings():
