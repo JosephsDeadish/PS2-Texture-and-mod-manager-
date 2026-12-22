@@ -126,8 +126,8 @@ def download_file(
 
     try:
         parsed = urllib.parse.urlparse(url)
-    except (TypeError, ValueError) as exc:
-        raise DownloadError("Invalid download URL") from exc
+    except (TypeError, ValueError):
+        raise DownloadError("Invalid download URL") from None
     if parsed.scheme not in ("http", "https"):
         raise DownloadError("Only http/https URLs are supported")
     if not parsed.netloc:
@@ -217,7 +217,7 @@ def download_file(
         response = getattr(exc, "response", None)
         status = getattr(response, "status_code", None)
         detail = f"HTTP {status}" if isinstance(status, int) else type(exc).__name__
-        raise DownloadError(f"Download failed: {detail}") from exc
+        raise DownloadError(f"Download failed: {detail}") from None
     except Exception as exc:
         logger.warning("Download failed (%s)", type(exc).__name__)
         _remove_partial_file()

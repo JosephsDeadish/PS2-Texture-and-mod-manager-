@@ -1,6 +1,7 @@
 """Download diagnostics must not log secret-bearing URLs."""
 
 import tempfile
+import traceback
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -22,9 +23,11 @@ class DownloadLogPrivacyTests(unittest.TestCase):
                 with self.assertLogs("src.core.downloader", level="WARNING") as logs:
                     with self.assertRaises(DownloadError) as error:
                         download_file(url, str(Path(root) / "out"))
+        self.assertTrue(error.exception.__suppress_context__)
         for secret in ("password", "private-token", "secret", "fragment"):
             self.assertNotIn(secret, "\n".join(logs.output))
             self.assertNotIn(secret, str(error.exception))
+            self.assertNotIn(secret, "".join(traceback.format_exception(error.exception)))
 
     def test_bad_header_and_html_response_do_not_log_url(self):
         url = "https://example.com/private-token?key=secret"
