@@ -114,6 +114,55 @@ class PatchDeploymentRecoveryTests(unittest.TestCase):
             self.assertEqual(self.deploy(), (1, []))
         self.assertEqual((self.target / "ABCDEF12.pnach").read_bytes(), b"merged")
 
+    def test_merge_fallback_partial_copy_preserves_previous_output(self):
+        self.add_patch("ABCDEF12.pnach", b"first", priority=1)
+        self.add_patch("ABCDEF12.pnach", b"second")
+        with patch("src.core.pnach.merge_pnach_files", side_effect=ValueError("bad merge")):
+            self.deploy()
+        destination = self.target / "ABCDEF12.pnach"
+
+        def partial_copy(src, dst, *args, **kwargs):
+            Path(dst).write_bytes(b"partial")
+            raise OSError("disk full")
+
+        with patch("src.core.pnach.merge_pnach_files", side_effect=ValueError("bad merge")), \
+             patch("src.core.mod_manager.shutil.copy2", side_effect=partial_copy):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                self.deploy()
+        self.assertEqual(destination.read_bytes(), b"first")
+        self.assertEqual(list(self.target.glob("*.tmp")), [])
+
+    def test_later_write_failure_allows_retry_and_preserves_detected_file(self):
+        first, first_source = self.add_patch("ABCDEF12.pnach", b"first")
+        second, second_source = self.add_patch("12345678.pnach", b"second")
+        self.deploy()
+        external = self.target / "external.pnach"
+        external.write_bytes(b"external")
+        self.mods.append(ModInfo(
+            "detected", "Detected", ModType.PNACH, str(external),
+            enabled=True, discovered=True,
+        ))
+        first_source.write_bytes(b"first updated")
+        second_source.write_bytes(b"second updated")
+        original_replace = __import__("os").replace
+
+        def replace(src, dst):
+            if Path(dst) == self.target / "12345678.pnach":
+                raise OSError("destination locked")
+            return original_replace(src, dst)
+
+        with patch("src.core.mod_manager.os.replace", side_effect=replace):
+            with self.assertRaisesRegex(OSError, "destination locked"):
+                self.deploy()
+        self.assertEqual((self.target / "ABCDEF12.pnach").read_bytes(), b"first updated")
+        self.assertEqual((self.target / "12345678.pnach").read_bytes(), b"second")
+        self.assertEqual(external.read_bytes(), b"external")
+        self.assertTrue(self.manager._owner(self.target / "ABCDEF12.pnach")[0] is first)
+        self.assertTrue(self.manager._owner(self.target / "12345678.pnach")[0] is second)
+        self.assertEqual(self.deploy(), (1, []))
+        self.assertEqual((self.target / "12345678.pnach").read_bytes(), b"second updated")
+        self.assertEqual(external.read_bytes(), b"external")
+
     def test_external_replacement_is_never_overwritten(self):
         _, source = self.add_patch("custom.pnach", b"old")
         self.deploy()
