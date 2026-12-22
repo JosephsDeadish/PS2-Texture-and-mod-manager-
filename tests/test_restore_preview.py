@@ -5,6 +5,7 @@ import importlib.util
 import shutil
 import unittest
 import uuid
+import warnings
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -94,6 +95,61 @@ class RestorePreviewTests(unittest.TestCase):
         self.assertEqual(existing.read_bytes(), b"keep original")
         self.assertFalse((self.dest / "new").exists())
 
+    def test_duplicate_destinations_block_restore_before_any_write(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"keep")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            self.write_archive(["renamed/new", "renamed/existing", "renamed/existing"])
+        preview = preview_restore(self.entry, self.config)
+        self.assertEqual(preview.duplicate_destinations, 1)
+        self.assertEqual(preview.duplicate_destination_paths, [str(existing)])
+        with self.assertRaisesRegex(ValueError, "multiple entries targeting"):
+            restore_backup(self.entry, self.config, detailed=True)
+        self.assertEqual(existing.read_bytes(), b"keep")
+        self.assertFalse((self.dest / "new").exists())
+
+    def test_alias_paths_colliding_at_destination_block_restore(self):
+        self.write_archive(["renamed/a", "renamed/sub/../a"])
+        preview = preview_restore(self.entry, self.config)
+        self.assertEqual(preview.duplicate_destinations, 1)
+        with self.assertRaisesRegex(ValueError, "multiple entries targeting"):
+            restore_backup(self.entry, self.config)
+        self.assertFalse((self.dest / "a").exists())
+
+    def test_changed_archive_is_rechecked_for_duplicates_after_preview(self):
+        self.write_archive(["renamed/existing"])
+        self.assertEqual(preview_restore(self.entry, self.config).duplicate_destinations, 0)
+        existing = self.dest / "existing"
+        existing.write_bytes(b"keep")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            self.write_archive(["renamed/existing", "renamed/existing"])
+        with self.assertRaisesRegex(ValueError, "multiple entries targeting"):
+            restore_backup(self.entry, self.config)
+        self.assertEqual(existing.read_bytes(), b"keep")
+
+    def test_destination_change_after_duplicate_check_is_skipped(self):
+        self.write_archive(["renamed/a"])
+        original = self.dest / "a"
+        changed = self.dest / "b"
+        with zipfile.ZipFile(self.archive) as archive:
+            info = archive.infolist()[0]
+        mappings = MagicMock(side_effect=[iter([(info, original)]), iter([(info, changed)])])
+        with patch.dict(restore_backup.__globals__, {"_restore_mappings": mappings}):
+            report = restore_backup(self.entry, self.config, detailed=True)
+        self.assertEqual((report.restored, report.skipped), (0, 1))
+        self.assertFalse(original.exists())
+        self.assertFalse(changed.exists())
+
+    def test_duplicates_in_unmapped_roots_do_not_block_safe_files(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            self.write_archive(["unknown/a", "unknown/a", "renamed/a"])
+        self.assertEqual(preview_restore(self.entry, self.config).duplicate_destinations, 0)
+        report = restore_backup(self.entry, self.config, detailed=True)
+        self.assertEqual((report.restored, report.skipped), (1, 2))
+
     def test_manifest_categories_and_changed_archive_are_rechecked(self):
         first = self.root / "one" / "mods"
         second = self.root / "two" / "mods"
@@ -140,6 +196,24 @@ class RestorePreviewTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("PyQt6"), "PyQt6 is not installed")
 class RestorePreviewUiTests(unittest.TestCase):
+    def test_duplicate_destination_preview_blocks_confirmation(self):
+        from src.ui.widgets import BackupManagerDialog
+
+        dialog = BackupManagerDialog.__new__(BackupManagerDialog)
+        dialog._preview_context = (BackupEntry("/a", "a", "", 0), object(), "")
+        dialog._status_label = MagicMock()
+        dialog._set_result = MagicMock()
+        dialog._update_actions = MagicMock()
+        dialog._confirm_action = MagicMock()
+        dialog._start_operation = MagicMock()
+        preview = RestorePreview(
+            duplicate_destinations=1, duplicate_destination_paths=["/dest/a"],
+        )
+        dialog._operation_finished("preview", preview, "")
+        dialog._confirm_action.assert_not_called()
+        dialog._start_operation.assert_not_called()
+        self.assertIn("/dest/a", dialog._set_result.call_args.args[0])
+
     def test_worker_precedes_confirmation_and_uses_frozen_context(self):
         from src.ui.widgets import BackupManagerDialog
 

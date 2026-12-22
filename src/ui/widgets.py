@@ -4035,6 +4035,17 @@ class BackupManagerDialog(QDialog):
                 self._set_result(f"Restore preview failed: {error}\nNo files were changed.")
                 self._update_actions()
                 return
+            if result.duplicate_destinations:
+                paths = "\n".join(result.duplicate_destination_paths)
+                self._status_label.setText("Restore blocked: duplicate destinations.")
+                self._set_result(
+                    f"Restore blocked: {result.duplicate_destinations} destination(s) have "
+                    f"multiple archive entries. No files were changed.\n"
+                    f"Conflicting destinations (up to 5):\n{paths}\n\n"
+                    "Choose another backup or inspect the archive before retrying."
+                )
+                self._update_actions()
+                return
             self._status_label.setText("Ready. Close PCSX2 before restoring.")
             samples = "\n\n".join(
                 f"{title}:\n" + ("\n".join(paths) if paths else "(none)")

@@ -114,6 +114,8 @@ class RestorePreview:
     skipped_paths: list[str] = field(default_factory=list)
     destination_conflicts: int = 0
     destination_conflict_paths: list[str] = field(default_factory=list)
+    duplicate_destinations: int = 0
+    duplicate_destination_paths: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -452,6 +454,19 @@ def _restore_mappings(zf: zipfile.ZipFile, config):
         yield info, dest_file
 
 
+def _duplicate_restore_destinations(mappings):
+    seen = set()
+    duplicates = set()
+    for _info, destination in mappings:
+        if destination is None:
+            continue
+        key = os.path.normcase(str(destination))
+        if key in seen:
+            duplicates.add(key)
+        seen.add(key)
+    return duplicates
+
+
 def preview_restore(entry: BackupEntry, config) -> RestorePreview:
     """Inspect ZIP metadata and destination state without reading file payloads.
 
@@ -460,7 +475,11 @@ def preview_restore(entry: BackupEntry, config) -> RestorePreview:
     """
     preview = RestorePreview()
     with zipfile.ZipFile(entry.path, "r") as zf:
-        for info, dest_file in _restore_mappings(zf, config):
+        mappings = list(_restore_mappings(zf, config))
+        duplicates = _duplicate_restore_destinations(mappings)
+        preview.duplicate_destinations = len(duplicates)
+        preview.duplicate_destination_paths = sorted(duplicates)[:5]
+        for info, dest_file in mappings:
             if dest_file is None:
                 preview.skipped += 1
                 if len(preview.skipped_paths) < 5:
@@ -502,7 +521,20 @@ def restore_backup(entry: BackupEntry, config, *, detailed: bool = False) -> int
                 with zf.open(info) as source:
                     while source.read(1024 * 1024):
                         pass
-            for info, dest_file in _restore_mappings(zf, config):
+            mappings = list(_restore_mappings(zf, config))
+            duplicates = _duplicate_restore_destinations(mappings)
+            if duplicates:
+                raise ValueError(
+                    f"Backup contains multiple entries targeting {len(duplicates)} "
+                    "destination(s); restore aborted before changing files."
+                )
+            for (info, planned_dest), (_current_info, dest_file) in zip(
+                mappings, _restore_mappings(zf, config)
+            ):
+                if dest_file != planned_dest:
+                    logger.warning("Skipping backup entry whose destination changed: %s", info.filename)
+                    skipped += 1
+                    continue
                 if dest_file is None:
                     skipped += 1
                     continue
