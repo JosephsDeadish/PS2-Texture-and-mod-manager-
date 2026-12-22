@@ -169,6 +169,61 @@ class RestorePreviewTests(unittest.TestCase):
         self.assertEqual(existing.read_bytes(), b"data")
         self.assertFalse((self.dest / "new").exists())
 
+    def test_partial_staging_failure_preserves_destination_and_allows_retry(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/existing"])
+
+        def partial_copy(source, destination):
+            destination.write(b"partial")
+            raise OSError("disk full")
+
+        with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}):
+            with patch("shutil.copyfileobj", side_effect=partial_copy):
+                report = restore_backup(self.entry, self.config, detailed=True, recovery=True)
+            self.assertEqual((report.restored, report.failed), (0, 1))
+            self.assertEqual(existing.read_bytes(), b"old")
+            self.assertEqual(list(self.dest.iterdir()), [existing])
+            self.assertTrue(Path(report.recovery_path, "manifest.json").is_file())
+            retry = restore_backup(self.entry, self.config, detailed=True, recovery=True)
+        self.assertEqual((retry.restored, retry.failed), (1, 0))
+        self.assertEqual(existing.read_bytes(), b"data")
+
+    def test_staged_file_sync_failure_does_not_replace_destination(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/existing"])
+        with patch("os.fsync", side_effect=OSError("writeback failed")), \
+             patch("os.replace") as replace:
+            report = restore_backup(self.entry, self.config, detailed=True)
+        self.assertEqual((report.restored, report.failed), (0, 1))
+        replace.assert_not_called()
+        self.assertEqual(existing.read_bytes(), b"old")
+        self.assertEqual(list(self.dest.iterdir()), [existing])
+
+    def test_staged_file_is_flushed_before_sync_and_replace(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/existing"])
+        events = []
+        original_replace = os.replace
+
+        def sync(fd):
+            with os.fdopen(os.dup(fd), "rb") as staged:
+                staged.seek(0)
+                self.assertEqual(staged.read(), b"data")
+            events.append("sync")
+            self.assertEqual(existing.read_bytes(), b"old")
+
+        def replace(source, destination):
+            events.append("replace")
+            return original_replace(source, destination)
+
+        with patch("os.fsync", side_effect=sync), patch("os.replace", side_effect=replace):
+            report = restore_backup(self.entry, self.config, detailed=True)
+        self.assertEqual((report.restored, report.failed), (1, 0))
+        self.assertEqual(events, ["sync", "replace"])
+
     def test_snapshot_failure_aborts_before_destination_writes(self):
         existing = self.dest / "existing"
         existing.write_bytes(b"old")

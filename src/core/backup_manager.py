@@ -628,6 +628,8 @@ def restore_backup(
                         ) as dst:
                             temp_path = Path(dst.name)
                             shutil.copyfileobj(src, dst)
+                            dst.flush()
+                            os.fsync(dst.fileno())
                     if recovery and _destination_identity(dest_file) != identities[dest_file]:
                         raise OSError("Destination changed after the recovery snapshot; not overwritten")
                     os.replace(temp_path, dest_file)

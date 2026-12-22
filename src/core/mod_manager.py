@@ -87,7 +87,7 @@ def _atomic_json_write(path: Path, data) -> None:
         raise
 
 
-def _atomic_copy_cover(source: Path, destination: Path, *, validate_png: bool = False) -> None:
+def _atomic_copy_file(source: Path, destination: Path, *, validate_png: bool = False) -> None:
     fd, temporary = tempfile.mkstemp(dir=destination.parent, suffix=".tmp")
     os.close(fd)
     try:
@@ -101,7 +101,7 @@ def _atomic_copy_cover(source: Path, destination: Path, *, validate_png: bool = 
         try:
             Path(temporary).unlink(missing_ok=True)
         except OSError as exc:
-            logger.warning("Could not remove temporary cover %s: %s", temporary, exc)
+            logger.warning("Could not remove temporary deployment file %s: %s", temporary, exc)
 
 
 def _validate_png(source: Path) -> Optional[str]:
@@ -1500,7 +1500,7 @@ class ModManager:
             if not self._can_write(dest, [file], warnings):
                 continue
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(file, dest)
+            _atomic_copy_file(file, dest)
             self._record_write(mod, dest, [file])
             deployed_mods.add(mod.id)
 
@@ -1564,7 +1564,7 @@ class ModManager:
                 if not self._can_write(dest, [src], warnings):
                     continue
                 try:
-                    _atomic_copy_cover(
+                    _atomic_copy_file(
                         src, target / src.name, validate_png=src.suffix.lower() == ".png",
                     )
                 except ValueError as exc:
@@ -1617,7 +1617,7 @@ class ModManager:
                 continue
             if img_src.suffix.lower() == ".png":
                 try:
-                    _atomic_copy_cover(img_src, dest, validate_png=True)
+                    _atomic_copy_file(img_src, dest, validate_png=True)
                 except ValueError as exc:
                     logger.warning("Skipping invalid PNG cover %s: %s", img_src, exc)
                     warnings.append(f"Cover art '{mod.name}' is not a valid PNG: {exc}")

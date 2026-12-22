@@ -6188,6 +6188,74 @@ class TestManagedConflictDeployment(unittest.TestCase):
         self.manager = ModManager(self.db)
         self.config = AppConfig(textures_path=str(self.target))
 
+    def test_partial_texture_copy_preserves_owned_output_and_allows_retry(self):
+        self.manager.deploy(ModType.TEXTURE_PACK, str(self.target))
+        source = Path(self.mods[2].path) / "shared.png"
+        destination = self.target / "shared.png"
+        before = destination.read_bytes()
+        signature = self.manager._signature(destination)
+        source.write_bytes(b"updated texture content")
+        original_copy = shutil.copy2
+
+        def partial_copy(src, dst, *args, **kwargs):
+            if Path(src) == source:
+                Path(dst).write_bytes(b"partial")
+                raise OSError("disk full")
+            return original_copy(src, dst, *args, **kwargs)
+
+        with patch("src.core.mod_manager.shutil.copy2", side_effect=partial_copy):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                self.manager.deploy(ModType.TEXTURE_PACK, str(self.target))
+        self.assertEqual(destination.read_bytes(), before)
+        self.assertEqual(self.manager._signature(destination), signature)
+        self.assertFalse(list(self.target.glob("*.tmp")))
+        count, warnings = self.manager.deploy(ModType.TEXTURE_PACK, str(self.target))
+        self.assertEqual((count, warnings), (1, []))
+        self.assertEqual(destination.read_bytes(), source.read_bytes())
+
+    def test_texture_replace_failure_preserves_output_and_allows_retry(self):
+        self.manager.deploy(ModType.TEXTURE_PACK, str(self.target))
+        source = Path(self.mods[2].path) / "shared.png"
+        destination = self.target / "shared.png"
+        signature = self.manager._signature(destination)
+        source.write_bytes(b"updated texture content")
+        original_replace = os.replace
+
+        def fail_replace(src, dst):
+            if Path(dst) == destination:
+                raise OSError("destination locked")
+            return original_replace(src, dst)
+
+        with patch("src.core.mod_manager.os.replace", side_effect=fail_replace):
+            with self.assertRaisesRegex(OSError, "destination locked"):
+                self.manager.deploy(ModType.TEXTURE_PACK, str(self.target))
+        self.assertEqual(destination.read_text(), "pack2")
+        self.assertEqual(self.manager._signature(destination), signature)
+        self.assertFalse(list(self.target.glob("*.tmp")))
+        count, warnings = self.manager.deploy(ModType.TEXTURE_PACK, str(self.target))
+        self.assertEqual((count, warnings), (1, []))
+        self.assertEqual(destination.read_bytes(), source.read_bytes())
+
+    def test_partial_texture_copy_to_new_destination_leaves_no_unowned_file(self):
+        source = Path(self.mods[2].path) / "shared.png"
+        original_copy = shutil.copy2
+
+        def partial_copy(src, dst, *args, **kwargs):
+            if Path(src) == source:
+                Path(dst).write_bytes(b"partial")
+                raise OSError("disk full")
+            return original_copy(src, dst, *args, **kwargs)
+
+        with patch("src.core.mod_manager.shutil.copy2", side_effect=partial_copy):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                self.manager.deploy(ModType.TEXTURE_PACK, str(self.target))
+        self.assertFalse((self.target / "shared.png").exists())
+        self.assertFalse(list(self.target.glob("*.tmp")))
+        count, warnings = self.manager.deploy(ModType.TEXTURE_PACK, str(self.target))
+        self.assertGreater(count, 0)
+        self.assertEqual(warnings, [])
+        self.assertEqual((self.target / "shared.png").read_bytes(), source.read_bytes())
+
     def test_priority_redeploys_highest_last_regardless_of_database_order(self):
         self.manager.deploy(ModType.TEXTURE_PACK, str(self.target))
         for expected, mods in enumerate((self.mods[:], list(reversed(self.mods)))):
