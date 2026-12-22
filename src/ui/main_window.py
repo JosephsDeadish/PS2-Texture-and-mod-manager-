@@ -97,6 +97,7 @@ class NavButton(QPushButton):
         self.setAccessibleName(label)
         self.setAccessibleDescription(f"Show the {label} panel")
         self.setToolTip(label)
+        self.setStatusTip(f"Open the {label} panel")
 
     def set_compact(self, compact: bool):
         """Show only the icon when space is limited; retain the accessible name."""
