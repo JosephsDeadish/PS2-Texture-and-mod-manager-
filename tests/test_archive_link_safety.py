@@ -1,0 +1,115 @@
+"""Unsafe archive links must never be extracted or followed."""
+
+import importlib.util
+import os
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from src.core.archive import ArchiveError, _extract_7z, _extract_rar
+
+
+class ArchiveLinkSafetyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.dest = self.root / "destination"
+        self.dest.mkdir()
+
+    def fake_rar(self, member):
+        archive = MagicMock()
+        archive.__enter__.return_value = archive
+        archive.infolist.return_value = [member]
+        module = types.SimpleNamespace(RarFile=lambda _: archive,
+                                       BadRarFile=type("BadRarFile", (Exception,), {}),
+                                       RarCannotExec=type("RarCannotExec", (Exception,), {}))
+        return module, archive
+
+    def test_rar_link_and_redirect_rejected_before_extraction(self):
+        for is_link, redirect in ((True, None), (False, (4, 0, "outside"))):
+            with self.subTest(is_link=is_link, redirect=redirect):
+                member = MagicMock(filename="link", file_redir=redirect)
+                member.filename = "link"
+                member.is_symlink.return_value = is_link
+                member.is_dir.return_value = False
+                member.is_file.return_value = True
+                module, archive = self.fake_rar(member)
+                with patch.dict("sys.modules", {"rarfile": module}):
+                    with self.assertRaises(ArchiveError):
+                        _extract_rar(self.root / "input.rar", self.dest)
+                archive.extractall.assert_not_called()
+
+    def test_rar_regular_file_extracts_via_staging(self):
+        member = MagicMock(file_redir=None)
+        member.filename = "nested/file"
+        member.is_symlink.return_value = False
+        member.is_dir.return_value = False
+        member.is_file.return_value = True
+        module, archive = self.fake_rar(member)
+
+        def extract(path):
+            output = Path(path) / member.filename
+            output.parent.mkdir()
+            output.write_bytes(b"content")
+
+        archive.extractall.side_effect = extract
+        with patch.dict("sys.modules", {"rarfile": module}):
+            self.assertEqual(_extract_rar(self.root / "input.rar", self.dest), ["nested/file"])
+        self.assertEqual((self.dest / "nested/file").read_bytes(), b"content")
+
+    @unittest.skipUnless(importlib.util.find_spec("py7zr"), "py7zr is not installed")
+    def test_real_7z_symlink_rejected_before_extraction(self):
+        import py7zr
+        source = self.root / "source"
+        source.mkdir()
+        (self.root / "outside").write_bytes(b"outside")
+        (source / "link").symlink_to("../outside")
+        archive = self.root / "input.7z"
+        with py7zr.SevenZipFile(archive, "w", dereference=False) as writer:
+            writer.write(source / "link", "link")
+        with self.assertRaisesRegex(ArchiveError, "link or special"):
+            _extract_7z(archive, self.dest)
+        self.assertEqual(list(self.dest.iterdir()), [])
+
+    @unittest.skipUnless(importlib.util.find_spec("py7zr"), "py7zr is not installed")
+    def test_real_7z_benign_file_extracts(self):
+        import py7zr
+        source = self.root / "file"
+        source.write_bytes(b"content")
+        archive = self.root / "input.7z"
+        with py7zr.SevenZipFile(archive, "w") as writer:
+            writer.write(source, "nested/file")
+        self.assertEqual(_extract_7z(archive, self.dest), ["nested/file"])
+        self.assertEqual((self.dest / "nested/file").read_bytes(), b"content")
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "symlinks not supported")
+    def test_destination_symlink_is_rejected_before_publication(self):
+        from src.core.archive import _publish_regular_extraction
+        staging = self.root / "staging"
+        (staging / "nested").mkdir(parents=True)
+        (staging / "nested/file").write_bytes(b"new")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "file").write_bytes(b"original")
+        (self.dest / "nested").symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(ArchiveError, "link"):
+            _publish_regular_extraction(staging, self.dest)
+        self.assertEqual((outside / "file").read_bytes(), b"original")
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "symlinks not supported")
+    def test_staged_symlink_is_rejected_before_publication(self):
+        from src.core.archive import _publish_regular_extraction
+        staging = self.root / "staging"
+        staging.mkdir()
+        (staging / "link").symlink_to(self.root, target_is_directory=True)
+        (staging / "safe").write_bytes(b"content")
+        with self.assertRaisesRegex(ArchiveError, "non-regular"):
+            _publish_regular_extraction(staging, self.dest)
+        self.assertEqual(list(self.dest.iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

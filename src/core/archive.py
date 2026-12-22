@@ -24,10 +24,11 @@ import logging
 import os
 import re as _re
 import shutil
+import stat
 import subprocess
 import tempfile
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -472,7 +473,7 @@ def _safe_name(member_path: str) -> bool:
         # Normalise backslashes to forward slashes and re-check
         member_path = member_path.replace("\\", "/")
     p = Path(member_path)
-    if p.is_absolute():
+    if p.is_absolute() or PureWindowsPath(member_path).drive:
         return False
     for part in p.parts:
         if part in ("..", "."):
@@ -480,6 +481,36 @@ def _safe_name(member_path: str) -> bool:
             if part == "..":
                 return False
     return True
+
+
+def _publish_regular_extraction(staging: Path, dest: Path) -> None:
+    """Publish a validated staging tree without following existing destination links."""
+    items = sorted(staging.rglob("*"), key=lambda item: len(item.parts))
+    for item in items:
+        mode = item.lstat().st_mode
+        if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            raise ArchiveError(f"Archive contains a non-regular entry: {item.relative_to(staging)}")
+        target = dest / item.relative_to(staging)
+        for component in (target, *target.parents):
+            if component == dest.parent:
+                break
+            if component.is_symlink() or getattr(component, "is_junction", lambda: False)():
+                raise ArchiveError(f"Destination contains a link: {component}")
+        if target.exists() and item.is_dir() != target.is_dir():
+            raise ArchiveError(f"Destination type conflicts with archive entry: {target}")
+    for item in items:
+        target = dest / item.relative_to(staging)
+        if item.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(dir=target.parent, suffix=".tmp")
+        os.close(fd)
+        try:
+            shutil.copy2(item, temporary)
+            os.replace(temporary, target)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
 
 
 def _extract_zip(src: Path, dest: Path) -> List[str]:
@@ -520,14 +551,19 @@ def _extract_7z(src: Path, dest: Path) -> List[str]:
     extracted: List[str] = []
     try:
         with py7zr.SevenZipFile(str(src), mode="r") as archive:
-            names = archive.getnames()
-            for name in names:
-                if not _safe_name(name):
+            members = list(archive.files)
+            for member in members:
+                if not _safe_name(member.filename):
                     raise ArchiveError(
-                        f"Archive contains unsafe path: {name!r}"
+                        f"Archive contains unsafe path: {member.filename!r}"
                     )
-            archive.extractall(path=str(dest))
-            extracted = [n for n in names if not n.endswith("/")]
+                if (member.is_symlink or member.is_junction or member.is_socket
+                        or member.st_fmt not in (None, 0, stat.S_IFREG, stat.S_IFDIR)):
+                    raise ArchiveError(f"Archive contains a link or special file: {member.filename!r}")
+            with tempfile.TemporaryDirectory(prefix="ps2mod_7z_") as staging:
+                archive.extractall(path=staging)
+                _publish_regular_extraction(Path(staging), dest)
+            extracted = [m.filename for m in members if not m.is_directory]
     except Exception as exc:
         if isinstance(exc, ArchiveError):
             raise
@@ -564,13 +600,23 @@ def _extract_rar(src: Path, dest: Path) -> List[str]:
         with rarfile.RarFile(str(src)) as rf:
             members = rf.infolist()
             for member in members:
-                if member.is_dir():
-                    continue
                 if not _safe_name(member.filename):
                     raise ArchiveError(
                         f"Archive contains unsafe path: {member.filename!r}"
                     )
-            rf.extractall(str(dest))
+                mode = getattr(member, "mode", None)
+                unix_type = (
+                    stat.S_IFMT(mode) if isinstance(mode, int)
+                    and getattr(member, "host_os", None) == getattr(rarfile, "RAR_OS_UNIX", 3)
+                    else 0
+                )
+                if (member.is_symlink() or member.file_redir is not None
+                        or unix_type not in (0, stat.S_IFREG, stat.S_IFDIR)
+                        or not (member.is_file() or member.is_dir())):
+                    raise ArchiveError(f"Archive contains a link or special file: {member.filename!r}")
+            with tempfile.TemporaryDirectory(prefix="ps2mod_rar_") as staging:
+                rf.extractall(staging)
+                _publish_regular_extraction(Path(staging), dest)
             extracted = [m.filename for m in members if not m.is_dir()]
     except rarfile.BadRarFile as exc:
         raise ArchiveError(f"Corrupt RAR file: {exc}") from exc

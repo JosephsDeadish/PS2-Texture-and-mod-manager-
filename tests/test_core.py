@@ -1751,6 +1751,12 @@ class TestArchiveExtraction(unittest.TestCase):
             def getnames(self):
                 return ["safe.txt"]
 
+            @property
+            def files(self):
+                return [SimpleNamespace(filename="safe.txt", is_symlink=False,
+                                        is_junction=False, is_socket=False,
+                                        st_fmt=None, is_directory=False)]
+
             def extractall(self, path=None):
                 raise RuntimeError("boom")
 
@@ -1778,8 +1784,15 @@ class TestArchiveExtraction(unittest.TestCase):
         class FakeMember:
             def __init__(self, filename):
                 self.filename = filename
+                self.file_redir = None
 
             def is_dir(self):
+                return False
+
+            def is_file(self):
+                return True
+
+            def is_symlink(self):
                 return False
 
         class FakeRarFile:

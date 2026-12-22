@@ -7,7 +7,10 @@ from unittest.mock import MagicMock, patch
 
 import requests
 
-from src.core.downloader import AsyncDownloader, DownloadError, download_file
+from src.core.downloader import (
+    AsyncDownloader, DownloadError, download_file, resolve_mediafire_url,
+    resolve_yandex_disk_url, scrape_gbatemp_thread, scrape_ps2home_post,
+)
 
 
 class DownloadLogPrivacyTests(unittest.TestCase):
@@ -47,6 +50,22 @@ class DownloadLogPrivacyTests(unittest.TestCase):
         self.assertFalse(downloader.running)
         self.assertNotIn("secret", "\n".join(logs.output))
         self.assertNotIn("private-token", "\n".join(logs.output))
+
+    def test_share_resolution_and_scraping_do_not_log_urls(self):
+        cases = (
+            (resolve_mediafire_url, "https://mediafire.com/file/private-token/file?key=secret"),
+            (resolve_yandex_disk_url, "https://yadi.sk/d/private-token?key=secret"),
+            (scrape_gbatemp_thread, "https://gbatemp.net/private-token?key=secret"),
+            (scrape_ps2home_post, "https://ps2-home.com/private-token?key=secret"),
+        )
+        for action, url in cases:
+            with self.subTest(action=action.__name__):
+                with patch("src.core.downloader.requests.get",
+                           side_effect=requests.ConnectionError(f"redirect failed {url}")):
+                    with self.assertLogs("src.core.downloader", level="WARNING") as logs:
+                        action(url)
+                self.assertNotIn("secret", "\n".join(logs.output))
+                self.assertNotIn("private-token", "\n".join(logs.output))
 
 
 if __name__ == "__main__":

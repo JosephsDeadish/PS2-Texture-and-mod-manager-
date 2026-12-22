@@ -109,7 +109,7 @@ def download_file(
     Raises DownloadError on failure.
     """
     if not isinstance(url, str) or not url.strip():
-        raise DownloadError(f"Invalid download URL: {url!r}")
+        raise DownloadError("Invalid download URL")
     url = url.strip()
 
     try:
@@ -127,11 +127,11 @@ def download_file(
     try:
         parsed = urllib.parse.urlparse(url)
     except (TypeError, ValueError) as exc:
-        raise DownloadError(f"Invalid download URL: {url!r}") from exc
+        raise DownloadError("Invalid download URL") from exc
     if parsed.scheme not in ("http", "https"):
-        raise DownloadError(f"Only http/https URLs are supported, got: {url!r}")
+        raise DownloadError("Only http/https URLs are supported")
     if not parsed.netloc:
-        raise DownloadError(f"Download URL must include a host, got: {url!r}")
+        raise DownloadError("Download URL must include a host")
 
     staging_path: Optional[Path] = None
 
@@ -581,7 +581,7 @@ def resolve_mediafire_url(page_url: str, timeout: int = 15) -> Optional[str]:
         if "/file/" not in _parsed.path.lower():
             return None
     except Exception as exc:
-        logger.warning("Failed to resolve MediaFire URL %s: %s", page_url, exc)
+        logger.warning("Failed to resolve MediaFire URL (%s)", type(exc).__name__)
         return None
     try:
         resp = requests.get(
@@ -592,8 +592,7 @@ def resolve_mediafire_url(page_url: str, timeout: int = 15) -> Optional[str]:
         )
         if resp.status_code != 200:
             logger.warning(
-                "Failed to resolve MediaFire URL %s: HTTP %s",
-                page_url,
+                "Failed to resolve MediaFire URL: HTTP %s",
                 resp.status_code,
             )
             return None
@@ -613,10 +612,10 @@ def resolve_mediafire_url(page_url: str, timeout: int = 15) -> Optional[str]:
         if m2:
             return m2.group(1)
 
-        logger.warning("Failed to resolve MediaFire URL %s: no download link found", page_url)
+        logger.warning("Failed to resolve MediaFire URL: no download link found")
         return None
     except Exception as exc:
-        logger.warning("Failed to resolve MediaFire URL %s: %s", page_url, exc)
+        logger.warning("Failed to resolve MediaFire URL (%s)", type(exc).__name__)
         return None
 
 
@@ -642,7 +641,7 @@ def resolve_yandex_disk_url(page_url: str, timeout: int = 15) -> Optional[str]:
         if "/d/" not in parsed.path.lower() and "/i/" not in parsed.path.lower():
             return None
     except Exception as exc:
-        logger.warning("Failed to resolve Yandex Disk URL %s: %s", page_url, exc)
+        logger.warning("Failed to resolve Yandex Disk URL (%s)", type(exc).__name__)
         return None
     try:
         api = "https://cloud-api.yandex.net/v1/disk/public/resources/download"
@@ -655,8 +654,7 @@ def resolve_yandex_disk_url(page_url: str, timeout: int = 15) -> Optional[str]:
         )
         if resp.status_code != 200:
             logger.warning(
-                "Failed to resolve Yandex Disk URL %s: HTTP %s",
-                page_url,
+                "Failed to resolve Yandex Disk URL: HTTP %s",
                 resp.status_code,
             )
             return None
@@ -664,15 +662,13 @@ def resolve_yandex_disk_url(page_url: str, timeout: int = 15) -> Optional[str]:
         href = data.get("href", "")
         if not (isinstance(href, str) and href.startswith(("http://", "https://"))):
             logger.warning(
-                "Failed to resolve Yandex Disk URL %s: unusable href %r",
-                page_url,
-                href,
+                "Failed to resolve Yandex Disk URL: unusable href",
             )
             return None
         try:
             href_netloc = urllib.parse.urlparse(href).netloc.lower()
         except Exception as exc:
-            logger.warning("Failed to resolve Yandex Disk URL %s: %s", page_url, exc)
+            logger.warning("Failed to resolve Yandex Disk URL (%s)", type(exc).__name__)
             return None
         if not (
             href_netloc.endswith(".yandex.ru")
@@ -681,14 +677,12 @@ def resolve_yandex_disk_url(page_url: str, timeout: int = 15) -> Optional[str]:
             or href_netloc == "yandex.net"
         ):
             logger.warning(
-                "Failed to resolve Yandex Disk URL %s: untrusted href %s",
-                page_url,
-                href,
+                "Failed to resolve Yandex Disk URL: untrusted href",
             )
             return None
         return href
     except Exception as exc:
-        logger.warning("Failed to resolve Yandex Disk URL %s: %s", page_url, exc)
+        logger.warning("Failed to resolve Yandex Disk URL (%s)", type(exc).__name__)
         return None
 
 
@@ -821,8 +815,7 @@ def scrape_gbatemp_thread(thread_url: str, timeout: int = 15) -> Dict:
         )
         if resp.status_code != 200:
             logger.warning(
-                "Failed to scrape GBAtemp page %s: HTTP %s",
-                thread_url,
+                "Failed to scrape GBAtemp page: HTTP %s",
                 resp.status_code,
             )
             return result
@@ -838,7 +831,7 @@ def scrape_gbatemp_thread(thread_url: str, timeout: int = 15) -> Dict:
         if m:
             result["title"] = re.sub(r"<[^>]+>", "", m.group(1)).strip()
         if not result["title"]:
-            logger.warning("Failed to parse GBAtemp page title for %s", thread_url)
+            logger.warning("Failed to parse GBAtemp page title")
 
         # ── Author name ─────────────────────────────────────────────────────
         # XenForo: itemprop="name" inside first message — works for threads
@@ -937,7 +930,7 @@ def scrape_gbatemp_thread(thread_url: str, timeout: int = 15) -> Dict:
                 break
 
     except Exception as exc:
-        logger.warning("Failed to scrape GBAtemp page %s: %s", thread_url, exc)
+        logger.warning("Failed to scrape GBAtemp page (%s)", type(exc).__name__)
 
     return result
 
@@ -979,8 +972,7 @@ def scrape_ps2home_post(post_url: str, timeout: int = 15) -> Dict:
         )
         if resp.status_code != 200:
             logger.warning(
-                "Failed to scrape PS2-Home post %s: HTTP %s",
-                post_url,
+                "Failed to scrape PS2-Home post: HTTP %s",
                 resp.status_code,
             )
             return result
@@ -1005,7 +997,7 @@ def scrape_ps2home_post(post_url: str, timeout: int = 15) -> Dict:
                     raw = raw.split(" - ", 1)[-1].strip()
                 result["title"] = raw
         if not result["title"]:
-            logger.warning("Failed to parse PS2-Home post title for %s", post_url)
+            logger.warning("Failed to parse PS2-Home post title")
 
         # ── Author (first post) ─────────────────────────────────────────────
         # phpBB: <p class="author"> or <strong class="postauthor">
@@ -1073,6 +1065,6 @@ def scrape_ps2home_post(post_url: str, timeout: int = 15) -> Dict:
                 break
 
     except Exception as exc:
-        logger.warning("Failed to scrape PS2-Home post %s: %s", post_url, exc)
+        logger.warning("Failed to scrape PS2-Home post (%s)", type(exc).__name__)
 
     return result
