@@ -4146,7 +4146,7 @@ class BackupManagerDialog(QDialog):
             )
         elif kind == "restore":
             recovery_note = (
-                "Restore stopped after a write failure. "
+                "Restore stopped after a write failure; check the listed paths before retrying. "
                 if result.failed else ""
             )
             failed_paths = (

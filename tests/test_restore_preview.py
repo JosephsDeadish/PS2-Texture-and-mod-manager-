@@ -20,9 +20,12 @@ from src.core.backup_manager import (
 )
 
 
-def _replace_destination(destination, kwargs):
+def _replace_destination(destination, kwargs, parent):
     if "dst_dir_fd" in kwargs:
-        parent = Path(os.readlink(f"/proc/self/fd/{kwargs['dst_dir_fd']}"))
+        actual = os.fstat(kwargs["dst_dir_fd"])
+        expected = parent.stat()
+        if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
+            raise AssertionError("restore replaced a file in the wrong directory")
         return parent / destination
     return Path(destination)
 
@@ -43,6 +46,29 @@ class RestorePreviewTests(unittest.TestCase):
             for name in names:
                 archive.writestr(name, b"data")
             archive.comment = comment
+
+    def assert_interrupted_recovery_supported_or_preserves_snapshot(self):
+        from src.core.backup_manager import (
+            _supports_interrupted_restore_recovery, recover_restore_snapshot,
+        )
+
+        if _supports_interrupted_restore_recovery():
+            return True
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/existing"])
+        with patch("src.core.backup_manager.get_backup_dir", return_value=self.root):
+            report = restore_backup(self.entry, self.config, detailed=True, recovery=True)
+            self.assertEqual((report.restored, report.failed), (1, 0))
+            with self.assertRaisesRegex(NotImplementedError, "manual recovery"):
+                recover_restore_snapshot(report.recovery_path, self.entry, self.config)
+        manifest = json.loads(Path(report.recovery_path, "manifest.json").read_text())
+        self.assertEqual(
+            Path(report.recovery_path, manifest["files"][0]["recovery_file"]).read_bytes(),
+            b"old",
+        )
+        self.assertEqual(existing.read_bytes(), b"data")
+        return False
 
     def test_manifest_preview_is_metadata_only_and_matches_restore(self):
         (self.dest / "existing").write_bytes(b"old")
@@ -114,7 +140,7 @@ class RestorePreviewTests(unittest.TestCase):
             self.write_archive(["renamed/new", "renamed/existing", "renamed/existing"])
         preview = preview_restore(self.entry, self.config)
         self.assertEqual(preview.duplicate_destinations, 1)
-        self.assertEqual(preview.duplicate_destination_paths, [str(existing)])
+        self.assertEqual(preview.duplicate_destination_paths, [os.path.normcase(str(existing))])
         with self.assertRaisesRegex(ValueError, "multiple entries targeting"):
             restore_backup(self.entry, self.config, detailed=True)
         self.assertEqual(existing.read_bytes(), b"keep")
@@ -170,7 +196,7 @@ class RestorePreviewTests(unittest.TestCase):
         original_replace = __import__("os").replace
 
         def fail_second(source, destination, *args, **kwargs):
-            if _replace_destination(destination, kwargs) == self.dest / "new":
+            if _replace_destination(destination, kwargs, self.dest) == self.dest / "new":
                 raise OSError("disk full")
             return original_replace(source, destination, *args, **kwargs)
 
@@ -195,7 +221,7 @@ class RestorePreviewTests(unittest.TestCase):
         original_replace = os.replace
 
         def fail_later(source, destination, *args, **kwargs):
-            if _replace_destination(destination, kwargs) == later:
+            if _replace_destination(destination, kwargs, self.dest) == later:
                 raise OSError("disk full")
             return original_replace(source, destination, *args, **kwargs)
 
@@ -250,7 +276,7 @@ class RestorePreviewTests(unittest.TestCase):
         original_replace = os.replace
 
         def fail_second(source, destination, *args, **kwargs):
-            if _replace_destination(destination, kwargs) == self.dest / "new":
+            if _replace_destination(destination, kwargs, self.dest) == self.dest / "new":
                 raise OSError("disk full")
             return original_replace(source, destination, *args, **kwargs)
 
@@ -268,11 +294,11 @@ class RestorePreviewTests(unittest.TestCase):
         self.write_archive(["renamed/existing", "renamed/new"])
         original_replace = os.replace
         def fail_second(source, destination, *args, **kwargs):
-            if _replace_destination(destination, kwargs) == self.dest / "new":
+            if _replace_destination(destination, kwargs, self.dest) == self.dest / "new":
                 raise OSError("disk full")
             return original_replace(source, destination, *args, **kwargs)
 
-        original_fchmod = os.fchmod
+        original_fchmod = getattr(os, "fchmod", None)
         fchmod_calls = 0
 
         def fail_rollback_metadata(fd, mode):
@@ -280,11 +306,12 @@ class RestorePreviewTests(unittest.TestCase):
             fchmod_calls += 1
             if fchmod_calls == 2:
                 raise OSError("metadata unavailable")
-            return original_fchmod(fd, mode)
+            if original_fchmod is not None:
+                return original_fchmod(fd, mode)
 
         with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
              patch("os.replace", side_effect=fail_second), \
-             patch("os.fchmod", side_effect=fail_rollback_metadata):
+             patch("os.fchmod", side_effect=fail_rollback_metadata, create=True):
             report = restore_backup(self.entry, self.config, detailed=True, recovery=True)
         self.assertEqual((report.restored, report.failed, report.rolled_back), (1, 1, 0))
         self.assertTrue(any("metadata unavailable" in item for item in report.rollback_failures))
@@ -301,12 +328,12 @@ class RestorePreviewTests(unittest.TestCase):
 
         def fail_during_restore_and_rollback(source, destination, *args, **kwargs):
             nonlocal existing_replacements
-            destination = _replace_destination(destination, kwargs)
-            if destination == existing:
+            resolved_destination = _replace_destination(destination, kwargs, self.dest)
+            if resolved_destination == existing:
                 existing_replacements += 1
                 if existing_replacements == 2:
                     raise OSError("rollback locked")
-            elif destination == self.dest / "new":
+            elif resolved_destination == self.dest / "new":
                 raise OSError("disk full")
             return original_replace(source, destination, *args, **kwargs)
 
@@ -326,7 +353,7 @@ class RestorePreviewTests(unittest.TestCase):
         original_replace = os.replace
 
         def mutate_and_fail(source, destination, *args, **kwargs):
-            if _replace_destination(destination, kwargs) == self.dest / "new":
+            if _replace_destination(destination, kwargs, self.dest) == self.dest / "new":
                 existing.write_bytes(b"external update")
                 raise OSError("disk full")
             return original_replace(source, destination, *args, **kwargs)
@@ -346,8 +373,7 @@ class RestorePreviewTests(unittest.TestCase):
         original_copy = shutil.copyfileobj
 
         def partial_copy(source, destination):
-            name = Path(os.readlink(f"/proc/self/fd/{destination.fileno()}"))
-            if name.suffix == ".backup":
+            if not isinstance(source, zipfile.ZipExtFile):
                 return original_copy(source, destination)
             destination.write(b"partial")
             raise OSError("disk full")
@@ -384,21 +410,29 @@ class RestorePreviewTests(unittest.TestCase):
 
         def sync(fd):
             if stat.S_ISREG(os.fstat(fd).st_mode):
-                staged_path = Path(os.readlink(f"/proc/self/fd/{fd}"))
-                self.assertEqual(staged_path.read_bytes(), b"data")
+                position = os.lseek(fd, 0, os.SEEK_CUR)
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    self.assertEqual(os.read(fd, 100), b"data")
+                finally:
+                    os.lseek(fd, position, os.SEEK_SET)
                 events.append("sync")
                 self.assertEqual(existing.read_bytes(), b"old")
             else:
                 events.append("dirsync")
 
         def replace(source, destination, *args, **kwargs):
-            events.append(("replace", _replace_destination(destination, kwargs)))
+            events.append(("replace", _replace_destination(destination, kwargs, self.dest)))
             return original_replace(source, destination, *args, **kwargs)
 
         with patch("os.fsync", side_effect=sync), patch("os.replace", side_effect=replace):
             report = restore_backup(self.entry, self.config, detailed=True)
         self.assertEqual((report.restored, report.failed), (1, 0))
-        self.assertEqual(events, ["sync", ("replace", existing), "dirsync"])
+        self.assertEqual(events[:2], ["sync", ("replace", existing)])
+        if os.name == "posix" and os.open in os.supports_dir_fd and os.mkdir in os.supports_dir_fd:
+            self.assertEqual(events[2:], ["dirsync"])
+        else:
+            self.assertEqual(events[2:], [])
 
     def test_snapshot_failure_aborts_before_destination_writes(self):
         existing = self.dest / "existing"
@@ -471,6 +505,31 @@ class RestorePreviewTests(unittest.TestCase):
         self.assertFalse((self.dest / "new").exists())
         self.assertFalse(list(self.root.glob("restore-recovery-*")))
 
+    def test_snapshot_syncs_only_writable_file_descriptors(self):
+        existing = self.dest / "existing"
+        existing.write_bytes(b"old")
+        self.write_archive(["renamed/existing"])
+        original_fsync = os.fsync
+        synced_files = 0
+
+        def verify_writable(fd):
+            nonlocal synced_files
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                os.write(fd, b"")
+                synced_files += 1
+            return original_fsync(fd)
+
+        with patch("src.core.backup_manager.get_backup_dir", return_value=self.root), \
+             patch("os.fsync", side_effect=verify_writable):
+            report = restore_backup(self.entry, self.config, detailed=True, recovery=True)
+        self.assertEqual((report.restored, report.failed), (1, 0))
+        self.assertGreaterEqual(synced_files, 3)
+        manifest = json.loads(Path(report.recovery_path, "manifest.json").read_text())
+        self.assertEqual(
+            Path(report.recovery_path, manifest["files"][0]["recovery_file"]).read_bytes(),
+            b"old",
+        )
+
     def test_manifest_sync_failure_aborts_before_writes(self):
         existing = self.dest / "existing"
         existing.write_bytes(b"old")
@@ -499,7 +558,7 @@ class RestorePreviewTests(unittest.TestCase):
         original_replace = __import__("os").replace
 
         def replace(source, destination, *args, **kwargs):
-            events.append(("replace", _replace_destination(destination, kwargs)))
+            events.append(("replace", _replace_destination(destination, kwargs, self.dest)))
             return original_replace(source, destination, *args, **kwargs)
 
         with patch.dict(restore_backup.__globals__, {
@@ -548,6 +607,8 @@ class RestorePreviewTests(unittest.TestCase):
     def test_interrupted_restore_can_be_safely_rolled_back_from_snapshot(self):
         from src.core.backup_manager import recover_restore_snapshot
 
+        if not self.assert_interrupted_recovery_supported_or_preserves_snapshot():
+            return
         existing = self.dest / "existing"
         existing.write_bytes(b"old")
         new_file = self.dest / "new"
@@ -587,6 +648,8 @@ class RestorePreviewTests(unittest.TestCase):
     def test_interrupted_restore_recovery_preserves_unexpected_external_edits(self):
         from src.core.backup_manager import recover_restore_snapshot
 
+        if not self.assert_interrupted_recovery_supported_or_preserves_snapshot():
+            return
         existing = self.dest / "existing"
         existing.write_bytes(b"old")
         self.write_archive(["renamed/existing"])
@@ -618,6 +681,8 @@ class RestorePreviewTests(unittest.TestCase):
     def test_interrupted_restore_does_not_remove_identical_post_crash_file(self):
         from src.core.backup_manager import recover_restore_snapshot
 
+        if not self.assert_interrupted_recovery_supported_or_preserves_snapshot():
+            return
         new_file = self.dest / "new"
         self.write_archive(["renamed/new"])
         original_stage = restore_backup.__globals__["_stage_restore_file"]
@@ -645,6 +710,8 @@ class RestorePreviewTests(unittest.TestCase):
     def test_interrupted_restore_restores_metadata_when_contents_were_identical(self):
         from src.core.backup_manager import recover_restore_snapshot
 
+        if not self.assert_interrupted_recovery_supported_or_preserves_snapshot():
+            return
         existing = self.dest / "existing"
         existing.write_bytes(b"data")
         existing.chmod(0o640)
@@ -684,6 +751,8 @@ class RestorePreviewTests(unittest.TestCase):
     def test_interrupted_recovery_refuses_filesystem_without_stable_inode(self):
         from src.core.backup_manager import recover_restore_snapshot
 
+        if not self.assert_interrupted_recovery_supported_or_preserves_snapshot():
+            return
         existing = self.dest / "existing"
         existing.write_bytes(b"old")
         self.write_archive(["renamed/existing"])
@@ -695,6 +764,10 @@ class RestorePreviewTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "not overwritten"):
                 recover_restore_snapshot(report.recovery_path, self.entry, self.config)
         self.assertEqual(existing.read_bytes(), b"data")
+
+    def test_unsupported_platform_keeps_manual_snapshot(self):
+        with patch("src.core.backup_manager._supports_interrupted_restore_recovery", return_value=False):
+            self.assertFalse(self.assert_interrupted_recovery_supported_or_preserves_snapshot())
 
     def test_non_recovery_restore_does_not_hash_or_create_recovery_journal(self):
         self.write_archive(["renamed/new"])

@@ -915,8 +915,6 @@ def _create_restore_snapshot(mappings, config, restore_digests):
                 name = f"{index:08d}.backup"
                 copy = directory / name
                 _copy_destination_to_snapshot(destination, copy, before)
-                with copy.open("rb") as recovery_file:
-                    os.fsync(recovery_file.fileno())
                 record.update(state="file", recovery_file=name)
                 if restore_digests is not None:
                     record["before_sha256"] = _sha256_file(copy)

@@ -4899,7 +4899,7 @@ class TestWidgetsLogging(unittest.TestCase):
         qtcore.Qt = types.SimpleNamespace(
             AlignmentFlag=types.SimpleNamespace(AlignRight=0),
             Orientation=types.SimpleNamespace(Horizontal=0),
-            TextFormat=types.SimpleNamespace(RichText=0),
+            TextFormat=types.SimpleNamespace(RichText=0, PlainText=1),
             CursorShape=types.SimpleNamespace(PointingHandCursor=0),
             ItemDataRole=types.SimpleNamespace(UserRole=256),
             ItemFlag=types.SimpleNamespace(ItemIsEnabled=1),
@@ -8378,8 +8378,9 @@ class TestPcsx2PnachFetcher(unittest.TestCase):
         mock_resp.__enter__ = lambda s: s
         mock_resp.__exit__ = MagicMock(return_value=False)
         mock_resp.raise_for_status = MagicMock()
-        mock_resp.headers = {"Content-Length": "100"}
-        mock_resp.iter_content.return_value = [b"// PNACH content"]
+        content = b"// PNACH content"
+        mock_resp.headers = {"Content-Length": str(len(content))}
+        mock_resp.iter_content.return_value = [content]
         mock_get.return_value = mock_resp
 
         with tempfile.TemporaryDirectory() as d:
@@ -8387,6 +8388,7 @@ class TestPcsx2PnachFetcher(unittest.TestCase):
             self.assertIsNotNone(result)
             self.assertTrue(result.endswith("F0A235B4.pnach"))
             self.assertTrue(Path(result).exists())
+            self.assertEqual(Path(result).read_bytes(), content)
 
     @patch("src.core.downloader.requests.get")
     def test_download_patch_not_found_returns_none(self, mock_get):
@@ -9406,20 +9408,12 @@ class TestRarExtraction(unittest.TestCase):
         """If 'rarfile' is not installed, a clear ArchiveError is raised."""
         import sys
         from unittest.mock import patch as _patch
-        from src.core.archive import ArchiveError
-
         # Simulate rarfile not being installed
         with _patch.dict(sys.modules, {"rarfile": None}):
-            # Re-import to pick up the mock
-            import importlib
             import src.core.archive as _archive
-            importlib.reload(_archive)
-            try:
-                with self.assertRaises(_archive.ArchiveError) as cm:
-                    _archive._extract_rar(Path("/fake/file.rar"), Path("/tmp"))
-                self.assertIn("rarfile", str(cm.exception).lower())
-            finally:
-                importlib.reload(_archive)  # restore
+            with self.assertRaises(_archive.ArchiveError) as cm:
+                _archive._extract_rar(Path("/fake/file.rar"), Path("/tmp"))
+            self.assertIn("rarfile", str(cm.exception).lower())
 
     def test_rar_extension_recognised_as_archive(self):
         from src.core.archive import is_archive
@@ -22792,6 +22786,7 @@ class TestConflictResolver(unittest.TestCase):
 class TestBackupBrowser(unittest.TestCase):
     def setUp(self):
         from contextlib import ExitStack
+        import importlib
         from types import MethodType
         from src.core.backup_manager import BackupEntry
 
@@ -22799,7 +22794,7 @@ class TestBackupBrowser(unittest.TestCase):
         self.addCleanup(stack.close)
         stack.enter_context(TestWidgetsLogging()._stub_widget_modules())
         sys.modules.pop("src.ui.widgets", None)
-        from src.ui import widgets
+        widgets = importlib.import_module("src.ui.widgets")
         self.module = widgets
         self.first = BackupEntry("/backups/a.zip", "backup_HD_pack.zip", "2026-01-01", 10,
                                  "Kingdom Hearts", file_count=2)
@@ -23056,8 +23051,6 @@ class TestBackupBrowser(unittest.TestCase):
     def test_confirmation_is_plain_text_and_defaults_to_no(self):
         box = MagicMock()
         box.exec.return_value = 2
-        self.module.QMessageBox.StandardButton = SimpleNamespace(Yes=1, No=2)
-        self.module.Qt.TextFormat.PlainText = 1
         box_type = MagicMock(return_value=box)
         box_type.Icon.Warning = 1
         box_type.StandardButton = SimpleNamespace(Yes=1, No=2)
@@ -23067,7 +23060,7 @@ class TestBackupBrowser(unittest.TestCase):
             )
         self.assertFalse(confirmed)
         box.setDefaultButton.assert_called_once_with(2)
-        box.setTextFormat.assert_called_once_with(1)
+        box.setTextFormat.assert_called_once_with(self.module.Qt.TextFormat.PlainText)
         box.setDetailedText.assert_called_once_with("/backups/a.zip")
         self.assertFalse(self.d._confirming)
 
