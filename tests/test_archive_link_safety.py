@@ -124,6 +124,25 @@ class ArchiveLinkSafetyTests(unittest.TestCase):
             _extract_zip(archive, self.dest)
         self.assertEqual(list(self.dest.iterdir()), [])
 
+    def test_zip_absolute_and_windows_path_forms_are_rejected(self):
+        unsafe_names = (
+            "/outside/file",
+            r"C:\outside\file",
+            r"C:outside\file",
+            r"\\server\share\file",
+            "../outside/file",
+            r"..\outside\file",
+        )
+        for index, name in enumerate(unsafe_names):
+            with self.subTest(name=name):
+                archive = self.root / f"unsafe-{index}.zip"
+                with zipfile.ZipFile(archive, "w") as zf:
+                    zf.writestr(name, b"unsafe")
+                    zf.writestr("safe.txt", b"safe")
+                with self.assertRaisesRegex(ArchiveError, "unsafe path"):
+                    _extract_zip(archive, self.dest)
+                self.assertEqual(list(self.dest.iterdir()), [])
+
     def test_zip_publish_rejects_existing_destination_symlink(self):
         archive = self.root / "safe.zip"
         with zipfile.ZipFile(archive, "w") as zf:
