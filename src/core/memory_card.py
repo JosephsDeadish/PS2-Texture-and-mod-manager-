@@ -248,6 +248,67 @@ def backup_memcard(src_path: str, backup_dir: str) -> str:
         raise MemoryCardError(f"Backup failed: {exc}") from exc
 
 
+def card_file_identity(path: str) -> tuple:
+    """Return file identity and modification information without access time."""
+    stat = Path(path).stat()
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+def validate_card_restore(backup_path: str, destination_path: str) -> int:
+    """Validate a whole-card restore and return the image size in bytes."""
+    try:
+        source = Path(backup_path)
+        destination = Path(destination_path)
+        if not is_valid_memcard(str(source)):
+            raise MemoryCardError("Backup is not a readable PS2 memory card image.")
+        if not is_valid_memcard(str(destination)):
+            raise MemoryCardError("Destination is not a readable PS2 memory card image.")
+        if source.samefile(destination):
+            raise MemoryCardError("Backup and destination refer to the same file.")
+        size = source.stat().st_size
+        if size != destination.stat().st_size:
+            raise MemoryCardError("Backup and destination card sizes do not match.")
+        return size
+    except OSError as exc:
+        raise MemoryCardError(f"Cannot inspect card images: {exc}") from exc
+
+
+def restore_memcard(backup_path: str, destination_path: str) -> str:
+    """Replace a whole card after backing it up; return the pre-restore backup."""
+    recovery_path = ""
+    temp_path = None
+    try:
+        destination = Path(destination_path).resolve(strict=True)
+        source = Path(backup_path).resolve(strict=True)
+        size = validate_card_restore(backup_path, destination_path)
+        source_stat = card_file_identity(str(source))
+        destination_stat = card_file_identity(str(destination))
+        recovery_path = backup_memcard(str(destination), str(destination.parent / "backups"))
+        with source.open("rb") as src:
+            with tempfile.NamedTemporaryFile(mode="wb", dir=destination.parent, delete=False) as dst:
+                temp_path = Path(dst.name)
+                shutil.copyfileobj(src, dst)
+                dst.flush()
+                os.fsync(dst.fileno())
+        if temp_path.stat().st_size != size or not is_valid_memcard(str(temp_path)):
+            raise MemoryCardError("Staged backup image is incomplete or invalid.")
+        if (card_file_identity(str(source)) != source_stat
+                or card_file_identity(str(destination)) != destination_stat):
+            raise MemoryCardError("A card image changed during restore; no replacement was attempted.")
+        shutil.copystat(destination, temp_path)
+        os.replace(temp_path, destination)
+        return recovery_path
+    except (OSError, MemoryCardError) as exc:
+        recovery = f"\nPre-restore backup: {recovery_path}" if recovery_path else ""
+        raise MemoryCardError(f"Card restore failed: {exc}{recovery}") from exc
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Could not remove temporary card restore %s: %s", temp_path, exc)
+
+
 def import_raw_save(src_path: str, memcard_path: str, save_name: str) -> bool:
     """
     Write a raw save dump (produced by :func:`export_save`) back into a

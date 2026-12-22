@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
 from src.core.memory_card import (
     MemoryCardError,
     backup_memcard,
+    card_file_identity,
     copy_save_between_cards,
     create_memcard,
     export_save,
@@ -32,6 +33,8 @@ from src.core.memory_card import (
     is_valid_memcard,
     list_memcard_files,
     list_saves,
+    restore_memcard,
+    validate_card_restore,
 )
 from src.core.config_manager import save_config, ui_state_bucket
 from src.models.mod import AppConfig
@@ -279,6 +282,8 @@ class MemoryCardPanel(BasePanel):
         self._export_shown_btn.setEnabled(self._card_valid and bool(self._shown_saves) and not busy)
         self._export_shown_btn.setText(f"Export Shown ({len(self._shown_saves)})")
         self._backup_btn.setEnabled(self._card_exists and not busy)
+        if hasattr(self, "_restore_card_btn"):
+            self._restore_card_btn.setEnabled(self._card_valid and not busy)
         save = self._selected_save()
         self._selected_save_info.setText(
             f"{save.name}\nDirectory ID: {save.dir_name}\nListed size: {save.size_bytes:,} bytes"
@@ -456,6 +461,12 @@ class MemoryCardPanel(BasePanel):
         backup_btn.setToolTip("Create a timestamped backup copy of this memory card")
         backup_btn.clicked.connect(self._backup_card)
         info_layout.addWidget(backup_btn)
+
+        restore_btn = QPushButton("Restore Full Card…")
+        self._restore_card_btn = restore_btn
+        restore_btn.setToolTip("Replace the selected card with a full card image after confirmation")
+        restore_btn.clicked.connect(self._restore_card)
+        info_layout.addWidget(restore_btn)
 
         splitter.addWidget(info_frame)
 
@@ -828,6 +839,59 @@ class MemoryCardPanel(BasePanel):
         result.setIcon(QMessageBox.Icon.Warning if failed else QMessageBox.Icon.Information)
         result.setText(text)
         result.exec()
+
+    def _restore_card(self):
+        if self._write_busy or self._export_busy or not self._card_valid:
+            return
+        self._write_busy = True
+        self._update_save_actions()
+        try:
+            destination = str(Path(self._current_card).resolve(strict=True))
+            source, _ = QFileDialog.getOpenFileName(
+                self, "Choose full memory-card backup",
+                self._last_paths_bucket().get("memcard_backup_dir", self.config.memcards_path or ""),
+                "Memory card images (*.ps2 *.mcd);;All files (*)",
+            )
+            if not source:
+                return
+            source = str(Path(source).resolve(strict=True))
+            size = validate_card_restore(source, destination)
+            source_identity = card_file_identity(source)
+            destination_identity = card_file_identity(destination)
+            question = QMessageBox(self)
+            question.setWindowTitle("Restore Full Memory Card")
+            question.setTextFormat(Qt.TextFormat.PlainText)
+            question.setIcon(QMessageBox.Icon.Warning)
+            question.setText(
+                f"Backup image: {source}\nDestination card: {destination}\n"
+                f"Image size: {size:,} bytes\n\n"
+                "This replaces the entire destination card. Close PCSX2 first. "
+                "The current destination will be backed up in its backups folder before replacement; "
+                "the restore stops if that backup fails. Header and size checks do not prove "
+                "the image is intact or compatible.\n\nRestore this card?"
+            )
+            question.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            question.setDefaultButton(QMessageBox.StandardButton.No)
+            if question.exec() != QMessageBox.StandardButton.Yes:
+                return
+            if (str(Path(self._current_card).resolve(strict=True)) != destination
+                    or card_file_identity(source) != source_identity
+                    or card_file_identity(destination) != destination_identity):
+                raise MemoryCardError("Source or destination changed; no restore was attempted.")
+            recovery = restore_memcard(source, destination)
+            self._show_card_result(
+                "Card Restored",
+                f"Restored card: {destination}\nPre-restore backup: {recovery}\n\n"
+                "Verify the card in PCSX2 before discarding the backup.",
+            )
+            self.emit_status(f"Card restored; previous card backup: {recovery}")
+            self._load_saves()
+        except (MemoryCardError, OSError, RuntimeError) as exc:
+            logger.warning("Memory card restore failed: %s", exc)
+            self._show_card_result("Card Restore Failed", str(exc), failed=True)
+        finally:
+            self._write_busy = False
+            self._update_save_actions()
 
     def _write_save_with_backup(self, source, destination, directory, *, copying):
         backup_path = ""
