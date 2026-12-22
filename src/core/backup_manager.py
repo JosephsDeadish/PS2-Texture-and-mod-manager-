@@ -33,9 +33,9 @@ from __future__ import annotations
 import logging
 import datetime
 import errno
-import filecmp
 import json
 import os
+import secrets
 import shutil
 import stat
 import tempfile
@@ -493,8 +493,209 @@ def _destination_identity(path):
         return None
     except OSError as exc:
         raise OSError(f"Cannot inspect restore destination {path}: {exc}") from exc
+    return _stat_identity(info)
+
+
+def _stat_identity(info):
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
             info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _open_restore_parent(path):
+    """Open or create a destination parent without following POSIX links."""
+    if (os.name != "posix" or not hasattr(os, "O_NOFOLLOW")
+            or os.open not in os.supports_dir_fd or os.mkdir not in os.supports_dir_fd):
+        current = Path(path.anchor)
+        for component in path.parts[1:]:
+            current /= component
+            if current.is_symlink() or getattr(current, "is_junction", lambda: False)():
+                raise OSError(f"Restore parent contains a link: {current}")
+            try:
+                current.mkdir()
+            except FileExistsError:
+                pass
+            if not current.is_dir():
+                raise OSError(f"Restore parent is not a directory: {current}")
+        return None
+
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+    descriptor = os.open(path.anchor, flags)
+    try:
+        for component in path.parts[1:]:
+            try:
+                next_descriptor = os.open(component, flags, dir_fd=descriptor)
+            except FileNotFoundError:
+                os.mkdir(component, dir_fd=descriptor)
+                next_descriptor = os.open(component, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = next_descriptor
+        return descriptor
+    except Exception:
+        os.close(descriptor)
+        raise
+
+
+def _identity_at(parent_fd, name, path):
+    try:
+        info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False) if parent_fd is not None else path.lstat()
+    except FileNotFoundError:
+        return None
+    return _stat_identity(info)
+
+
+def _validate_plain_directory_chain(path):
+    current = Path(path.anchor)
+    for component in path.parts[1:]:
+        current /= component
+        info = current.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or current.is_symlink()
+                or getattr(current, "is_junction", lambda: False)()):
+            return False
+    return True
+
+
+def _parent_still_matches(path, parent_fd):
+    check_fd = None
+    try:
+        check_fd = _open_restore_parent(path)
+        if check_fd is None:
+            return _validate_plain_directory_chain(path)
+        info, expected = os.fstat(check_fd), os.fstat(parent_fd)
+        return (info.st_dev, info.st_ino) == (expected.st_dev, expected.st_ino)
+    except OSError:
+        return False
+    finally:
+        if check_fd is not None:
+            os.close(check_fd)
+
+
+def _stage_restore_file(destination, expected_identity, write_contents, finalize_output=None):
+    """Stage and atomically publish a restore file without following parent links."""
+    destination = Path(destination)
+    parent_fd = _open_restore_parent(destination.parent)
+    temp_name = None
+    temp_path = None
+    try:
+        current = _identity_at(parent_fd, destination.name, destination)
+        if current != expected_identity:
+            raise OSError("Destination changed before restore; not overwritten")
+        if current is not None and not stat.S_ISREG(current[2]):
+            raise OSError("Destination is not a regular file; not overwritten")
+
+        if parent_fd is not None:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            for _attempt in range(10):
+                temp_name = f".{destination.name}.{secrets.token_hex(8)}.tmp"
+                try:
+                    descriptor = os.open(
+                        temp_name, flags, 0o600, dir_fd=parent_fd,
+                    )
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                raise FileExistsError("Could not allocate a temporary restore file")
+            output = os.fdopen(descriptor, "wb")
+        else:
+            fd, temp_path = tempfile.mkstemp(dir=destination.parent, suffix=".tmp")
+            temp_name = Path(temp_path).name
+            output = os.fdopen(fd, "wb")
+        with output:
+            write_contents(output)
+            output.flush()
+            if finalize_output is not None:
+                finalize_output(output)
+            os.fsync(output.fileno())
+
+        if not _parent_still_matches(destination.parent, parent_fd):
+            raise OSError("Destination parent changed during restore")
+        if _identity_at(parent_fd, destination.name, destination) != expected_identity:
+            raise OSError("Destination changed during restore; not overwritten")
+
+        if parent_fd is not None:
+            os.replace(temp_name, destination.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        else:
+            os.replace(temp_path, destination)
+        if parent_fd is not None:
+            try:
+                os.fsync(parent_fd)
+            except OSError as exc:
+                logger.warning("Could not sync restore destination directory %s: %s", destination.parent, exc)
+        return _identity_at(parent_fd, destination.name, destination)
+    finally:
+        if temp_name is not None:
+            try:
+                if parent_fd is not None:
+                    os.unlink(temp_name, dir_fd=parent_fd)
+                elif temp_path:
+                    Path(temp_path).unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
+def _remove_restored_file(destination, expected_identity):
+    destination = Path(destination)
+    parent_fd = _open_restore_parent(destination.parent)
+    try:
+        if _identity_at(parent_fd, destination.name, destination) != expected_identity:
+            raise OSError("Destination changed after restore; not removed during rollback")
+        if parent_fd is not None:
+            os.unlink(destination.name, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+        else:
+            destination.unlink()
+    finally:
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
+def _copy_destination_to_snapshot(destination, snapshot, expected_identity):
+    destination = Path(destination)
+    parent_fd = _open_restore_parent(destination.parent)
+    source_fd = None
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        source_fd = (
+            os.open(destination.name, flags, dir_fd=parent_fd)
+            if parent_fd is not None else os.open(destination, flags)
+        )
+        source_stat = os.fstat(source_fd)
+        if (not stat.S_ISREG(source_stat.st_mode)
+                or _stat_identity(source_stat) != expected_identity):
+            raise OSError(f"Destination changed before recovery snapshot: {destination}")
+        with os.fdopen(source_fd, "rb") as source:
+            source_fd = None
+            with Path(snapshot).open("xb") as target:
+                shutil.copyfileobj(source, target)
+                target.flush()
+                if hasattr(os, "fchmod"):
+                    os.fchmod(target.fileno(), source_stat.st_mode & 0o7777)
+                os.utime(
+                    target.fileno(),
+                    ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns),
+                )
+                os.fsync(target.fileno())
+            after = os.fstat(source.fileno())
+            if _stat_identity(after) != expected_identity:
+                raise OSError(f"Destination changed during recovery snapshot: {destination}")
+            source.seek(0)
+            with Path(snapshot).open("rb") as verification:
+                while True:
+                    original_chunk = source.read(1024 * 1024)
+                    copied_chunk = verification.read(1024 * 1024)
+                    if original_chunk != copied_chunk:
+                        raise OSError(f"Could not verify recovery copy of {destination}")
+                    if not original_chunk:
+                        break
+        if not _parent_still_matches(destination.parent, parent_fd):
+            raise OSError(f"Destination parent changed during recovery snapshot: {destination}")
+    finally:
+        if source_fd is not None:
+            os.close(source_fd)
+        if parent_fd is not None:
+            os.close(parent_fd)
 
 
 def _sync_directory(path):
@@ -518,30 +719,28 @@ def _rollback_restore_file(destination, before, restored_identity, recovery_file
     if _destination_identity(destination) != restored_identity:
         raise OSError("Destination changed after restore; not overwritten during rollback")
     if before is None:
-        destination.unlink()
-        _sync_directory(destination.parent)
+        _remove_restored_file(destination, restored_identity)
         return
     if not stat.S_ISREG(before[2]) or recovery_file is None:
         raise OSError("Destination was not a regular file before restore")
 
-    staged_path = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="wb", dir=destination.parent, delete=False) as staged:
-            staged_path = Path(staged.name)
-            with recovery_file.open("rb") as source:
-                shutil.copyfileobj(source, staged)
-            staged.flush()
-            shutil.copystat(recovery_file, staged_path)
-            os.fsync(staged.fileno())
-        if not filecmp.cmp(recovery_file, staged_path, shallow=False):
-            raise OSError(f"Could not verify rollback copy for {destination}")
-        if _destination_identity(destination) != restored_identity:
-            raise OSError("Destination changed during rollback; original content preserved")
-        os.replace(staged_path, destination)
-        _sync_directory(destination.parent)
-    finally:
-        if staged_path is not None:
-            staged_path.unlink(missing_ok=True)
+    if not stat.S_ISREG(recovery_file.lstat().st_mode):
+        raise OSError("Recovery snapshot is not a regular file")
+
+    def write_snapshot(staged):
+        with recovery_file.open("rb") as source:
+            shutil.copyfileobj(source, staged)
+        if hasattr(os, "fchmod"):
+            os.fchmod(staged.fileno(), before[2] & 0o7777)
+
+    _stage_restore_file(
+        destination,
+        restored_identity,
+        write_snapshot,
+        finalize_output=lambda staged: os.utime(
+            staged.fileno(), ns=(before[4], before[4]),
+        ),
+    )
 
 
 def _create_restore_snapshot(mappings, config):
@@ -561,10 +760,7 @@ def _create_restore_snapshot(mappings, config):
             elif stat.S_ISREG(before[2]):
                 name = f"{index:08d}.backup"
                 copy = directory / name
-                shutil.copy2(destination, copy)
-                if (not filecmp.cmp(destination, copy, shallow=False)
-                        or _destination_identity(destination) != before):
-                    raise OSError(f"Could not verify recovery copy of {destination}")
+                _copy_destination_to_snapshot(destination, copy, before)
                 with copy.open("rb") as recovery_file:
                     os.fsync(recovery_file.fileno())
                 record.update(state="file", recovery_file=name)
@@ -673,28 +869,19 @@ def restore_backup(
                 if dest_file is None:
                     skipped += 1
                     continue
-                temp_path = None
                 try:
-                    if (recovery and identities[dest_file] is not None
-                            and not stat.S_ISREG(identities[dest_file][2])):
-                        raise OSError("Destination is not a regular file; not overwritten")
-                    dest_file.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(info) as src:
-                        with tempfile.NamedTemporaryFile(
-                            mode="wb", dir=dest_file.parent, delete=False
-                        ) as dst:
-                            temp_path = Path(dst.name)
+                    expected = (
+                        identities[dest_file] if recovery
+                        else _destination_identity(dest_file)
+                    )
+
+                    def write_member(dst):
+                        with zf.open(info) as src:
                             shutil.copyfileobj(src, dst)
-                            dst.flush()
-                            os.fsync(dst.fileno())
-                    if recovery and _destination_identity(dest_file) != identities[dest_file]:
-                        raise OSError("Destination changed after the recovery snapshot; not overwritten")
-                    os.replace(temp_path, dest_file)
+                    restored_identity = _stage_restore_file(dest_file, expected, write_member)
                     if recovery:
-                        committed.append((dest_file, None))
+                        committed.append((dest_file, restored_identity))
                     restored += 1
-                    if recovery:
-                        committed[-1] = (dest_file, _destination_identity(dest_file))
                 except Exception as exc:
                     failures += 1
                     if len(failed_paths) < 5:
@@ -708,12 +895,6 @@ def restore_backup(
                     if recovery:
                         break
                     continue
-                finally:
-                    if temp_path is not None:
-                        try:
-                            temp_path.unlink(missing_ok=True)
-                        except OSError as exc:
-                            logger.warning("Could not remove temporary restore file %s: %s", temp_path, exc)
             if recovery and failures and committed:
                 for destination, restored_identity in reversed(committed):
                     try:

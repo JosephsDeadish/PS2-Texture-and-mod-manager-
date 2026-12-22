@@ -5,6 +5,7 @@ import importlib.util
 import errno
 import os
 import shutil
+import stat
 import unittest
 import uuid
 import warnings
@@ -16,6 +17,13 @@ from unittest.mock import MagicMock, patch
 from src.core.backup_manager import (
     BackupEntry, RestorePreview, RestoreReport, _BACKUP_MANIFEST_COMMENT, preview_restore, restore_backup,
 )
+
+
+def _replace_destination(destination, kwargs):
+    if "dst_dir_fd" in kwargs:
+        parent = Path(os.readlink(f"/proc/self/fd/{kwargs['dst_dir_fd']}"))
+        return parent / destination
+    return Path(destination)
 
 
 class RestorePreviewTests(unittest.TestCase):
@@ -150,10 +158,10 @@ class RestorePreviewTests(unittest.TestCase):
         self.write_archive(["renamed/existing", "renamed/new"])
         original_replace = __import__("os").replace
 
-        def fail_second(source, destination):
-            if Path(destination) == self.dest / "new":
+        def fail_second(source, destination, *args, **kwargs):
+            if _replace_destination(destination, kwargs) == self.dest / "new":
                 raise OSError("disk full")
-            return original_replace(source, destination)
+            return original_replace(source, destination, *args, **kwargs)
 
         with patch.dict(restore_backup.__globals__, {
             "get_backup_dir": lambda config: self.root,
@@ -175,10 +183,10 @@ class RestorePreviewTests(unittest.TestCase):
         later = self.dest / "later"
         original_replace = os.replace
 
-        def fail_later(source, destination):
-            if Path(destination) == later:
+        def fail_later(source, destination, *args, **kwargs):
+            if _replace_destination(destination, kwargs) == later:
                 raise OSError("disk full")
-            return original_replace(source, destination)
+            return original_replace(source, destination, *args, **kwargs)
 
         with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
              patch("os.replace", side_effect=fail_later):
@@ -196,10 +204,10 @@ class RestorePreviewTests(unittest.TestCase):
         self.write_archive(["renamed/existing", "renamed/new"])
         original_replace = os.replace
 
-        def fail_second(source, destination):
-            if Path(destination) == self.dest / "new":
+        def fail_second(source, destination, *args, **kwargs):
+            if _replace_destination(destination, kwargs) == self.dest / "new":
                 raise OSError("disk full")
-            return original_replace(source, destination)
+            return original_replace(source, destination, *args, **kwargs)
 
         with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
              patch("os.replace", side_effect=fail_second):
@@ -214,21 +222,24 @@ class RestorePreviewTests(unittest.TestCase):
         existing.write_bytes(b"old")
         self.write_archive(["renamed/existing", "renamed/new"])
         original_replace = os.replace
-        original_copystat = shutil.copystat
-
-        def fail_second(source, destination):
-            if Path(destination) == self.dest / "new":
+        def fail_second(source, destination, *args, **kwargs):
+            if _replace_destination(destination, kwargs) == self.dest / "new":
                 raise OSError("disk full")
-            return original_replace(source, destination)
+            return original_replace(source, destination, *args, **kwargs)
 
-        def fail_rollback_metadata(source, destination, *args, **kwargs):
-            if Path(destination).parent == self.dest:
+        original_fchmod = os.fchmod
+        fchmod_calls = 0
+
+        def fail_rollback_metadata(fd, mode):
+            nonlocal fchmod_calls
+            fchmod_calls += 1
+            if fchmod_calls == 2:
                 raise OSError("metadata unavailable")
-            return original_copystat(source, destination, *args, **kwargs)
+            return original_fchmod(fd, mode)
 
         with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
              patch("os.replace", side_effect=fail_second), \
-             patch("shutil.copystat", side_effect=fail_rollback_metadata):
+             patch("os.fchmod", side_effect=fail_rollback_metadata):
             report = restore_backup(self.entry, self.config, detailed=True, recovery=True)
         self.assertEqual((report.restored, report.failed, report.rolled_back), (1, 1, 0))
         self.assertTrue(any("metadata unavailable" in item for item in report.rollback_failures))
@@ -243,16 +254,16 @@ class RestorePreviewTests(unittest.TestCase):
         original_replace = os.replace
         existing_replacements = 0
 
-        def fail_during_restore_and_rollback(source, destination):
+        def fail_during_restore_and_rollback(source, destination, *args, **kwargs):
             nonlocal existing_replacements
-            destination = Path(destination)
+            destination = _replace_destination(destination, kwargs)
             if destination == existing:
                 existing_replacements += 1
                 if existing_replacements == 2:
                     raise OSError("rollback locked")
             elif destination == self.dest / "new":
                 raise OSError("disk full")
-            return original_replace(source, destination)
+            return original_replace(source, destination, *args, **kwargs)
 
         with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
              patch("os.replace", side_effect=fail_during_restore_and_rollback):
@@ -269,11 +280,11 @@ class RestorePreviewTests(unittest.TestCase):
         self.write_archive(["renamed/existing", "renamed/new"])
         original_replace = os.replace
 
-        def mutate_and_fail(source, destination):
-            if Path(destination) == self.dest / "new":
+        def mutate_and_fail(source, destination, *args, **kwargs):
+            if _replace_destination(destination, kwargs) == self.dest / "new":
                 existing.write_bytes(b"external update")
                 raise OSError("disk full")
-            return original_replace(source, destination)
+            return original_replace(source, destination, *args, **kwargs)
 
         with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
              patch("os.replace", side_effect=mutate_and_fail):
@@ -287,7 +298,12 @@ class RestorePreviewTests(unittest.TestCase):
         existing.write_bytes(b"old")
         self.write_archive(["renamed/existing"])
 
+        original_copy = shutil.copyfileobj
+
         def partial_copy(source, destination):
+            name = Path(os.readlink(f"/proc/self/fd/{destination.fileno()}"))
+            if name.suffix == ".backup":
+                return original_copy(source, destination)
             destination.write(b"partial")
             raise OSError("disk full")
 
@@ -322,27 +338,30 @@ class RestorePreviewTests(unittest.TestCase):
         original_replace = os.replace
 
         def sync(fd):
-            with os.fdopen(os.dup(fd), "rb") as staged:
-                staged.seek(0)
-                self.assertEqual(staged.read(), b"data")
-            events.append("sync")
-            self.assertEqual(existing.read_bytes(), b"old")
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                staged_path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+                self.assertEqual(staged_path.read_bytes(), b"data")
+                events.append("sync")
+                self.assertEqual(existing.read_bytes(), b"old")
+            else:
+                events.append("dirsync")
 
-        def replace(source, destination):
-            events.append("replace")
-            return original_replace(source, destination)
+        def replace(source, destination, *args, **kwargs):
+            events.append(("replace", _replace_destination(destination, kwargs)))
+            return original_replace(source, destination, *args, **kwargs)
 
         with patch("os.fsync", side_effect=sync), patch("os.replace", side_effect=replace):
             report = restore_backup(self.entry, self.config, detailed=True)
         self.assertEqual((report.restored, report.failed), (1, 0))
-        self.assertEqual(events, ["sync", "replace"])
+        self.assertEqual(events, ["sync", ("replace", existing), "dirsync"])
 
     def test_snapshot_failure_aborts_before_destination_writes(self):
         existing = self.dest / "existing"
         existing.write_bytes(b"old")
         self.write_archive(["renamed/new", "renamed/existing"])
         with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
-             patch("shutil.copy2", side_effect=OSError("disk full")):
+             patch("src.core.backup_manager._copy_destination_to_snapshot",
+                   side_effect=OSError("disk full")):
             with self.assertRaisesRegex(OSError, "disk full"):
                 restore_backup(self.entry, self.config, recovery=True)
         self.assertEqual(existing.read_bytes(), b"old")
@@ -354,7 +373,8 @@ class RestorePreviewTests(unittest.TestCase):
         existing.write_bytes(b"old")
         self.write_archive(["renamed/existing"])
         with patch.dict(restore_backup.__globals__, {"get_backup_dir": lambda config: self.root}), \
-             patch("filecmp.cmp", return_value=False):
+             patch("src.core.backup_manager._copy_destination_to_snapshot",
+                   side_effect=OSError("Could not verify recovery copy")):
             with self.assertRaisesRegex(OSError, "verify recovery copy"):
                 restore_backup(self.entry, self.config, recovery=True)
         self.assertEqual(existing.read_bytes(), b"old")
@@ -399,9 +419,9 @@ class RestorePreviewTests(unittest.TestCase):
         events = []
         original_replace = __import__("os").replace
 
-        def replace(source, destination):
-            events.append(("replace", Path(destination)))
-            return original_replace(source, destination)
+        def replace(source, destination, *args, **kwargs):
+            events.append(("replace", _replace_destination(destination, kwargs)))
+            return original_replace(source, destination, *args, **kwargs)
 
         with patch.dict(restore_backup.__globals__, {
             "get_backup_dir": lambda config: self.root,
@@ -445,6 +465,26 @@ class RestorePreviewTests(unittest.TestCase):
         self.assertEqual((report.restored, report.failed), (0, 1))
         self.assertEqual(existing.read_bytes(), b"new external data")
         self.assertTrue(Path(report.recovery_path, "manifest.json").is_file())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX directory descriptors are required")
+    def test_restore_parent_swapped_to_symlink_during_staging_is_not_followed(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "new").write_bytes(b"external")
+        self.write_archive(["renamed/new"])
+        original_copy = shutil.copyfileobj
+        moved = self.root / "moved-destination"
+
+        def swap_parent(source, destination):
+            original_copy(source, destination)
+            self.dest.rename(moved)
+            self.dest.symlink_to(outside, target_is_directory=True)
+
+        with patch("shutil.copyfileobj", side_effect=swap_parent):
+            report = restore_backup(self.entry, self.config, detailed=True)
+        self.assertEqual((report.restored, report.failed), (0, 1))
+        self.assertEqual((outside / "new").read_bytes(), b"external")
+        self.assertFalse((moved / "new").exists())
 
     def test_duplicates_in_unmapped_roots_do_not_block_safe_files(self):
         with warnings.catch_warnings():

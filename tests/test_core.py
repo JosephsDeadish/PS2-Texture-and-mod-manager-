@@ -23523,10 +23523,14 @@ class TestBackupManager(unittest.TestCase):
         Path(failing_dest).write_bytes(b"existing")
         original_replace = os.replace
 
-        def flaky_replace(src, dest):
-            if os.fspath(dest) == failing_dest:
+        def flaky_replace(src, dest, *args, **kwargs):
+            actual_dest = (
+                Path(os.readlink(f"/proc/self/fd/{kwargs['dst_dir_fd']}")) / dest
+                if "dst_dir_fd" in kwargs else Path(dest)
+            )
+            if os.fspath(actual_dest) == failing_dest:
                 raise OSError("disk full")
-            return original_replace(src, dest)
+            return original_replace(src, dest, *args, **kwargs)
 
         with patch("src.core.backup_manager.os.replace", side_effect=flaky_replace):
             with self.assertLogs("src.core.backup_manager", level="WARNING") as logs:
@@ -23597,10 +23601,14 @@ class TestBackupManager(unittest.TestCase):
         entry = BackupEntry(str(archive), archive.name, "", 0)
         original_replace = os.replace
 
-        def failing_replace(src, dest):
-            if str(dest).endswith("fail.pnach"):
+        def failing_replace(src, dest, *args, **kwargs):
+            actual_dest = (
+                Path(os.readlink(f"/proc/self/fd/{kwargs['dst_dir_fd']}")) / dest
+                if "dst_dir_fd" in kwargs else Path(dest)
+            )
+            if str(actual_dest).endswith("fail.pnach"):
                 raise OSError("disk full")
-            return original_replace(src, dest)
+            return original_replace(src, dest, *args, **kwargs)
 
         with patch("src.core.backup_manager.os.replace", side_effect=failing_replace):
             with self.assertLogs("src.core.backup_manager", level="WARNING"):
