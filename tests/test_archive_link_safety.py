@@ -5,10 +5,12 @@ import os
 import tempfile
 import types
 import unittest
+import stat
+import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from src.core.archive import ArchiveError, _extract_7z, _extract_rar
+from src.core.archive import ArchiveError, _extract_7z, _extract_rar, _extract_zip
 
 
 class ArchiveLinkSafetyTests(unittest.TestCase):
@@ -109,6 +111,30 @@ class ArchiveLinkSafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(ArchiveError, "non-regular"):
             _publish_regular_extraction(staging, self.dest)
         self.assertEqual(list(self.dest.iterdir()), [])
+
+    def test_zip_symlink_member_is_rejected_before_extraction(self):
+        archive = self.root / "link.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            member = zipfile.ZipInfo("link")
+            member.create_system = 3
+            member.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(member, "../outside")
+            zf.writestr("safe.txt", "safe")
+        with self.assertRaisesRegex(ArchiveError, "link or special"):
+            _extract_zip(archive, self.dest)
+        self.assertEqual(list(self.dest.iterdir()), [])
+
+    def test_zip_publish_rejects_existing_destination_symlink(self):
+        archive = self.root / "safe.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("nested/file", b"new")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "file").write_bytes(b"original")
+        (self.dest / "nested").symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(ArchiveError, "Destination contains a link"):
+            _extract_zip(archive, self.dest)
+        self.assertEqual((outside / "file").read_bytes(), b"original")
 
 
 if __name__ == "__main__":

@@ -522,14 +522,24 @@ def _extract_zip(src: Path, dest: Path) -> List[str]:
     try:
         with zipfile.ZipFile(str(src), "r") as zf:
             for member in zf.infolist():
-                if member.is_dir():
-                    continue
                 if not _safe_name(member.filename):
                     raise ArchiveError(
                         f"Archive contains unsafe path: {member.filename!r}"
                     )
-                zf.extract(member, dest)
-                extracted.append(member.filename)
+                mode = member.external_attr >> 16
+                unix_type = stat.S_IFMT(mode) if member.create_system == 3 else 0
+                if unix_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+                    raise ArchiveError(
+                        f"Archive contains a link or special file: {member.filename!r}"
+                    )
+                if unix_type and member.is_dir() != (unix_type == stat.S_IFDIR):
+                    raise ArchiveError(f"Archive entry type is inconsistent: {member.filename!r}")
+            with tempfile.TemporaryDirectory(prefix="ps2mod_zip_") as staging:
+                for member in zf.infolist():
+                    zf.extract(member, staging)
+                    if not member.is_dir():
+                        extracted.append(member.filename)
+                _publish_regular_extraction(Path(staging), dest)
     except zipfile.BadZipFile as exc:
         raise ArchiveError(f"Corrupt ZIP file: {exc}") from exc
     except OSError as exc:
