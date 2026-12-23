@@ -711,6 +711,29 @@ class ModDatabase:
             self._load()
             self._load_texture_winners()
 
+    def refresh_deployed_ownership_signatures(self, *, persist=True):
+        """Refresh identity signatures after journal rollback atomically restored files."""
+        changed = False
+        with self._lock:
+            for mod in self._mods.values():
+                for path, record in mod.deployed_files.items():
+                    if not isinstance(record, dict):
+                        continue
+                    try:
+                        info = Path(path).stat()
+                    except OSError:
+                        continue
+                    signature = [
+                        info.st_dev, info.st_ino, info.st_size,
+                        info.st_mtime_ns, info.st_ctime_ns,
+                    ]
+                    if record.get("stat") != signature:
+                        record["stat"] = signature
+                        changed = True
+            if changed and persist:
+                self.save()
+        return changed
+
     @staticmethod
     def _texture_winners_file() -> Path:
         return _cfg.get_data_dir() / "texture_winners.json"

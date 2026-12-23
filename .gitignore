@@ -58,5 +58,6 @@ desktop.ini
 *.json.bak
 data/mods.json
 data/thumbnails/
+data/deployment-transactions/
 user_catalogue/*.json
 backups/

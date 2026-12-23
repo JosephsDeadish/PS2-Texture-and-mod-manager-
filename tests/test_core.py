@@ -711,7 +711,7 @@ class TestModManager(unittest.TestCase):
         db.add(mod)
         config = AppConfig(textures_path=str(Path(self.tmpdir) / "target"))
         mgr.deploy(mod.mod_type, config.textures_path)
-        with patch("src.core.mod_manager.shutil.rmtree", side_effect=OSError("denied")):
+        with patch("src.core.mod_manager._transactional_remove_tree", side_effect=OSError("denied")):
             with self.assertRaises(OSError):
                 mgr.remove_mod(mod.id, config=config)
         self.assertTrue(db.get(mod.id).enabled)
@@ -784,7 +784,10 @@ class TestModManager(unittest.TestCase):
         )
         db.add(mod)
 
-        with patch("src.core.mod_manager.shutil.rmtree", side_effect=PermissionError("denied")):
+        with patch(
+            "src.core.mod_manager._transactional_remove_tree",
+            side_effect=PermissionError("denied"),
+        ):
             with self.assertRaises(PermissionError):
                 mgr.remove_mod(mod.id, delete_files=True)
 
@@ -22062,17 +22065,21 @@ class TestModManagerAutoImportUnmanagedContent(unittest.TestCase):
         folder = Path(mod.path)
         (folder / "keep.png").write_bytes(b"keep")
 
+        remove_tree = __import__("src.core.mod_manager", fromlist=["_transactional_remove_tree"])
+        remove_file = remove_tree._transactional_unlink
+
         def partial_delete(path):
             self.assertIsNone(self.db.get(mod.id))
             self.assertIsNone(ModDatabase().get(mod.id))
-            (Path(path) / "a.png").unlink()
+            remove_file(Path(path) / "a.png")
             raise OSError("partial failure")
 
-        with patch("shutil.rmtree", side_effect=partial_delete):
+        with patch("src.core.mod_manager._transactional_remove_tree", side_effect=partial_delete):
             with self.assertRaisesRegex(RuntimeError, "some files may already have been removed"):
                 self.mgr.remove_mod(mod.id, config=config, confirm_existing=True)
         self.assertIsNotNone(ModDatabase().get(mod.id))
         self.assertEqual((folder / "keep.png").read_bytes(), b"keep")
+        self.assertEqual((folder / "a.png").read_bytes(), b"PNGDATA")
 
     def test_legacy_record_does_not_hide_or_claim_live_file(self):
         config = self._make_pcsx2_layout()
@@ -28633,7 +28640,7 @@ class TestModProfilesDialogWorkflows(unittest.TestCase):
         self.assertIsNone(self.dialog._pm.get_active_name())
         self.dialog._refresh.assert_called_once_with("HD")
         self.dialog.profile_applied.emit.assert_called_once()
-        self.assertIn("Some mods may have changed", self.dialog._status_lbl.setText.call_args.args[0])
+        self.assertIn("previous enabled states", self.dialog._status_lbl.setText.call_args.args[0])
 
     def test_apply_metadata_failure_still_refreshes_mod_state(self):
         with patch("src.core.mod_manager.ModManager") as manager:

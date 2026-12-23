@@ -203,12 +203,12 @@ class PatchDeploymentRecoveryTests(unittest.TestCase):
         with patch("src.core.mod_manager.os.replace", side_effect=replace):
             with self.assertRaisesRegex(OSError, "destination locked"):
                 self.deploy()
-        self.assertEqual((self.target / "ABCDEF12.pnach").read_bytes(), b"first updated")
+        self.assertEqual((self.target / "ABCDEF12.pnach").read_bytes(), b"first")
         self.assertEqual((self.target / "12345678.pnach").read_bytes(), b"second")
         self.assertEqual(external.read_bytes(), b"external")
         self.assertTrue(self.manager._owner(self.target / "ABCDEF12.pnach")[0] is first)
         self.assertTrue(self.manager._owner(self.target / "12345678.pnach")[0] is second)
-        self.assertEqual(self.deploy(), (1, []))
+        self.assertEqual(self.deploy(), (2, []))
         self.assertEqual((self.target / "12345678.pnach").read_bytes(), b"second updated")
         self.assertEqual(external.read_bytes(), b"external")
 

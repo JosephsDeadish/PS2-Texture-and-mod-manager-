@@ -35,7 +35,7 @@ def _sync_directory(path: Path) -> None:
         return
     try:
         os.fsync(fd)
-    except OSError:
+    except Exception:
         pass
     finally:
         os.close(fd)
@@ -207,11 +207,17 @@ class DeploymentTransaction:
 
     def _capture_path(self, path: Path, intended_digest):
         self._ensure_started()
-        absolute = Path(os.path.abspath(path))
-        if not any(absolute.is_relative_to(Path(root)) for root in self.allowed_roots):
+        absolute = Path(os.path.realpath(path))
+        if not any(
+            absolute.is_relative_to(Path(root).resolve())
+            for root in self.allowed_roots
+        ):
             raise OSError(f"Deployment destination is outside configured roots: {absolute}")
         allowed_root = next(
-            (Path(root) for root in self.allowed_roots if absolute.is_relative_to(Path(root))),
+            (
+                Path(root).resolve() for root in self.allowed_roots
+                if absolute.is_relative_to(Path(root).resolve())
+            ),
             None,
         )
         current = absolute.parent
@@ -254,7 +260,7 @@ class DeploymentTransaction:
     def after_copy(self, destination: Path):
         if self.manifest is None:
             return
-        key = str(Path(os.path.abspath(destination)))
+        key = str(Path(os.path.realpath(destination)))
         record = self.manifest["files"].get(key)
         if record is not None:
             record["intended_sha256"] = _digest(Path(destination))
@@ -266,7 +272,7 @@ class DeploymentTransaction:
     def after_delete(self, destination: Path):
         if self.manifest is None:
             return
-        key = str(Path(os.path.abspath(destination)))
+        key = str(Path(os.path.realpath(destination)))
         record = self.manifest["files"].get(key)
         if record is not None:
             record["intended_sha256"] = None
@@ -274,8 +280,11 @@ class DeploymentTransaction:
 
     def before_directory_delete(self, directory: Path):
         self._ensure_started()
-        absolute = Path(os.path.abspath(directory))
-        if not any(absolute.is_relative_to(Path(root)) for root in self.allowed_roots):
+        absolute = Path(os.path.realpath(directory))
+        if not any(
+            absolute.is_relative_to(Path(root).resolve())
+            for root in self.allowed_roots
+        ):
             raise OSError(f"Deployment source is outside configured roots: {absolute}")
         if absolute.is_symlink() or not absolute.is_dir():
             raise OSError(f"Refusing to journal an unsafe directory removal: {absolute}")
@@ -290,7 +299,7 @@ class DeploymentTransaction:
     def after_directory_delete(self, directory: Path):
         if self.manifest is None:
             return
-        key = str(Path(os.path.abspath(directory)))
+        key = str(Path(os.path.realpath(directory)))
         record = self.manifest["files"].get(key)
         if record is not None and record.get("kind") == "directory":
             record["intended_exists"] = False
@@ -333,6 +342,19 @@ class DeploymentTransaction:
         if self.manifest is not None:
             self.manifest["status"] = "completed"
             self._save()
+            for record in list(self.manifest.get("files", {}).values()) + list(
+                self.manifest.get("metadata", {}).values()
+            ):
+                before = record.get("before") if isinstance(record, dict) else None
+                backup_name = before.get("backup") if isinstance(before, dict) else None
+                if backup_name:
+                    backup = self.directory / backup_name
+                    if backup.parent == self.directory and not backup.is_symlink():
+                        try:
+                            backup.unlink(missing_ok=True)
+                        except OSError:
+                            logger.warning("Could not prune completed transaction backup %s", backup)
+            _prune_completed_transactions(self.directory.parent, keep=100)
 
     def rollback(self):
         if self.manifest is None:
@@ -340,11 +362,14 @@ class DeploymentTransaction:
         self.manifest["status"] = "rollback_in_progress"
         self._save()
         errors = _rollback_manifest(self.directory, self.manifest)
+        if not errors:
+            try:
+                self._restore_memory_state()
+            except Exception as exc:
+                errors.append(str(exc))
         self.manifest["status"] = "rolled_back" if not errors else "recovery_required"
         self.manifest["diagnostics"] = errors
         self._save()
-        if not errors:
-            self._restore_memory_state()
         if errors:
             raise RuntimeError("; ".join(errors))
 
@@ -353,11 +378,16 @@ class DeploymentTransaction:
             from src.models.mod import ModInfo
             database = self.manager.db
             current = getattr(database, "_mods", None)
-            if not isinstance(current, dict):
-                return
+            current_by_id = {
+                mod.id: mod for mod in database.all()
+                if isinstance(getattr(mod, "id", None), str)
+            }
             restored = {}
             for mod_id, values in self.manifest.get("before_mods", {}).items():
-                prior = current.get(mod_id)
+                prior = (
+                    current.get(mod_id) if isinstance(current, dict)
+                    else current_by_id.get(mod_id)
+                )
                 replacement = ModInfo.from_dict(values)
                 if prior is not None and hasattr(prior, "__dict__"):
                     prior.__dict__.clear()
@@ -365,18 +395,52 @@ class DeploymentTransaction:
                     restored[mod_id] = prior
                 else:
                     restored[mod_id] = replacement
-            database._mods = restored
+            if isinstance(current, dict):
+                database._mods = restored
             winners = getattr(database, "_texture_winners", None)
             if isinstance(winners, dict):
                 database._texture_winners = dict(
                     self.manifest.get("before_texture_winners", {})
                 )
+            for mod in restored.values():
+                for path, record in mod.deployed_files.items():
+                    if not isinstance(record, dict):
+                        continue
+                    try:
+                        info = Path(path).stat()
+                    except OSError:
+                        continue
+                    record["stat"] = [
+                        info.st_dev, info.st_ino, info.st_size,
+                        info.st_mtime_ns, info.st_ctime_ns,
+                    ]
+            if isinstance(current, dict):
+                database.save()
         except Exception:
-            logger.exception("Could not restore in-memory mod state after deployment rollback")
+            raise RuntimeError("Could not restore in-memory mod and ownership state after rollback")
 
 
 def _digest_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
+
+
+def _prune_completed_transactions(root: Path, *, keep: int):
+    try:
+        completed = []
+        for directory in root.iterdir():
+            if directory.is_symlink() or not directory.is_dir():
+                continue
+            try:
+                manifest = _read_manifest(directory)
+                if manifest.get("status") == "completed":
+                    completed.append((directory.stat().st_mtime_ns, directory))
+            except Exception:
+                continue
+        completed.sort(reverse=True)
+        for _modified, directory in completed[keep:]:
+            shutil.rmtree(directory)
+    except OSError as exc:
+        logger.warning("Could not prune completed deployment journals in %s: %s", root, exc)
 
 
 def _matches(path: Path, expected):
@@ -473,6 +537,37 @@ def _rollback_manifest(journal_dir: Path, manifest: dict):
     return errors
 
 
+def _journal_expected_database_rewrite(journal_dir: Path, manifest: dict, database):
+    from src.core.config_manager import MODS_DB_FILE
+    path = Path(MODS_DB_FILE).absolute()
+    payload = json.dumps(
+        {mod.id: mod.to_dict() for mod in database.all()},
+        indent=2,
+    ).encode("utf-8")
+    key = str(path)
+    entry = manifest.setdefault("metadata", {}).get(key)
+    if entry is None:
+        before = None
+        if path.exists():
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or path.is_symlink():
+                raise OSError(f"Cannot safely journal recovered ownership metadata: {path}")
+            backup_name = f"metadata-recovery-{uuid.uuid4().hex}.json"
+            backup = journal_dir / backup_name
+            _copy_durable(path, backup)
+            before = {
+                "backup": backup_name,
+                "sha256": _digest(backup),
+                "mode": stat.S_IMODE(info.st_mode),
+            }
+        entry = {"before": before, "known_sha256": []}
+        manifest["metadata"][key] = entry
+    entry["known_sha256"] = list(dict.fromkeys(
+        entry.get("known_sha256", []) + [_digest_bytes(payload)]
+    ))
+    _atomic_json(journal_dir / "manifest.json", manifest)
+
+
 def _read_manifest(directory: Path):
     manifest_path = directory / "manifest.json"
     if (
@@ -496,7 +591,9 @@ def _read_manifest(directory: Path):
         raise ValueError("Deployment journal contains invalid recovery roots")
     for path_text in data["files"]:
         path = Path(path_text)
-        if not path.is_absolute() or not any(path.is_relative_to(root) for root in roots):
+        if not path.is_absolute() or not any(
+            path.is_relative_to(root.resolve()) for root in roots
+        ):
             raise ValueError("Deployment journal contains a destination outside configured roots")
     from src.core.config_manager import MODS_DB_FILE, PROFILES_FILE
     allowed_metadata = {
@@ -534,6 +631,11 @@ def list_deployment_transactions(database_path: Path):
                         for mod_id, value in list(manifest.get("before_mods", {}).items())[:100]
                         if isinstance(value, dict)
                     ],
+                    "recovery_copies": sum(
+                        1 for backup in directory.iterdir()
+                        if backup.is_file() and not backup.is_symlink()
+                        and backup.name.startswith(("file-", "metadata-"))
+                    ),
                     "diagnostics": list(manifest.get("diagnostics", [])),
                 })
             except Exception as exc:
@@ -570,6 +672,10 @@ def recover_deployment_transaction(path: str, database=None):
             raise RuntimeError("; ".join(errors))
         if database is not None:
             database.reload()
+            changed = database.refresh_deployed_ownership_signatures(persist=False)
+            if changed:
+                _journal_expected_database_rewrite(directory, manifest, database)
+                database.save()
         return "Deployment transaction rolled back to its recorded pre-operation state."
     finally:
         _DEPLOYMENT_OPERATION_LOCK.release()

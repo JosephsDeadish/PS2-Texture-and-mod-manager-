@@ -355,6 +355,24 @@ class MainWindow(QMainWindow):
         self._status_bar = QStatusBar()
         self._status_bar.showMessage("Ready")
         self.setStatusBar(self._status_bar)
+        from src.core.deployment_transaction import list_deployment_transactions
+        from src.core import config_manager
+        transactions, transaction_warning = list_deployment_transactions(
+            config_manager.MODS_DB_FILE,
+        )
+        pending = [
+            item for item in transactions
+            if item.get("status") in (
+                "in_progress", "rollback_in_progress", "recovery_in_progress",
+                "recovery_required", "uncertain",
+            )
+        ]
+        if pending or transaction_warning:
+            self._status_bar.showMessage(
+                f"{len(pending)} deployment transaction(s) need recovery review. "
+                "Open Backup Manager → Recovery Center."
+                + (f" {transaction_warning}" if transaction_warning else "")
+            )
 
         # Activate first nav button
         state = _main_window_state(self.config)

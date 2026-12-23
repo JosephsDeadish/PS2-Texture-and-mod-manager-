@@ -4485,16 +4485,18 @@ class RecoveryCenterDialog(QDialog):
         from src.core.backup_manager import _supports_interrupted_restore_recovery
         self._recovery_supported = _supports_interrupted_restore_recovery()
         explanation = QLabel(
-            "Restore recovery snapshots only; this does not cover deployment recovery. "
-            "Snapshots are retained. Select the original backup and use the same destination "
-            "configuration as the interrupted restore; no archive is matched automatically.\n"
+            "This center handles guarded restore snapshots and durable mod-deployment transactions. "
+            "Deployment rollback only restores recorded transaction states; external or unknown "
+            "changes are preserved for review. Restore snapshots are retained. Select the original "
+            "backup and the same destination configuration as the interrupted restore; no archive "
+            "is matched automatically.\n"
             "For manual recovery, inspect manifest.json: recovery_file entries contain prior "
             "copies; absent entries did not exist before restore. Review destinations and "
             "preserve the snapshot until recovery is verified. Do not overwrite externally changed files.\n"
-            + ("Guarded rollback is verified on Linux only. Close PCSX2 first."
+            + ("Guarded restore-snapshot rollback is verified on Linux only. Close PCSX2 first."
                if self._recovery_supported else
-               "This platform is read-only here: guarded rollback is verified only on Linux. "
-               "Inspect the snapshot and recover manually.")
+               "Restore-snapshot rollback is read-only here; it is verified only on Linux. "
+               "Deployment transaction rollback remains available when its recorded states validate.")
         )
         explanation.setWordWrap(True)
         layout.addWidget(explanation)
@@ -4502,7 +4504,7 @@ class RecoveryCenterDialog(QDialog):
         self._status.setWordWrap(True)
         self._status.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self._status)
-        layout.addWidget(QLabel("Interrupted or failed deployments:"))
+        layout.addWidget(QLabel("Deployment transaction history and recovery:"))
         self._deployment_list = QListWidget()
         self._deployment_list.setAccessibleName("Interrupted deployment transactions")
         self._deployment_list.setMaximumHeight(110)
@@ -4600,6 +4602,7 @@ class RecoveryCenterDialog(QDialog):
                 f"Status: {deployment.get('status', 'unknown')}\n"
                 f"Started: {deployment.get('created_at') or 'unknown'}\n"
                 f"Affected mods (snapshot): {mods}\n"
+                f"Recovery copies available: {deployment.get('recovery_copies', 0)}\n"
                 f"Recorded destinations:\n{files}\n\n"
                 f"Diagnostics:\n{diagnostics}\n\n"
                 "Rollback restores only file states matching this journal's recorded "
@@ -4726,6 +4729,7 @@ class RecoveryCenterDialog(QDialog):
                 self._selection_changed()
                 self._status.setText(
                     f"{len(self._snapshots)} restore snapshot(s). "
+                    f"{len(transactions)} deployment transaction(s). "
                     + ("Results limited; not all directory entries were inspected." if discovery.truncated
                        else "Select a snapshot to inspect.")
                     + (f" {transaction_warning}" if transaction_warning else "")
@@ -6553,7 +6557,16 @@ class ModProfilesDialog(QDialog):
         except Exception as exc:
             logger.warning("Could not apply profile %s: %s", name, exc)
             rollback_warnings = getattr(exc, "__notes__", [])
-            if rollback_warnings:
+            if "active profile could not be saved" in str(exc).casefold():
+                self._status_lbl.setText(
+                    "The last-used profile could not be saved; previous enabled states, "
+                    "priorities, texture choices and deployed files were restored."
+                )
+                message = (
+                    f"<p>{escape(str(exc))}</p>"
+                    "<p>The previous profile state was restored from the deployment transaction.</p>"
+                )
+            elif rollback_warnings:
                 self._status_lbl.setText(
                     "Profile application failed; rollback needs review. "
                     "Inspect Recovery Center and verify enabled states, priorities, texture "
