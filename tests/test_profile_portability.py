@@ -224,9 +224,31 @@ class ProfilePortabilityTests(unittest.TestCase):
             enabled_mods=["source-a", "missing", "source-b"],
         )
         profile.set_load_order("SLUS-00001", ["source-a", "source-b", "source-a"])
+        profile.set_priority("source-a", 5)
         self.assertEqual(profile.remap_mod_ids({"source-a": "local-a"}), 1)
         self.assertEqual(profile.enabled_mods, ["local-a", "missing", "source-b"])
         self.assertEqual(profile.get_load_order("SLUS-00001"), ["local-a", "source-b"])
+        self.assertEqual(profile.get_priority("local-a"), 5)
+
+    def test_user_choices_can_map_priority_only_ids(self):
+        profile = self.manager.create_profile("Portable")
+        profile.set_priority("source", 7)
+        choices = []
+
+        def choose(source, candidates):
+            choices.append(source)
+            return "local"
+
+        self.assertEqual(map_unmatched_profile_mods(profile, ["local"], choose), 1)
+        self.assertEqual(choices, ["source"])
+        self.assertEqual(profile.priorities, {"local": 7})
+
+    def test_remove_mod_clears_priority_even_when_not_enabled(self):
+        profile = self.manager.create_profile("Portable")
+        profile.set_priority("disabled-mod", 4)
+
+        self.assertTrue(profile.remove_mod("disabled-mod"))
+        self.assertEqual(profile.priorities, {})
 
     def test_id_mapping_rejects_colliding_targets_without_mutation(self):
         profile = self.manager.create_profile("Portable", enabled_mods=["source-a", "source-b"])

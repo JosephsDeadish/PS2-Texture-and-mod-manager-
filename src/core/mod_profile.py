@@ -137,18 +137,19 @@ class ModProfile:
 
         Returns ``True`` if removed.
         """
-        if mod_id in self.enabled_mods:
-            self.enabled_mods[:] = [item for item in self.enabled_mods if item != mod_id]
-            # Also remove from any load orders
-            for serial in list(self.load_order):
-                lo = self.load_order[serial]
-                if mod_id in lo:
-                    lo.remove(mod_id)
-                    if not lo:
-                        del self.load_order[serial]
-            self.priorities.pop(mod_id, None)
-            return True
-        return False
+        removed = mod_id in self.enabled_mods or mod_id in self.priorities
+        self.enabled_mods[:] = [item for item in self.enabled_mods if item != mod_id]
+        for serial in list(self.load_order):
+            order = self.load_order[serial]
+            if mod_id in order:
+                removed = True
+                remaining = [item for item in order if item != mod_id]
+                if remaining:
+                    self.load_order[serial] = remaining
+                else:
+                    del self.load_order[serial]
+        self.priorities.pop(mod_id, None)
+        return removed
 
     def set_load_order(self, serial: str, order: List[str]) -> None:
         """Set the load order for *serial* within this profile."""
@@ -184,8 +185,12 @@ class ModProfile:
         }
         if len(remapped_priorities) != len(self.priorities):
             raise ValueError("A mapping would collide with another saved mod priority")
+        referenced_ids = set(self.enabled_mods).union(self.priorities)
+        referenced_ids.update(
+            mod_id for order in self.load_order.values() for mod_id in order
+        )
         changed = sum(
-            1 for mod_id in self.enabled_mods
+            1 for mod_id in referenced_ids
             if mod_id in mapping and mapping[mod_id] != mod_id
         )
         self.enabled_mods = remapped_enabled
@@ -226,8 +231,13 @@ def map_unmatched_profile_mods(
     available = list(dict.fromkeys(
         mod_id for mod_id in installed_ids if isinstance(mod_id, str) and mod_id
     ))
-    missing = [mod_id for mod_id in profile.enabled_mods if mod_id not in available]
-    used = set(profile.enabled_mods).intersection(available)
+    referenced_ids = list(dict.fromkeys([
+        *profile.enabled_mods,
+        *(mod_id for order in profile.load_order.values() for mod_id in order),
+        *profile.priorities,
+    ]))
+    missing = [mod_id for mod_id in referenced_ids if mod_id not in available]
+    used = set(referenced_ids).intersection(available)
     mapping = {}
     for missing_id in missing:
         choices = [mod_id for mod_id in available if mod_id not in used]
