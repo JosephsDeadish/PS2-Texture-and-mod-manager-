@@ -1283,3 +1283,58 @@ secrets.
 Hosted Windows build and CI runs for 7d2ff88 are action_required with no jobs
 started. Approval is needed before hosted verification; no executable or
 Windows startup/shutdown result is claimed.
+
+Functional texture conflict decisions (c23fd86 and follow-up review fixes)
+-------------------------------------------------------------------------
+The existing texture comparison browser now supports manual per-file provider
+preferences. Users can select a competing pack in the existing comparison
+selector, preview the exact affected paths and provider before confirmation,
+apply the choice to multi-selected textures, and reset selected choices to
+priority-based behavior. The browser reports manual preferences, automatic
+priority winners and unavailable saved providers separately. It never writes
+to pack source files or changes PCSX2 texture identifiers.
+
+Preferences are stored atomically in the separate `data/texture_winners.json`
+file, keyed by normalized deployment-relative path and provider ID. Texture
+deployment consults this map when selecting a file and keeps its existing
+destination validation, ownership checks and atomic single-file copy. Choice
+and reset operations constrain reconciliation to the selected texture paths.
+Disabled, removed, discovered, unmanaged or non-providing entries are rejected
+as new choices; a previously saved unavailable provider remains recorded and
+priority order is the safe deployment fallback. Reset does not delete files
+when no enabled provider remains; it warns and leaves an existing output for
+review.
+
+This is not yet a recoverable global deployment transaction. If an exception
+occurs after the preference is saved, the preference remains the requested
+state and the UI tells the user deployment did not complete; a partially
+written set of multiple destinations is not globally rolled back. Existing
+ownership/recovery protections remain the guards, but transaction journal,
+cross-file rollback, interruption recovery and Recovery Center integration
+remain outstanding. Preferences are currently global, not profile-specific.
+Applying or switching profiles does not snapshot, preview or restore these
+texture decisions yet. The comparison choices are limited to enabled managed
+providers represented by the recorded conflict snapshot; disabled-provider
+discovery and fresh-index validation remain future work.
+
+Actual offscreen Qt interactions tested alternate-provider selection,
+confirmation, multi-selection, the resulting manual-preference state,
+comparison preview and unresolved/sole-provider labels. Screenshot:
+https://github.com/user-attachments/assets/c1e0ca9b-0428-47c5-b46e-8b8a0a59b6ee
+The test uses synthetic local images and does not claim Windows validation.
+
+Validation after the decision integration:
+- Focused Qt texture browser interactions: 6 passed.
+- Focused ownership, preference persistence/fallback and deployment tests:
+  32 passed.
+- Full discovery: 4,657 passed, 5 skipped, in 136.958 seconds.
+- Secret scan: no findings. CodeQL is pending for the final committed changes.
+- Windows build/runtime remains approval-blocked; no packaged executable or
+  Windows startup/shutdown verification is claimed.
+
+Remaining priorities include profile-specific decision snapshots and
+unresolved-provider remapping; validated deployment plans and global rollback/
+recovery; broader mod-priority workspace improvements; resumable downloads and
+queue recovery; and hosted Windows release verification. PS2 Texture Database
+import remains deferred until the actual versioned interchange specification
+and representative export fixtures are supplied.

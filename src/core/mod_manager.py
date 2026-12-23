@@ -754,23 +754,23 @@ class ModManager:
         return winners.get(key) if isinstance(winners, dict) else None
 
     def _get_texture_winners(self) -> Dict[str, str]:
-        getter = getattr(type(self.db), "get_texture_winners", None)
-        winners = getter(self.db) if getter else getattr(self, "_texture_winners", {})
+        getter = getattr(self.db, "get_texture_winners", None)
+        winners = getter() if callable(getter) else {}
         return dict(winners) if isinstance(winners, dict) else {}
 
     def _store_texture_winners(self, winners: Dict[str, str]):
-        setter = getattr(type(self.db), "set_texture_winners", None)
-        if setter:
-            setter(self.db, winners)
-        else:
-            self._texture_winners = dict(winners)
+        setter = getattr(self.db, "set_texture_winners", None)
+        if not callable(setter):
+            raise TypeError("Mod database does not support persistent texture winner preferences")
+        setter(winners)
 
     @staticmethod
     def _texture_source(mod: ModInfo, relative_path: str) -> Optional[Path]:
         source = Path(mod.path)
         candidate = source / relative_path if source.is_dir() else source
         if source.is_file() and (
-            source.name != Path(relative_path).name or source.is_symlink()
+            source.name != Path(relative_path).name or "/" in relative_path
+            or source.is_symlink()
         ):
             return None
         if not candidate.is_file() or candidate.is_symlink():
@@ -805,6 +805,8 @@ class ModManager:
             provider = mods_by_id.get(provider_id)
             if (
                 provider is None or not provider.enabled
+                or provider.discovered or provider.author == "Existing Installation"
+                or self._existing(provider, config)
                 or self._texture_source(provider, key) is None
             ):
                 raise ValueError(
@@ -815,14 +817,19 @@ class ModManager:
         previous = self._get_texture_winners()
         winners = dict(previous)
         winners.update(normalized)
-        self._store_texture_winners(winners)
+        try:
+            self._store_texture_winners(winners)
+        except Exception as exc:
+            raise RuntimeError("Texture preference could not be saved; deployment was not started.") from exc
         try:
             return self._reconcile_deployment(
                 list(providers.values()), config, only_texture_paths=set(normalized)
             )
-        except Exception:
-            self._store_texture_winners(previous)
-            raise
+        except Exception as exc:
+            raise RuntimeError(
+                "Texture preferences were saved, but deployment did not complete. "
+                "Retry the decision after resolving the reported error."
+            ) from exc
 
     @_deployment_operation
     def reset_texture_winner(
@@ -850,20 +857,35 @@ class ModManager:
         winners = dict(previous)
         for key in changed:
             del winners[key]
-        self._store_texture_winners(winners)
-        sources = [mod for mod in self.db.by_type(ModType.TEXTURE_PACK) if any(
+        try:
+            self._store_texture_winners(winners)
+        except Exception as exc:
+            raise RuntimeError("Texture preference could not be saved; deployment was not started.") from exc
+        sources = [mod for mod in self.db.by_type(ModType.TEXTURE_PACK) if mod.enabled and any(
             self._texture_source(mod, key) is not None for key in changed
         )]
         if not sources:
+            target = _cfg.get_data_dir()
+            if config is not None:
+                from src.core.pcsx2_layout import get_deploy_path
+                configured = get_deploy_path(config, ModType.TEXTURE_PACK)
+                if configured:
+                    target = Path(configured)
             return 0, [
-                f"Texture preference reset; no installed provider remains for {key}."
+                f"Texture preference reset; no enabled provider remains for {key}."
+                + (
+                    f" An existing output was left untouched for review: {Path(target) / key}."
+                    if (Path(target) / key).exists() else ""
+                )
                 for key in sorted(changed)
             ]
         try:
             return self._reconcile_deployment(sources, config, only_texture_paths=changed)
-        except Exception:
-            self._store_texture_winners(previous)
-            raise
+        except Exception as exc:
+            raise RuntimeError(
+                "Texture preferences were reset, but deployment did not complete. "
+                "Retry the reset after resolving the reported error."
+            ) from exc
 
     def _begin_deployment(self):
         if self._deployment_depth == 0:
@@ -1470,6 +1492,10 @@ class ModManager:
         safe_mods = []
         for mod in mods:
             if self._existing(mod, roots=live_roots):
+                if only_texture_paths is not None and mod.mod_type == ModType.TEXTURE_PACK:
+                    warnings.append(
+                        f"Texture provider '{mod.name}' is existing PCSX2 content and cannot be managed."
+                    )
                 continue
             source = Path(mod.path).resolve()
             if any(root.is_relative_to(source) for root in live_roots):
@@ -2273,10 +2299,7 @@ class ModManager:
             for file in files:
                 dest = target / (file.relative_to(src) if src.is_dir() else file.name)
                 outputs.setdefault(dest, []).append((mod, file))
-        getter = getattr(type(self.db), "get_texture_winners", None)
-        manual_winners = getter(self.db) if getter else getattr(self, "_texture_winners", {})
-        if not isinstance(manual_winners, dict):
-            manual_winners = {}
+        manual_winners = self._get_texture_winners()
         deployed_mods = set()
         for dest, candidates in outputs.items():
             mod, file = candidates[0]

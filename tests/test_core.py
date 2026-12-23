@@ -6278,6 +6278,11 @@ class TestManagedConflictDeployment(unittest.TestCase):
         self.db.all.side_effect = lambda: list(self.mods)
         self.db.by_type.side_effect = lambda kind: [mod for mod in self.mods if mod.mod_type == kind]
         self.db.get.side_effect = lambda mid: next((mod for mod in self.mods if mod.id == mid), None)
+        self.texture_winners = {}
+        self.db.get_texture_winners.side_effect = lambda: dict(self.texture_winners)
+        self.db.set_texture_winners.side_effect = lambda winners: (
+            self.texture_winners.clear(), self.texture_winners.update(winners)
+        )
         self.manager = ModManager(self.db)
         self.config = AppConfig(textures_path=str(self.target))
 
@@ -6386,6 +6391,38 @@ class TestManagedConflictDeployment(unittest.TestCase):
             self.manager.set_texture_winner("shared.png", "0", self.config)
         with self.assertRaisesRegex(ValueError, "unavailable"):
             self.manager.set_texture_winner("shared.png", "removed", self.config)
+        self.mods[1].discovered = True
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            self.manager.set_texture_winner("shared.png", "1", self.config)
+        single_file = self.root / "single.png"
+        single_file.write_text("single", encoding="utf-8")
+        single = ModInfo("single", "Single", ModType.TEXTURE_PACK, str(single_file))
+        single.enabled = True
+        self.mods.append(single)
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            self.manager.set_texture_winner("nested/single.png", "single", self.config)
+
+    def test_reset_does_not_undeploy_disabled_provider_unrelated_outputs(self):
+        self.manager.deploy(ModType.TEXTURE_PACK, str(self.target))
+        orphan = self.target / "orphan.png"
+        orphan.write_text("still owned", encoding="utf-8")
+        self.mods[0].enabled = False
+        self.mods[0].deployed_files[str(orphan.resolve())] = {
+            "stat": self.manager._signature(orphan),
+            "sources": [],
+        }
+        self.manager._store_texture_winners({"shared.png": "0"})
+        _count, warnings = self.manager.reset_texture_winner("shared.png", self.config)
+        self.assertEqual(warnings, [])
+        self.assertEqual(orphan.read_text(encoding="utf-8"), "still owned")
+
+    def test_unavailable_saved_texture_winner_falls_back_to_priority(self):
+        self.manager._store_texture_winners({"shared.png": "removed"})
+        count, warnings = self.manager.deploy(ModType.TEXTURE_PACK, str(self.target))
+        self.assertGreater(count, 0)
+        self.assertEqual(warnings, [])
+        self.assertEqual((self.target / "shared.png").read_text(encoding="utf-8"), "pack2")
+        self.assertEqual(self.manager.get_texture_winner("shared.png"), "removed")
 
     def test_batch_priority_updates_persist_and_reconcile_once(self):
         self.manager.deploy(ModType.TEXTURE_PACK, str(self.target))

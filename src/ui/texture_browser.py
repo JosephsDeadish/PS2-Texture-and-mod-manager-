@@ -657,29 +657,36 @@ class TexturePackBrowserDialog(QDialog):
                 item.data(Qt.ItemDataRole.UserRole)
                 for item in self._table.selectedItems() if item.column() == 0
             )
-        if self._selected_path:
-            selected_paths.add(self._selected_path)
         return [
             record for record in self._records
-            if record.path in selected_paths and len(self._providers(record)) > 1
+            if record.path in selected_paths
         ]
 
     def _conflict_status(self, record):
         providers = self._providers(record)
         key = self._conflict_key(record)
         saved = self.manager.get_texture_winner(key) if self.manager and key else None
-        if len(providers) < 2 and not saved:
-            return ""
-        if saved and saved not in {provider[0] for provider in providers}:
-            mod = self.manager.db.get(saved)
-            label = mod.name if mod else saved
-            return f"Unresolved manual winner: {label} unavailable · automatic priority fallback"
-        if len(providers) < 2:
-            return ""
-        if saved:
+        if not saved:
+            if len(providers) < 2:
+                return ""
+        else:
+            saved_mod = self.manager.db.get(saved)
+            saved_source = (
+                self.manager._texture_source(saved_mod, key)
+                if saved_mod and saved_mod.enabled
+                and not getattr(saved_mod, "discovered", False)
+                and getattr(saved_mod, "author", "") != "Existing Installation"
+                else None
+            )
+            if saved_source is None:
+                label = saved_mod.name if saved_mod else saved
+                return f"Unresolved manual preference: {label} unavailable · automatic priority fallback"
             winner = next((provider for provider in providers if provider[0] == saved), None)
             if winner:
                 return f"Manual preference: {winner[1]} · {len(providers)} enabled providers"
+            return f"Manual preference: {saved_mod.name} · no active competing provider"
+        if len(providers) < 2:
+            return ""
         leader = providers[0]
         role = "Priority leader" if leader[0] == self.mod.id else f"Priority leader: {leader[1]}"
         return f"Automatic priority winner: {role} · {len(providers)} enabled providers"
@@ -688,18 +695,29 @@ class TexturePackBrowserDialog(QDialog):
         provider_id = self._comparison.currentData(Qt.ItemDataRole.UserRole + 1)
         provider = self.manager.db.get(provider_id) if self.manager and provider_id else None
         records = self._selected_records_for_decision()
-        if not records or not provider:
+        if not provider:
+            return
+        if not records:
+            from PyQt6.QtWidgets import QMessageBox
+            QMessageBox.information(self, "No textures selected", "Select one or more textures to change.")
             return
         choices = {}
         skipped = []
         for record in records:
             key = self._conflict_key(record)
+            if len(self._providers(record)) < 2:
+                skipped.append(key)
+                continue
             source = self.manager._texture_source(provider, key)
             if source is not None:
                 choices[key] = provider_id
             else:
                 skipped.append(key)
         if not choices:
+            QMessageBox.information(
+                self, "No applicable texture decisions",
+                "The selected provider does not compete for any selected texture.",
+            )
             return
         preview = "\n".join(f"  {key} → {provider.name}" for key in list(choices)[:12])
         if len(choices) > 12:
@@ -720,7 +738,8 @@ class TexturePackBrowserDialog(QDialog):
         try:
             _count, warnings = self.manager.set_texture_winners(choices, self.config)
         except Exception as exc:
-            QMessageBox.warning(self, "Texture winner not applied", str(exc))
+            self._show_selected()
+            QMessageBox.warning(self, "Texture decision not completed", str(exc))
             return
         self._show_selected()
         self._refresh_conflict_cells()
@@ -730,7 +749,10 @@ class TexturePackBrowserDialog(QDialog):
                 "\n".join(warnings),
             )
         else:
-            QMessageBox.information(self, "Texture winner applied", f"{provider.name} now wins {key}.")
+            QMessageBox.information(
+                self, "Texture winner applied",
+                f"{len(choices)} selected texture(s) now prefer {provider.name}.",
+            )
 
     def _reset_texture_winner(self):
         keys = [
@@ -739,7 +761,11 @@ class TexturePackBrowserDialog(QDialog):
             if self._conflict_key(record)
             and self.manager.get_texture_winner(self._conflict_key(record))
         ]
-        if not keys or not self.manager:
+        if not self.manager:
+            return
+        if not keys:
+            from PyQt6.QtWidgets import QMessageBox
+            QMessageBox.information(self, "No texture choices selected", "Select textures with saved choices to reset.")
             return
         from PyQt6.QtWidgets import QMessageBox
         answer = QMessageBox.question(
@@ -753,7 +779,8 @@ class TexturePackBrowserDialog(QDialog):
         try:
             _count, warnings = self.manager.reset_texture_winners(keys, self.config)
         except Exception as exc:
-            QMessageBox.warning(self, "Texture winner not reset", str(exc))
+            self._show_selected()
+            QMessageBox.warning(self, "Texture decision not completed", str(exc))
             return
         self._show_selected()
         self._refresh_conflict_cells()
@@ -778,9 +805,15 @@ class TexturePackBrowserDialog(QDialog):
         providers = self._providers(record)
         key = self._conflict_key(record)
         saved = self.manager.get_texture_winner(key) if self.manager and key else None
-        if saved and saved not in {provider[0] for provider in providers}:
-            return "Unresolved choice"
         if saved:
+            mod = self.manager.db.get(saved)
+            available = (
+                mod and mod.enabled and not getattr(mod, "discovered", False)
+                and getattr(mod, "author", "") != "Existing Installation"
+                and self.manager._texture_source(mod, key) is not None
+            )
+            if not available:
+                return "Unresolved choice"
             return "Manual preference"
         if len(providers) < 2:
             return "—"

@@ -219,6 +219,24 @@ class TextureBrowserQtTests(unittest.TestCase):
                 self.assertEqual(dialog._conflict_table_label(second), "—")
                 dialog._gallery.setCurrentRow(0)
                 self.assertEqual(dialog._comparison.count(), 3)
+                dialog.manager = SimpleNamespace(
+                    get_texture_winner=lambda key: (
+                        "removed-provider" if key.startswith("game-a") else "pack-b"
+                    ),
+                    db=SimpleNamespace(get=lambda provider_id: (
+                        SimpleNamespace(
+                            id="pack-b", name="Pack B", path=str(root), enabled=True,
+                            discovered=False, author="Creator",
+                        ) if provider_id == "pack-b" else None
+                    )),
+                    _texture_source=lambda provider, key: (
+                        Path(provider.path) / key
+                        if (Path(provider.path) / key).is_file() else None
+                    ),
+                )
+                self.assertIn("Unresolved manual preference", dialog._conflict_status(first))
+                self.assertIn("Manual preference: Pack B", dialog._conflict_status(second))
+                self.assertEqual(dialog._conflict_table_label(second), "Manual preference")
             finally:
                 dialog.close()
 
@@ -231,6 +249,8 @@ class TextureBrowserQtTests(unittest.TestCase):
             alternate_root.mkdir()
             self._write_png(current_root / "shared.png", "red")
             self._write_png(alternate_root / "shared.png", "blue")
+            self._write_png(current_root / "shared-too.png", "red")
+            self._write_png(alternate_root / "shared-too.png", "blue")
             current = SimpleNamespace(
                 id="current", name="Current", path=str(current_root),
                 game_id="", mod_type=ModType.TEXTURE_PACK,
@@ -261,21 +281,28 @@ class TextureBrowserQtTests(unittest.TestCase):
 
             manager = Manager()
             dialog = TexturePackBrowserDialog(
-                current, conflicts={"shared.png": [
-                    ("current", "Current", 1, str(current_root / "shared.png")),
-                    ("alternate", "Alternate", 0, str(alternate_root / "shared.png")),
-                ]}, manager=manager,
+                current, conflicts={
+                    key: [
+                        ("current", "Current", 1, str(current_root / key)),
+                        ("alternate", "Alternate", 0, str(alternate_root / key)),
+                    ]
+                    for key in ("shared.png", "shared-too.png")
+                }, manager=manager,
             )
             dialog.show()
             try:
-                self.assertTrue(self._wait_until(lambda: len(dialog._records) == 1))
+                self.assertTrue(self._wait_until(lambda: len(dialog._records) == 2))
                 dialog._gallery.setCurrentRow(0)
+                dialog._gallery.item(1).setSelected(True)
                 dialog._comparison.setCurrentIndex(1)
                 with patch("PyQt6.QtWidgets.QMessageBox.question", return_value=
                            QMessageBox.StandardButton.Yes), \
                      patch("PyQt6.QtWidgets.QMessageBox.information"):
                     dialog._choose_winner.click()
-                self.assertEqual(manager.choices, {"shared.png": "alternate"})
+                self.assertEqual(
+                    manager.choices,
+                    {"shared.png": "alternate", "shared-too.png": "alternate"},
+                )
                 self.assertIn("Manual preference: Alternate", dialog._conflict_label.text())
             finally:
                 dialog.close()

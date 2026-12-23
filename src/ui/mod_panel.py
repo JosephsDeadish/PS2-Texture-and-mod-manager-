@@ -971,7 +971,11 @@ class ModPanel(BasePanel):
             return
         conflicts = {}
         ordered_mods = self.db.by_type(ModType.TEXTURE_PACK)
-        mods_by_id = {item.id: item for item in ordered_mods}
+        mods_by_id = {
+            item.id: item for item in ordered_mods
+            if not getattr(item, "discovered", False)
+            and getattr(item, "author", "") != "Existing Installation"
+        }
         order = {item.id: index for index, item in enumerate(ordered_mods)}
         try:
             for conflict in self.manager.detect_conflicts(ModType.TEXTURE_PACK):
