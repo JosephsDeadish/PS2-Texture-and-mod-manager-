@@ -758,11 +758,113 @@ class ModManager:
         winners = getter() if callable(getter) else {}
         return dict(winners) if isinstance(winners, dict) else {}
 
+    def get_texture_winners(self) -> Dict[str, str]:
+        """Return a detached snapshot of all saved texture provider choices."""
+        return self._get_texture_winners()
+
     def _store_texture_winners(self, winners: Dict[str, str]):
         setter = getattr(self.db, "set_texture_winners", None)
         if not callable(setter):
             raise TypeError("Mod database does not support persistent texture winner preferences")
         setter(winners)
+
+    @staticmethod
+    def _sync_active_profile_texture_winners(winners: Dict[str, str]):
+        """Keep the active profile snapshot aligned with texture-browser edits."""
+        from src.core.config_manager import PROFILES_FILE
+        from src.core.mod_profile import ModProfileManager
+
+        path = Path(PROFILES_FILE)
+        if not path.exists():
+            return
+        profiles = ModProfileManager(str(path))
+        if profiles.load_error:
+            raise ValueError(f"Could not update active profile texture choices: {profiles.load_error}")
+        active = profiles.get_active()
+        if active is None:
+            return
+        active.texture_winners = dict(winners)
+        profiles.save()
+
+    def _store_texture_winners_and_profile(
+        self, winners: Dict[str, str], previous: Dict[str, str],
+    ):
+        self._store_texture_winners(winners)
+        try:
+            self._sync_active_profile_texture_winners(winners)
+        except Exception as exc:
+            try:
+                self._store_texture_winners(previous)
+            except Exception as rollback_exc:
+                raise RuntimeError(
+                    "Texture choices were saved, but updating the active profile failed "
+                    "and the global preference rollback also failed."
+                ) from rollback_exc
+            raise RuntimeError(
+                "Active profile texture choices could not be saved; prior choices were restored."
+            ) from exc
+
+    @staticmethod
+    def _validate_texture_winner_snapshot(winners: Dict[str, str]) -> Dict[str, str]:
+        if not isinstance(winners, dict):
+            raise ValueError("Texture winners must be a mapping")
+        normalized = {}
+        for key, provider_id in winners.items():
+            normalized_key = _normalise_texture_key(key)
+            if not isinstance(provider_id, str) or not provider_id:
+                raise ValueError("Texture winner provider IDs must be non-empty strings")
+            normalized[normalized_key] = provider_id
+        return normalized
+
+    @_deployment_operation
+    def apply_texture_winner_snapshot(
+        self, winners: Dict[str, str], config=None,
+    ) -> Tuple[int, List[str]]:
+        """Replace effective texture choices and reconcile every changed texture path.
+
+        Unavailable provider IDs remain saved as unresolved preferences; the
+        deployment selector safely falls back to the enabled priority winner.
+        """
+        normalized = self._validate_texture_winner_snapshot(winners)
+        previous = self._get_texture_winners()
+        changed = {
+            key for key in set(previous) | set(normalized)
+            if previous.get(key) != normalized.get(key)
+        }
+        if not changed:
+            return 0, []
+        try:
+            self._store_texture_winners(normalized)
+        except Exception as exc:
+            raise RuntimeError("Profile texture choices could not be saved; deployment was not started.") from exc
+        if config is None:
+            return 0, []
+        providers = [
+            mod for mod in self.db.by_type(ModType.TEXTURE_PACK)
+            if mod.enabled and not getattr(mod, "discovered", False)
+            and getattr(mod, "author", "") != "Existing Installation"
+            and any(self._texture_source(mod, key) is not None for key in changed)
+        ]
+        covered = {
+            key for key in changed
+            if any(self._texture_source(mod, key) is not None for mod in providers)
+        }
+        warnings = [
+            f"No enabled managed texture provider remains for {key}; the existing output was left for review."
+            for key in sorted(changed - covered)
+        ]
+        if not providers:
+            return 0, warnings
+        try:
+            count, notices = self._reconcile_deployment(
+                providers, config, only_texture_paths=changed,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                "Profile texture preferences were saved, but deployment did not complete. "
+                "Retry the profile after resolving the reported error."
+            ) from exc
+        return count, list(dict.fromkeys(warnings + notices))
 
     @staticmethod
     def _texture_source(mod: ModInfo, relative_path: str) -> Optional[Path]:
@@ -818,7 +920,7 @@ class ModManager:
         winners = dict(previous)
         winners.update(normalized)
         try:
-            self._store_texture_winners(winners)
+            self._store_texture_winners_and_profile(winners, previous)
         except Exception as exc:
             raise RuntimeError("Texture preference could not be saved; deployment was not started.") from exc
         try:
@@ -858,7 +960,7 @@ class ModManager:
         for key in changed:
             del winners[key]
         try:
-            self._store_texture_winners(winners)
+            self._store_texture_winners_and_profile(winners, previous)
         except Exception as exc:
             raise RuntimeError("Texture preference could not be saved; deployment was not started.") from exc
         sources = [mod for mod in self.db.by_type(ModType.TEXTURE_PACK) if mod.enabled and any(

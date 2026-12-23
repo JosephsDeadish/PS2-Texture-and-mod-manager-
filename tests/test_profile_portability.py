@@ -127,6 +127,7 @@ class ProfilePortabilityTests(unittest.TestCase):
         )
         profile.set_load_order("SLUS-00001", ["mod-a", "mod-b"])
         profile.set_priority("mod-a", 12)
+        profile.texture_winners = {"SLUS-00001/replacements/eyes.png": "mod-b"}
         self.manager.set_active(profile.name)
         export = self.root / "portable.ps2profile.json"
         self.manager.export_profile(profile.name, str(export))
@@ -138,23 +139,48 @@ class ProfilePortabilityTests(unittest.TestCase):
         self.assertEqual(imported.enabled_mods, ["mod-a", "mod-b"])
         self.assertEqual(imported.get_load_order("SLUS-00001"), ["mod-a", "mod-b"])
         self.assertEqual(imported.get_priority("mod-a"), 12)
+        self.assertEqual(
+            imported.texture_winners,
+            {"SLUS-00001/replacements/eyes.png": "mod-b"},
+        )
         self.assertIsNone(imported_manager.get_active())
 
     def test_priority_snapshots_round_trip_duplicate_and_remap(self):
         profile = self.manager.create_profile("HD", enabled_mods=["source", "other"])
         profile.set_priority("source", 25)
         profile.set_priority("other", -3)
+        profile.texture_winners = {"SLUS-00001/replacements/body.png": "source"}
         clone = self.manager.duplicate_profile("HD", "Copy")
         self.assertEqual(clone.priorities, {"source": 25, "other": -3})
+        self.assertEqual(
+            clone.texture_winners,
+            {"SLUS-00001/replacements/body.png": "source"},
+        )
 
         self.assertEqual(clone.remap_mod_ids({"source": "local"}), 1)
         self.assertEqual(clone.priorities, {"local": 25, "other": -3})
+        self.assertEqual(
+            clone.texture_winners,
+            {"SLUS-00001/replacements/body.png": "local"},
+        )
+        self.assertEqual(
+            clone.compare_texture_winners(profile),
+            {"SLUS-00001/replacements/body.png": ("local", "source")},
+        )
         clone.remove_mod("local")
         self.assertEqual(clone.priorities, {"other": -3})
+        self.assertEqual(
+            clone.texture_winners,
+            {"SLUS-00001/replacements/body.png": "local"},
+        )
 
         self.manager.save()
         loaded = ModProfileManager(str(self.root / "profiles.json"))
         self.assertEqual(loaded.get_profile("HD").get_priority("source"), 25)
+        self.assertEqual(
+            loaded.get_profile("HD").texture_winners,
+            {"SLUS-00001/replacements/body.png": "source"},
+        )
 
     def test_invalid_priorities_are_rejected_without_overwriting_profiles(self):
         for priorities in ([], {"mod": True}, {"": 4}, {"mod": "high"}):
@@ -172,6 +198,36 @@ class ProfilePortabilityTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Priorities"):
                     self.manager.import_profile(str(source))
                 self.assertEqual(self.manager.list_profiles(), [])
+
+    def test_import_rejects_unsafe_texture_decisions(self):
+        for choices in (
+            {"../outside.png": "pack"},
+            {"textures\\body.png": "pack"},
+            {"textures/body.png": ""},
+        ):
+            with self.subTest(choices=choices):
+                source = self.root / "invalid.json"
+                source.write_text(json.dumps({
+                    "format": "ps2-mod-manager-profile",
+                    "version": 1,
+                    "profile": {
+                        "name": "Bad", "description": "",
+                        "enabled_mods": [], "load_order": {},
+                        "texture_winners": choices,
+                    },
+                }), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Texture winner"):
+                    self.manager.import_profile(str(source))
+                self.assertEqual(self.manager.list_profiles(), [])
+
+    def test_legacy_profile_omits_texture_snapshot_until_migrated(self):
+        profile = self.manager.create_profile("Legacy")
+        self.assertIsNone(profile.texture_winners)
+        self.manager.save()
+        stored = json.loads((self.root / "profiles.json").read_text())
+        self.assertNotIn("texture_winners", stored["profiles"]["Legacy"])
+        loaded = ModProfileManager(str(self.root / "profiles.json"))
+        self.assertIsNone(loaded.get_profile("Legacy").texture_winners)
 
     def test_export_refuses_to_overwrite_existing_file(self):
         self.manager.create_profile("HD")
@@ -242,6 +298,22 @@ class ProfilePortabilityTests(unittest.TestCase):
         self.assertEqual(map_unmatched_profile_mods(profile, ["local"], choose), 1)
         self.assertEqual(choices, ["source"])
         self.assertEqual(profile.priorities, {"local": 7})
+
+    def test_user_choices_can_map_texture_provider_only_ids(self):
+        profile = self.manager.create_profile("Portable")
+        profile.texture_winners = {"shared.png": "source-provider"}
+        choices = []
+
+        def choose(source, candidates):
+            choices.append((source, list(candidates)))
+            return "local-provider"
+
+        self.assertEqual(
+            map_unmatched_profile_mods(profile, ["local-provider"], choose),
+            1,
+        )
+        self.assertEqual(choices, [("source-provider", ["local-provider"])])
+        self.assertEqual(profile.texture_winners, {"shared.png": "local-provider"})
 
     def test_remove_mod_clears_priority_even_when_not_enabled(self):
         profile = self.manager.create_profile("Portable")

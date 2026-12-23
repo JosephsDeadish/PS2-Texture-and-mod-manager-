@@ -53,9 +53,30 @@ import os
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from pathlib import PurePosixPath
 from typing import Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
+
+def _profile_texture_winners(value) -> Optional[Dict[str, str]]:
+    """Validate path-to-provider decisions while preserving unavailable provider IDs."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("Texture winners must map relative texture paths to provider IDs")
+    winners = {}
+    for key, provider_id in value.items():
+        if (
+            not isinstance(key, str) or not key or "\\" in key or "\x00" in key
+            or PurePosixPath(key).is_absolute()
+            or any(part in ("", ".", "..") for part in key.split("/"))
+        ):
+            raise ValueError("Texture winner paths must be safe relative POSIX paths")
+        if not isinstance(provider_id, str) or not provider_id:
+            raise ValueError("Texture winner provider IDs must be non-empty strings")
+        winners[PurePosixPath(key).as_posix()] = provider_id
+    return winners
 
 
 # ---------------------------------------------------------------------------
@@ -79,6 +100,9 @@ class ModProfile:
         Items are ordered from lowest priority (index 0) to highest.
     priorities:
         Optional saved global deployment priorities: ``{mod_id: integer}``.
+    texture_winners:
+        Optional per-deployment-relative-path provider preferences. ``None``
+        denotes a legacy profile that has not yet been migrated.
     """
 
     name: str
@@ -86,14 +110,18 @@ class ModProfile:
     enabled_mods: List[str] = field(default_factory=list)
     load_order: Dict[str, List[str]] = field(default_factory=dict)
     priorities: Dict[str, int] = field(default_factory=dict)
+    texture_winners: Optional[Dict[str, str]] = None
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "description": self.description,
             "enabled_mods": list(self.enabled_mods),
             "load_order": {k: list(v) for k, v in self.load_order.items()},
             "priorities": dict(self.priorities),
         }
+        if self.texture_winners is not None:
+            data["texture_winners"] = dict(self.texture_winners)
+        return data
 
     @classmethod
     def from_dict(cls, name: str, data: dict) -> "ModProfile":
@@ -106,6 +134,7 @@ class ModProfile:
         priorities = data.get("priorities", {})
         if not isinstance(priorities, dict):
             priorities = {}
+        texture_winners = data.get("texture_winners")
         return cls(
             name=name,
             description=str(data.get("description", "")),
@@ -116,6 +145,7 @@ class ModProfile:
                 mod_id: priority for mod_id, priority in priorities.items()
                 if isinstance(mod_id, str) and mod_id and type(priority) is int
             },
+            texture_winners=_profile_texture_winners(texture_winners),
         )
 
     def is_mod_enabled(self, mod_id: str) -> bool:
@@ -185,7 +215,16 @@ class ModProfile:
         }
         if len(remapped_priorities) != len(self.priorities):
             raise ValueError("A mapping would collide with another saved mod priority")
+        remapped_texture_winners = (
+            {
+                path: mapping.get(provider_id, provider_id)
+                for path, provider_id in self.texture_winners.items()
+            }
+            if self.texture_winners is not None else None
+        )
         referenced_ids = set(self.enabled_mods).union(self.priorities)
+        if self.texture_winners:
+            referenced_ids.update(self.texture_winners.values())
         referenced_ids.update(
             mod_id for order in self.load_order.values() for mod_id in order
         )
@@ -199,7 +238,18 @@ class ModProfile:
             for serial, order in self.load_order.items()
         }
         self.priorities = remapped_priorities
+        self.texture_winners = remapped_texture_winners
         return changed
+
+    def compare_texture_winners(self, other: "ModProfile") -> Dict[str, tuple]:
+        """Return changed texture paths mapped to (this provider, other provider)."""
+        left = self.texture_winners or {}
+        right = other.texture_winners or {}
+        return {
+            path: (left.get(path), right.get(path))
+            for path in sorted(set(left) | set(right))
+            if left.get(path) != right.get(path)
+        }
 
     def get_load_order(self, serial: str) -> List[str]:
         """Return the load order for *serial* (copy, or ``[]`` if unset)."""
@@ -235,6 +285,7 @@ def map_unmatched_profile_mods(
         *profile.enabled_mods,
         *(mod_id for order in profile.load_order.values() for mod_id in order),
         *profile.priorities,
+        *(profile.texture_winners.values() if profile.texture_winners else ()),
     ]))
     missing = [mod_id for mod_id in referenced_ids if mod_id not in available]
     used = set(referenced_ids).intersection(available)
@@ -316,6 +367,8 @@ class ModProfileManager:
                     for mod_id, priority in priorities.items()
                 ):
                     raise ValueError(f"profile {pname!r} has invalid mod priorities")
+                if "texture_winners" in pdata:
+                    _profile_texture_winners(pdata["texture_winners"])
                 loaded[pname] = ModProfile.from_dict(pname, pdata)
             active = raw.get("active_profile")
             if active is not None and not isinstance(active, str):
@@ -409,6 +462,7 @@ class ModProfileManager:
         enabled = data.get("enabled_mods", [])
         load_order = data.get("load_order", {})
         priorities = data.get("priorities", {})
+        texture_winners = data.get("texture_winners")
         if not isinstance(name, str) or not name.strip():
             raise ValueError("Profile name must be a non-empty string")
         if not isinstance(description, str):
@@ -427,6 +481,10 @@ class ModProfileManager:
             for mod_id, priority in priorities.items()
         ):
             raise ValueError("Priorities must map non-empty mod IDs to integer priorities")
+        try:
+            _profile_texture_winners(texture_winners)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
         name = name.strip()
         if name in self._profiles:
             raise ValueError(f"Profile already exists: {name!r}")
@@ -435,6 +493,7 @@ class ModProfileManager:
             "enabled_mods": enabled,
             "load_order": load_order,
             "priorities": priorities,
+            "texture_winners": texture_winners,
         })
         self._profiles[name] = profile
         return profile
@@ -600,6 +659,10 @@ class ModProfileManager:
             enabled_mods=list(source.enabled_mods),
             load_order={k: list(v) for k, v in source.load_order.items()},
             priorities=dict(source.priorities),
+            texture_winners=(
+                dict(source.texture_winners)
+                if source.texture_winners is not None else None
+            ),
         )
         self._profiles[new_name] = clone
         return clone

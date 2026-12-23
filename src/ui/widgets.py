@@ -5939,6 +5939,50 @@ class ModProfilesDialog(QDialog):
         missing = set(priorities).difference(mods)
         return changes, missing
 
+    def _profile_texture_preview(self, profile):
+        from src.core.mod_manager import ModManager
+
+        db = self.__dict__.get("_db")
+        if db is None:
+            current = {}
+            mods = {}
+        else:
+            getter = getattr(db, "get_texture_winners", None)
+            current = getter() if callable(getter) else {}
+            mods = {mod.id: mod for mod in db.all()}
+        if not isinstance(current, dict):
+            current = {}
+        saved = getattr(profile, "texture_winners", None)
+        desired = dict(saved) if isinstance(saved, dict) else dict(current)
+        changed = {
+            path: (current.get(path), desired.get(path))
+            for path in sorted(set(current) | set(desired))
+            if current.get(path) != desired.get(path)
+        }
+        enabled = set(profile.enabled_mods)
+        unresolved = {}
+        for path, provider_id in desired.items():
+            provider = mods.get(provider_id)
+            if (
+                provider is None or provider_id not in enabled
+                or getattr(getattr(provider, "mod_type", None), "value", None) != "texture_pack"
+                or ModManager._texture_source(provider, path) is None
+            ):
+                unresolved[path] = provider_id
+        return current, desired, changed, unresolved
+
+    @staticmethod
+    def _profile_texture_change_names(changes, limit=5):
+        labels = [
+            f"{path}: {before or 'priority'} → {after or 'priority'}"
+            for path, (before, after) in changes.items()
+        ]
+        if not labels:
+            return "none"
+        if len(labels) > limit:
+            return f"{'; '.join(labels[:limit])}; and {len(labels) - limit} more"
+        return "; ".join(labels)
+
     @staticmethod
     def _profile_priority_names(changes, limit=5):
         labels = [
@@ -6018,12 +6062,33 @@ class ModProfilesDialog(QDialog):
                     "Save-file flags only: live memory cards are never copied or removed.",
                 ))
                 priority_changes, missing_priorities = self._profile_priority_preview(profile)
+                _current_winners, _desired_winners, texture_changes, unresolved_winners = (
+                    ModProfilesDialog._profile_texture_preview(self, profile)
+                )
                 lines.extend((
                     f"Priority changes: {len(priority_changes)}; "
                     f"{len(missing_priorities)} saved priority target(s) missing.",
                     f"Will change priorities: "
                     f"{ModProfilesDialog._profile_priority_names(priority_changes)}.",
+                    f"Texture preference changes: {len(texture_changes)}; "
+                    f"{len(unresolved_winners)} provider preference(s) unresolved.",
+                    f"Will change texture choices: "
+                    f"{ModProfilesDialog._profile_texture_change_names(texture_changes)}.",
                 ))
+                active_profile = self._pm.get_active()
+                compare_texture_winners = getattr(profile, "compare_texture_winners", None)
+                if (
+                    active_profile and isinstance(getattr(active_profile, "name", None), str)
+                    and active_profile.name != profile.name
+                    and callable(compare_texture_winners)
+                ):
+                    profile_differences = compare_texture_winners(active_profile)
+                    lines.append(
+                        f"Texture decisions differ from active profile "
+                        f"'{active_profile.name}': {len(profile_differences)}."
+                    )
+                if unresolved_winners:
+                    lines.append("Unresolved texture providers are retained; deployment uses normal priority fallback.")
                 if getattr(profile, "priorities", {}) and not priority_changes:
                     lines.append("Saved priorities already match installed mods.")
                 if not to_enable and not to_disable:
@@ -6057,7 +6122,7 @@ class ModProfilesDialog(QDialog):
             reply = QMessageBox.question(
                 self, "Overwrite Profile",
                 f"<p>Replace the saved enabled mods and deployment priorities for "
-                f"'{escape(name)}' with the current state?</p>",
+                f"'{escape(name)}' with the current state, including individual texture choices?</p>",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -6074,6 +6139,10 @@ class ModProfilesDialog(QDialog):
         # Snapshot the current mod enable state
         all_mods = self._db.all()
         enabled_ids = [m.id for m in all_mods if m.enabled]
+        winner_getter = getattr(self._db, "get_texture_winners", None)
+        texture_winners = winner_getter() if callable(winner_getter) else {}
+        if not isinstance(texture_winners, dict):
+            texture_winners = {}
         priorities = {
             mod.id: mod.priority for mod in all_mods
             if isinstance(getattr(mod, "priority", None), int)
@@ -6086,9 +6155,12 @@ class ModProfilesDialog(QDialog):
                 profile.enabled_mods = enabled_ids
                 profile.description = desc.strip()
                 profile.priorities = priorities
+                profile.texture_winners = dict(texture_winners)
             else:
                 manager.create_profile(name, description=desc.strip(), enabled_mods=enabled_ids)
-                manager.get_profile(name).priorities = priorities
+                saved = manager.get_profile(name)
+                saved.priorities = priorities
+                saved.texture_winners = dict(texture_winners)
             manager.set_active(name)
         self._persist_profiles(update, name, f"Saved profile '{name}'.")
 
@@ -6132,9 +6204,14 @@ class ModProfilesDialog(QDialog):
         self._refresh(profile.name)
         installed_ids = {mod.id for mod in self._db.all()}
         missing_count = len(set(profile.enabled_mods).difference(installed_ids))
+        missing_decision_providers = (
+            set(profile.texture_winners.values()).difference(installed_ids)
+            if profile.texture_winners is not None else set()
+        )
         self._status_lbl.setText(
             f"Imported '{profile.name}'. Explicitly mapped {mapped} mod(s); "
-            f"{missing_count} saved mod(s) remain unmatched. Review the profile before applying."
+            f"{missing_count} saved mod(s) and {len(missing_decision_providers)} "
+            "texture provider preference(s) remain unmatched. Review the profile before applying."
         )
 
     def _map_missing_profile_mods(self, profile):
@@ -6175,6 +6252,8 @@ class ModProfilesDialog(QDialog):
         return map_unmatched_profile_mods(profile, list(installed), choose_target)
 
     def _on_apply(self):
+        from src.core.mod_manager import ModManager
+
         name = self._selected_profile()
         if not name:
             return
@@ -6184,6 +6263,19 @@ class ModProfilesDialog(QDialog):
 
         mods, available, missing, to_enable, to_disable = self._profile_preview(profile)
         priority_changes, missing_priorities = self._profile_priority_preview(profile)
+        db = self.__dict__.get("_db")
+        getter = getattr(db, "get_texture_winners", None) if db is not None else None
+        current_winners = getter() if callable(getter) else {}
+        if not isinstance(current_winners, dict):
+            current_winners = {}
+        desired_winners = (
+            dict(profile.texture_winners)
+            if isinstance(getattr(profile, "texture_winners", None), dict)
+            else dict(current_winners)
+        )
+        _current_winners, _desired_winners, texture_changes, unresolved_winners = (
+            ModProfilesDialog._profile_texture_preview(self, profile)
+        )
         reply = QMessageBox.question(
             self,
             "Apply Profile",
@@ -6194,6 +6286,9 @@ class ModProfilesDialog(QDialog):
             f"{escape(ModProfilesDialog._profile_mod_names(to_disable))}.<br>"
             f"Restore {len(priority_changes)} priorities: "
             f"{escape(ModProfilesDialog._profile_priority_names(priority_changes))}.<br>"
+            f"Change {len(texture_changes)} individual texture choice(s); "
+            f"{len(unresolved_winners)} provider preference(s) are unresolved: "
+            f"{escape(ModProfilesDialog._profile_texture_change_names(texture_changes))}.<br>"
             f"{len(missing)} enabled mod(s) and {len(missing_priorities)} priority target(s) "
             f"are missing and will be skipped.</p>"
             + ("Configured PCSX2 folders will be updated for affected content. "
@@ -6205,7 +6300,6 @@ class ModProfilesDialog(QDialog):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        from src.core.mod_manager import ModManager
         manager = ModManager(self._db)
         warnings = []
         try:
@@ -6219,6 +6313,15 @@ class ModProfilesDialog(QDialog):
                     profile_priorities, self._config,
                 )
                 warnings = list(dict.fromkeys(warnings + priority_warnings))
+            texture_result = manager.apply_texture_winner_snapshot(
+                desired_winners, self._config,
+            )
+            texture_warnings = (
+                texture_result[1]
+                if isinstance(texture_result, tuple) and len(texture_result) == 2
+                else []
+            )
+            warnings = list(dict.fromkeys(warnings + texture_warnings))
         except Exception as exc:
             logger.warning("Could not apply profile %s: %s", name, exc)
             self._status_lbl.setText("Profile application stopped. Some mods may have changed; review their state.")
@@ -6226,8 +6329,17 @@ class ModProfilesDialog(QDialog):
             self._refresh(name)
             self.profile_applied.emit(name)
             return
+        def activate_profile(pm):
+            previous_active = pm.get_active()
+            if previous_active and previous_active.name != name:
+                previous_active.texture_winners = dict(current_winners)
+            target = pm.get_profile(name)
+            if target:
+                target.texture_winners = dict(desired_winners)
+            pm.set_active(name)
+
         saved = self._persist_profiles(
-            lambda pm: pm.set_active(name), name,
+            activate_profile, name,
             f"Profile '{name}': {len(available)} installed mods enabled; {len(missing)} missing.",
         )
         self.profile_applied.emit(name)
