@@ -1053,6 +1053,36 @@ class TestMemoryCard(unittest.TestCase):
         self.assertTrue(output.is_symlink())
         self.assertEqual(card.read_bytes(), b"SAVE")
 
+    def test_export_save_exclusive_mode_rejects_link_substituted_at_open(self):
+        from src.core.memory_card import export_save, MemoryCardError
+
+        card = Path(self.tmpdir) / "card.ps2"
+        card.write_bytes(b"SAVE" + b"x" * 1024)
+        output = Path(self.tmpdir) / "SAVE.bin"
+        target = Path(self.tmpdir) / "missing.bin"
+        probe = Path(self.tmpdir) / "symlink-probe"
+        try:
+            probe.symlink_to(target)
+            probe.unlink()
+        except (OSError, NotImplementedError):
+            self.skipTest("Symlinks unavailable")
+        real_open = open
+
+        def following_open(path, mode="r", *args, **kwargs):
+            if Path(path) == output and mode == "xb":
+                output.symlink_to(target)
+                return real_open(target, mode, *args, **kwargs)
+            return real_open(path, mode, *args, **kwargs)
+
+        with patch("src.core.memory_card.open", side_effect=following_open):
+            with self.assertLogs("src.core.memory_card", level="WARNING"):
+                with self.assertRaisesRegex(MemoryCardError, "path changed"):
+                    export_save(str(card), "SAVE", self.tmpdir, overwrite=False)
+
+        self.assertTrue(output.is_symlink())
+        self.assertEqual(target.read_bytes(), b"")
+        self.assertEqual(card.read_bytes(), b"SAVE" + b"x" * 1024)
+
     def test_export_save_never_overwrites_source_or_hardlink(self):
         from src.core.memory_card import export_save, MemoryCardError
         card = Path(self.tmpdir) / "SAVE.bin"
@@ -1085,9 +1115,11 @@ class TestMemoryCard(unittest.TestCase):
         def failing_write(path, mode):
             handle = real_open(path, mode)
             if mode == "xb":
-                handle.close()
                 broken = MagicMock()
-                broken.__enter__.return_value.write.side_effect = OSError("disk full")
+                broken.__enter__.return_value = broken
+                broken.fileno.return_value = handle.fileno()
+                broken.write.side_effect = OSError("disk full")
+                broken.__exit__.side_effect = handle.__exit__
                 return broken
             return handle
 

@@ -339,6 +339,10 @@ Check the specific run to confirm the smoke test and artifact succeeded.
   individual-save transfers remain experimental and may damage card data.
 - Linux recovery-enabled backup restores record an interruption journal for
   explicitly confirmed guarded rollback; other platforms remain inspection/manual-recovery only.
+- The texture hash index reads legacy version 1 and saves version 2. Unreadable
+  textures are not verified duplicates. Keep a copy of the index before using
+  an older application version; the index can be rebuilt from unchanged texture
+  files. Unreadable or unsupported-version indexes are never overwritten.
 - The test matrix and Windows packaged-app smoke test require successful
   Actions runs before cross-platform or release readiness can be claimed.
 - A Linux/Python 3.12.3 warm-cache scan benchmark with 100,000 temporary

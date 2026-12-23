@@ -169,6 +169,50 @@ class MemoryCardRestoreTests(unittest.TestCase):
         export.assert_not_called()
         self.assertEqual(self.destination.read_bytes(), self.new)
 
+    def test_import_rejects_changed_content_with_identical_stat_metadata(self):
+        from src.core import memory_card
+
+        unchanged = self.destination.stat()
+        original_stat = Path.stat
+
+        def stat_snapshot(path, *args, **kwargs):
+            return unchanged if path == self.destination else original_stat(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", autospec=True, side_effect=stat_snapshot):
+            expected = memory_card.card_file_identity(str(self.destination))
+            self.destination.write_bytes(self.new)
+            with patch("src.core.memory_card.is_valid_memcard") as valid:
+                with self.assertRaisesRegex(MemoryCardError, "changed before save import"):
+                    memory_card.import_raw_save(
+                        str(self.source), str(self.destination), "SAVE",
+                        expected_destination_identity=expected,
+                    )
+
+        valid.assert_not_called()
+        self.assertEqual(self.destination.read_bytes(), self.new)
+
+    def test_copy_rejects_changed_content_with_identical_stat_metadata(self):
+        from src.core import memory_card
+
+        unchanged = self.destination.stat()
+        original_stat = Path.stat
+
+        def stat_snapshot(path, *args, **kwargs):
+            return unchanged if path == self.destination else original_stat(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", autospec=True, side_effect=stat_snapshot):
+            expected = memory_card.card_file_identity(str(self.destination))
+            self.destination.write_bytes(self.new)
+            with patch("src.core.memory_card.export_save") as export:
+                with self.assertRaisesRegex(MemoryCardError, "changed before save copy"):
+                    memory_card.copy_save_between_cards(
+                        str(self.source), "SAVE", str(self.destination), str(self.root),
+                        expected_destination_identity=expected,
+                    )
+
+        export.assert_not_called()
+        self.assertEqual(self.destination.read_bytes(), self.new)
+
     def test_copy_rejects_destination_changed_during_source_export(self):
         from src.core import memory_card
 

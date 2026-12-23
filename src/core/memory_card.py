@@ -16,9 +16,11 @@ References:
 """
 
 import errno
+import hashlib
 import logging
 import os
 import shutil
+import stat
 import struct
 import tempfile
 from dataclasses import dataclass, field
@@ -54,6 +56,25 @@ class SaveEntry:
 
 class MemoryCardError(Exception):
     pass
+
+
+def _require_absent_path(path: Path) -> None:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    raise FileExistsError(errno.EEXIST, "File already exists", str(path))
+
+
+def _require_created_regular_path(path: Path, identity: tuple) -> None:
+    current = path.lstat()
+    if (
+        not stat.S_ISREG(current.st_mode)
+        or getattr(current, "st_file_attributes", 0)
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        or (current.st_dev, current.st_ino) != identity
+    ):
+        raise OSError("Memory card path changed during exclusive creation")
 
 
 def _sync_directory(path: Path) -> None:
@@ -182,6 +203,7 @@ def export_save(
         raise MemoryCardError(f"Export failed: {exc}") from exc
     out_path = dest / f"{save_name}.bin"
     created = False
+    created_identity = None
 
     try:
         if out_path.resolve().parent != dest.resolve():
@@ -203,8 +225,14 @@ def export_save(
         page_start = (start // MC_PAGE_SIZE) * MC_PAGE_SIZE
         chunk = data[page_start : page_start + 64 * 1024]
 
+        if not overwrite:
+            _require_absent_path(out_path)
         with open(out_path, "wb" if overwrite else "xb") as f:
             created = True
+            if not overwrite:
+                info = os.fstat(f.fileno())
+                created_identity = (info.st_dev, info.st_ino)
+                _require_created_regular_path(out_path, created_identity)
             f.write(chunk)
 
         return str(out_path)
@@ -218,7 +246,17 @@ def export_save(
         )
         if created:
             try:
-                out_path.unlink(missing_ok=True)
+                if overwrite:
+                    out_path.unlink(missing_ok=True)
+                elif created_identity is not None:
+                    current = out_path.lstat()
+                    if (
+                        (current.st_dev, current.st_ino) == created_identity
+                        and not out_path.is_symlink()
+                    ):
+                        out_path.unlink()
+            except FileNotFoundError:
+                pass
             except OSError as cleanup_exc:
                 logger.warning("Could not remove partial export %s: %s", out_path, cleanup_exc)
         raise MemoryCardError(f"Export failed: {exc}") from exc
@@ -242,6 +280,7 @@ def backup_memcard(src_path: str, backup_dir: str) -> str:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     backup_path = None
     created = False
+    created_identity = None
     try:
         if not src.is_file():
             raise MemoryCardError(f"Source card not found: {src_path}")
@@ -259,11 +298,15 @@ def backup_memcard(src_path: str, backup_dir: str) -> str:
                 suffix = f"_{attempt}" if attempt else ""
                 backup_path = dest / f"{src.stem}_backup_{stamp}{suffix}{src.suffix}"
                 try:
+                    _require_absent_path(backup_path)
                     output = backup_path.open("xb")
                 except FileExistsError:
                     continue
                 created = True
                 with output:
+                    info = os.fstat(output.fileno())
+                    created_identity = (info.st_dev, info.st_ino)
+                    _require_created_regular_path(backup_path, created_identity)
                     shutil.copyfileobj(source, output)
                     output.flush()
                     os.fsync(output.fileno())
@@ -285,18 +328,37 @@ def backup_memcard(src_path: str, backup_dir: str) -> str:
         raise MemoryCardError("Too many backup filename collisions; choose another folder")
     except OSError as exc:
         logger.warning("Failed to back up memory card %s to %s: %s", src_path, backup_dir, exc)
-        if created:
+        if created and created_identity is not None:
             try:
-                backup_path.unlink(missing_ok=True)
+                current = backup_path.lstat()
+                if (
+                    (current.st_dev, current.st_ino) == created_identity
+                    and not backup_path.is_symlink()
+                ):
+                    backup_path.unlink()
+            except FileNotFoundError:
+                pass
             except OSError as cleanup_exc:
                 logger.warning("Could not remove partial backup %s: %s", backup_path, cleanup_exc)
         raise MemoryCardError(f"Backup failed: {exc}") from exc
 
 
 def card_file_identity(path: str) -> tuple:
-    """Return file identity and modification information without access time."""
-    stat = Path(path).stat()
-    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    """Return identity, modification metadata, and a complete content fingerprint."""
+    card = Path(path)
+
+    def metadata():
+        info = card.stat()
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    before = metadata()
+    digest = hashlib.sha256()
+    with card.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if metadata() != before:
+        raise OSError("Memory card changed while its identity was being captured")
+    return (*before, digest.digest())
 
 
 def validate_card_restore(backup_path: str, destination_path: str) -> int:
@@ -624,6 +686,11 @@ def create_memcard(dest_path: str, size_mb: int = 8) -> str:
     and does not contain a validated PS2 filesystem. Format the image in
     PCSX2 before relying on it for saves.
 
+    Existing links are rejected before opening, and the opened path is
+    checked before writing. On systems whose exclusive open follows a
+    concurrently substituted dangling link, an empty target can still be
+    created before that substitution is detected.
+
     Args:
         dest_path: Full path including filename (e.g. ~/memcards/Slot1.ps2).
         size_mb:   Card size in megabytes.  8 MB is the standard PS2 card size.
@@ -639,7 +706,7 @@ def create_memcard(dest_path: str, size_mb: int = 8) -> str:
             "Valid range is 1–64 MB (standard PS2 card is 8 MB)."
         )
 
-    dest = Path(dest_path)
+    dest = Path(dest_path).absolute()
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -650,9 +717,12 @@ def create_memcard(dest_path: str, size_mb: int = 8) -> str:
     created_identity = None
     complete = False
     try:
+        # Windows exclusive opens can follow an existing dangling symlink.
+        _require_absent_path(dest)
         with open(dest, "xb") as f:
             info = os.fstat(f.fileno())
             created_identity = (info.st_dev, info.st_ino)
+            _require_created_regular_path(dest, created_identity)
             # Write superblock magic followed by zeroes
             f.write(MC_SUPERBLOCK_MAGIC)
             remaining = total_bytes - len(MC_SUPERBLOCK_MAGIC)

@@ -36,6 +36,50 @@ class MemoryCardCreationSafetyTests(unittest.TestCase):
         self.assertTrue(self.card.is_symlink())
         self.assertFalse(target.exists())
 
+    def test_existing_dangling_link_is_rejected_before_a_following_open(self):
+        target = self.root / "missing.ps2"
+        try:
+            self.card.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("Symlinks unavailable")
+        original_open = open
+
+        def following_open(path, mode="r", *args, **kwargs):
+            if Path(path) == self.card and mode == "xb":
+                return original_open(target, mode, *args, **kwargs)
+            return original_open(path, mode, *args, **kwargs)
+
+        with patch("src.core.memory_card.open", side_effect=following_open) as opened:
+            with self.assertRaisesRegex(memory_card.MemoryCardError, "File already exists"):
+                memory_card.create_memcard(str(self.card), size_mb=1)
+
+        opened.assert_not_called()
+        self.assertTrue(self.card.is_symlink())
+        self.assertFalse(target.exists())
+
+    def test_link_substituted_at_open_is_rejected_before_writing(self):
+        target = self.root / "racing-target.ps2"
+        probe = self.root / "symlink-probe"
+        try:
+            probe.symlink_to(target)
+            probe.unlink()
+        except (OSError, NotImplementedError):
+            self.skipTest("Symlinks unavailable")
+        original_open = open
+
+        def following_open(path, mode="r", *args, **kwargs):
+            if Path(path) == self.card and mode == "xb":
+                self.card.symlink_to(target)
+                return original_open(target, mode, *args, **kwargs)
+            return original_open(path, mode, *args, **kwargs)
+
+        with patch("src.core.memory_card.open", side_effect=following_open):
+            with self.assertRaisesRegex(memory_card.MemoryCardError, "path changed"):
+                memory_card.create_memcard(str(self.card), size_mb=1)
+
+        self.assertTrue(self.card.is_symlink())
+        self.assertEqual(target.read_bytes(), b"")
+
     def test_exclusive_creation_refuses_file_appearing_at_open(self):
         original_open = open
 

@@ -3,7 +3,7 @@ Merge reconciliation note
 Publishing found concurrent, independently committed stabilization work on the
 same branch. The two pre-merge reports below are retained as historical evidence,
 not combined benchmark samples or proof the merged tree passes validation.
-Current merge/release validation will be recorded at the end of this document.
+Current merge/release validation is recorded at the end of this document.
 In particular, the second report adds explicit guarded restore execution,
 deployment-operation exclusion and archive/download budgeting beyond the first
 report. Read-only UI descriptions in the first report describe its earlier
@@ -667,3 +667,109 @@ The distinct splash title and its regression inside CI's existing isolated
 SetupProgressUiTests class now pass all 7 exact-class real-Qt tests. The main
 window title and readiness/close requirements were not changed or weakened.
 Additional staging disk/IO during import is a deliberate preservation cost.
+
+Combined local integration and hosted matrix findings
+----------------------------------------------------
+Final local discovery covering the hash-version guard, shared multipart
+directory fix and frozen splash source:
+  QT_QPA_PLATFORM=offscreen python -m unittest discover -v
+  Ran 4,603 tests in 144.934 seconds; OK (skipped=5).
+This count includes skips: 4,598 executed successfully. Baseline discovery
+was 4,464 tests in 156.999 seconds with 4 skips. Different test workloads
+mean these durations are not a controlled application-performance speedup.
+The splash regression's class relocation followed discovery and was separately
+validated in the exact CI-selected class: 7 passed.
+
+Isolated CI UI classes/modules all passed locally:
+  setup 7; lightweight scanner 12; navigation focus 4; main navigation 5;
+  texture export 18; restore preview 48; installed discovery 17; mod notes 22.
+  Recovery Center additionally passed 15 isolated real-Qt tests.
+
+Follow-up code is published as 8ee342c2a3c133822430969649958a115d901e40.
+Attempts to dispatch fresh hosted matrix/build workflows after this follow-up
+returned "Session suspended", not a launch confirmation. No automatic retry
+or alternate launch was attempted. Visible follow-up PR-triggered runs require
+action/approval:
+  CI: https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/actions/runs/51392707479
+  Windows: https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/actions/runs/51392706616
+
+The earlier hosted matrix on merge b63ae37 is NOT green:
+- Ubuntu Python 3.12: 4,598 tests in 151.464 seconds; 1 failure, 5 skips.
+  Failure was the stale version-1 assertion, corrected in 8ee342c.
+- Ubuntu Python 3.11 also failed; its detailed failure classification is
+  not assumed from the other job.
+- macOS Python 3.11: 4,598 tests in 154.804 seconds; 4 failures, 7 skips.
+  Besides the corrected schema assertion, remaining failures compare
+  /var versus /private/var path spellings in existing card/auto-import tests.
+- Windows Python 3.11: 4,598 tests in 231.324 seconds; 24 failures, 9 errors,
+  20 skips. Logs were inspected, not dismissed as inaccessible.
+  Problems include encoding-dependent existing catalogue/source assertions,
+  platform path/permission assumptions, stale-destination card tests,
+  dangling-link card creation, open download-staging replacement fixtures,
+  and a simulated DirEntry missing Windows' path attribute.
+  The new import fixture now exposes a real DirEntry-compatible path field;
+  its targeted test passed locally in 0.392 seconds. This is not a Windows
+  runtime verification. Card/download findings are being investigated.
+- Ubuntu Python 3.10 was still running at last inspection.
+No Windows baseline was executed here, so all remaining Windows failures
+must not be labeled pre-existing or fixed without further evidence.
+
+Bounded follow-up to actual Windows findings
+-------------------------------------------
+The download failures were fixture defects: patched mkstemp attempted to
+unlink its still-open file, which Windows rejects; the mock raised before
+returning the descriptor and leaked it inside the test. The two regression
+fixtures now substitute the staging path at the post-close identity inspection
+boundary. Production descriptor/publication/cleanup guards are unchanged.
+Their preservation assertions remain; the symlink fixture skips only when
+symlink creation is unavailable. Owner validation: archive stabilization 16,
+download operations 7 passed/1 skip, download log privacy 4 passed.
+
+Card exclusive creation needed additional platform-independent checks:
+lstat rejects existing dangling links before opening, then fd/path regular
+file identity and reparse status are checked before the first write. Backup
+creation uses the same checks with identity-aware partial-file cleanup.
+The exclusive open remains in place for racing regular creators. A hostile
+dangling link substituted exactly during an affected platform's CRT exclusive
+open can still cause creation of an empty target before detection; no card
+bytes are written to that target. No cross-process/native Windows locking
+guarantee is claimed.
+
+Same-size content changes can leave Windows timestamps unchanged. Card
+operation identities therefore include a complete streaming content digest,
+in addition to metadata, checked for modification during identity capture.
+This intentionally adds card-read I/O; it is not an exclusive-access lock or
+proof that PCSX2 cannot begin writing afterward. Deterministic regressions
+simulate changed bytes with identical stat metadata. Individual-save writes
+remain experimental; full-format/FAT/ECC round-trip validation is still absent.
+
+README now describes derived texture-index v1-to-v2 compatibility, rebuilding
+from unchanged source textures, keeping a copy before downgrading, and refusing
+to overwrite unsupported or unreadable indexes.
+
+Exclusive export (overwrite=False) now shares the absent-path and post-open
+regular-file identity checks and identity-aware failed-export cleanup. The
+legacy overwrite=True API remains unchanged; the UI still explicitly requests
+overwrite=False. A regression substitutes a dangling link at open and verifies
+that neither save bytes nor source-card contents are overwritten.
+
+Final bounded card validation after these changes: 141 targeted Linux tests
+passed, covering creation, restore, exclusive export, backups and card UI
+behavior. This includes five new regressions beyond the last full discovery:
+two creation-link cases, two same-metadata content-change cases, and one export
+link case. The simulated Windows-following-open cases pass on Linux; actual
+Windows rerun is still required. The FakeEntry and download-fixture corrections
+have their targeted validation above. Full discovery was not repeated after
+these final owner-validated changes; its 4,603-test result predates them.
+Final whitespace checks passed. Secret scans are run before publication.
+
+Release status: NOT verified for release. No successful Windows artifact.
+The existing pending-approval runs and exhausted merged CodeQL budget require
+external follow-up. This pass intentionally stops short of speculative native
+Windows recovery or card-filesystem rewrites without reliable fixtures.
+Still outstanding: globally transactional persistent deployment ownership/
+rollback, cross-process exclusion, HTTP resume, real-format memory-card
+round trips, full catalogue/address provenance verification, broader profiles/
+texture-browsing UX, and end-to-end startup/render/deployment performance.
+Existing local functionality, bundled data and customization were retained;
+these remaining requirements are not represented as implemented features.

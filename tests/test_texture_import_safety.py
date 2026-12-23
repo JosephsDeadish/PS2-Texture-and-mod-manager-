@@ -466,6 +466,7 @@ class RemoteTextureImportSafetyTests(unittest.TestCase):
             def __init__(self, entry):
                 self.entry = entry
                 self.name = entry.name
+                self.path = entry.path
 
             def stat(self, follow_symlinks=False):
                 return SimpleNamespace(

@@ -383,45 +383,54 @@ class DownloaderStabilizationTests(unittest.TestCase):
         destination.write_bytes(b"installed")
         outside = self.root / "outside.bin"
         outside.write_bytes(b"external")
+        probe = self.root / "symlink-probe"
+        try:
+            probe.symlink_to(outside.resolve())
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlink creation is unavailable: {exc}")
+        probe.unlink()
         response = self._response([b"new"], 3)
-        original_mkstemp = tempfile.mkstemp
+        original_lstat = Path.lstat
         replaced_paths = []
 
-        def replace_staging_path(*args, **kwargs):
-            fd, name = original_mkstemp(*args, **kwargs)
-            Path(name).unlink()
-            Path(name).symlink_to(outside)
-            replaced_paths.append(Path(name))
-            return fd, name
+        def replace_staging_path(path, *args, **kwargs):
+            if path.name.endswith(".part") and not replaced_paths:
+                # Inspection happens after the download has closed its descriptor.
+                path.rename(self.root / "original-staging")
+                path.symlink_to(outside.resolve())
+                replaced_paths.append(path)
+            return original_lstat(path, *args, **kwargs)
 
         with patch("src.core.downloader.requests.get", return_value=response):
-            with patch("src.core.downloader.tempfile.mkstemp", side_effect=replace_staging_path):
+            with patch.object(Path, "lstat", replace_staging_path):
                 with self.assertRaisesRegex(DownloadError, "staging file"):
                     download_file("https://example.com/file.bin", str(destination))
 
         self.assertEqual(outside.read_bytes(), b"external")
         self.assertEqual(destination.read_bytes(), b"installed")
+        self.assertEqual(len(replaced_paths), 1)
         self.assertTrue(replaced_paths[0].is_symlink())
 
     def test_failed_download_cleanup_preserves_replaced_regular_staging_file(self):
         destination = self.root / "download.bin"
         destination.write_bytes(b"installed")
         response = self._response([b"partial"], 20)
-        original_mkstemp = tempfile.mkstemp
+        original_lstat = Path.lstat
         replaced_paths = []
 
-        def replace_staging_path(*args, **kwargs):
-            fd, name = original_mkstemp(*args, **kwargs)
-            Path(name).unlink()
-            Path(name).write_bytes(b"external replacement")
-            replaced_paths.append(Path(name))
-            return fd, name
+        def replace_staging_path(path, *args, **kwargs):
+            if path.name.endswith(".part") and not replaced_paths:
+                # Keep the original inode allocated so identity cannot be reused.
+                path.rename(self.root / "original-staging")
+                path.write_bytes(b"external replacement")
+                replaced_paths.append(path)
+            return original_lstat(path, *args, **kwargs)
 
         def fail_after_chunk(_received, _total):
             raise RuntimeError("interrupted")
 
         with patch("src.core.downloader.requests.get", return_value=response):
-            with patch("src.core.downloader.tempfile.mkstemp", side_effect=replace_staging_path):
+            with patch.object(Path, "lstat", replace_staging_path):
                 with self.assertRaises(DownloadError):
                     download_file(
                         "https://example.com/file.bin",
@@ -430,6 +439,7 @@ class DownloaderStabilizationTests(unittest.TestCase):
                     )
 
         self.assertEqual(destination.read_bytes(), b"installed")
+        self.assertEqual(len(replaced_paths), 1)
         self.assertTrue(replaced_paths[0].is_file())
         self.assertEqual(replaced_paths[0].read_bytes(), b"external replacement")
 
