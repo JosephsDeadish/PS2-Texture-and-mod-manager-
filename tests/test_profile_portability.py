@@ -1,9 +1,11 @@
 """Tests for safe single-profile JSON portability."""
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from src.core.mod_profile import ModProfileManager, map_unmatched_profile_mods
 
@@ -14,6 +16,47 @@ class ProfilePortabilityTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.manager = ModProfileManager(str(self.root / "profiles.json"))
+
+    def test_save_flushes_and_syncs_staged_file_before_replace(self):
+        self.manager.create_profile("HD")
+        destination = self.root / "profiles.json"
+        events = []
+        real_fsync, real_replace = os.fsync, os.replace
+
+        def sync(fd):
+            staged = list(self.root.glob(".profiles_tmp_*"))
+            self.assertEqual(len(staged), 1)
+            self.assertIn("HD", json.loads(staged[0].read_text(encoding="utf-8"))["profiles"])
+            events.append("fsync")
+            real_fsync(fd)
+
+        def replace(source, target):
+            self.assertEqual(events, ["fsync"])
+            events.append("replace")
+            real_replace(source, target)
+
+        with mock.patch("src.core.mod_profile.os.fsync", side_effect=sync), \
+             mock.patch("src.core.mod_profile.os.replace", side_effect=replace):
+            self.manager.save()
+
+        self.assertEqual(events, ["fsync", "replace"])
+        self.assertIn("HD", json.loads(destination.read_text(encoding="utf-8"))["profiles"])
+        self.assertEqual(list(self.root.glob(".profiles_tmp_*")), [])
+
+    def test_save_failures_preserve_original_and_remove_staged_file(self):
+        destination = self.root / "profiles.json"
+        original = b'{"profiles": {"Original": {}}}'
+        destination.write_bytes(original)
+        self.manager.create_profile("HD")
+
+        for operation in ("json.dumps", "os.fsync", "os.replace"):
+            for error in (OSError("save failed"), KeyboardInterrupt()):
+                with self.subTest(operation=operation, error=type(error).__name__):
+                    with mock.patch(f"src.core.mod_profile.{operation}", side_effect=error):
+                        with self.assertRaises(type(error)):
+                            self.manager.save()
+                    self.assertEqual(destination.read_bytes(), original)
+                    self.assertEqual(list(self.root.glob(".profiles_tmp_*")), [])
 
     def test_export_import_round_trip_preserves_profile_data_without_activating(self):
         profile = self.manager.create_profile(
