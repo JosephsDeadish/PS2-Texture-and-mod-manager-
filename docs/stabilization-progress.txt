@@ -1466,3 +1466,49 @@ did not return a result. This does not complete cross-file transaction
 journaling or guarantee recovery after process interruption; partial deployed
 files may still need manual review. Windows build and packaged execution
 remain approval-blocked; no executable was verified.
+
+Durable deployment transactions and Recovery Center follow-up
+(04057ca, d7f553b, 633b1d3)
+---------------------------------------------------------------------------
+Deployment file writes, metadata persistence, and managed removals now share
+a durable transaction journal. Before replacing or deleting managed files,
+the transaction records prior file contents and metadata, the intended output,
+affected mods, and the allowed recovery roots. Profile switching groups its
+enabled-state, priority, texture-choice, and profile-metadata changes into the
+same transaction. Failures attempt rollback; interrupted operations are
+retained for explicit recovery rather than being reported as successfully
+deployed.
+
+Recovery Center lists transaction state, affected mods and destinations,
+diagnostics, and the number of retained recovery copies. Guarded rollback only
+restores files whose current contents match a recorded pre-state or intended
+output. Unknown or externally modified content is preserved and marked for
+review. The application status bar now surfaces unfinished transactions at
+startup and directs users to Recovery Center. Successful transactions remove
+their temporary recovery copies; completed journals are bounded to the latest
+100 while unfinished and recovery-required journals are retained. The runtime
+journal directory is excluded from version control.
+
+Verification includes actual filesystem replacement/removal, injected
+mid-operation failures, rollback and repeated recovery, external modification
+preservation, priority rollback, removal rollback, and a child process
+terminated during deployment followed by restart-time journal discovery and
+recovery. Qt tests select an interrupted transaction and confirm guarded
+rollback through the existing Recovery Center. Latest full discovery passed
+4,680 tests with 5 skipped in 147.441 seconds; the focused transaction,
+Recovery Center, and startup-notice run passed 28 tests.
+
+Updated Recovery Center screenshot (synthetic interrupted transaction with
+external-change diagnostics and retained recovery copies):
+https://github.com/user-attachments/assets/6f950f36-ea00-45c9-8fc6-6c45d1a3b4ed
+
+This implementation provides durable journaling and conservative recovery,
+not a blanket guarantee against every power-loss/filesystem failure. Directory
+sync is best-effort on some platforms, and not every install/profile edge path
+has been exhaustively failure-injected. The latest full suite ran on Linux;
+the Windows package, startup, shutdown, and packaged workflows remain
+unverified pending hosted Windows approval. Resumable downloads and persistent
+queue recovery, user-created separators/groups, configurable columns, and
+remaining workspace improvements are still outstanding. The final CodeQL
+check for the previous profile work timed out; a new post-commit scan is
+required and has not yet returned.
