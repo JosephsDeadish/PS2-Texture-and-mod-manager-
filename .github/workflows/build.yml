@@ -229,7 +229,7 @@ jobs:
               Show-SmokeTimeoutDiagnostics $process ([IntPtr]::Zero)
               throw 'Timed out waiting for the packaged main window to remain visible.'
             }
-            $targetHandle = [SmokeWindowDiagnostics]::FindMainWindow([uint32]$process.Id)
+            $targetHandle = $candidateHandle
             if ($targetHandle -eq [IntPtr]::Zero -or
                 -not [SmokeWindowDiagnostics]::CloseMainWindow([uint32]$process.Id, $targetHandle)) {
               throw 'Could not post WM_CLOSE to the verified packaged main window.'
