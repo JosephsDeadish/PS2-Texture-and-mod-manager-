@@ -9,6 +9,7 @@ import logging
 import json
 import os
 import re
+import stat
 import tempfile
 import threading
 import urllib.parse
@@ -100,6 +101,7 @@ def download_file(
     dest_path: str,
     progress_callback: Optional[Callable[[int, int], None]] = None,
     timeout: int = 30,
+    cancel_event: Optional[threading.Event] = None,
 ) -> str:
     """
     Download *url* to *dest_path*.
@@ -132,12 +134,26 @@ def download_file(
         raise DownloadError("Only http/https URLs are supported")
     if not parsed.netloc:
         raise DownloadError("Download URL must include a host")
+    if cancel_event is not None and cancel_event.is_set():
+        raise DownloadError("Download cancelled")
 
     staging_path: Optional[Path] = None
+    staging_identity = None
 
     def _remove_partial_file() -> None:
         if staging_path is not None:
             try:
+                staged = staging_path.lstat()
+                if (
+                    staging_identity is None
+                    or not stat.S_ISREG(staged.st_mode)
+                    or (staged.st_dev, staged.st_ino) != staging_identity
+                ):
+                    logger.warning(
+                        "Download staging path changed; leaving replacement in place: %s",
+                        staging_path,
+                    )
+                    return
                 staging_path.unlink(missing_ok=True)
             except OSError as cleanup_exc:
                 logger.warning("Could not remove staging download %s: %s", staging_path, cleanup_exc)
@@ -170,13 +186,20 @@ def download_file(
                     suffix=".part",
                     dir=dest.parent,
                 )
-                os.close(fd)
             except OSError as exc:
                 raise DownloadError(f"Could not create staging file: {exc}") from exc
             staging_path = Path(staging_name)
-            with open(staging_path, "wb") as f:
+            try:
+                staging_stat = os.fstat(fd)
+                staging_identity = (staging_stat.st_dev, staging_stat.st_ino)
+            except OSError as exc:
+                os.close(fd)
+                raise DownloadError(f"Could not inspect staging file: {exc}") from exc
+            with os.fdopen(fd, "wb") as f:
                 first_chunk = True
                 for chunk in resp.iter_content(chunk_size=65536):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise DownloadError("Download cancelled")
                     if not chunk:
                         continue
                     if first_chunk:
@@ -209,6 +232,17 @@ def download_file(
                 raise DownloadError(
                     f"Download incomplete: received {received} bytes, expected {total} bytes."
                 )
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadError("Download cancelled")
+            try:
+                staged_path_stat = staging_path.lstat()
+            except OSError as exc:
+                raise DownloadError("Download staging file was replaced or removed") from exc
+            if (
+                not stat.S_ISREG(staged_path_stat.st_mode)
+                or (staged_path_stat.st_dev, staged_path_stat.st_ino) != staging_identity
+            ):
+                raise DownloadError("Download staging file was replaced or removed")
             os.replace(staging_path, dest)
             staging_path = None
     except requests.RequestException as exc:
@@ -261,7 +295,12 @@ class AsyncDownloader:
                     if on_progress:
                         on_progress(received, total)
 
-                path = download_file(url, dest_path, _progress)
+                path = download_file(
+                    url,
+                    dest_path,
+                    _progress,
+                    cancel_event=self._cancel_event,
+                )
                 if on_complete:
                     on_complete(path)
             except DownloadError as exc:
