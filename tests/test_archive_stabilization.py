@@ -254,6 +254,86 @@ class DownloaderStabilizationTests(unittest.TestCase):
         self.assertEqual(errors, ["Download cancelled"])
         self.assertEqual(list(self.root.glob(".*.part")), [])
 
+    def test_overlapping_async_start_is_rejected(self):
+        downloader = AsyncDownloader()
+        download_entered = threading.Event()
+        release_download = threading.Event()
+        failure_reported = threading.Event()
+        errors = []
+
+        def blocked_download(_url, _destination, _progress, cancel_event):
+            download_entered.set()
+            self.assertTrue(release_download.wait(2), "test did not release first download")
+            if cancel_event.is_set():
+                raise DownloadError("Download cancelled")
+            return "finished"
+
+        with patch("src.core.downloader.download_file", side_effect=blocked_download) as mocked:
+            downloader.start(
+                "https://example.com/first",
+                "unused-first",
+                on_error=lambda message: (errors.append(message), failure_reported.set()),
+            )
+            first_thread = downloader._thread
+            self.assertTrue(download_entered.wait(2), "first download did not start")
+            with self.assertRaisesRegex(DownloadError, "already active"):
+                downloader.start("https://example.com/second", "unused-second")
+
+            downloader.cancel()
+            release_download.set()
+            self.assertTrue(failure_reported.wait(2), "cancellation was not reported")
+            first_thread.join(2)
+
+        self.assertEqual(mocked.call_count, 1)
+        self.assertEqual(errors, ["Download cancelled"])
+
+    def test_completion_callback_restart_uses_a_new_cancellation_event(self):
+        downloader = AsyncDownloader()
+        first_event = {}
+        second_event = {}
+        second_started = threading.Event()
+        second_failed = threading.Event()
+        events_were_isolated = []
+        errors = []
+        second_thread = []
+
+        def fake_download(url, _destination, _progress, cancel_event):
+            if url.endswith("/first"):
+                first_event["event"] = cancel_event
+                return "first-complete"
+            second_event["event"] = cancel_event
+            second_started.set()
+            self.assertTrue(cancel_event.wait(2), "second download was not cancelled")
+            raise DownloadError("Download cancelled")
+
+        def on_complete(_path):
+            downloader.start(
+                "https://example.com/second",
+                "unused-second",
+                on_error=lambda message: (errors.append(message), second_failed.set()),
+            )
+            second_thread.append(downloader._thread)
+            self.assertTrue(second_started.wait(2), "restart did not begin")
+            events_were_isolated.append(
+                first_event["event"] is not second_event["event"]
+            )
+            downloader.cancel()
+            events_were_isolated.append(not first_event["event"].is_set())
+
+        with patch("src.core.downloader.download_file", side_effect=fake_download):
+            downloader.start(
+                "https://example.com/first",
+                "unused-first",
+                on_complete=on_complete,
+            )
+            first_thread = downloader._thread
+            first_thread.join(2)
+            self.assertTrue(second_failed.wait(2), "second cancellation was not reported")
+            second_thread[0].join(2)
+
+        self.assertEqual(events_were_isolated, [True, True])
+        self.assertEqual(errors, ["Download cancelled"])
+
     def test_replaced_download_staging_path_is_not_followed(self):
         destination = self.root / "download.bin"
         destination.write_bytes(b"installed")

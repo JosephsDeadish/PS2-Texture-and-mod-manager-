@@ -195,7 +195,12 @@ def download_file(
             except OSError as exc:
                 os.close(fd)
                 raise DownloadError(f"Could not inspect staging file: {exc}") from exc
-            with os.fdopen(fd, "wb") as f:
+            try:
+                staging_file = open(fd, "wb")
+            except Exception:
+                os.close(fd)
+                raise
+            with staging_file as f:
                 first_chunk = True
                 for chunk in resp.iter_content(chunk_size=65536):
                     if cancel_event is not None and cancel_event.is_set():
@@ -268,6 +273,8 @@ class AsyncDownloader:
     def __init__(self):
         self._thread: Optional[threading.Thread] = None
         self._cancel_event = threading.Event()
+        self._active_event: Optional[threading.Event] = None
+        self._lock = threading.Lock()
 
     def start(
         self,
@@ -285,42 +292,68 @@ class AsyncDownloader:
         which propagates up through download_file() and is caught here,
         invoking on_error with a "Download cancelled" message.
         """
-        self._cancel_event.clear()
-
-        def _run():
-            try:
-                def _progress(received, total):
-                    if self._cancel_event.is_set():
-                        raise DownloadError("Download cancelled")
-                    if on_progress:
-                        on_progress(received, total)
-
-                path = download_file(
-                    url,
-                    dest_path,
-                    _progress,
-                    cancel_event=self._cancel_event,
+        with self._lock:
+            if self._active_event is not None:
+                raise DownloadError(
+                    "A download is already active; wait for it to finish before starting another."
                 )
-                if on_complete:
-                    on_complete(path)
-            except DownloadError as exc:
-                logger.warning("Async download failed (%s)", type(exc).__name__)
-                if on_error:
-                    on_error(str(exc))
-            except Exception as exc:
-                logger.warning("Unexpected async download failure (%s)", type(exc).__name__)
-                if on_error:
-                    on_error(str(exc))
+            run_event = threading.Event()
+            self._cancel_event = run_event
+            self._active_event = run_event
 
-        self._thread = threading.Thread(target=_run, daemon=True)
-        self._thread.start()
+            def _finish_run():
+                with self._lock:
+                    if self._active_event is run_event:
+                        self._active_event = None
+
+            def _run():
+                try:
+                    def _progress(received, total):
+                        if run_event.is_set():
+                            raise DownloadError("Download cancelled")
+                        if on_progress:
+                            on_progress(received, total)
+
+                    path = download_file(
+                        url,
+                        dest_path,
+                        _progress,
+                        cancel_event=run_event,
+                    )
+                    _finish_run()
+                    if on_complete:
+                        on_complete(path)
+                except DownloadError as exc:
+                    _finish_run()
+                    logger.warning("Async download failed (%s)", type(exc).__name__)
+                    if on_error:
+                        on_error(str(exc))
+                except Exception as exc:
+                    _finish_run()
+                    logger.warning("Unexpected async download failure (%s)", type(exc).__name__)
+                    if on_error:
+                        on_error(str(exc))
+
+            thread = threading.Thread(target=_run, daemon=True)
+            self._thread = thread
+            try:
+                thread.start()
+            except Exception:
+                if self._active_event is run_event:
+                    self._active_event = None
+                self._thread = None
+                raise
 
     def cancel(self):
-        self._cancel_event.set()
+        with self._lock:
+            cancel_event = self._cancel_event
+        cancel_event.set()
 
     @property
     def running(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
+        with self._lock:
+            thread = self._thread
+        return thread is not None and thread.is_alive()
 
 
 def normalize_cover_serial(game_id: str) -> str:
