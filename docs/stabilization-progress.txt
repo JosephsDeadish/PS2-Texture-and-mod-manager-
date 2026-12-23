@@ -1113,21 +1113,18 @@ only to their analyzed pre-merge snapshots. Full discovery, final security
 analysis and the approval-blocked cross-platform/Windows checks remain
 release blockers. No Windows artifact is available from this follow-up.
 
-Windows shutdown smoke follow-up (current worktree, based on 2eb66bd)
---------------------------------------------------------------------
+Windows shutdown smoke follow-up (merged worktree, based on 2eb66bd)
+-------------------------------------------------------------------
 The failed packaged run 51391203214 (tested SHA b63ae37) built successfully,
 then timed out after the close request. Its diagnostics recorded the requested
 Process.MainWindowHandle as 131428 but enumerated the live visible main window
-as HWND 196732, still responsive and titled "PS2 Mod Manager". The smoke step
-now enumerates visible/enabled top-level windows owned by the launched PID,
-requires the exact main-window title, and posts WM_CLOSE to the current match.
-The existing five-second readiness check, 15-second exit deadline, and exit-code
-check remain intact. PowerShell syntax, workflow YAML, and the embedded C#
-helper compile locally; a Windows runner is still required to verify packaged
-shutdown. Dispatch attempts returned "Session suspended"; approval/runner
-availability is still blocking the hosted Windows run.
+as HWND 196732, still responsive and titled "PS2 Mod Manager". The smoke test
+now enumerates visible, enabled, responsive top-level windows owned by the
+launched PID; it requires the exact main-window title and retains the same HWND
+for five seconds before revalidating and posting WM_CLOSE. The 15-second exit
+deadline and exit-code check remain intact.
 
-Validation environment for this follow-up:
+Local validation for this follow-up:
 - Project Python dependencies installed successfully.
 - Real Qt tests cannot load here because libEGL.so.1 is absent. Installing the
   same system Qt libraries as CI was attempted, but this sandbox user cannot
@@ -1136,5 +1133,10 @@ Validation environment for this follow-up:
   tests; no assertion failed. The isolated download safety/reliability subset
   ran 16 tests: 15 passed and 1 skipped. Full discovery was stopped rather
   than record a misleading result.
+- Workflow YAML, extracted PowerShell, and its embedded native helper compiled
+  locally after resolving the stable-HWND implementation.
 - Full post-change suite, packaged database/core workflows, Windows executable
-  artifact, and final CodeQL analysis remain unverified.
+artifact, hosted Windows verification, and final CodeQL analysis remain
+unverified. Attempts to dispatch the hosted Windows build and CI returned
+"Session suspended"; approval/hosted runner availability is still required.
+No Windows runtime pass or downloadable executable is claimed.
