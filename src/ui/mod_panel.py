@@ -998,7 +998,9 @@ class ModPanel(BasePanel):
             logger.warning("Could not prepare texture conflict details: %s", exc)
             conflicts = {}
         from src.ui.texture_browser import TexturePackBrowserDialog
-        TexturePackBrowserDialog(mod, self.config, conflicts, self).exec()
+        TexturePackBrowserDialog(
+            mod, self.config, conflicts, self, manager=self.manager
+        ).exec()
 
     def _on_see_more_by_author(self, author: str, target_type: object):
         """

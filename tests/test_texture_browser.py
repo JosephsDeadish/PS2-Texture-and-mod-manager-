@@ -10,7 +10,7 @@ from unittest.mock import patch
 from PyQt6.QtCore import QPoint, QPointF, Qt
 from PyQt6.QtGui import QColor, QImage, QWheelEvent
 from PyQt6.QtTest import QSignalSpy, QTest
-from PyQt6.QtWidgets import QApplication, QPushButton
+from PyQt6.QtWidgets import QApplication, QMessageBox, QPushButton
 
 from src.models.mod import ModType
 from src.ui.texture_browser import TexturePackBrowserDialog
@@ -192,6 +192,7 @@ class TextureBrowserQtTests(unittest.TestCase):
                 ("pack-b", "Pack B", 1, "/tmp/b/SLUS-20062/replacements/texture-a.png"),
             ]},
             panel,
+            manager=panel.manager,
         )
         browser.return_value.exec.assert_called_once()
 
@@ -218,6 +219,64 @@ class TextureBrowserQtTests(unittest.TestCase):
                 self.assertEqual(dialog._conflict_table_label(second), "—")
                 dialog._gallery.setCurrentRow(0)
                 self.assertEqual(dialog._comparison.count(), 3)
+            finally:
+                dialog.close()
+
+    def test_comparison_action_applies_selected_provider_through_manager(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            current_root = root / "current"
+            alternate_root = root / "alternate"
+            current_root.mkdir()
+            alternate_root.mkdir()
+            self._write_png(current_root / "shared.png", "red")
+            self._write_png(alternate_root / "shared.png", "blue")
+            current = SimpleNamespace(
+                id="current", name="Current", path=str(current_root),
+                game_id="", mod_type=ModType.TEXTURE_PACK,
+            )
+            alternate = SimpleNamespace(
+                id="alternate", name="Alternate", path=str(alternate_root),
+                enabled=True, mod_type=ModType.TEXTURE_PACK,
+            )
+
+            class Database:
+                def get(self, mod_id):
+                    return {"current": current, "alternate": alternate}.get(mod_id)
+
+            class Manager:
+                db = Database()
+                choices = {}
+
+                def get_texture_winner(self, key):
+                    return self.choices.get(key)
+
+                def _texture_source(self, provider, key):
+                    path = Path(provider.path) / key
+                    return path if path.is_file() else None
+
+                def set_texture_winners(self, choices, _config):
+                    self.choices.update(choices)
+                    return 1, []
+
+            manager = Manager()
+            dialog = TexturePackBrowserDialog(
+                current, conflicts={"shared.png": [
+                    ("current", "Current", 1, str(current_root / "shared.png")),
+                    ("alternate", "Alternate", 0, str(alternate_root / "shared.png")),
+                ]}, manager=manager,
+            )
+            dialog.show()
+            try:
+                self.assertTrue(self._wait_until(lambda: len(dialog._records) == 1))
+                dialog._gallery.setCurrentRow(0)
+                dialog._comparison.setCurrentIndex(1)
+                with patch("PyQt6.QtWidgets.QMessageBox.question", return_value=
+                           QMessageBox.StandardButton.Yes), \
+                     patch("PyQt6.QtWidgets.QMessageBox.information"):
+                    dialog._choose_winner.click()
+                self.assertEqual(manager.choices, {"shared.png": "alternate"})
+                self.assertIn("Manual preference: Alternate", dialog._conflict_label.text())
             finally:
                 dialog.close()
 

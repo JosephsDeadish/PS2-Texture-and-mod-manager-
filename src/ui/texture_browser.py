@@ -211,10 +211,11 @@ class _TextureTask(QRunnable):
 class TexturePackBrowserDialog(QDialog):
     """Browse one installed texture pack without rewriting texture contents."""
 
-    def __init__(self, mod, config=None, conflicts=None, parent=None):
+    def __init__(self, mod, config=None, conflicts=None, parent=None, manager=None):
         super().__init__(parent)
         self.mod = mod
         self.config = config
+        self.manager = manager
         self._conflicts = conflicts or {}
         self._records = []
         self._filtered_records = []
@@ -273,6 +274,7 @@ class TexturePackBrowserDialog(QDialog):
         self._gallery.setViewMode(QListWidget.ViewMode.IconMode)
         self._gallery.setResizeMode(QListWidget.ResizeMode.Adjust)
         self._gallery.setMovement(QListWidget.Movement.Static)
+        self._gallery.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self._gallery.setWordWrap(True)
         self._gallery.setSpacing(8)
         self._gallery.currentItemChanged.connect(self._gallery_selection_changed)
@@ -283,7 +285,7 @@ class TexturePackBrowserDialog(QDialog):
             ["Texture ID / file", "Size", "Dimensions", "Format", "Alpha", "Conflict"]
         )
         self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self._table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self._table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
         self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self._table.verticalHeader().setVisible(False)
         for column, width in enumerate((150, 70, 92, 60, 58, 110)):
@@ -325,6 +327,14 @@ class TexturePackBrowserDialog(QDialog):
         self._conflict_label.setTextFormat(Qt.TextFormat.PlainText)
         self._conflict_label.setStyleSheet("color:#ffb060;")
         preview_layout.addWidget(self._conflict_label)
+        decision_row = QHBoxLayout()
+        self._choose_winner = QPushButton("Use comparison pack")
+        self._choose_winner.clicked.connect(self._apply_texture_winner)
+        self._reset_winner = QPushButton("Reset to priority")
+        self._reset_winner.clicked.connect(self._reset_texture_winner)
+        decision_row.addWidget(self._choose_winner)
+        decision_row.addWidget(self._reset_winner)
+        preview_layout.addLayout(decision_row)
         preview_layout.addStretch()
         splitter.addWidget(preview)
         splitter.setStretchFactor(0, 3)
@@ -528,6 +538,9 @@ class TexturePackBrowserDialog(QDialog):
         for provider_id, name, priority, source in self._providers(record):
             if provider_id != self.mod.id:
                 self._comparison.addItem(f"{name} · priority {priority}", source)
+                self._comparison.setItemData(
+                    self._comparison.count() - 1, provider_id, Qt.ItemDataRole.UserRole + 1
+                )
         if previous_comparison:
             index = self._comparison.findData(previous_comparison)
             if index >= 0:
@@ -543,6 +556,19 @@ class TexturePackBrowserDialog(QDialog):
         self._preview_title.setText(record.name)
         conflict = self._conflict_status(record)
         self._conflict_label.setText(conflict)
+        providers = self._providers(record)
+        key = self._conflict_key(record)
+        selected_keys = [
+            self._conflict_key(item) for item in self._selected_records_for_decision()
+        ]
+        saved_winner = self.manager.get_texture_winner(key) if self.manager and key else None
+        self._choose_winner.setEnabled(
+            bool(self.manager and len(providers) > 1
+                 and self._comparison.currentData(Qt.ItemDataRole.UserRole + 1))
+        )
+        self._reset_winner.setEnabled(bool(self.manager and any(
+            self.manager.get_texture_winner(item_key) for item_key in selected_keys if item_key
+        )))
         cached = self._cache.get(record.path)
         if cached:
             image, dimensions, fmt, has_alpha = cached
@@ -611,16 +637,151 @@ class TexturePackBrowserDialog(QDialog):
             return []
         return self._conflicts.get(key, [])
 
+    def _conflict_key(self, record):
+        if record is None:
+            return ""
+        try:
+            root = Path(self.mod.path)
+            return Path(record.path).relative_to(root).as_posix() if root.is_dir() else record.name
+        except ValueError:
+            return ""
+
+    def _selected_records_for_decision(self):
+        selected_paths = set()
+        if self._stack.currentIndex() == 0:
+            selected_paths.update(
+                item.data(Qt.ItemDataRole.UserRole) for item in self._gallery.selectedItems()
+            )
+        else:
+            selected_paths.update(
+                item.data(Qt.ItemDataRole.UserRole)
+                for item in self._table.selectedItems() if item.column() == 0
+            )
+        if self._selected_path:
+            selected_paths.add(self._selected_path)
+        return [
+            record for record in self._records
+            if record.path in selected_paths and len(self._providers(record)) > 1
+        ]
+
     def _conflict_status(self, record):
         providers = self._providers(record)
+        key = self._conflict_key(record)
+        saved = self.manager.get_texture_winner(key) if self.manager and key else None
+        if len(providers) < 2 and not saved:
+            return ""
+        if saved and saved not in {provider[0] for provider in providers}:
+            mod = self.manager.db.get(saved)
+            label = mod.name if mod else saved
+            return f"Unresolved manual winner: {label} unavailable · automatic priority fallback"
         if len(providers) < 2:
             return ""
+        if saved:
+            winner = next((provider for provider in providers if provider[0] == saved), None)
+            if winner:
+                return f"Manual preference: {winner[1]} · {len(providers)} enabled providers"
         leader = providers[0]
         role = "Priority leader" if leader[0] == self.mod.id else f"Priority leader: {leader[1]}"
-        return f"{role} · {len(providers)} enabled providers · deployment not verified"
+        return f"Automatic priority winner: {role} · {len(providers)} enabled providers"
+
+    def _apply_texture_winner(self):
+        provider_id = self._comparison.currentData(Qt.ItemDataRole.UserRole + 1)
+        provider = self.manager.db.get(provider_id) if self.manager and provider_id else None
+        records = self._selected_records_for_decision()
+        if not records or not provider:
+            return
+        choices = {}
+        skipped = []
+        for record in records:
+            key = self._conflict_key(record)
+            source = self.manager._texture_source(provider, key)
+            if source is not None:
+                choices[key] = provider_id
+            else:
+                skipped.append(key)
+        if not choices:
+            return
+        preview = "\n".join(f"  {key} → {provider.name}" for key in list(choices)[:12])
+        if len(choices) > 12:
+            preview += f"\n  … and {len(choices) - 12} more"
+        if skipped:
+            preview += f"\n\n{len(skipped)} selected texture(s) are not provided by {provider.name} and will be skipped."
+        from PyQt6.QtWidgets import QMessageBox
+        answer = QMessageBox.question(
+            self, "Preview texture winner change",
+            f"Apply {provider.name} as the manual preference for {len(choices)} selected texture(s)?\n\n"
+            f"{preview}\n\n"
+            "This reconciles the selected texture files through the guarded PCSX2 deployment path.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            _count, warnings = self.manager.set_texture_winners(choices, self.config)
+        except Exception as exc:
+            QMessageBox.warning(self, "Texture winner not applied", str(exc))
+            return
+        self._show_selected()
+        self._refresh_conflict_cells()
+        if warnings:
+            QMessageBox.warning(
+                self, "Texture preference saved with deployment warnings",
+                "\n".join(warnings),
+            )
+        else:
+            QMessageBox.information(self, "Texture winner applied", f"{provider.name} now wins {key}.")
+
+    def _reset_texture_winner(self):
+        keys = [
+            self._conflict_key(record)
+            for record in self._selected_records_for_decision()
+            if self._conflict_key(record)
+            and self.manager.get_texture_winner(self._conflict_key(record))
+        ]
+        if not keys or not self.manager:
+            return
+        from PyQt6.QtWidgets import QMessageBox
+        answer = QMessageBox.question(
+            self, "Reset texture winner",
+            f"Remove manual choices for {len(keys)} selected texture(s) and deploy by mod priority?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            _count, warnings = self.manager.reset_texture_winners(keys, self.config)
+        except Exception as exc:
+            QMessageBox.warning(self, "Texture winner not reset", str(exc))
+            return
+        self._show_selected()
+        self._refresh_conflict_cells()
+        if warnings:
+            QMessageBox.warning(self, "Texture choice reset with deployment warnings", "\n".join(warnings))
+        else:
+            QMessageBox.information(self, "Texture winner reset", "Priority-based deployment is restored.")
+
+    def _refresh_conflict_cells(self):
+        for row in range(self._table.rowCount()):
+            item = self._table.item(row, 0)
+            if item:
+                record = next(
+                    (entry for entry in self._visible_records
+                     if entry.path == item.data(Qt.ItemDataRole.UserRole)),
+                    None,
+                )
+                if record:
+                    self._table.item(row, 5).setText(self._conflict_table_label(record))
 
     def _conflict_table_label(self, record):
         providers = self._providers(record)
+        key = self._conflict_key(record)
+        saved = self.manager.get_texture_winner(key) if self.manager and key else None
+        if saved and saved not in {provider[0] for provider in providers}:
+            return "Unresolved choice"
+        if saved:
+            return "Manual preference"
         if len(providers) < 2:
             return "—"
         return "Priority leader" if providers[0][0] == self.mod.id else "Lower priority"

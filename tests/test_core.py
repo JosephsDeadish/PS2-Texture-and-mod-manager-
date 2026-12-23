@@ -303,6 +303,21 @@ class TestModDatabase(unittest.TestCase):
         self.assertIsNotNone(got)
         self.assertEqual(got.name, "Persistent")
 
+    def test_texture_winner_preferences_persist_in_separate_file(self):
+        import src.core.config_manager as cm
+        from unittest.mock import patch
+        data_dir = Path(self.tmpdir) / "data"
+        with patch.object(cm, "get_data_dir", return_value=data_dir):
+            db = self._make_db()
+            db.set_texture_winners({"SLUS-20062/replacements/texture.png": "pack-a"})
+            reopened = self._make_db()
+            self.assertEqual(
+                reopened.get_texture_winners(),
+                {"SLUS-20062/replacements/texture.png": "pack-a"},
+            )
+            with self.assertRaises(ValueError):
+                reopened.set_texture_winners({"../outside.png": "pack-a"})
+
     def test_load_with_corrupted_mod_type_returns_empty(self):
         """ModDatabase._load() must not crash when a stored mod_type is invalid."""
         import json
@@ -6344,6 +6359,33 @@ class TestManagedConflictDeployment(unittest.TestCase):
             self.assertTrue((self.target / "unique2.png").exists())
         self.assertEqual(self.db.update.call_count, 2)
         self.db.save.assert_called()
+
+    def test_manual_texture_winners_deploy_and_reset_by_priority(self):
+        self.manager.deploy(ModType.TEXTURE_PACK, str(self.target))
+        shared = self.target / "shared.png"
+        self.assertEqual(shared.read_text(encoding="utf-8"), "pack2")
+
+        count, warnings = self.manager.set_texture_winners(
+            {"shared.png": "0", "unique1.png": "1"}, self.config,
+        )
+        self.assertEqual(warnings, [])
+        self.assertEqual(shared.read_text(encoding="utf-8"), "pack0")
+        self.assertEqual((self.target / "unique1.png").read_text(encoding="utf-8"), "unique")
+        self.assertEqual(self.manager.get_texture_winner("shared.png"), "0")
+
+        count, warnings = self.manager.reset_texture_winners(
+            ["shared.png", "unique1.png"], self.config,
+        )
+        self.assertEqual(warnings, [])
+        self.assertEqual(shared.read_text(encoding="utf-8"), "pack2")
+        self.assertIsNone(self.manager.get_texture_winner("shared.png"))
+
+    def test_manual_texture_winner_rejects_disabled_or_missing_provider(self):
+        self.mods[0].enabled = False
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            self.manager.set_texture_winner("shared.png", "0", self.config)
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            self.manager.set_texture_winner("shared.png", "removed", self.config)
 
     def test_batch_priority_updates_persist_and_reconcile_once(self):
         self.manager.deploy(ModType.TEXTURE_PACK, str(self.target))

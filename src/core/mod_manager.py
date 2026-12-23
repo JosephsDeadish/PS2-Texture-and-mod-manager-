@@ -16,7 +16,7 @@ import uuid
 import zlib
 from copy import deepcopy
 from functools import wraps
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Dict, List, Optional, Tuple
 
 import src.core.config_manager as _cfg
@@ -369,6 +369,15 @@ def _atomic_json_write(path: Path, data) -> None:
         raise
 
 
+def _normalise_texture_key(key: str) -> str:
+    if not isinstance(key, str) or not key or "\\" in key or "\x00" in key:
+        raise ValueError("Texture path must be a non-empty relative POSIX path")
+    path = PurePosixPath(key)
+    if path.is_absolute() or any(part in ("", ".", "..") for part in key.split("/")):
+        raise ValueError("Texture path must not be absolute or traverse directories")
+    return path.as_posix()
+
+
 def _atomic_copy_file(source: Path, destination: Path, *, validate_png: bool = False) -> None:
     source_size = Path(source).stat().st_size
     available = shutil.disk_usage(destination.parent).free
@@ -545,7 +554,10 @@ class ModDatabase:
         self._lock = threading.RLock()
         self._recovery_required = False
         self._recovery_backup = None
+        self._texture_winners: Dict[str, str] = {}
+        self._texture_winners_recovery_required = False
         self._load()
+        self._load_texture_winners()
 
     # ------------------------------------------------------------------
     # Persistence
@@ -590,6 +602,60 @@ class ModDatabase:
             _atomic_json_write(db_file, data)
             self._recovery_required = False
             self._recovery_backup = None
+
+    @staticmethod
+    def _texture_winners_file() -> Path:
+        return _cfg.get_data_dir() / "texture_winners.json"
+
+    def _load_texture_winners(self):
+        path = self._texture_winners_file()
+        if not path.exists():
+            return
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if not isinstance(data, dict):
+                raise ValueError("expected an object mapping texture paths to mod IDs")
+            for key, provider_id in data.items():
+                try:
+                    normalized = _normalise_texture_key(key)
+                    if not isinstance(provider_id, str) or not provider_id:
+                        raise ValueError("provider ID must be a non-empty string")
+                except ValueError as exc:
+                    logger.warning("Ignoring invalid saved texture winner %r: %s", key, exc)
+                    self._texture_winners_recovery_required = True
+                    continue
+                self._texture_winners[normalized] = provider_id
+        except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            logger.warning("Could not load texture winner preferences %s: %s", path, exc)
+            self._texture_winners_recovery_required = True
+
+    def get_texture_winners(self) -> Dict[str, str]:
+        with self._lock:
+            return dict(self._texture_winners)
+
+    def set_texture_winners(self, winners: Dict[str, str]):
+        if not isinstance(winners, dict):
+            raise ValueError("Texture winners must be a mapping")
+        normalized = {}
+        for key, provider_id in winners.items():
+            key = _normalise_texture_key(key)
+            if not isinstance(provider_id, str) or not provider_id:
+                raise ValueError("Texture winner provider IDs must be non-empty strings")
+            normalized[key] = provider_id
+        with self._lock:
+            previous = self._texture_winners
+            self._texture_winners = normalized
+            path = self._texture_winners_file()
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if self._texture_winners_recovery_required and path.exists():
+                    _preserve_corrupt_database(path)
+                _atomic_json_write(path, self._texture_winners)
+                self._texture_winners_recovery_required = False
+            except Exception:
+                self._texture_winners = previous
+                raise
 
     # ------------------------------------------------------------------
     # CRUD
@@ -680,6 +746,124 @@ class ModManager:
         self._affected_paths = None
         self._affected_texture_paths = None
         self._live_roots = ()
+
+    def get_texture_winner(self, relative_path: str) -> Optional[str]:
+        """Return the saved provider ID for one deployment-relative texture path."""
+        key = _normalise_texture_key(relative_path)
+        winners = self._get_texture_winners()
+        return winners.get(key) if isinstance(winners, dict) else None
+
+    def _get_texture_winners(self) -> Dict[str, str]:
+        getter = getattr(type(self.db), "get_texture_winners", None)
+        winners = getter(self.db) if getter else getattr(self, "_texture_winners", {})
+        return dict(winners) if isinstance(winners, dict) else {}
+
+    def _store_texture_winners(self, winners: Dict[str, str]):
+        setter = getattr(type(self.db), "set_texture_winners", None)
+        if setter:
+            setter(self.db, winners)
+        else:
+            self._texture_winners = dict(winners)
+
+    @staticmethod
+    def _texture_source(mod: ModInfo, relative_path: str) -> Optional[Path]:
+        source = Path(mod.path)
+        candidate = source / relative_path if source.is_dir() else source
+        if source.is_file() and (
+            source.name != Path(relative_path).name or source.is_symlink()
+        ):
+            return None
+        if not candidate.is_file() or candidate.is_symlink():
+            return None
+        root = source.resolve() if source.is_dir() else source.parent.resolve()
+        try:
+            return candidate if candidate.resolve().is_relative_to(root) else None
+        except OSError:
+            return None
+
+    @_deployment_operation
+    def set_texture_winner(
+        self, relative_path: str, provider_id: str, config,
+    ) -> Tuple[int, List[str]]:
+        """Persist a per-file provider choice and reconcile through guarded deployment."""
+        return self.set_texture_winners({relative_path: provider_id}, config)
+
+    @_deployment_operation
+    def set_texture_winners(
+        self, choices: Dict[str, str], config,
+    ) -> Tuple[int, List[str]]:
+        """Apply multiple validated per-texture choices in one reconciliation."""
+        if not isinstance(choices, dict) or not choices:
+            raise ValueError("At least one texture winner choice is required")
+        if config is None:
+            raise ValueError("Configure a PCSX2 texture destination before applying a winner")
+        mods_by_id = {mod.id: mod for mod in self.db.by_type(ModType.TEXTURE_PACK)}
+        normalized = {}
+        providers = {}
+        for relative_path, provider_id in choices.items():
+            key = _normalise_texture_key(relative_path)
+            provider = mods_by_id.get(provider_id)
+            if (
+                provider is None or not provider.enabled
+                or self._texture_source(provider, key) is None
+            ):
+                raise ValueError(
+                    f"Provider {provider_id!r} is unavailable or does not contain {key}"
+                )
+            normalized[key] = provider_id
+            providers[provider.id] = provider
+        previous = self._get_texture_winners()
+        winners = dict(previous)
+        winners.update(normalized)
+        self._store_texture_winners(winners)
+        try:
+            return self._reconcile_deployment(
+                list(providers.values()), config, only_texture_paths=set(normalized)
+            )
+        except Exception:
+            self._store_texture_winners(previous)
+            raise
+
+    @_deployment_operation
+    def reset_texture_winner(
+        self, relative_path: str, config,
+    ) -> Tuple[int, List[str]]:
+        """Remove one manual choice and restore priority-based deployment."""
+        return self.reset_texture_winners([relative_path], config)
+
+    @_deployment_operation
+    def reset_texture_winners(
+        self, relative_paths: List[str], config,
+    ) -> Tuple[int, List[str]]:
+        """Reset several manual choices and reconcile by ordinary priorities."""
+        if not isinstance(relative_paths, (list, tuple, set)):
+            raise ValueError("Texture paths to reset must be a sequence")
+        keys = {_normalise_texture_key(path) for path in relative_paths}
+        if not keys:
+            return 0, []
+        previous = self._get_texture_winners()
+        changed = keys.intersection(previous)
+        if not changed:
+            return 0, []
+        if config is None:
+            raise ValueError("Configure a PCSX2 texture destination before resetting a winner")
+        winners = dict(previous)
+        for key in changed:
+            del winners[key]
+        self._store_texture_winners(winners)
+        sources = [mod for mod in self.db.by_type(ModType.TEXTURE_PACK) if any(
+            self._texture_source(mod, key) is not None for key in changed
+        )]
+        if not sources:
+            return 0, [
+                f"Texture preference reset; no installed provider remains for {key}."
+                for key in sorted(changed)
+            ]
+        try:
+            return self._reconcile_deployment(sources, config, only_texture_paths=changed)
+        except Exception:
+            self._store_texture_winners(previous)
+            raise
 
     def _begin_deployment(self):
         if self._deployment_depth == 0:
@@ -1272,7 +1456,9 @@ class ModManager:
         return self._reconcile_deployment([mod], config)
 
     @_deployment_operation
-    def _reconcile_deployment(self, mods: List[ModInfo], config=None) -> Tuple[int, List[str]]:
+    def _reconcile_deployment(
+        self, mods: List[ModInfo], config=None, *, only_texture_paths=None,
+    ) -> Tuple[int, List[str]]:
         if config is None:
             return 0, []
         from src.core.pcsx2_layout import get_deploy_path
@@ -1333,6 +1519,8 @@ class ModManager:
                 continue
             target, source = Path(configured), Path(mod.path)
             desired[mod.id] = set()
+            if only_texture_paths is not None and mod.mod_type == ModType.TEXTURE_PACK:
+                continue
             if mod.mod_type == ModType.COVER_ART:
                 serial = normalise_serial(mod.game_id) if mod.game_id else ""
                 serial = serial or detect_game_serial(str(source)) or detect_serial_from_path(str(source))
@@ -1350,6 +1538,19 @@ class ModManager:
                     if mod.mod_type == ModType.TEXTURE_PACK:
                         texture_paths.add(str(dest.absolute()))
             affected.update(desired[mod.id])
+        if only_texture_paths is not None:
+            target = get_deploy_path(config, ModType.TEXTURE_PACK)
+            if not target:
+                return 0, ["No target path configured for texture packs."]
+            requested_paths = {
+                str((Path(target) / _normalise_texture_key(key)).resolve())
+                for key in only_texture_paths
+            }
+            affected = requested_paths
+            texture_paths = {
+                str((Path(target) / _normalise_texture_key(key)).absolute())
+                for key in only_texture_paths
+            }
         previous = self._affected_paths
         previous_roots = self._live_roots
         previous_texture_paths = self._affected_texture_paths
@@ -1359,11 +1560,12 @@ class ModManager:
         try:
             count, notices = self._reconcile_deployment_impl(mods, config)
             warnings.extend(notices)
-            for mod in mods:
-                if mod.enabled and mod.id in desired:
-                    for path in mod.deployed_files:
-                        if path not in desired[mod.id] and Path(path).exists():
-                            warnings.append(f"Previous deployment left in place for review: {path}")
+            if only_texture_paths is None:
+                for mod in mods:
+                    if mod.enabled and mod.id in desired:
+                        for path in mod.deployed_files:
+                            if path not in desired[mod.id] and Path(path).exists():
+                                warnings.append(f"Previous deployment left in place for review: {path}")
             return count, warnings
         finally:
             self._affected_paths = previous
@@ -2070,9 +2272,27 @@ class ModManager:
                 files = (f for f in src.rglob("*") if f.is_file()) if src.is_dir() else [src]
             for file in files:
                 dest = target / (file.relative_to(src) if src.is_dir() else file.name)
-                outputs.setdefault(dest, (mod, file))
+                outputs.setdefault(dest, []).append((mod, file))
+        getter = getattr(type(self.db), "get_texture_winners", None)
+        manual_winners = getter(self.db) if getter else getattr(self, "_texture_winners", {})
+        if not isinstance(manual_winners, dict):
+            manual_winners = {}
         deployed_mods = set()
-        for dest, (mod, file) in outputs.items():
+        for dest, candidates in outputs.items():
+            mod, file = candidates[0]
+            if mod_type == ModType.TEXTURE_PACK:
+                try:
+                    relative_key = dest.relative_to(target).as_posix()
+                    preferred_id = manual_winners.get(relative_key)
+                except ValueError:
+                    preferred_id = None
+                if preferred_id:
+                    selected = next(
+                        (candidate for candidate in candidates if candidate[0].id == preferred_id),
+                        None,
+                    )
+                    if selected:
+                        mod, file = selected
             if self._affected_paths is not None and str(dest.resolve()) not in self._affected_paths:
                 continue
             if not dest.resolve().is_relative_to(target.resolve()):
