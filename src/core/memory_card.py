@@ -618,11 +618,11 @@ def list_memcard_files(memcards_dir: str) -> List[str]:
 
 def create_memcard(dest_path: str, size_mb: int = 8) -> str:
     """
-    Create a blank PCSX2-compatible PS2 memory card image at *dest_path*.
+    Exclusively create a blank image placeholder at *dest_path*.
 
     The file is zeroed-out except for the superblock magic at byte 0,
-    which makes PCSX2 recognise it as a valid (empty) card on first use.
-    PCSX2 will initialise the FAT structures the first time it opens the card.
+    and does not contain a validated PS2 filesystem. Format the image in
+    PCSX2 before relying on it for saves.
 
     Args:
         dest_path: Full path including filename (e.g. ~/memcards/Slot1.ps2).
@@ -632,7 +632,7 @@ def create_memcard(dest_path: str, size_mb: int = 8) -> str:
     Returns:
         The absolute path of the created file.
     """
-    if not isinstance(size_mb, int) or size_mb < 1 or size_mb > 64:
+    if isinstance(size_mb, bool) or not isinstance(size_mb, int) or size_mb < 1 or size_mb > 64:
         logger.warning("Invalid memory card size requested for %s: %s MB", dest_path, size_mb)
         raise MemoryCardError(
             f"Invalid memory card size: {size_mb} MB. "
@@ -646,13 +646,12 @@ def create_memcard(dest_path: str, size_mb: int = 8) -> str:
         logger.warning("Could not create memory card directory %s: %s", dest.parent, exc)
         raise MemoryCardError(f"Failed to create memory card: {exc}") from exc
 
-    if dest.exists():
-        logger.warning("Memory card file already exists: %s", dest_path)
-        raise MemoryCardError(f"File already exists: {dest_path}")
-
     total_bytes = size_mb * 1024 * 1024
+    created_identity = None
     try:
-        with open(dest, "wb") as f:
+        with open(dest, "xb") as f:
+            identity = os.fstat(f.fileno())
+            created_identity = (identity.st_dev, identity.st_ino)
             # Write superblock magic followed by zeroes
             f.write(MC_SUPERBLOCK_MAGIC)
             remaining = total_bytes - len(MC_SUPERBLOCK_MAGIC)
@@ -662,12 +661,22 @@ def create_memcard(dest_path: str, size_mb: int = 8) -> str:
                 to_write = min(remaining, 65536)
                 f.write(chunk[:to_write])
                 remaining -= to_write
-    except OSError as exc:
-        logger.warning("Failed to create memory card %s: %s", dest_path, exc)
-        try:
-            dest.unlink(missing_ok=True)
-        except OSError as cleanup_exc:
-            logger.warning("Could not remove partially created memory card %s: %s", dest, cleanup_exc)
-        raise MemoryCardError(f"Failed to create memory card: {exc}") from exc
+            f.flush()
+            os.fsync(f.fileno())
+        _sync_directory(dest.parent)
+    except BaseException as exc:
+        if created_identity is not None:
+            try:
+                current = dest.lstat()
+                if (current.st_dev, current.st_ino) == created_identity and not dest.is_symlink():
+                    dest.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as cleanup_exc:
+                logger.warning("Could not remove partially created memory card %s: %s", dest, cleanup_exc)
+        if isinstance(exc, OSError):
+            logger.warning("Failed to create memory card %s: %s", dest_path, exc)
+            raise MemoryCardError(f"Failed to create memory card: {exc}") from exc
+        raise
 
     return str(dest)
