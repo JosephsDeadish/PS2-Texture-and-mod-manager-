@@ -68,8 +68,13 @@ _ZIP_SPLIT_RE = _re.compile(r"^(?P<base>.+)\.z(?P<num>\d{2,})$", _re.IGNORECASE)
 
 # Extraction remains useful for large texture packs while bounding pathological
 # metadata and providing a common preflight path for every archive format.
-_MAX_ARCHIVE_MEMBERS = 100_000
+_MAX_ARCHIVE_MEMBERS = 1_000_000
 _MAX_UNCOMPRESSED_SIZE = 1 << 40
+_WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{number}" for number in range(1, 10)),
+    *(f"LPT{number}" for number in range(1, 10)),
+}
 
 
 def is_multipart_archive(path: str) -> bool:
@@ -761,6 +766,22 @@ def _reliable_size(value) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
+def _validate_archive_component(component: str, member_name: str) -> None:
+    """Reject names that alias or are invalid on Windows filesystems."""
+    device_stem = component.split(".", 1)[0].rstrip(" .").upper()
+    if (
+        not component
+        or component in (".", "..")
+        or component[-1:] in (" ", ".")
+        or any(ord(char) < 32 or char in '<>:"/\\|?*' for char in component)
+        or device_stem in _WINDOWS_RESERVED_NAMES
+    ):
+        raise ArchiveError(
+            f"Archive contains an unsafe Windows path component in {member_name!r}: "
+            f"{component!r}"
+        )
+
+
 def _preflight_member_entries(
     entries, dest: Path, label: str, *, check_staging_space: bool = True
 ) -> None:
@@ -778,14 +799,17 @@ def _preflight_member_entries(
     for member_name, is_dir, declared_size in entries:
         if not _safe_name(member_name):
             raise ArchiveError(f"Archive contains unsafe path: {member_name!r}")
+        if _is_root_directory_entry(member_name, is_dir):
+            continue
 
         normalized = member_name.replace("\\", "/")
-        components = tuple(
-            component for component in normalized.split("/")
-            if component not in ("", ".")
-        )
+        if is_dir and normalized.endswith("/"):
+            normalized = normalized[:-1]
+        components = tuple(normalized.split("/"))
         if not components:
             raise ArchiveError(f"Archive contains an empty member path: {member_name!r}")
+        for component in components:
+            _validate_archive_component(component, member_name)
         key = tuple(component.casefold() for component in components)
 
         for index in range(1, len(components) + 1):
@@ -850,22 +874,29 @@ def _check_archive_disk_space(
     """Best-effort check for enough space on staging and publication filesystems."""
     if required <= 0:
         return
-    checked_devices = set()
     locations = (Path(tempfile.gettempdir()), Path(dest)) if check_staging_space else (Path(dest),)
+    device_requirements = {}
+    device_paths = {}
     for location in locations:
         try:
             existing = _nearest_existing_path(location)
             device = existing.stat().st_dev
-            if device in checked_devices:
-                continue
-            checked_devices.add(device)
+        except (OSError, AttributeError, TypeError):
+            continue
+        device_requirements[device] = device_requirements.get(device, 0) + required
+        device_paths.setdefault(device, existing)
+
+    for device, device_required in device_requirements.items():
+        existing = device_paths[device]
+        try:
             available = shutil.disk_usage(existing).free
         except (OSError, AttributeError, TypeError):
             continue
-        if available < required:
+        if available < device_required:
             raise ArchiveError(
-                f"Insufficient disk space for {label}: archive declares {required} bytes "
-                f"of extracted files, but only {available} bytes are available at {existing}"
+                f"Insufficient disk space for {label}: archive declares up to "
+                f"{device_required} bytes for staging and publication, but only "
+                f"{available} bytes are available at {existing}"
             )
 
 
@@ -876,10 +907,17 @@ def _zip_member_entries(members):
         unix_type = stat.S_IFMT(mode) if member.create_system == 3 else 0
         if unix_type not in (0, stat.S_IFREG, stat.S_IFDIR):
             raise ArchiveError(f"Archive contains a link or special file: {member.filename!r}")
-        if unix_type and member.is_dir() != (unix_type == stat.S_IFDIR):
+        is_dir = member.is_dir() or (
+            member.filename == "." and unix_type == stat.S_IFDIR
+        )
+        if unix_type and is_dir != (unix_type == stat.S_IFDIR):
             raise ArchiveError(f"Archive entry type is inconsistent: {member.filename!r}")
-        entries.append((member.filename, member.is_dir(), getattr(member, "file_size", None)))
+        entries.append((member.filename, is_dir, getattr(member, "file_size", None)))
     return entries
+
+
+def _is_root_directory_entry(member_name: str, is_dir: bool) -> bool:
+    return bool(is_dir and member_name in (".", "./"))
 
 
 def _seven_zip_member_entries(members):
@@ -965,12 +1003,15 @@ def _extract_zip(src: Path, dest: Path) -> List[str]:
     try:
         with zipfile.ZipFile(str(src), "r") as zf:
             members = zf.infolist()
-            _preflight_member_entries(_zip_member_entries(members), dest, src.name)
+            member_entries = _zip_member_entries(members)
+            _preflight_member_entries(member_entries, dest, src.name)
             with tempfile.TemporaryDirectory(prefix="ps2mod_zip_") as staging:
-                for member in members:
+                for member, (member_name, is_dir, _size) in zip(members, member_entries):
+                    if _is_root_directory_entry(member_name, is_dir):
+                        continue
                     zf.extract(member, staging)
-                    if not member.is_dir():
-                        extracted.append(member.filename)
+                    if not is_dir:
+                        extracted.append(member_name)
                 _publish_regular_extraction(Path(staging), dest)
     except zipfile.BadZipFile as exc:
         raise ArchiveError(f"Corrupt ZIP file: {exc}") from exc

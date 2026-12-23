@@ -1,6 +1,7 @@
 """Preflight archive member collisions and declared resource requirements."""
 
 import tempfile
+import stat
 import types
 import unittest
 import zipfile
@@ -66,6 +67,57 @@ class ArchivePreflightSafetyTests(unittest.TestCase):
             _extract_zip(archive, self.destination)
 
         self.assertEqual(list(self.destination.iterdir()), [])
+
+    def test_explicit_relative_root_directory_entries_are_ignored(self):
+        for index, name in enumerate((".", "./")):
+            with self.subTest(name=name):
+                archive_path = self.root / f"root-directory-{index}.zip"
+                with zipfile.ZipFile(archive_path, "w") as archive:
+                    if name == ".":
+                        root = zipfile.ZipInfo(name)
+                        root.create_system = 3
+                        root.external_attr = (stat.S_IFDIR | 0o755) << 16
+                        archive.writestr(root, b"")
+                    else:
+                        archive.writestr(name, b"")
+                    archive.writestr("safe.bin", b"data")
+
+                self.assertEqual(_extract_zip(archive_path, self.destination), ["safe.bin"])
+                self.assertEqual((self.destination / "safe.bin").read_bytes(), b"data")
+                (self.destination / "safe.bin").unlink()
+
+    def test_root_file_and_absolute_root_directory_are_not_ignored(self):
+        root_file = self.root / "root-file.zip"
+        with zipfile.ZipFile(root_file, "w") as archive:
+            root = zipfile.ZipInfo(".")
+            root.create_system = 3
+            root.external_attr = (stat.S_IFREG | 0o644) << 16
+            archive.writestr(root, b"root file")
+        with self.assertRaisesRegex(ArchiveError, "unsafe Windows path component"):
+            _extract_zip(root_file, self.destination)
+
+        absolute_directory = self.make_zip("absolute-root.zip", [("/", b"")])
+        with self.assertRaisesRegex(ArchiveError, "unsafe path"):
+            _extract_zip(absolute_directory, self.destination)
+        self.assertEqual(list(self.destination.iterdir()), [])
+
+    def test_windows_unsafe_archive_components_are_rejected_without_normalizing(self):
+        unsafe_names = (
+            "file:stream.bin",
+            "NUL",
+            "CON.txt",
+            "COM1.log",
+            "LPT9.data",
+            "trailing.",
+            "trailing ",
+            "control\x01.bin",
+        )
+        for index, name in enumerate(unsafe_names):
+            with self.subTest(name=name):
+                archive = self.make_zip(f"windows-name-{index}.zip", [(name, b"data")])
+                with self.assertRaisesRegex(ArchiveError, "unsafe Windows path component"):
+                    _extract_zip(archive, self.destination)
+                self.assertEqual(list(self.destination.iterdir()), [])
 
     def test_rar_and_7z_duplicate_destinations_are_rejected_before_extraction(self):
         class FakeRarMember:
@@ -171,6 +223,19 @@ class ArchivePreflightSafetyTests(unittest.TestCase):
 
         with patch("src.core.archive.shutil.disk_usage", return_value=usage):
             with self.assertRaisesRegex(ArchiveError, "Insufficient disk space"):
+                _extract_zip(archive, self.destination)
+
+        self.assertEqual(existing.read_bytes(), b"installed")
+
+    def test_same_filesystem_budget_includes_staging_and_publication_peak(self):
+        archive = self.make_zip("peak.zip", [("large.bin", b"12345678")])
+        existing = self.assert_existing_file_unchanged("large.bin")
+        usage = namedtuple("DiskUsage", "total used free")(100, 88, 12)
+
+        with patch("src.core.archive._nearest_existing_path", return_value=self.root), patch(
+            "src.core.archive.shutil.disk_usage", return_value=usage
+        ):
+            with self.assertRaisesRegex(ArchiveError, "16 bytes for staging and publication"):
                 _extract_zip(archive, self.destination)
 
         self.assertEqual(existing.read_bytes(), b"installed")
