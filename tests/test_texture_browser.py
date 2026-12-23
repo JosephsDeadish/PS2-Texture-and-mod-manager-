@@ -5,6 +5,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from PyQt6.QtGui import QColor, QImage
 from PyQt6.QtTest import QSignalSpy, QTest
@@ -13,6 +14,7 @@ from PyQt6.QtWidgets import QApplication, QPushButton
 from src.models.mod import ModType
 from src.ui.texture_browser import TexturePackBrowserDialog
 from src.ui.widgets import ModDetailsDialog
+from src.ui.mod_panel import ModPanel
 
 
 class TextureBrowserQtTests(unittest.TestCase):
@@ -109,6 +111,64 @@ class TextureBrowserQtTests(unittest.TestCase):
         self.assertEqual(len(spy), 1)
         self.assertEqual(spy[0], ["pack-a"])
         self.assertEqual(dialog.result(), dialog.DialogCode.Accepted)
+
+    def test_unreadable_images_are_marked_instead_of_staying_in_loading_state(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pack = Path(temp)
+            (pack / "broken.png").write_bytes(b"not an image")
+            mod = SimpleNamespace(
+                id="pack-a", name="Pack", path=str(pack),
+                game_id="", mod_type=ModType.TEXTURE_PACK,
+            )
+            dialog = TexturePackBrowserDialog(mod)
+            try:
+                dialog.show()
+                self.assertTrue(self._wait_until(lambda: dialog._gallery.count() == 1))
+                dialog._gallery.setCurrentRow(0)
+                self.assertTrue(self._wait_until(
+                    lambda: str(pack / "broken.png") in dialog._failed_paths
+                ))
+                self.assertEqual(dialog._replacement.text(), "Preview unavailable")
+                self.assertEqual(dialog._table.item(0, 2).text(), "Unreadable")
+            finally:
+                dialog.close()
+
+    def test_texture_panel_passes_prioritized_conflicts_to_browser(self):
+        primary = SimpleNamespace(
+            id="pack-a", name="Pack A", path="/tmp/a", priority=2,
+            mod_type=ModType.TEXTURE_PACK,
+        )
+        secondary = SimpleNamespace(
+            id="pack-b", name="Pack B", path="/tmp/b", priority=1,
+            mod_type=ModType.TEXTURE_PACK,
+        )
+
+        class Database:
+            def get(self, mod_id):
+                return {"pack-a": primary, "pack-b": secondary}.get(mod_id)
+
+            def by_type(self, _mod_type):
+                return [primary, secondary]
+
+        class Manager:
+            def detect_conflicts(self, _mod_type):
+                return [SimpleNamespace(
+                    mod_a_id="pack-a", mod_b_id="pack-b",
+                    conflicting_files=["SLUS-20062/replacements/texture-a.png"],
+                )]
+
+        panel = SimpleNamespace(
+            db=Database(), manager=Manager(), config=object(),
+        )
+        with patch("src.ui.texture_browser.TexturePackBrowserDialog") as browser:
+            ModPanel._browse_textures(panel, "pack-a")
+        browser.assert_called_once_with(
+            primary,
+            panel.config,
+            {"texture-a.png": [("pack-a", "Pack A", "pack-b", "Pack B")]},
+            panel,
+        )
+        browser.return_value.exec.assert_called_once()
 
 
 if __name__ == "__main__":

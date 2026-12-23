@@ -9,7 +9,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 
-from PyQt6.QtCore import Qt, QRunnable, QThreadPool, pyqtSignal, QObject, QSize, QTimer
+from PyQt6.QtCore import (
+    QObject, QRunnable, QSize, QThreadPool, QTimer, Qt, pyqtSignal, pyqtSlot,
+)
 from PyQt6.QtGui import QIcon, QImage, QImageReader, QPixmap
 from PyQt6.QtWidgets import (
     QComboBox,
@@ -155,6 +157,7 @@ class TexturePackBrowserDialog(QDialog):
         self._page = 0
         self._page_size = 200
         self._cache = OrderedDict()
+        self._failed_paths = set()
         self._workers = {}
         self._task_paths = {}
         self._pending_paths = set()
@@ -295,6 +298,7 @@ class TexturePackBrowserDialog(QDialog):
         self._pool.start(worker)
         return token
 
+    @pyqtSlot(int, object, str)
     def _task_finished(self, token, result, error):
         self._workers.pop(token, None)
         if self._closed:
@@ -323,6 +327,11 @@ class TexturePackBrowserDialog(QDialog):
         else:
             path = self._task_paths.pop(token, "")
             self._pending_paths.discard(path)
+            if path:
+                self._failed_paths.add(path)
+                self._update_failed_items(path)
+                if path == self._selected_path:
+                    self._show_selected()
         self._schedule_visible_thumbnails()
 
     def _on_search_changed(self, *_):
@@ -344,12 +353,17 @@ class TexturePackBrowserDialog(QDialog):
         self._table.setRowCount(0)
         for record in self._visible_records:
             cached = self._cache.get(record.path)
+            failed = record.path in self._failed_paths
             gallery_item = QListWidgetItem(
                 QIcon(self._pixmap_for(cached[0])) if cached else QIcon(),
                 record.name,
             )
             gallery_item.setData(Qt.ItemDataRole.UserRole, record.path)
             gallery_item.setToolTip(f"{record.name}\n{self._format_size(record.size)}")
+            if failed:
+                gallery_item.setToolTip(
+                    f"{record.name}\n{self._format_size(record.size)}\nPreview unavailable."
+                )
             self._gallery.addItem(gallery_item)
 
             row = self._table.rowCount()
@@ -360,7 +374,10 @@ class TexturePackBrowserDialog(QDialog):
                 file_item.setIcon(QIcon(self._pixmap_for(cached[0])))
             self._table.setItem(row, 0, file_item)
             self._table.setItem(row, 1, QTableWidgetItem(self._format_size(record.size)))
-            details = cached[1:] if cached else ("Loading…", "—", "—")
+            details = cached[1:] if cached else (
+                ("Unreadable", "Unsupported", "—")
+                if failed else ("Loading…", "—", "—")
+            )
             self._table.setItem(row, 2, QTableWidgetItem(details[0]))
             self._table.setItem(row, 3, QTableWidgetItem(details[1]))
             self._table.setItem(row, 4, QTableWidgetItem(
@@ -462,9 +479,16 @@ class TexturePackBrowserDialog(QDialog):
                 f"{self._format_size(record.size)}"
             )
         else:
-            self._replacement.setText("Loading replacement preview…")
-            self._metadata.setText(f"File size: {self._format_size(record.size)} • Loading image metadata…")
-            self._request_thumbnail(record.path)
+            if record.path in self._failed_paths:
+                self._replacement.setText("Preview unavailable")
+                self._metadata.setText(
+                    f"File size: {self._format_size(record.size)} • "
+                    "Image is unreadable or unsupported."
+                )
+            else:
+                self._replacement.setText("Loading replacement preview…")
+                self._metadata.setText(f"File size: {self._format_size(record.size)} • Loading image metadata…")
+                self._request_thumbnail(record.path)
         original = self._original_dump(record)
         if original:
             original_data = self._cache.get(original)
@@ -475,8 +499,11 @@ class TexturePackBrowserDialog(QDialog):
                 ))
                 self._original.setText("")
             else:
-                self._original.setText("Loading original dump…")
-                self._request_thumbnail(original)
+                if original in self._failed_paths:
+                    self._original.setText("Original dump preview unavailable")
+                else:
+                    self._original.setText("Loading original dump…")
+                    self._request_thumbnail(original)
         else:
             self._original.clear()
             self._original.setText("Original dump unavailable")
@@ -543,7 +570,7 @@ class TexturePackBrowserDialog(QDialog):
                     break
 
     def _request_thumbnail(self, path):
-        if path in self._pending_paths or path in self._cache:
+        if path in self._pending_paths or path in self._cache or path in self._failed_paths:
             return
         self._pending_paths.add(path)
         token = self._submit("thumbnail", path, _IMAGE_SIZE)
@@ -556,14 +583,25 @@ class TexturePackBrowserDialog(QDialog):
             if item.data(Qt.ItemDataRole.UserRole) == path:
                 item.setIcon(QIcon(pixmap))
                 break
+        data = self._cache.get(path)
+        if not data:
+            return
         for row in range(self._table.rowCount()):
             item = self._table.item(row, 0)
             if item and item.data(Qt.ItemDataRole.UserRole) == path:
-                data = self._cache.get(path)
                 item.setIcon(QIcon(pixmap))
                 self._table.item(row, 2).setText(data[1])
                 self._table.item(row, 3).setText(data[2])
                 self._table.item(row, 4).setText("Yes" if data[3] else "No")
+                break
+
+    def _update_failed_items(self, path):
+        for row in range(self._table.rowCount()):
+            item = self._table.item(row, 0)
+            if item and item.data(Qt.ItemDataRole.UserRole) == path:
+                self._table.item(row, 2).setText("Unreadable")
+                self._table.item(row, 3).setText("Unsupported")
+                self._table.item(row, 4).setText("—")
                 break
 
     def closeEvent(self, event):
