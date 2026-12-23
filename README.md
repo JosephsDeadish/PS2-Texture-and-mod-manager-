@@ -57,6 +57,7 @@
 - Applying batches deployment/undeployment once per affected mod type and reports warnings; reapplying retries file updates even when enabled flags already match, and priorities are unchanged
 - Profiles never copy or remove live memory-card files; PNACH and cheats sharing a folder are merged together
 - Existing profiles require overwrite confirmation, and failed saves leave saved profiles intact
+- Profile saves flush and synchronize their temporary file before replacement; this is not a guarantee against power loss because the parent directory is not synchronized
 
 ### 🎮 Game Library Loading
 - Disc-image checks and installed-content discovery run in the background; detected content is registered in place on the UI thread without copying or deleting files. Refreshes are coalesced, stale settings are ignored, and discovery does not delay app exit
@@ -122,6 +123,7 @@
 - Search scan results by title, serial, CRC, description, or path; combine severity and auto-fixable filters, or **Clear Filters** to recover hidden results
 - Selection survives filtering and re-scans; scrollable details, selected-file **Open Folder**, and **Copy Paths** speed up manual review
 - Auto-Fix requires confirmation, affects only the selected result, and re-scans after success or failure; unavailable/error results cannot be fixed
+- Duplicate-CRC PNACH merges recheck file identities and bytes before replacement, source removal, and rollback; detected external edits are preserved for review. These checks are not a cross-process lock: close PCSX2 and other editors first
 
 ### 🔀 Managed-Mod Conflict Review
 - Content-panel conflict indicators open a searchable mod-pair comparison with shared-file/address filters and complete, copyable details
@@ -228,6 +230,7 @@
 
 ### 📥 Downloads & History
 - Downloads use temporary files so a failed transfer leaves an existing destination intact; incomplete unencoded transfers are rejected
+- Unexpected partial/range responses are rejected instead of being installed as complete files; completed temporary downloads are synchronized before publication. Retry is a fresh transfer, not HTTP resume
 - Active transfers keep stable rows while polling, with byte totals and large-file-safe progress; unknown totals stay indeterminate
 - Downloading and installing are separate phases: a finished transfer is not yet a finished installation
 - Direct URL downloads resolve links in the background, freeze request details while running, and show retry guidance without losing your entries

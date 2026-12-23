@@ -773,3 +773,96 @@ round trips, full catalogue/address provenance verification, broader profiles/
 texture-browsing UX, and end-to-end startup/render/deployment performance.
 Existing local functionality, bundled data and customization were retained;
 these remaining requirements are not represented as implemented features.
+
+2026-12-23 follow-up from e4cd1ef
+--------------------------------
+Inspected the requested branch and found HEAD e4cd1efda58b8f5b9d0d8daf44d0e8e3173cce0a,
+not the original b118e722 snapshot. Existing normalization planning, staged
+imports, archive preflight, deployment guards, profile portability, recovery
+UI and earlier benchmark work were retained rather than reimplemented.
+A focused import/archive security reviewer reported no additional findings;
+that bounded review is not an assurance about the entire repository.
+
+Confirmed additional problems and completed bounded fixes:
+- downloader.py accepted unsolicited HTTP 206 responses (or range response
+  headers) if the partial body's length matched its Content-Length. Those
+  responses now fail before streaming or replacing existing files, with
+  provider-link/retry guidance. This does not bypass provider restrictions.
+- Completed downloads were replaced without an explicit file synchronization.
+  Staged data is now flushed/fsynced first. A synchronization error leaves the
+  previous destination intact, removes the owned staging file and releases the
+  destination reservation so a fresh transfer can be retried.
+- Profile stores likewise now flush/fsync staged JSON before replacement.
+  Serialization, fsync and publication failures preserve the prior store and
+  propagate to existing error handling. Format and profile priorities did not
+  change. Neither save path promises directory-entry crash durability.
+- PNACH duplicate-CRC merge previously deleted its source without rechecking
+  the read snapshot, and a failed deletion could blindly roll back over newer
+  edits to the destination. Snapshot-checked merge and guarded rollback are
+  being independently validated; final results are recorded below.
+
+Completed owner validation:
+- Download operation, reliability, privacy and TestDownloader suites:
+  QT_QPA_PLATFORM=offscreen python -m unittest -q
+    tests.test_download_operation_safety
+    tests.test_download_reliability_improvements tests.test_download_log_privacy
+    tests.test_core.TestDownloader
+  Ran 42 tests in 0.782 seconds; OK, 1 intentional skip (41 passed).
+  Three added test methods cover four unsolicited range-response variants,
+  synchronization failure/retry and fsync-before-publication ordering.
+- Profile owner: portability, existing ModProfiles and load-order durability:
+  54 passed in 0.084 seconds; preview and dialog workflow suites:
+  33 passed in 0.240 seconds. Four added persistence regression methods.
+  Commands:
+    TMPDIR="$PWD" python -m unittest -v tests.test_profile_portability
+      tests.test_core.TestWave53ModProfiles tests.test_load_order_durability
+    QT_QPA_PLATFORM=offscreen TMPDIR="$PWD" python -m unittest -v
+      tests.test_profile_preview_improvements
+      tests.test_core.TestModProfilesDialogWorkflows
+      tests.test_core.TestWave57ModProfilesUI
+  These workflow/method tests are not interactive GUI automation.
+
+Environment/validation provenance:
+The environment restarted during initial work; uncommitted changes and the
+initial test processes were lost. They are not reported as successful runs.
+Installed existing requirements.txt dependencies and existing CI's Linux Qt
+runtime libraries; no project dependencies or requirements were changed.
+An initial download run had two import errors from missing Qt, and another
+had two libEGL import errors; the completed result above is after installation.
+Fetched the requested b118e722 history for the existing comparison benchmark.
+The first benchmark attempt failed because the shallow clone lacked that
+source; it is not counted as a performance result.
+A clean detached worktree at the inspected e4cd1ef HEAD is used for baseline
+discovery, separate from the owner-edited modules.
+
+Measured existing hash-index improvements, not new optimizations in this pass:
+  python -m tests.test_texture_hash_index --benchmark --compare
+    --baseline-ref b118e72248691fc9b2a9a4382f9759f2895508a8 --repeats 3
+Linux x86_64/Python 3.12.3, same synthetic fixture, median seconds:
+                         b118e722       current index
+  Load                   0.851860       0.703756
+  1,000 pack queries    12.963323       0.051282
+  Conflict grouping      0.026289       0.034469
+  Remove one pack        0.088183       0.000246
+  JSON save              1.081307       0.856825
+Tracemalloc load current/peak MiB: 65.38/92.84 -> 73.73/122.09.
+Memory and conflict-grouping time did not improve; no blanket speedup claimed.
+The fixture has 100,000 texture records, 1,000 packs, 100 conflicting IDs,
+1,000 constructed ModInfo objects and 5,000 deployment records. It scans no
+real textures, does not persist/deploy the mods and does not benchmark startup,
+search UI, thumbnail decoding or end-to-end deployment. Samples ran alongside
+validation processes; sequential process RSS is allocator-affected and is not
+a controlled cross-version memory comparison. A SQLite migration is not
+justified by these measurements alone.
+
+Hosted verification remains blocked:
+GitHub MCP listed e4cd1ef Windows build 51395654380 and CI 51395654340 as
+action_required. Job-log lookup confirmed zero jobs, not hidden passing logs.
+Manual dispatch attempts for both existing workflows returned "Session
+suspended"; no successful dispatch is claimed and no blind retry was made.
+No Windows build artifact or Windows runtime verification is available.
+
+Completed code commits so far:
+  ced1671  Reject unsolicited partial downloads and sync files before publication
+  5e6f3bd  Synchronize profile saves before replacing existing stores
+Final PNACH, baseline and security results follow below after completion.
