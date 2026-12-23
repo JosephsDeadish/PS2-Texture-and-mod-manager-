@@ -1,19 +1,109 @@
 """Tests for safe single-profile JSON portability."""
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from src.core.mod_profile import ModProfileManager, map_unmatched_profile_mods
 
 
 class ProfilePortabilityTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = tempfile.TemporaryDirectory(dir=".")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.manager = ModProfileManager(str(self.root / "profiles.json"))
+
+    def test_save_flushes_and_syncs_complete_contents_before_replacement(self):
+        profile = self.manager.create_profile("HD", enabled_mods=["base", "override"])
+        profile.set_load_order("SLUS-00001", ["base", "override"])
+        self.manager.set_active("HD")
+        expected = {
+            "version": 1,
+            "active_profile": "HD",
+            "profiles": {"HD": profile.to_dict()},
+        }
+        events = []
+        real_fsync = os.fsync
+        real_replace = os.replace
+
+        def sync(fd):
+            staged = list(self.root.glob(".profiles_tmp_*"))
+            self.assertEqual(len(staged), 1)
+            self.assertEqual(json.loads(staged[0].read_text(encoding="utf-8")), expected)
+            self.assertFalse((self.root / "profiles.json").exists())
+            real_fsync(fd)
+            events.append("fsync")
+
+        def replace(source, destination):
+            self.assertEqual(events, ["fsync"])
+            real_replace(source, destination)
+            events.append("replace")
+
+        with patch("src.core.mod_profile.os.fsync", side_effect=sync), patch(
+            "src.core.mod_profile.os.replace", side_effect=replace
+        ):
+            self.manager.save()
+
+        self.assertEqual(events, ["fsync", "replace"])
+        reloaded = ModProfileManager(str(self.root / "profiles.json"))
+        self.assertEqual(reloaded.get_active().to_dict(), profile.to_dict())
+        self.assertEqual(reloaded.get_active().name, "HD")
+        self.assertEqual(list(self.root.glob(".profiles_tmp_*")), [])
+
+    def test_save_serialization_failure_preserves_original_without_tempfile(self):
+        self.manager.create_profile("Original")
+        self.manager.save()
+        path = self.root / "profiles.json"
+        original = path.read_bytes()
+        self.manager.get_profile("Original").description = object()
+
+        with patch("src.core.mod_profile.tempfile.mkstemp") as create_temp, patch(
+            "src.core.mod_profile.os.replace"
+        ) as replace:
+            with self.assertRaises(TypeError):
+                self.manager.save()
+
+        create_temp.assert_not_called()
+        replace.assert_not_called()
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(list(self.root.glob(".profiles_tmp_*")), [])
+
+    def test_save_fsync_failure_preserves_original_and_removes_tempfile(self):
+        self.manager.create_profile("Original")
+        self.manager.save()
+        path = self.root / "profiles.json"
+        original = path.read_bytes()
+        self.manager.create_profile("New")
+
+        with patch(
+            "src.core.mod_profile.os.fsync", side_effect=OSError("sync failed")
+        ), patch("src.core.mod_profile.os.replace") as replace:
+            with self.assertRaisesRegex(OSError, "sync failed"):
+                self.manager.save()
+
+        replace.assert_not_called()
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(list(self.root.glob(".profiles_tmp_*")), [])
+
+    def test_save_replace_failure_preserves_original_and_removes_tempfile(self):
+        self.manager.create_profile("Original")
+        self.manager.save()
+        path = self.root / "profiles.json"
+        original = path.read_bytes()
+        self.manager.create_profile("New")
+
+        with patch(
+            "src.core.mod_profile.os.replace", side_effect=OSError("replace failed")
+        ):
+            with self.assertRaisesRegex(OSError, "replace failed"):
+                self.manager.save()
+
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(list(self.root.glob(".profiles_tmp_*")), [])
 
     def test_export_import_round_trip_preserves_profile_data_without_activating(self):
         profile = self.manager.create_profile(
