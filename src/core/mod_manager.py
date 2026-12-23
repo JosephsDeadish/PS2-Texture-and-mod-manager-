@@ -349,7 +349,7 @@ class _TextureNormalizationUncertainError(RuntimeError):
 def _atomic_json_write(path: Path, data) -> None:
     """Write *data* as JSON to *path* atomically.
 
-    Writes to a sibling temporary file first, then replaces the target using
+    Writes and synchronizes a sibling temporary file, then replaces the target using
     :func:`os.replace` which is atomic on POSIX and best-effort on Windows.
     If writing fails the temporary file is removed and the exception is
     re-raised, leaving the original file intact.
@@ -358,6 +358,8 @@ def _atomic_json_write(path: Path, data) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_path, str(path))
     except BaseException:
         try:
