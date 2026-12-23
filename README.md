@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://www.patreon.com/c/DeadOnTheInside">
+  <a href="https://www.patreon.com/DeadOnTheInside">
     <img src="https://img.shields.io/badge/Support-Patreon-f96854?logo=patreon&logoColor=white" alt="Support on Patreon"/>
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-blue" alt="Platform"/>
@@ -428,4 +428,4 @@ mods, patches, or saves they manage with this tool.
 
 If you enjoy PS2 Mod Manager, please consider supporting the developer:
 
-[![Support on Patreon](https://img.shields.io/badge/Support-Patreon-f96854?logo=patreon&logoColor=white&style=for-the-badge)](https://www.patreon.com/c/DeadOnTheInside)
+[![Support on Patreon](https://img.shields.io/badge/Support-Patreon-f96854?logo=patreon&logoColor=white&style=for-the-badge)](https://www.patreon.com/DeadOnTheInside)
