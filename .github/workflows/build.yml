@@ -277,7 +277,7 @@ jobs:
             - Setup wizard auto-detects your PCSX2 installation
 
             ---
-            ❤ [Support the developer on Patreon](https://www.patreon.com/c/DeadOnTheInside)
+            ❤ [Support the developer on Patreon](https://www.patreon.com/DeadOnTheInside)
           files: |
             dist/PS2ModManager-Windows.zip
             dist/PS2ModManager-Windows.zip.sha256
