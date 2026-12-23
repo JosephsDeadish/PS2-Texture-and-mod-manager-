@@ -6345,6 +6345,29 @@ class TestManagedConflictDeployment(unittest.TestCase):
         self.assertEqual(self.db.update.call_count, 2)
         self.db.save.assert_called()
 
+    def test_batch_priority_updates_persist_and_reconcile_once(self):
+        self.manager.deploy(ModType.TEXTURE_PACK, str(self.target))
+        self.db.save.reset_mock()
+
+        updated, missing = self.manager.set_priorities_many(
+            {"0": 8, "2": -1, "removed": 3},
+            self.config,
+        )
+
+        self.assertEqual(updated, 1)
+        self.assertEqual(missing, ["Mod not found while applying profile priority: removed"])
+        self.assertEqual((self.mods[0].priority, self.mods[2].priority), (8, -1))
+        self.assertEqual((self.target / "shared.png").read_text(), "pack0")
+        self.assertEqual(self.db.save.call_count, 2)
+
+    def test_batch_priority_save_failure_restores_in_memory_values(self):
+        self.db.save.side_effect = OSError("database unavailable")
+
+        with self.assertRaisesRegex(OSError, "database unavailable"):
+            self.manager.set_priorities_many({"0": 8}, self.config)
+
+        self.assertEqual(self.mods[0].priority, 0)
+
     def test_priority_control_updates_installed_winner(self):
         from types import MethodType, SimpleNamespace
 
@@ -28292,8 +28315,8 @@ class TestModProfilesDialogWorkflows(unittest.TestCase):
         self.pm.create_profile("HD", "Graphics", ["on", "missing", "on"])
         self.pm.create_profile("Vanilla")
         self.mods = [
-            SimpleNamespace(id="on", name="<b>HD pack</b>", enabled=False),
-            SimpleNamespace(id="off", name="Other", enabled=True),
+            SimpleNamespace(id="on", name="<b>HD pack</b>", enabled=False, priority=4),
+            SimpleNamespace(id="off", name="Other", enabled=True, priority=9),
         ]
         self.dialog = SimpleNamespace(
             _pm=self.pm, _db=MagicMock(), _config=object(), _selection="HD",
@@ -28303,7 +28326,7 @@ class TestModProfilesDialogWorkflows(unittest.TestCase):
             _del_btn=MagicMock(), profile_applied=MagicMock(),
         )
         self.dialog._db.all.return_value = self.mods
-        for name in ("_profile_preview", "_persist_profiles"):
+        for name in ("_profile_preview", "_profile_priority_preview", "_persist_profiles"):
             setattr(self.dialog, name, MethodType(getattr(self.dialog_type, name), self.dialog))
         self.input = SimpleNamespace(getText=MagicMock())
         _enter_context(
@@ -28341,7 +28364,7 @@ class TestModProfilesDialogWorkflows(unittest.TestCase):
         self.assertIn("<img", text)
         self.assertIn("1 installed, 1 missing", text)
         self.assertIn("enable 1, disable 1", text)
-        self.assertIn("Priorities are unchanged", text)
+        self.assertIn("Priority changes: 0", text)
         self.dialog._detail_text.setHtml.assert_not_called()
 
     def test_no_selection_disables_actions_and_explains_empty_search(self):
@@ -28394,6 +28417,7 @@ class TestModProfilesDialogWorkflows(unittest.TestCase):
         self.dialog_type._on_save_as(self.dialog)
         saved = self.dialog._pm.get_profile("HD")
         self.assertEqual(saved.enabled_mods, ["off"])
+        self.assertEqual(saved.priorities, {"on": 4, "off": 9})
         self.assertEqual(saved.description, "")
         self.assertEqual(saved.get_load_order("SLUS-20062"), ["on", "off"])
 
@@ -28437,6 +28461,19 @@ class TestModProfilesDialogWorkflows(unittest.TestCase):
         self.assertEqual(self.dialog._pm.get_active_name(), "HD")
         self.dialog.profile_applied.emit.assert_called_once_with("HD")
         self.assertIn("1 installed mods enabled; 1 missing", self.dialog._status_lbl.setText.call_args.args[0])
+
+    def test_apply_restores_saved_priorities_in_one_batch(self):
+        profile = self.pm.get_profile("HD")
+        profile.priorities = {"on": 12, "unknown": 2}
+        with patch("src.core.mod_manager.ModManager") as manager:
+            manager.return_value.set_enabled_many.return_value = (1, [])
+            manager.return_value.set_priorities_many.return_value = (1, ["Missing mod: unknown"])
+            self.dialog_type._on_apply(self.dialog)
+
+        manager.return_value.set_priorities_many.assert_called_once_with(
+            {"on": 12, "unknown": 2}, self.dialog._config,
+        )
+        self.assertIn("deployment warnings", self.dialog._status_lbl.setText.call_args.args[0])
 
     def test_apply_cancel_does_not_deploy_or_persist(self):
         self.question.return_value = 2
