@@ -798,8 +798,15 @@ Confirmed additional problems and completed bounded fixes:
   change. Neither save path promises directory-entry crash durability.
 - PNACH duplicate-CRC merge previously deleted its source without rechecking
   the read snapshot, and a failed deletion could blindly roll back over newer
-  edits to the destination. Snapshot-checked merge and guarded rollback are
-  being independently validated; final results are recorded below.
+  edits to the destination. Merge now verifies regular-file identities and
+  bytes before publication/removal and verifies its own output before rollback.
+  Symlinks, special files, reparse metadata and hardlinked input aliases are
+  refused. Detected new data is retained for review. These are boundary checks,
+  not cross-process locking: a narrow check/write race still exists.
+- The mod database's atomic JSON writer had the same missing synchronization
+  as profile saves. It now flushes/fsyncs before publishing enabled flags and
+  ownership metadata. This is not a transactional deployment journal, does
+  not change its format and does not guarantee directory-entry durability.
 
 Completed owner validation:
 - Download operation, reliability, privacy and TestDownloader suites:
@@ -821,6 +828,24 @@ Completed owner validation:
       tests.test_core.TestModProfilesDialogWorkflows
       tests.test_core.TestWave57ModProfilesUI
   These workflow/method tests are not interactive GUI automation.
+- PNACH owner: final merge suite 10 passed; all standalone PNACH suites
+  23 passed. Seven new merge regression methods cover changes before
+  publication, after replacement, during source deletion/rollback, link and
+  special-file inputs, hardlink aliases and Windows-style reparse metadata.
+  Simulating unavailable symlinks: 2 tests passed with 3 subtests skipped;
+  non-symlink cases remain exercised. Actual Windows execution is unverified.
+  Commands:
+    TMPDIR="$PWD/.test-tmp" PYTHONDONTWRITEBYTECODE=1 python -m unittest
+      discover -s tests -p test_pnach_conflict_merge.py -v
+    TMPDIR="$PWD/.test-tmp" PYTHONDONTWRITEBYTECODE=1 python -m unittest
+      discover -s tests -p '*pnach*.py' -v
+- Mod-database/deployment/import suites:
+    QT_QPA_PLATFORM=offscreen python -m unittest -q
+      tests.test_deployment_operation_safety tests.test_core.TestModDatabase
+      tests.test_texture_import_safety
+  61 passed in 0.965 seconds. Three added database regression methods verify
+  synchronization ordering and ownership roundtrip, fsync failure preserving
+  disk/in-memory registration with successful retry, and interruption cleanup.
 
 Environment/validation provenance:
 The environment restarted during initial work; uncommitted changes and the
@@ -865,4 +890,57 @@ No Windows build artifact or Windows runtime verification is available.
 Completed code commits so far:
   ced1671  Reject unsolicited partial downloads and sync files before publication
   5e6f3bd  Synchronize profile saves before replacing existing stores
-Final PNACH, baseline and security results follow below after completion.
+  8fc06ba  Preserve external PNACH edits during merge and rollback
+  6066cbb  Sync mod database ownership and enabled state before publication
+  aeeea59  Earlier documentation/checkpoint for this follow-up
+
+Final baseline and verification for this follow-up
+------------------------------------------------
+The first clean-worktree discovery began before the Qt shared-library install
+finished: 4,570 tests, 4 module-import errors, 5 skips, 200.535 seconds. Those
+environment errors are not application failures or a successful baseline.
+After installing the runtime, repeated discovery on untouched e4cd1ef:
+  cd /tmp/ps2-head-baseline
+  QT_QPA_PLATFORM=offscreen python -m unittest discover -q
+  Ran 4,608 tests in 163.841 seconds; OK (skipped=5).
+This establishes the inspected HEAD baseline, not a final changed-tree full
+discovery result. Changed modules were validated independently by their
+owners using the targeted suites listed above. Full post-change discovery,
+isolated complete Qt suite execution and the hosted supported Python/OS
+matrix still need to run together before release. Seventeen regression test
+methods were added in this follow-up; no unrelated tests were removed.
+
+Existing real-file scanner benchmark:
+  python -m tests.test_texture_scanner_performance --benchmark --repeats 3
+Linux/Python 3.12.3, 100,000 temporary 4 KiB files, 1,000 serial folders,
+84,800 managed-file paths and no registered mod database records:
+  Lightweight: 3.048048, 3.047397, 3.086460 s; median 3.048048 s.
+  Full:        3.524688, 3.463968, 3.432893 s; median 3.463968 s.
+Both returned 200 packs. This is a current-tree measurement only, under
+concurrent validation load, not a before/after scanner improvement. Scanner
+source was unchanged in this follow-up. It complements, rather than combines
+with, the synthetic index benchmark above.
+
+Security and review:
+- Secret scans of every changed source/test/document file found no secrets
+  before publication.
+- Independent focused code review reported no significant issues.
+- CodeQL on the first three fixes: Python and Actions, 0 alerts.
+- CodeQL repeated after the mod-database fix: Python, 0 alerts; Actions
+  unchanged and skipped by the analyzer.
+- No dependencies, bundled catalogue/address data, settings or storage schemas
+  were changed. Synchronization adds disk I/O. Windows reparse simulations
+  are not Windows runtime tests. The earlier failed owner CodeQL attempt
+  timed out; the completed parent analyses above supersede it.
+
+Still NOT a completed repository-wide audit or release verification:
+Global crash-recoverable deployment transactions/ownership journal, native
+cross-process exclusion, HTTP resume, staged-archive reuse after preparation
+failure, verified raw memory-card filesystem writes, complete address/catalogue
+provenance and link verification, broader texture/profile UX, and end-to-end
+startup/render/deployment measurements remain outstanding. Restore recovery
+is not deployment recovery. No new automatic recovery or unsafe guesses were
+introduced to cover these gaps. Windows artifact publication remains blocked
+by workflow approval; no artifact link or platform-compatibility claim is
+fabricated. Existing feature/data preservation and these bounded safeguards
+are the implemented outcome of this follow-up.

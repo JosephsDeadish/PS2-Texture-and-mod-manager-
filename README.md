@@ -348,6 +348,9 @@ Check the specific run to confirm the smoke test and artifact succeeded.
   files. Unreadable or unsupported-version indexes are never overwritten.
 - The test matrix and Windows packaged-app smoke test require successful
   Actions runs before cross-platform or release readiness can be claimed.
+- Mod-database saves synchronize staged JSON before replacing enabled flags
+  and ownership records. This improves file durability, not global deployment
+  rollback or cross-process exclusion; directory-entry durability is not guaranteed.
 - A Linux/Python 3.12.3 warm-cache scan benchmark with 100,000 temporary
   4 KiB files across 1,000 game folders measured median lightweight scans
   of 6.58 → 2.54 seconds and full scans of 7.72 → 2.87 seconds (five runs).
