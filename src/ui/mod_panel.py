@@ -291,6 +291,18 @@ class ModPanel(BasePanel):
         self._author_filter.currentIndexChanged.connect(self._apply_filter)
         author_row.addWidget(self._author_filter)
 
+        self._category_filter = QComboBox()
+        self._category_filter.setMinimumWidth(120)
+        self._category_filter.addItem("All Categories", "")
+        self._category_filter.setAccessibleName("Filter mods by category")
+        self._category_filter.currentIndexChanged.connect(self._apply_filter)
+        author_row.addWidget(self._category_filter)
+
+        self._favorites_only = QCheckBox("★ Favorites")
+        self._favorites_only.setToolTip("Show only mods marked as favorites.")
+        self._favorites_only.stateChanged.connect(self._apply_filter)
+        author_row.addWidget(self._favorites_only)
+
         refresh_authors_btn = QPushButton("↺")
         refresh_authors_btn.setFixedWidth(28)
         refresh_authors_btn.setToolTip("Refresh author list")
@@ -438,12 +450,17 @@ class ModPanel(BasePanel):
         self._move_bottom_btn = QPushButton("Move selected to bottom")
         self._move_bottom_btn.clicked.connect(lambda: self._move_selected_priority("bottom"))
         priority_actions.addWidget(self._move_bottom_btn)
+        self._move_position_btn = QPushButton("Move to position…")
+        self._move_position_btn.setToolTip("Place selected mods at a specific priority rank.")
+        self._move_position_btn.clicked.connect(self._prompt_selected_priority)
+        priority_actions.addWidget(self._move_position_btn)
         content.insertLayout(content.indexOf(self._workspace_splitter), priority_actions)
 
         # Apply mode-aware tooltips to toolbar buttons (issue #31)
         self._apply_panel_tooltips(import_btn, conflict_btn, enable_all, disable_all)
 
         self._refresh_author_filter()
+        self._refresh_category_filter()
         self._restore_filter_state()
         self.refresh()
         self._state_persistence_enabled = True
@@ -709,6 +726,22 @@ class ModPanel(BasePanel):
             self._author_filter.setCurrentIndex(idx)
         _block_signals(self._author_filter, False)
 
+    def _refresh_category_filter(self):
+        current = self._category_filter.currentData() or ""
+        _block_signals(self._category_filter, True)
+        self._category_filter.clear()
+        self._category_filter.addItem("All Categories", "")
+        categories = sorted({
+            category.strip()
+            for mod in self._all_mods()
+            if isinstance((category := getattr(mod, "category", "")), str) and category.strip()
+        }, key=str.casefold)
+        for category in categories:
+            self._category_filter.addItem(category, category)
+        index = self._category_filter.findData(current)
+        self._category_filter.setCurrentIndex(max(0, index))
+        _block_signals(self._category_filter, False)
+
     def _restore_filter_state(self):
         """Restore the saved search/sort/author/library filter state."""
         state = _mod_panel_state_bucket(self.config, self.mod_type)
@@ -719,6 +752,8 @@ class ModPanel(BasePanel):
         _block_signals(self._search, True)
         _block_signals(self._sort_combo, True)
         _block_signals(self._author_filter, True)
+        _block_signals(self._category_filter, True)
+        _block_signals(self._favorites_only, True)
         _block_signals(self._library_filter_check, True)
         _block_signals(self._status_filter, True)
         try:
@@ -761,6 +796,22 @@ class ModPanel(BasePanel):
                 self._author_filter.setCurrentIndex(0)
                 state["author"] = ""
 
+            category = str(state.get("category", "") or "")
+            category_idx = self._category_filter.findData(category)
+            if category and category_idx < 0:
+                logger.warning(
+                    "Saved mod-panel category filter %r is no longer available; using All Categories",
+                    category,
+                )
+                category = ""
+                should_save = True
+            self._category_filter.setCurrentIndex(max(0, category_idx))
+            state["category"] = category
+
+            favorites_only = bool(state.get("favorites_only", False))
+            self._favorites_only.setChecked(favorites_only)
+            state["favorites_only"] = favorites_only
+
             library_only = bool(state.get("library_only", False))
             self._library_filter_check.setChecked(library_only)
             state["library_only"] = library_only
@@ -780,6 +831,8 @@ class ModPanel(BasePanel):
             _block_signals(self._search, False)
             _block_signals(self._sort_combo, False)
             _block_signals(self._author_filter, False)
+            _block_signals(self._category_filter, False)
+            _block_signals(self._favorites_only, False)
             _block_signals(self._library_filter_check, False)
             _block_signals(self._status_filter, False)
 
@@ -794,6 +847,8 @@ class ModPanel(BasePanel):
             "query": self._search.text(),
             "sort_index": self._sort_combo.currentIndex(),
             "author": self._author_filter.currentData() or "",
+            "category": self._category_filter.currentData() or "",
+            "favorites_only": self._favorites_only.isChecked(),
             "library_only": self._library_filter_check.isChecked(),
             "status": self._status_filter.currentData() or "all",
         })
@@ -802,6 +857,8 @@ class ModPanel(BasePanel):
     def _apply_filter(self):
         query = self._search.text()
         author_filter = self._author_filter.currentData() or ""
+        category_filter = self._category_filter.currentData() or ""
+        favorites_only = self._favorites_only.isChecked()
         library_only = self._library_filter_check.isChecked()
         all_mods = self._all_mods()
         mods = all_mods
@@ -814,6 +871,11 @@ class ModPanel(BasePanel):
 
         if author_filter:
             mods = [m for m in mods if m.author == author_filter]
+
+        if category_filter:
+            mods = [m for m in mods if getattr(m, "category", "") == category_filter]
+        if favorites_only:
+            mods = [m for m in mods if getattr(m, "favorite", False)]
 
         if library_only:
             lib_serials = self._get_library_serials()
@@ -897,6 +959,7 @@ class ModPanel(BasePanel):
                 widget.conflicts_requested.connect(self._show_conflicts)
                 widget.selection_requested.connect(self._on_workspace_selection)
                 widget.priority_reorder_requested.connect(self._on_priority_reorder)
+                widget.favorite_requested.connect(self._set_favorite)
                 self._list_layout.insertWidget(i, widget)
                 self._workspace_widgets[mod.id] = widget
 
@@ -1018,6 +1081,8 @@ class ModPanel(BasePanel):
             self._sort_combo.currentIndex() == 3
             and not self._search.text().strip()
             and not (self._author_filter.currentData() or "")
+            and not (self._category_filter.currentData() or "")
+            and not self._favorites_only.isChecked()
             and not self._library_filter_check.isChecked()
             and (self._status_filter.currentData() or "all") == "all"
             and len(self._shown_mod_ids) == len(self._all_mods())
@@ -1036,6 +1101,7 @@ class ModPanel(BasePanel):
         )
         self._move_top_btn.setEnabled(enabled and selection_count > 0)
         self._move_bottom_btn.setEnabled(enabled and selection_count > 0)
+        self._move_position_btn.setEnabled(enabled and selection_count > 0)
         self._selection_count.setText(
             f"{selection_count} selected · higher priority overrides lower priority"
             if selection_count else "Select with ⠿; Ctrl-click adds/removes"
@@ -1065,6 +1131,38 @@ class ModPanel(BasePanel):
         order = moving + remaining if destination == "top" else remaining + moving
         self._apply_priority_order(order)
 
+    def _prompt_selected_priority(self):
+        if not self._can_reorder_visible() or not self._selected_mod_ids:
+            return
+        from PyQt6.QtWidgets import QInputDialog
+        position, accepted = QInputDialog.getInt(
+            self,
+            "Move selected mods",
+            "Priority position (1 is highest; selected mods stay together):",
+            1,
+            1,
+            max(1, len(self._shown_mod_ids)),
+        )
+        if accepted:
+            self._move_selected_to_position(position)
+
+    def _move_selected_to_position(self, position: int):
+        if not self._can_reorder_visible() or not self._selected_mod_ids:
+            return
+        order = list(self._shown_mod_ids)
+        selected = set(self._selected_mod_ids)
+        moving = [mod_id for mod_id in order if mod_id in selected]
+        remaining = [mod_id for mod_id in order if mod_id not in selected]
+        try:
+            position = int(position)
+        except (TypeError, ValueError):
+            return
+        if not 1 <= position <= len(order):
+            return
+        insert_at = min(position - 1, len(remaining))
+        order = remaining[:insert_at] + moving + remaining[insert_at:]
+        self._apply_priority_order(order)
+
     def _apply_priority_order(self, order):
         priorities = {
             mod_id: len(order) - index
@@ -1087,16 +1185,20 @@ class ModPanel(BasePanel):
     def _clear_filters(self):
         """Reset the mod search, sort, author, library-only, and status filters."""
         for widget in (self._search, self._sort_combo, self._author_filter,
+                       self._category_filter, self._favorites_only,
                        self._library_filter_check, self._status_filter):
             _block_signals(widget, True)
 
         self._search.clear()
         self._sort_combo.setCurrentIndex(0)
         self._author_filter.setCurrentIndex(0)
+        self._category_filter.setCurrentIndex(0)
+        self._favorites_only.setChecked(False)
         self._library_filter_check.setChecked(False)
         self._status_filter.setCurrentIndex(0)
 
         for widget in (self._search, self._sort_combo, self._author_filter,
+                       self._category_filter, self._favorites_only,
                        self._library_filter_check, self._status_filter):
             _block_signals(widget, False)
 
@@ -1142,6 +1244,23 @@ class ModPanel(BasePanel):
 
         self._invalidate_issue_state_cache()
         self._apply_filter()
+
+    def _set_favorite(self, mod_id: str, favorite: bool):
+        mod = self.db.get(mod_id)
+        if mod is None:
+            return
+        try:
+            self.manager.update_metadata(
+                mod_id, favorite=bool(favorite), fetch_thumbnail=False,
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Could not update favorite", str(exc))
+            return
+        self._apply_filter()
+        self.emit_status(
+            f"{'Added' if favorite else 'Removed'} {mod.name} "
+            f"{'to' if favorite else 'from'} favorites."
+        )
 
     def _check_cover_art_duplicates(self, newly_enabled_id: str):
         """
@@ -1340,6 +1459,7 @@ class ModPanel(BasePanel):
             meta = dlg.updated_meta
             self.emit_status(f"Updated '{meta.get('name', mod.name)}'")
             self._refresh_author_filter()
+            self._refresh_category_filter()
             self._invalidate_issue_state_cache()
             self._apply_filter()
 

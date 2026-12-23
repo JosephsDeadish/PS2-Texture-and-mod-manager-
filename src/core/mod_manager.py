@@ -1797,6 +1797,8 @@ class ModManager:
         version: Optional[str] = None,
         source_url: Optional[str] = None,
         tags: Optional[List[str]] = None,
+        category: Optional[str] = None,
+        favorite: Optional[bool] = None,
         *,
         thumbnail_path: Optional[str] = None,
         fetch_thumbnail: bool = True,
@@ -1812,6 +1814,7 @@ class ModManager:
             for field, value in (
                 ("author", author), ("description", description), ("version", version),
                 ("source_url", source_url), ("tags", tags), ("thumbnail_path", thumbnail_path),
+                ("category", category), ("favorite", favorite),
             ):
                 if value is not None:
                     setattr(mod, field, value)

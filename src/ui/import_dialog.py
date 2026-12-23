@@ -689,6 +689,10 @@ class EditModDialog(QDialog):
         self._tags_edit.setPlaceholderText("comma-separated tags")
         form.addRow("Tags:", self._tags_edit)
 
+        self._category_edit = QLineEdit(getattr(self.mod, "category", ""))
+        self._category_edit.setPlaceholderText("e.g. Graphics, UI, Gameplay")
+        form.addRow("Category:", self._category_edit)
+
         self._desc_edit = QTextEdit()
         self._desc_edit.setPlainText(self.mod.description)
         self._desc_edit.setMaximumHeight(90)
@@ -743,7 +747,7 @@ class EditModDialog(QDialog):
         layout.addWidget(btns)
         for edit in (
             self._name_edit, self._author_edit, self._version_edit, self._gameid_edit,
-            self._tags_edit, self._url_edit,
+            self._tags_edit, self._category_edit, self._url_edit,
         ):
             edit.textChanged.connect(self._update_readiness)
         self._desc_edit.textChanged.connect(self._update_readiness)
@@ -764,6 +768,7 @@ class EditModDialog(QDialog):
             "description": self._desc_edit.toPlainText().strip(),
             "source_url": self._url_edit.text().strip(),
             "tags": tags,
+            "category": self._category_edit.text().strip(),
         }
 
     def _validation_problem(self, draft):
@@ -815,6 +820,7 @@ class EditModDialog(QDialog):
         ):
             edit.setText(self._original_meta[field])
         self._tags_edit.setText(", ".join(self._original_meta["tags"]))
+        self._category_edit.setText(self._original_meta["category"])
         self._desc_edit.setPlainText(self._original_meta["description"])
         self._fetched_thumbnail = ""
         self._fetched_game_id = ""

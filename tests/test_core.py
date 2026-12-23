@@ -3400,6 +3400,7 @@ class TestImportDialogLogging(unittest.TestCase):
             fake._version_edit = types.SimpleNamespace(text=lambda: "1.0")
             fake._gameid_edit = types.SimpleNamespace(text=lambda: "SLUS-20062")
             fake._tags_edit = types.SimpleNamespace(text=lambda: "")
+            fake._category_edit = types.SimpleNamespace(text=lambda: "")
             fake._desc_edit = types.SimpleNamespace(toPlainText=lambda: "Desc")
             fake._url_edit = types.SimpleNamespace(text=lambda: "not-a-url")
             fake.accept = MagicMock()
@@ -3529,6 +3530,7 @@ class TestEditModDialogWorkflows(unittest.TestCase):
         for field, value in (
             ("_name_edit", "Original"), ("_author_edit", "Unknown"), ("_version_edit", "1.0.0"),
             ("_gameid_edit", "SLUS-20062"), ("_tags_edit", "hd"), ("_url_edit", ""),
+            ("_category_edit", "Graphics"),
         ):
             edit = MagicMock()
             edit.text.return_value = value
@@ -3580,6 +3582,7 @@ class TestEditModDialogWorkflows(unittest.TestCase):
         draft = self.dialog._draft()
         self.assertEqual(draft["game_id"], "SLUS-20062")
         self.assertEqual(draft["tags"], ["hd", "ui"])
+        self.assertEqual(draft["category"], "Graphics")
         self.assertEqual(draft["description"], "<b>Literal notes</b>")
 
     def test_clean_draft_disables_save_and_revert(self):

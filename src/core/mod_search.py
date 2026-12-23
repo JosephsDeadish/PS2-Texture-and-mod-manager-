@@ -7,11 +7,11 @@ from src.core.game_registry import lookup_game_title, serial_matches_query
 from src.models.mod import ModInfo
 
 
-MOD_SEARCH_HINT = 'All words must match • "phrases" • author:Alice • tag:hd • -demo'
+MOD_SEARCH_HINT = 'All words must match • "phrases" • author:Alice • tag:hd • category:graphics • -demo'
 MOD_SEARCH_HELP = (
     "Search across metadata, game titles/aliases, tags, files, and paths.\n"
     "Words may match different fields; double quotes keep a phrase together.\n"
-    "Fields: name:, author:, game:, serial:, tag:, file:, source:, path:, "
+    "Fields: name:, author:, game:, serial:, tag:, category:, file:, source:, path:, "
     "description:, version:, type:, id:.\n"
     'Example: game:"GTA III" tag:hd -author:Demo\n'
     "Prefix a term or field with - to exclude it. Quote a whole token to search "
@@ -24,6 +24,7 @@ _TOKENS = re.compile(r'(?:[^\s"]+|"[^"]*(?:"|$))+')
 _FIELDS = {
     "name": "name", "author": "author", "game": "game", "serial": "serial",
     "tag": "tag", "tags": "tag", "file": "file", "files": "file",
+    "category": "category", "cat": "category",
     "source": "source", "url": "source", "path": "path",
     "description": "description", "desc": "description",
     "version": "version", "type": "type", "id": "id",
@@ -67,6 +68,8 @@ class ModSearchQuery:
             if field == "tag":
                 tags = getattr(mod, "tags", [])
                 return tags if isinstance(tags, (list, tuple)) else ()
+            if field == "category":
+                return (getattr(mod, "category", ""),)
             if field == "file":
                 files = getattr(mod, "files", [])
                 return files if isinstance(files, (list, tuple)) else ()
@@ -93,7 +96,7 @@ class ModSearchQuery:
         def matches_term(term):
             fields = (term.field,) if term.field else (
                 "name", "author", "description", "serial", "version", "source",
-                "type", "id", "tag", "path", "thumbnail", "game",
+                "type", "id", "tag", "category", "path", "thumbnail", "game",
             )
             if any(matches_field(term, field) for field in fields):
                 return True

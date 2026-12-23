@@ -39,6 +39,8 @@ class ModInfo:
     priority: int = 0
     files: list = field(default_factory=list)
     tags: list = field(default_factory=list)
+    category: str = ""
+    favorite: bool = False
     size_bytes: int = 0
     installed: bool = True
     has_update: bool = False
@@ -64,6 +66,8 @@ class ModInfo:
             "priority": self.priority,
             "files": self.files,
             "tags": self.tags,
+            "category": self.category,
+            "favorite": self.favorite,
             "size_bytes": self.size_bytes,
             "installed": self.installed,
             "has_update": self.has_update,

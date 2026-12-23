@@ -537,6 +537,7 @@ class ModItemWidget(QFrame):
     conflicts_requested = pyqtSignal()
     selection_requested = pyqtSignal(str, int)
     priority_reorder_requested = pyqtSignal(str, str)
+    favorite_requested = pyqtSignal(str, bool)
 
     def __init__(
         self,
@@ -618,6 +619,20 @@ class ModItemWidget(QFrame):
         name_lbl.setMinimumWidth(0)
         name_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         name_row.addWidget(name_lbl)
+        favorite_btn = QPushButton("★" if getattr(self.mod, "favorite", False) else "☆")
+        favorite_btn.setFlat(True)
+        favorite_btn.setFixedSize(26, 26)
+        favorite_btn.setAccessibleName(
+            f"{'Remove from' if getattr(self.mod, 'favorite', False) else 'Add to'} favorites"
+        )
+        favorite_btn.setToolTip("Favorite this mod" if not getattr(self.mod, "favorite", False)
+                                else "Remove this mod from favorites")
+        favorite_btn.clicked.connect(
+            lambda: self.favorite_requested.emit(
+                self.mod.id, not bool(getattr(self.mod, "favorite", False)),
+            )
+        )
+        name_row.addWidget(favorite_btn)
         info.addLayout(name_row)
 
         badges = QHBoxLayout()
@@ -709,6 +724,9 @@ class ModItemWidget(QFrame):
             meta_parts.append("by Unknown — may be externally installed")
         if self.mod.version:
             meta_parts.append(f"v{self.mod.version}")
+        category = getattr(self.mod, "category", "")
+        if category:
+            meta_parts.append(f"Category: {category}")
         if self.mod.game_id:
             # Issue #23: show the human-readable game title alongside the serial
             _title = lookup_game_title(self.mod.game_id)
