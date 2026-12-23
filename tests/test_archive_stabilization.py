@@ -60,7 +60,7 @@ class ArchiveStabilizationTests(unittest.TestCase):
             complete, _parts, missing = check_multipart_completeness(str(first))
             self.assertFalse(complete)
             self.assertGreater(missing, 0)
-            with self.assertRaisesRegex(ArchiveError, "incomplete"):
+            with self.assertRaisesRegex(ArchiveError, "Duplicate multipart part number"):
                 extract_archive(str(first), str(self.root / "installed"))
 
     def test_deep_paths_and_file_parent_conflicts_are_checked_in_both_orders(self):
@@ -177,7 +177,11 @@ class ArchiveStabilizationTests(unittest.TestCase):
         archive = MagicMock()
         archive.__enter__.return_value = archive
         archive.__exit__.return_value = False
-        archive.infolist.return_value = [types.SimpleNamespace(filename="cover.png:payload")]
+        member = MagicMock(filename="cover.png:payload", file_redir=None, mode=None, host_os=None)
+        member.is_symlink.return_value = False
+        member.is_file.return_value = True
+        member.is_dir.return_value = False
+        archive.infolist.return_value = [member]
         module = types.SimpleNamespace(
             RarFile=lambda *_args, **_kwargs: archive,
             BadRarFile=type("BadRarFile", (Exception,), {}),
@@ -261,7 +265,8 @@ class DownloaderStabilizationTests(unittest.TestCase):
         failure_reported = threading.Event()
         errors = []
 
-        def blocked_download(_url, _destination, _progress, cancel_event):
+        def blocked_download(_url, _destination, progress):
+            cancel_event = progress._cancel_event
             download_entered.set()
             self.assertTrue(release_download.wait(2), "test did not release first download")
             if cancel_event.is_set():
@@ -297,7 +302,8 @@ class DownloaderStabilizationTests(unittest.TestCase):
         errors = []
         second_thread = []
 
-        def fake_download(url, _destination, _progress, cancel_event):
+        def fake_download(url, _destination, progress):
+            cancel_event = progress._cancel_event
             if url.endswith("/first"):
                 first_event["event"] = cancel_event
                 return "first-complete"

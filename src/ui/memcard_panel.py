@@ -746,8 +746,9 @@ class MemoryCardPanel(BasePanel):
             QMessageBox.information(
                 self,
                 "Memory Card Created",
-                f"New memory card created at:\n{path}\n\n"
-                "PCSX2 will initialise the card structure the first time it is used.",
+                f"Blank memory-card image created at:\n{path}\n\n"
+                "This image has a header but no validated PS2 filesystem. "
+                "Format it in PCSX2 and verify it before relying on it for saves.",
             )
             self.emit_status(f"Created memory card: {filename}")
             self._select_card_path(path)

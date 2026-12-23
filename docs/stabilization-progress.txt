@@ -1,3 +1,14 @@
+Merge reconciliation note
+-------------------------
+Publishing found concurrent, independently committed stabilization work on the
+same branch. The two pre-merge reports below are retained as historical evidence,
+not combined benchmark samples or proof the merged tree passes validation.
+Current merge/release validation will be recorded at the end of this document.
+In particular, the second report adds explicit guarded restore execution,
+deployment-operation exclusion and archive/download budgeting beyond the first
+report. Read-only UI descriptions in the first report describe its earlier
+tranche, not the final combined functionality.
+
 PS2 Texture and Mod Manager: staged stabilization
 ================================================
 Branch: copilot/fix-gif-tool-error
@@ -276,3 +287,269 @@ Final release:
   Finish integration tests, isolated real-Qt validation, secret scan and CodeQL.
   Run the existing hosted matrix and Windows packaging; inspect results and
   obtain a successful packaged smoke-test artifact before a release claim.
+Concurrent branch report (owner-reported pre-merge results)
+----------------------------------------------------------
+PS2 Texture and Mod Manager — stabilization progress
+===================================================
+
+Scope and source
+----------------
+Reviewed starting HEAD: b118e72248691fc9b2a9a4382f9759f2895508a8
+Branch: copilot/fix-gif-tool-error
+The starting working tree was clean. This is the mod manager, not the
+separate PS2 Texture Database application. Existing implementations and data
+are being extended, not replaced. This document distinguishes delivered work
+from the much larger remaining roadmap.
+
+Initial inspection
+------------------
+Inspected the README, source/core/UI/model inventory, test inventory,
+requirements, PCSX2 layout guidance, CI matrix and Windows packaging workflow.
+Bundled datasets: catalogue about 872 KiB; serial database about 3.9 MiB;
+PNACH address database about 26 MiB on disk.
+Existing systems include persistent deployment ownership, unchanged-file
+checks, conflict winners, profile portability, cancellable installed scans,
+texture hashes, transactional backup restore and Linux restore journals.
+Do not treat these as new functionality delivered by this pass.
+
+Validation environment
+----------------------
+Linux x86_64, Python 3.12.3, QT_QPA_PLATFORM=offscreen.
+Installed the repository's existing requirements without changing dependency
+declarations. The first dependency-incomplete discovery ran 4,427 tests:
+8 import errors and 17 skips, not a valid passing baseline.
+A second discovery still lacked the system Qt EGL library: 4,423 tests,
+12 errors and 4 skips. Installed the existing CI Qt runtime libraries and
+verified real offscreen QApplication startup.
+A pristine source snapshot was then extracted to disposable storage for
+baseline testing independent of concurrent source changes. The first copy
+omitted the bundled informative registry documents and consequently had
+3 registry expectation failures among 4,464 tests. Restoring those unchanged
+documents made all 61 relevant registry tests pass.
+The full corrected pristine baseline PASSED: 4,464 tests in 153.168 seconds,
+4 skipped. Wall time including interpreter startup was 157.21 seconds;
+peak process RSS was 1,977,972 KiB.
+These earlier environment/fixture failures are not suppressed tests.
+No Windows or macOS runtime claim follows from these Linux checks.
+
+Measured initial scanner performance
+------------------------------------
+Existing opt-in benchmark:
+python -m tests.test_texture_scanner_performance --benchmark --repeats 3
+100,000 real synthetic files, 4,096 bytes each, 1,000 serial directories,
+84,800 managed-file paths and 200 returned unmanaged packs; ZERO registered
+mod database records. This is not a full 1,000-registered-mod workload.
+Median lightweight scan: 3.356754 seconds (3.356754, 3.220571, 4.719965).
+Median full scan: 4.886014 seconds (4.398763, 4.886014, 5.818392).
+Peak process RSS: 121,228 KiB; total benchmark wall time: 53.34 seconds.
+Other tests were running concurrently; these numbers are observational,
+not isolated performance guarantees or evidence of an improvement.
+
+Completed, independently checked changes
+---------------------------------------
+Memory-card creation now exclusively creates its destination: existing cards,
+dangling links and a racing creator cannot be truncated or deleted after an
+open failure. Newly created partial images are cleaned after interruption or
+write/sync failure, without deleting a detected concurrent replacement.
+Boolean capacities are rejected. File data and directory entries are synced.
+The API documentation now explicitly says a magic-header/zero-filled image
+does not provide a validated PS2 filesystem.
+64 creation/write/whole-card-restore tests passed in 0.817 seconds.
+
+The shared Support Creator URL, README support links and release footer now
+target https://www.patreon.com/DeadOnTheInside. Individual catalogue post links
+are untouched. The focused URL and existing settings-action tests passed:
+40 tests in 7.113 seconds.
+The new-card UI now states the same formatting/integrity limitation as the
+core API. All 43 existing memory-card panel state tests passed (0.269 seconds).
+
+Download safety: process-local canonical destination reservations prevent
+overlapping writers to the same output. AsyncDownloader rejects a second
+start and uses a separate cancellation event per run. Staging files and
+reservations are released on interruption as well as ordinary errors.
+Known, unencoded response lengths receive a best-effort free-space check;
+explicit Content-Encoding: identity is checked for truncation too.
+Existing output bytes are preserved on incomplete download/cancellation.
+Focused owner validation: 63 tests run, 1 skipped. Reliability/privacy:
+17 tests passed. No resumable transfer or cross-process locking is claimed.
+
+Restore Recovery Center: the existing Backup dialog now opens a bounded,
+read-only snapshot browser, with copyable diagnostics, source-folder access,
+an explicit original-backup selection, and default-No guarded rollback.
+Discovery and rollback run in workers. Version 3/journal presence is only
+an advisory eligibility indicator, not proof the snapshot is safe.
+The existing recovery API still revalidates archive bytes, destinations,
+journal identities and recovery copies; uncertainty refuses recovery.
+Snapshots are never automatically deleted. Windows remains read-only/manual.
+Owner validation: 53 backup/recovery tests, 17 existing browser tests and
+8 new recovery tests passed; the new GUI tests used real isolated Qt.
+This is RESTORE recovery only, not a deployment recovery implementation.
+
+Deployment operation exclusion: a process-wide nonblocking reentrant guard
+rejects overlapping deployment/undeployment, removal, priority and enabled
+state operations before changing requested flags. Nested reconciliation
+still works; interruption and ordinary exceptions release the guard.
+4 new threading/failure tests passed in 0.908 seconds; 43 existing deployment,
+auto-deployment and profile batching tests passed in 1.765 seconds.
+The guard is conservative (even unrelated destinations serialize) and does
+not coordinate other processes, PCSX2 or external file editors. Multi-file
+deployment is still not globally transactional.
+
+Archive preflight: removed the duplicate _split_zip_timeout definition.
+ZIP, RAR, 7z and named multipart inputs are checked for duplicate destinations,
+case-insensitive component aliases, file/directory conflicts and duplicate
+numbered parts before extraction/publication. Windows reserved device names,
+alternate-stream colons, trailing dots/spaces and control characters are
+rejected rather than silently normalized. Declared metadata is capped at
+1,000,000 members and 1 TiB; free-space estimates account for staging and
+publication sharing a filesystem. Existing link/special-file and secure
+publication guards remain. Explicit relative root-directory metadata (. or ./)
+is still supported; root files/absolute root entries are rejected.
+Owner validation: 60 archive/core tests passed.
+These are metadata-based caps, not a guarantee against dishonest archive
+headers, quota changes, concurrent disk use or every third-party decoder bug.
+Publication to an existing arbitrary extraction destination is still not
+globally atomic; managed imports isolate failures in newly created storage.
+
+Texture normalization and folder-import implementation
+------------------------------------------------------
+The old catch-move-errors/recursively-delete-wrapper algorithm has been
+replaced. The new implementation inventories and validates names/identities,
+plans destinations and rejects collisions before changing the imported tree.
+Changed files are staged and copied to their final destinations before
+original managed-copy files are removed. Cleanup removes only empty source
+directories; documentation, licenses and sidecars are retained.
+Deep replacement wrappers, singular/plural names, flat packs, existing serial
+trees and deep multiple-serial layouts receive explicit handling. Ambiguous
+replacement roots or game-ID assignments fail, rather than choosing a game.
+Already-declared serial layouts are authoritative.
+
+Folder copying rejects links, junction/reparse points, special files, unsafe
+Windows names and recursive storage/source overlap, and revalidates source
+identities while copying. Windows uses lstat identities instead of zeroed
+DirEntry identities; Unix-only metadata calls are optional. Trusted macOS
+system aliases are canonicalized without generally following source links.
+Failed or interrupted preparation removes only its newly created storage
+folder and does not register a successful mod; original source folders and
+archives are not normalized or deleted.
+
+Normalization now needs roughly two additional copies of moving bytes,
+preflighted against available space. This deliberate safety overhead is not
+a throughput optimization. OS/filesystem races cannot be excluded completely:
+keep managed storage private and do not modify sources during imports.
+25 new focused regressions passed. The two directly related older
+failure-injection tests now target the new copy and explicit-error contracts,
+retaining their original-file preservation assertions.
+The complete ModManager/CatalogueIntegrity/import-safety targeted run covered
+96 tests, with 2 existing skips. No unrelated tests were removed.
+
+Texture hash indexing and measured results
+-----------------------------------------
+Added an in-memory pack index, maintained during load/register/remove/clear.
+Pack lookup no longer flattens the whole database, and removal visits only
+affected texture/hash buckets. Independent result lists preserve the existing
+mutable-entry API; callers should not mutate entry identity fields.
+Readable small files receive their actual byte hash. Missing/unreadable files
+have an unknown hash and cannot be reported as exact duplicates. Replacement
+filename conflicts remain distinct from byte-identical duplicate claims.
+
+Persistence stays JSON. Version 2 uses the same entry fields and represents
+unknown hashes as an empty string. Version-1 broken entries carrying the old
+universal empty-file fallback digest load conservatively as unknown. The
+original disk file is not rewritten until save, and existing malformed-store
+write protection is preserved. No SQLite migration or new dependency was
+introduced. Old releases can read the entry shape but may not interpret the
+new unknown-hash semantics correctly.
+Owner validation: 34 hash-index and existing hash-database tests passed.
+
+Three-repeat synthetic metadata benchmark:
+100,000 texture entries, 1,000 pack IDs, 1,000 ModInfo records and 5,000
+deployment records, with cross-pack conflicts. This benchmark does NOT scan
+real texture bytes or measure application startup/Qt rendering/deployment I/O.
+Median seconds                    Before       After
+JSON/index load                   0.531        0.638
+1,000 pack queries                8.759        0.017
+Conflict analysis                 0.024        0.029
+One-pack removal                  0.076        0.000214
+JSON save                         0.753        0.779
+Tracemalloc load peak (MiB)       92.8         93.7
+The useful improvement is pack lookup/removal, not load/save/conflict speed.
+The extra index increases load cost and memory slightly. These local medians
+are not guarantees for other filesystems, libraries or operating systems.
+The opt-in benchmark lives in tests/test_texture_hash_index.py:
+python -m tests.test_texture_hash_index --benchmark --compare --baseline-ref b118e72248691fc9b2a9a4382f9759f2895508a8 --repeats 3
+The median-only original run did not retain individual raw samples. Future
+runs print the raw samples as JSON too. Temporary fixture files are removed.
+
+Final local validation
+-----------------------
+Full suite PASSED: 4,535 tests, 5 skipped, 180.559 seconds; peak process RSS
+1,981,744 KiB. Compared with the pristine 4,464-test baseline, this includes
+71 additional tests. This is a suite-duration observation, not an application
+performance improvement; the workloads and concurrent host activity differ.
+
+All nine isolated real-Qt UI suites PASSED: 140 tests, including the 8 new
+recovery tests; peak RSS 135,344 KiB. These cover the existing CI widget suites
+for setup progress, lightweight installed scanning, navigation focus, main
+navigation, texture export, restore preview, installed discovery and mod notes,
+plus the new Recovery Center module. QT_QPA_PLATFORM=offscreen was used.
+The final full and isolated-widget runs were performed by the implementation
+agent responsible for recovery integration, after all production stages were
+ready. Temporary validation artifacts were removed.
+
+Source AST inventory parsed all 50 Python modules under src and found no
+duplicate same-scope definitions after the archive fix. Existing supported
+syntax/compile checks and scoped diff checks passed; no new linter/test tool
+was added. Secret scans of every changed/new file reported no secrets.
+CodeQL analyzed Python and Actions after code commits: ZERO alerts.
+The diff-only security reviewer reported no findings; that review expressly
+did not establish an audit of unchanged code. It is not proof the entire
+repository has no vulnerabilities.
+
+Independently validated commits
+-------------------------------
+b0645a6  Exclusively create memory cards without truncating racing destinations
+4fcd8cf  Use the main creator support page consistently
+5befd48  Preflight archive collisions, multipart sets, and extraction budgets
+a2cec9b  Reserve download destinations and preserve files through cancellation
+28df59a  Expose bounded restore snapshots and explicit guarded recovery
+d999f3e  Explain blank memory-card filesystem validation limits
+0c0db61  Plan texture imports before publication and serialize deployment operations
+f1ce25e  Preserve portable archive semantics and budget publication space
+f705a1c  Index texture packs and distinguish unknown from duplicate content
+This progress document is committed separately after the code stages.
+
+Remaining roadmap and known limitations
+---------------------------------------
+The following are NOT completed by the changes recorded above:
+- Globally transactional deployment with persistent interruption journal,
+  operation preview, cross-process locking and verified rollback UI.
+  The new process-local exclusion guard is not a substitute.
+- Complete PCSX2 INI/custom-data-directory/multiple-installation verification
+  against authoritative upstream sources and real installations.
+- Per-texture previews, comparisons, pixel similarity, coverage and
+  versioned interoperability with the separate texture database application.
+- Profile-specific priorities/decisions and comprehensive new game-centric UI.
+- Full PNACH syntax/range/revision analysis and address-data provenance audit.
+- Real PS2 filesystem save-transfer validation, FAT/free-space consistency
+  checks, platform-wide exclusive card locking and real-format round trips.
+  Raw save writes remain experimental, potentially corrupting operations;
+  prefer a verified full-card backup and a dedicated memory-card utility.
+- Resumable HTTP downloads with stable validators and authenticated-provider
+  support; cancellation is not a resumable-install implementation.
+- Exhaustive catalogue link/access/classification verification.
+- Startup, deployment and image-decoding benchmarks across the complete
+  supported platform/library matrix.
+- Windows executable build, asset/database/runtime verification and artifact.
+
+Build evidence
+---------------
+At inspection, CI run 51158206281 and Windows build run 51158206343 both
+reported action_required, with zero jobs/logs. They did not execute and are
+not successful build or test evidence. A permitted Windows Actions runner
+and workflow approval are required before claiming packaged compatibility.
+Historical manual Windows build 51147517638 (older commit 8ee064b) failed
+its packaged GUI smoke test: the main window appeared responsive, but the
+process did not exit after the close request. This is not a successful build
+artifact or verification of the current code. Its failed-job logs were
+inspected; no speculative Windows-only workaround was applied.

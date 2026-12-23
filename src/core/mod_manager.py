@@ -9,10 +9,13 @@ import re
 import shutil
 import stat
 import struct
+import sys
 import tempfile
+import threading
 import uuid
 import zlib
 from copy import deepcopy
+from functools import wraps
 from pathlib import Path, PureWindowsPath
 from typing import Dict, List, Optional, Tuple
 
@@ -21,6 +24,25 @@ from src.core.archive import _safe_name, extract_archive, is_archive
 from src.models.mod import ConflictInfo, ModInfo, ModStatus, ModType
 
 logger = logging.getLogger(__name__)
+
+_DEPLOYMENT_OPERATION_LOCK = threading.RLock()
+
+
+def _deployment_operation(method):
+    """Keep live-file operations and their saved flags together within this process."""
+    @wraps(method)
+    def guarded(*args, **kwargs):
+        if not _DEPLOYMENT_OPERATION_LOCK.acquire(blocking=False):
+            raise RuntimeError(
+                "Another deployment operation is running. Wait for it to finish, "
+                "then retry; this request has not changed any files or enabled flags."
+            )
+        try:
+            return method(*args, **kwargs)
+        finally:
+            _DEPLOYMENT_OPERATION_LOCK.release()
+    return guarded
+
 
 def _preserve_corrupt_database(path: Path) -> Path:
     suffix = 0
@@ -51,6 +73,214 @@ def _preserve_corrupt_database(path: Path) -> Path:
 #: Matches a PS2 disc serial in any valid form, e.g. SLUS-20062, SLES-54053,
 #: SCUS-97131 (2-4 uppercase letters, dash, 3-5 digits).
 _PS2_SERIAL_RE = re.compile(r'^[A-Z]{2,4}-\d{3,5}$', re.IGNORECASE)
+_STANDARD_GAME_ID_RE = re.compile(r"^[A-Z]{4}(?:[-_]\d{5}|\d{5})$", re.IGNORECASE)
+_EMBEDDED_STANDARD_GAME_ID_RE = re.compile(
+    r"(?<![A-Z0-9])[A-Z]{4}(?:[-_]\d{5}|\d{5})(?!\d)", re.IGNORECASE,
+)
+_SERIAL_LAYOUT_NAME_RE = re.compile(
+    r"^(?=.{6,16}$)(?=.*\d)(?:[A-Z][A-Z0-9]{0,9}-[A-Z0-9]{2,8}|"
+    r"[A-Z][A-Z0-9]{5,15}|[A-Z]{4}_\d{5})$",
+    re.IGNORECASE,
+)
+_WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{number}" for number in range(1, 10)),
+    *(f"LPT{number}" for number in range(1, 10)),
+}
+
+
+def _is_reparse_point(path: Path, info=None) -> bool:
+    """Return whether a path is a link, junction, or other reparse point."""
+    info = info or path.lstat()
+    return (
+        stat.S_ISLNK(info.st_mode)
+        or getattr(path, "is_junction", lambda: False)()
+        or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+    )
+
+
+def _validate_import_name(name: str) -> None:
+    """Reject names that cannot be represented safely on Windows filesystems."""
+    if (
+        not name or name in (".", "..") or name[-1:] in (" ", ".")
+        or any(ord(char) < 32 or char in '<>:"/\\|?*' for char in name)
+        or name.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES
+        or not _safe_name(name)
+    ):
+        raise ValueError(f"Unsafe import path component: {name!r}")
+
+
+def _canonical_import_root(path: Path) -> Path:
+    """Canonicalize only the trusted macOS system aliases used by archive code."""
+    absolute = Path(os.path.abspath(path))
+    if sys.platform == "darwin":
+        from src.core.archive import _normalise_macos_system_alias
+        absolute = _normalise_macos_system_alias(absolute)
+    return absolute
+
+
+def _scan_import_tree(root: Path):
+    """Inventory a regular file/directory tree without traversing links."""
+    absolute = _canonical_import_root(Path(root))
+    current = Path(absolute.anchor)
+    for component in absolute.parts[1:]:
+        current /= component
+        info = current.lstat()
+        if _is_reparse_point(current, info):
+            raise ValueError(f"Import source contains a link or reparse point: {current}")
+        if current != absolute and not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"Import source has a non-directory ancestor: {current}")
+
+    root_info = absolute.lstat()
+    if not (stat.S_ISDIR(root_info.st_mode) or stat.S_ISREG(root_info.st_mode)):
+        raise ValueError(f"Import source is not a regular file or directory: {absolute}")
+    if stat.S_ISREG(root_info.st_mode):
+        return [(Path("."), "file", root_info)]
+
+    entries = []
+    seen = set()
+
+    def visit(directory: Path, relative: Path) -> None:
+        with os.scandir(directory) as children:
+            ordered = sorted(children, key=lambda child: child.name)
+        for child in ordered:
+            _validate_import_name(child.name)
+            rel = relative / child.name
+            collision_key = tuple(part.casefold().rstrip(" .") for part in rel.parts)
+            if collision_key in seen:
+                raise ValueError(f"Case-insensitive duplicate import path: {rel}")
+            seen.add(collision_key)
+            path = directory / child.name
+            info = path.lstat()
+            if _is_reparse_point(path, info):
+                raise ValueError(f"Import source contains a link or reparse point: {rel}")
+            if stat.S_ISDIR(info.st_mode):
+                entries.append((rel, "directory", info))
+                visit(path, rel)
+            elif stat.S_ISREG(info.st_mode):
+                entries.append((rel, "file", info))
+            else:
+                raise ValueError(f"Import source contains a special file: {rel}")
+
+    visit(absolute, Path())
+    return entries
+
+
+def _assert_source_entry(
+    root: Path, relative: Path, expected, directory_entries=None, root_expected=None,
+) -> Path:
+    """Revalidate path components and the leaf against a prior no-follow scan."""
+    root_info = root.lstat()
+    if (
+        _is_reparse_point(root, root_info)
+        or not stat.S_ISDIR(root_info.st_mode)
+        or (
+            root_expected is not None
+            and (root_info.st_dev != root_expected.st_dev or root_info.st_ino != root_expected.st_ino)
+        )
+    ):
+        raise ValueError(f"Import source root changed during copy: {root}")
+    path = root
+    for index, part in enumerate(relative.parts):
+        path /= part
+        info = path.lstat()
+        if _is_reparse_point(path, info):
+            raise ValueError(f"Import source changed to a link or reparse point: {relative}")
+        is_leaf = index == len(relative.parts) - 1
+        if not is_leaf:
+            expected_directory = (directory_entries or {}).get(Path(*relative.parts[:index + 1]))
+            if not stat.S_ISDIR(info.st_mode) or (
+                expected_directory is not None
+                and (
+                    info.st_dev != expected_directory.st_dev
+                    or info.st_ino != expected_directory.st_ino
+                )
+            ):
+                raise ValueError(f"Import source path changed during copy: {relative}")
+    info = path.lstat()
+    if (
+        stat.S_ISLNK(info.st_mode) or info.st_dev != expected.st_dev
+        or info.st_ino != expected.st_ino or info.st_mode != expected.st_mode
+        or info.st_size != expected.st_size
+        or info.st_mtime_ns != expected.st_mtime_ns
+        or info.st_ctime_ns != expected.st_ctime_ns
+    ):
+        raise ValueError(f"Import source changed during copy: {relative}")
+    return path
+
+
+def _copy_import_file(source: Path, destination: Path, expected) -> None:
+    """Copy one scanned regular file without following a leaf symlink."""
+    source_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    source_fd = os.open(source, source_flags)
+    try:
+        opened = os.fstat(source_fd)
+        if (
+            not stat.S_ISREG(opened.st_mode) or opened.st_dev != expected.st_dev
+            or opened.st_ino != expected.st_ino
+            or opened.st_ctime_ns != expected.st_ctime_ns
+        ):
+            raise ValueError(f"Import source changed during copy: {source}")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination_flags = (
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        destination_fd = os.open(destination, destination_flags, 0o666)
+        try:
+            try:
+                with os.fdopen(source_fd, "rb", closefd=False) as source_file:
+                    with os.fdopen(destination_fd, "wb", closefd=False) as destination_file:
+                        shutil.copyfileobj(source_file, destination_file)
+                    fchmod = getattr(os, "fchmod", None)
+                    if fchmod is not None:
+                        fchmod(destination_fd, stat.S_IMODE(expected.st_mode))
+                    os.fsync(destination_fd)
+            except BaseException:
+                try:
+                    destination.unlink()
+                except OSError:
+                    pass
+                raise
+        finally:
+            os.close(destination_fd)
+        after = os.fstat(source_fd)
+        if (
+            after.st_size != expected.st_size
+            or after.st_mtime_ns != expected.st_mtime_ns
+            or after.st_ctime_ns != expected.st_ctime_ns
+            or after.st_ino != expected.st_ino
+        ):
+            destination.unlink(missing_ok=True)
+            raise ValueError(f"Import source changed during copy: {source}")
+        try:
+            os.utime(
+                destination,
+                ns=(expected.st_atime_ns, expected.st_mtime_ns),
+                follow_symlinks=False,
+            )
+        except (OSError, AttributeError, NotImplementedError):
+            pass
+    finally:
+        os.close(source_fd)
+
+
+def _copy_import_tree(source: Path, destination: Path, entries, root_expected=None) -> None:
+    """Copy a prevalidated folder tree without following links."""
+    root_info = root_expected or source.lstat()
+    directory_entries = {
+        relative: info for relative, kind, info in entries if kind == "directory"
+    }
+    for relative, kind, _ in entries:
+        if kind == "directory":
+            (destination / relative).mkdir(parents=True, exist_ok=True)
+    for relative, kind, info in entries:
+        if kind != "file":
+            continue
+        path = _assert_source_entry(
+            source, relative, info, directory_entries, root_info,
+        )
+        _copy_import_file(path, destination / relative, info)
 
 
 def _folder_has_serial_structure(folder: Path) -> bool:
@@ -112,123 +342,8 @@ def _validate_import_tree(folder: Path) -> None:
                     raise ValueError(f"Folder imports cannot contain special files: {path}")
 
 
-def _is_supplementary_texture_file(path: Path) -> bool:
-    """Keep author documentation and previews alongside a normalized pack."""
-    name = path.name.casefold()
-    stem = path.stem.casefold()
-    return (
-        stem.startswith((
-            "readme", "license", "licence", "changelog", "credits", "notice",
-            "preview", "thumbnail", "cover", "screenshot", "sample",
-        ))
-        or name in {"authors", "authors.txt", "manifest.txt"}
-        or path.suffix.casefold() in {
-            ".txt", ".md", ".rst", ".rtf", ".pdf", ".nfo", ".url", ".html",
-            ".htm", ".json", ".xml", ".ini", ".cfg",
-        }
-    )
-
-
-def _texture_children(folder: Path) -> Optional[List[Path]]:
-    try:
-        return sorted(folder.iterdir(), key=lambda item: (item.name.casefold(), item.name))
-    except OSError as exc:
-        logger.warning("Could not inspect texture pack contents in %s: %s", folder, exc)
-        return None
-
-
 class _TextureNormalizationUncertainError(RuntimeError):
     """Signals a normalization failure whose rollback did not fully complete."""
-
-
-def _apply_texture_move_plan(root: Path, moves: List[Tuple[Path, Path]]) -> None:
-    """Apply a fully validated move plan, rolling it back on any interruption."""
-    destinations = set()
-    directories_to_create = set()
-    child_indexes = {}
-
-    def child_index(directory: Path):
-        if directory not in child_indexes:
-            child_indexes[directory] = {
-                child.name.casefold(): child
-                for child in directory.iterdir()
-            }
-        return child_indexes[directory]
-
-    for source, destination in moves:
-        source.relative_to(root)
-        relative_destination = destination.relative_to(root)
-        key = relative_destination.as_posix().casefold()
-        if key in destinations:
-            raise ValueError(f"Texture pack items have duplicate destinations: {destination}")
-        destinations.add(key)
-        if not (source.exists() or source.is_symlink()):
-            raise FileNotFoundError(f"Texture normalization source disappeared: {source}")
-        if destination.exists() or destination.is_symlink():
-            raise FileExistsError(f"Texture normalization destination already exists: {destination}")
-
-        parent = destination.parent
-        while parent != root:
-            if parent.exists() or parent.is_symlink():
-                if parent.is_symlink() or _is_junction(parent) or not parent.is_dir():
-                    raise ValueError(f"Unsafe texture normalization destination: {parent}")
-                break
-            directories_to_create.add(parent)
-            parent = parent.parent
-        if parent != root and not parent.resolve().is_relative_to(root.resolve()):
-            raise ValueError(f"Texture normalization destination escapes staging: {destination}")
-
-        # Compare every existing path component case-insensitively. This also
-        # protects imports prepared on Linux for later use on Windows.
-        current = root
-        for component in relative_destination.parts:
-            if not current.is_dir():
-                break
-            matching = child_index(current).get(component.casefold())
-            if matching is not None:
-                if matching.name != component:
-                    raise ValueError(
-                        f"Texture normalization destination collides on Windows: {matching}"
-                    )
-                current = matching
-            else:
-                break
-
-    created = []
-    try:
-        for directory in sorted(directories_to_create, key=lambda path: len(path.parts)):
-            directory.mkdir(exist_ok=False)
-            created.append(directory)
-        for source, destination in moves:
-            if destination.exists() or destination.is_symlink() or _is_junction(destination):
-                raise FileExistsError(
-                    f"Texture normalization destination appeared during import: {destination}"
-                )
-            shutil.move(str(source), str(destination))
-    except BaseException as exc:
-        rollback_errors = []
-        for source, destination in reversed(moves):
-            try:
-                source_exists = source.exists() or source.is_symlink()
-                destination_exists = destination.exists() or destination.is_symlink()
-                if destination_exists and not source_exists:
-                    shutil.move(str(destination), str(source))
-                elif destination_exists and source_exists:
-                    raise OSError("both original and destination exist after a failed move")
-            except BaseException as rollback_exc:
-                rollback_errors.append(f"{destination} -> {source}: {rollback_exc}")
-        for directory in reversed(created):
-            try:
-                directory.rmdir()
-            except OSError:
-                if directory.exists():
-                    rollback_errors.append(f"could not remove {directory}")
-        if rollback_errors:
-            raise _TextureNormalizationUncertainError(
-                f"Texture normalization failed ({exc}); rollback incomplete: "
-                + "; ".join(rollback_errors)
-            ) from exc
-        raise
 
 
 def _atomic_json_write(path: Path, data) -> None:
@@ -844,36 +959,33 @@ class ModManager:
         the new folder. Successful files remain available if later registration
         fails, so callers can retry persistence without copying/downloading again.
         """
-        source = Path(source_path)
+        source = _canonical_import_root(Path(source_path))
         if not source.exists():
             raise FileNotFoundError(f"Source path not found: {source_path}")
 
-        source_is_dir = source.is_dir()
-        if source_is_dir:
-            if source.is_symlink() or _is_junction(source):
-                raise ValueError(f"Folder imports cannot use a symlink or junction: {source}")
-            resolved_source = source.resolve()
-            candidate_dest = (Path(dest_base) / "pending-import").resolve()
-            if candidate_dest.is_relative_to(resolved_source):
-                raise ValueError("Mod storage overlaps the source folder; refusing recursive self-copy.")
-            _validate_import_tree(source)
-        else:
-            info = source.lstat()
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError(f"Imports must be regular files or folders: {source}")
-
+        source_entries = _scan_import_tree(source)
+        source_info = source.lstat()
+        source_is_dir = stat.S_ISDIR(source_info.st_mode)
         mod_id = str(uuid.uuid4())
-        dest_dir = Path(dest_base) / mod_id
+        dest_dir = _canonical_import_root(Path(dest_base) / mod_id)
+        if source_is_dir:
+            source_real = source.resolve(strict=True)
+            dest_real = dest_dir.resolve(strict=False)
+            if (
+                dest_real.is_relative_to(source_real)
+                or source_real.is_relative_to(dest_real)
+            ):
+                raise ValueError("Mod storage overlaps the source folder; refusing recursive self-copy.")
         dest_dir.mkdir(parents=True, exist_ok=False)
 
         try:
             if source_is_dir:
-                shutil.copytree(str(source), str(dest_dir), dirs_exist_ok=True, symlinks=True)
+                _copy_import_tree(source, dest_dir, source_entries, source_info)
                 _validate_import_tree(dest_dir)
             elif is_archive(str(source)):
                 extract_archive(str(source), str(dest_dir))
             else:
-                shutil.copy2(str(source), str(dest_dir / source.name))
+                _copy_import_file(source, dest_dir / source.name, source_entries[0][2])
 
             # Many packs use "replacement(s)" rather than the PS2 disc serial.
             if mod_type == ModType.TEXTURE_PACK and game_id:
@@ -882,7 +994,10 @@ class ModManager:
                     raise OSError("Could not inspect texture pack structure; import was not completed.")
 
             files = cls._list_files(dest_dir)
-            size = sum(f.stat().st_size for f in dest_dir.rglob("*") if f.is_file())
+            final_entries = _scan_import_tree(dest_dir)
+            size = sum(
+                info.st_size for _, kind, info in final_entries if kind == "file"
+            )
 
             thumbnail_path = (cls._fetch_thumbnail(game_id) or "") if game_id else ""
 
@@ -907,10 +1022,11 @@ class ModManager:
                 dest_dir,
             )
             raise
-        except Exception:
+        except BaseException:
             shutil.rmtree(str(dest_dir), ignore_errors=True)
             raise
 
+    @_deployment_operation
     def remove_mod(self, mod_id: str, delete_files: bool = True, config=None, *, confirm_existing: bool = False):
         """Remove a mod, cleaning its deployment before deleting its source.
 
@@ -1095,6 +1211,7 @@ class ModManager:
             return 0, []
         return self.set_enabled_many({mod_id: enabled}, config)
 
+    @_deployment_operation
     def set_enabled_many(
         self, states: Dict[str, bool], config=None,
     ) -> Tuple[int, List[str]]:
@@ -1144,6 +1261,7 @@ class ModManager:
                 raise
         return count, list(dict.fromkeys(warnings + notices))
 
+    @_deployment_operation
     def deploy_mod(self, mod_id: str, config) -> Tuple[int, List[str]]:
         """Reconcile only outputs affected by a single installed mod."""
         mod = self.db.get(mod_id)
@@ -1151,6 +1269,7 @@ class ModManager:
             return 0, [f"Mod not found: {mod_id}"]
         return self._reconcile_deployment([mod], config)
 
+    @_deployment_operation
     def _reconcile_deployment(self, mods: List[ModInfo], config=None) -> Tuple[int, List[str]]:
         if config is None:
             return 0, []
@@ -1308,6 +1427,7 @@ class ModManager:
             warnings.extend(notices)
         return deployed, warnings
 
+    @_deployment_operation
     def undeploy_mod(self, mod_id: str, config, *, redeploy: bool = True) -> Tuple[int, List[str]]:
         """
         Remove a single mod's deployed files from the PCSX2 target folder then
@@ -1373,6 +1493,7 @@ class ModManager:
         self.db.save()
         return 0, warnings
 
+    @_deployment_operation
     def set_priority(self, mod_id: str, priority: int, config=None) -> Tuple[int, List[str]]:
         """Persist priority with rollback, then reconcile files when configured.
 
@@ -1455,163 +1576,344 @@ class ModManager:
             return None
 
     @staticmethod
-    def _normalize_texture_structure(dest_dir: Path, game_id: str) -> Optional[bool]:
-        """Normalize an unambiguous texture pack without discarding pack files."""
+    def _normalize_texture_structure(dest_dir: Path, game_id: str) -> None:
+        """Safely normalize an imported texture pack to PCSX2's layout.
+
+        Changed files are staged and copied into their final locations before
+        their originals are removed, so normalization preflights roughly twice
+        the moving file bytes as free space.
+        """
         from src.core.game_registry import normalise_serial
+        from src.core.game_registry import is_valid_serial
 
-        raw_serial = str(game_id or "").strip()
-        if not raw_serial:
+        raw_game_id = str(game_id).strip() if game_id else ""
+        if not raw_game_id:
             return
-        if not _PS2_SERIAL_RE.fullmatch(raw_serial):
-            raise ValueError(f"Cannot normalize texture pack with invalid game serial: {game_id}")
-        serial = normalise_serial(raw_serial)
-        if not _PS2_SERIAL_RE.fullmatch(serial):
-            raise ValueError(f"Cannot normalize texture pack with invalid game serial: {game_id}")
+        valid_assignment = bool(
+            _STANDARD_GAME_ID_RE.fullmatch(raw_game_id)
+            and is_valid_serial(raw_game_id)
+        )
+        if not valid_assignment and _EMBEDDED_STANDARD_GAME_ID_RE.search(raw_game_id):
+            raise ValueError(
+                f"Invalid game serial: game ID must be exactly one valid PS2 serial: "
+                f"{game_id!r}"
+            )
+        serial = normalise_serial(raw_game_id) if valid_assignment else ""
+        if serial and not _PS2_SERIAL_RE.fullmatch(serial):
+            raise ValueError(f"Invalid PS2 game serial: {game_id!r}")
 
-        _validate_import_tree(dest_dir)
+        dest_dir = _canonical_import_root(Path(dest_dir))
+        root_info = dest_dir.lstat()
+        entries = _scan_import_tree(dest_dir)
+        files = {path: info for path, kind, info in entries if kind == "file"}
+        directories = {path: info for path, kind, info in entries if kind == "directory"}
 
         serial_dirs = [
-            path for path in dest_dir.rglob("*")
-            if path.is_dir() and _PS2_SERIAL_RE.fullmatch(path.name)
+            relative for relative in directories
+            if _SERIAL_LAYOUT_NAME_RE.fullmatch(relative.name)
+        ]
+        replacement_dirs = [
+            relative for relative in directories
+            if relative.name.casefold() in ("replacement", "replacements")
         ]
         if serial_dirs:
-            if serial.casefold() not in {path.name.casefold() for path in serial_dirs}:
-                raise ValueError(
-                    f"Texture pack serial folders do not include selected game serial {serial}"
-                )
-            if any(
-                left in right.parents or right in left.parents
-                for index, left in enumerate(serial_dirs)
-                for right in serial_dirs[index + 1:]
+            serial_keys = [relative.name.casefold() for relative in serial_dirs]
+            if len(set(serial_keys)) != len(serial_keys):
+                raise ValueError("Texture pack has duplicate explicit serial folders")
+            if raw_game_id.casefold() not in serial_keys and (
+                not serial or serial.casefold() not in serial_keys
             ):
                 raise ValueError(
-                    "Texture pack contains nested serial folders; refusing to guess a layout."
+                    f"Texture pack serial folders do not include selected game serial {game_id}"
                 )
-            moves = []
-            prune_after = set()
-            serial_names = {}
+        if not valid_assignment and not serial_dirs:
+            raise ValueError(f"Invalid game serial: {game_id!r}")
+
+        serial_replacement_roots = {}
+        if serial_dirs:
             for serial_dir in serial_dirs:
-                serial_key = serial_dir.name.casefold()
-                if serial_key in serial_names:
-                    raise ValueError(
-                        f"Texture pack has duplicate explicit serial folders: "
-                        f"{serial_names[serial_key]} and {serial_dir}"
-                    )
-                serial_names[serial_key] = serial_dir
-
-                children = _texture_children(serial_dir)
-                if children is None:
-                    return False
-                singular = [item for item in children if item.is_dir() and item.name.casefold() == "replacement"]
-                plural = [item for item in children if item.is_dir() and item.name.casefold() == "replacements"]
-                if singular and plural:
-                    raise ValueError(
-                        f"Serial folder has both replacement and replacements directories: {serial_dir}"
-                    )
-                replacement_dir = (singular or plural or [None])[0]
-                target_serial = dest_dir / serial_dir.name
-
-                if serial_dir.parent == dest_dir:
-                    if not singular:
-                        continue
-                    contents = _texture_children(replacement_dir)
-                    if contents is None:
-                        return False
-                    moves.extend(
-                        (item, target_serial / "replacements" / item.name)
-                        for item in contents
-                    )
-                    if contents:
-                        prune_after.add(replacement_dir)
-                    continue
-
-                # A nested serial is explicit, so promote its contents to the
-                # root serial folder. Keep wrappers and docs that sit beside
-                # the serial directory; only empty directories are pruned.
-                for child in children:
-                    if child == replacement_dir:
-                        contents = _texture_children(child)
-                        if contents is None:
-                            return False
-                        moves.extend(
-                            (item, target_serial / "replacements" / item.name)
-                            for item in contents
-                        )
-                        prune_after.add(child)
-                    else:
-                        moves.append((child, target_serial / child.name))
-                if children:
-                    prune_after.add(serial_dir)
-
-            if moves:
-                _apply_texture_move_plan(dest_dir, moves)
-            for path in sorted(prune_after, key=lambda item: len(item.parts), reverse=True):
-                current = path
-                while current != dest_dir:
-                    try:
-                        current.rmdir()
-                    except OSError:
-                        break
-                    current = current.parent
-            return
-
-        try:
-            replacement_candidates = [
-                path for path in dest_dir.rglob("*")
-                if path.is_dir() and path.name.casefold() in {"replacement", "replacements"}
-            ]
-        except OSError as exc:
-            logger.warning("Could not inspect texture pack contents in %s: %s", dest_dir, exc)
-            return False
-        outermost_candidates = [
-            path for path in replacement_candidates
-            if not any(parent in replacement_candidates for parent in path.parents)
-        ]
-        if len(outermost_candidates) > 1:
-            raise ValueError("Texture pack has multiple replacement folders; refusing to choose one.")
-
-        replacements_src = outermost_candidates[0] if outermost_candidates else None
-        if replacements_src is not None:
-            payload_root = replacements_src
-            items = _texture_children(payload_root)
-            if items is None:
-                return False
-        else:
-            # Unwrap only an unambiguous single-directory chain. Author
-            # documentation remains beside the normalized texture files.
-            payload_root = dest_dir
-            while True:
-                children = _texture_children(payload_root)
-                if children is None:
-                    return False
-                directories = [item for item in children if item.is_dir()]
-                files = [item for item in children if item.is_file()]
-                if len(directories) != 1 or any(
-                    not _is_supplementary_texture_file(item) for item in files
+                if any(
+                    other != serial_dir and other in serial_dir.parents
+                    for other in serial_dirs
                 ):
-                    items = children
-                    break
-                payload_root = directories[0]
+                    raise ValueError(
+                        f"Nested serial folders make the texture layout ambiguous: {serial_dir}"
+                    )
+                child_replacements = [
+                    relative for relative in replacement_dirs
+                    if relative.parent == serial_dir
+                ]
+                if serial_dir.parent == Path(".") and not child_replacements:
+                    continue
+                if len(child_replacements) != 1:
+                    raise ValueError(
+                        f"Wrapped serial folder {serial_dir} must contain exactly one "
+                        "'replacement' or 'replacements' directory; unwrap it manually."
+                    )
+                layout_serial = serial_dir.name.upper()
+                if (
+                    _STANDARD_GAME_ID_RE.fullmatch(layout_serial)
+                    and is_valid_serial(layout_serial)
+                ):
+                    layout_serial = normalise_serial(layout_serial)
+                if (
+                    serial_dir.parent == Path(".")
+                    and child_replacements[0].name == "replacements"
+                ):
+                    continue
+                serial_replacement_roots[child_replacements[0]] = (
+                    Path(layout_serial) / "replacements"
+                )
+            unrelated_replacements = [
+                relative for relative in replacement_dirs
+                if not any(
+                    serial_dir == relative or serial_dir in relative.parents
+                    for serial_dir in serial_dirs
+                )
+            ]
+            if unrelated_replacements:
+                raise ValueError(
+                    "Texture pack mixes wrapped serial folders with a separate "
+                    "replacement directory; normalize it manually."
+                )
+            replacement_dir = None
+        else:
+            if len(replacement_dirs) > 1:
+                raise ValueError("Texture pack has multiple replacement folders; refusing to choose one.")
+            replacement_dir = replacement_dirs[0] if replacement_dirs else None
+        target_root = Path(serial) / "replacements"
 
-        if replacements_src is None and payload_root == dest_dir:
-            items = [item for item in items if not _is_supplementary_texture_file(item)]
-        if not items:
+        documentation_dirs = {
+            "doc", "docs", "documentation", "license", "licenses", "metadata",
+        }
+        documentation_stems = (
+            "readme", "license", "copying", "changelog", "authors",
+            "contributors", "notice", "credits", "preview", "cover", "screenshot",
+        )
+        documentation_suffixes = {
+            ".txt", ".md", ".rst", ".pdf", ".rtf", ".doc", ".docx",
+            ".html", ".htm", ".url", ".ini", ".cfg", ".json",
+        }
+
+        def is_documentation(relative: Path) -> bool:
+            if any(part.casefold() in documentation_dirs for part in relative.parts):
+                return True
+            name = relative.name.casefold()
+            stem = Path(name).stem
+            return (
+                any(stem == known or stem.startswith(known + "-") for known in documentation_stems)
+                or Path(name).suffix in documentation_suffixes
+            )
+
+        def map_relative(relative: Path) -> Path:
+            serial_replacement = next(
+                (
+                    (root, target)
+                    for root, target in serial_replacement_roots.items()
+                    if relative == root or root in relative.parents
+                ),
+                None,
+            )
+            if serial_replacement is not None:
+                replacement_root, mapped_root = serial_replacement
+                suffix = relative.relative_to(replacement_root)
+                return mapped_root / suffix if suffix.parts else mapped_root
+            if serial_dirs:
+                for serial_dir in serial_dirs:
+                    if serial_dir.parent != Path(".") and (
+                        relative == serial_dir or serial_dir in relative.parents
+                    ):
+                        suffix = relative.relative_to(serial_dir)
+                        return Path(serial_dir.name) / suffix
+                return relative
+            if replacement_dir is not None:
+                if relative == replacement_dir or replacement_dir in relative.parents:
+                    suffix = relative.relative_to(replacement_dir)
+                    return target_root / suffix if suffix.parts else target_root
+            if is_documentation(relative):
+                return relative
+            return target_root / relative
+
+        mapping = {
+            relative: map_relative(relative)
+            for relative in files
+        }
+        preserved_directory_parents = {
+            parent
+            for relative, mapped in mapping.items()
+            if relative == mapped
+            for parent in relative.parents
+            if parent != Path(".")
+        }
+        mapping.update({
+            relative: (
+                relative if relative in preserved_directory_parents
+                else map_relative(relative)
+            )
+            for relative in directories
+        })
+
+        # Validate every output path and collision before creating any directories.
+        source_paths = {}
+        destination_paths = {}
+
+        def key_for(path: Path):
+            return tuple(part.casefold().rstrip(" .") for part in path.parts)
+
+        for relative, kind, _ in entries:
+            source_paths[key_for(relative)] = (relative, kind)
+        planned_directories = {
+            mapped for relative, mapped in mapping.items()
+            if relative in directories
+        }
+        for mapped in mapping.values():
+            parent = mapped.parent
+            while parent != Path("."):
+                planned_directories.add(parent)
+                parent = parent.parent
+        for relative, mapped in mapping.items():
+            _validate_import_name(mapped.parts[0])
+            mapped_key = key_for(mapped)
+            kind = "directory" if relative in directories else "file"
+            prior = destination_paths.get(mapped_key)
+            if prior is not None and prior != (relative, kind):
+                raise ValueError(f"Duplicate normalized texture destination: {mapped}")
+            destination_paths[mapped_key] = (relative, kind)
+            existing = source_paths.get(mapped_key)
+            if existing is not None and existing != (relative, kind):
+                raise FileExistsError(f"Texture destination already exists: {mapped}")
+        mapped_directory_sources = {
+            key_for(mapped): relative
+            for relative, mapped in mapping.items() if relative in directories
+        }
+        for directory in planned_directories:
+            directory_key = key_for(directory)
+            existing = source_paths.get(directory_key)
+            if existing is not None and (
+                existing[1] != "directory"
+                or mapped_directory_sources.get(directory_key) != existing[0]
+            ):
+                raise FileExistsError(f"Texture destination already exists: {directory}")
+            prior = destination_paths.get(directory_key)
+            if prior is not None and prior[1] != "directory":
+                raise FileExistsError(f"Texture destination conflicts with a file: {directory}")
+            destination_paths[directory_key] = (
+                mapped_directory_sources.get(directory_key, directory), "directory",
+            )
+
+        if all(relative == mapped for relative, mapped in mapping.items()):
             return
 
-        target = dest_dir / serial / "replacements"
-        moves = [(item, target / item.name) for item in items]
-        _apply_texture_move_plan(dest_dir, moves)
+        moving_bytes = sum(
+            files[relative].st_size
+            for relative, mapped in mapping.items()
+            if relative in files and relative != mapped
+        )
+        required_bytes = 2 * moving_bytes
+        available_bytes = shutil.disk_usage(dest_dir).free
+        if available_bytes < required_bytes:
+            raise OSError(
+                "Insufficient free space to safely normalize texture files: "
+                f"approximately {required_bytes} bytes required for staging and publication, "
+                f"{available_bytes} bytes available."
+            )
 
-        # Never recursively delete an outer wrapper that may hold supplementary
-        # files. Prune only empty directories.
-        prune_from = replacements_src or (payload_root if payload_root != dest_dir else None)
-        current = prune_from
-        while current is not None and current != dest_dir:
-            try:
-                current.rmdir()
-            except OSError:
-                break
-            current = current.parent
+        created_directories = []
+        created_files = []
+        removed_sources = []
+        keep_staging = False
+        staging = Path(tempfile.mkdtemp(prefix=".texture-normalize-", dir=dest_dir))
+        try:
+            for relative, mapped in mapping.items():
+                if relative not in files or relative == mapped:
+                    continue
+                stage_file = staging / mapped
+                stage_file.parent.mkdir(parents=True, exist_ok=True)
+                source_path = _assert_source_entry(
+                    dest_dir, relative, files[relative], directories, root_info,
+                )
+                _copy_import_file(source_path, stage_file, files[relative])
+
+            for directory in sorted(planned_directories, key=lambda item: (len(item.parts), item.parts)):
+                final = dest_dir / directory
+                if final.exists():
+                    if not final.is_dir() or final.is_symlink():
+                        raise FileExistsError(f"Texture destination is not a directory: {final}")
+                    continue
+                final.mkdir(parents=True, exist_ok=False)
+                created_directories.append(final)
+
+            for relative, mapped in mapping.items():
+                if relative not in files or relative == mapped:
+                    continue
+                staged_file = staging / mapped
+                final = dest_dir / mapped
+                _copy_import_file(staged_file, final, staged_file.lstat())
+                created_files.append(final)
+                try:
+                    os.utime(
+                        final,
+                        ns=(files[relative].st_atime_ns, files[relative].st_mtime_ns),
+                        follow_symlinks=False,
+                    )
+                except (OSError, AttributeError, NotImplementedError):
+                    pass
+
+            for relative, mapped in mapping.items():
+                if relative in files and relative != mapped:
+                    source_path = _assert_source_entry(
+                        dest_dir, relative, files[relative], directories, root_info,
+                    )
+                    source_path.unlink()
+                    removed_sources.append((relative, mapped))
+
+            # Only remove directories that are verified empty; never recursively
+            # delete wrappers, because they may hold readmes, licenses, or sidecars.
+            for relative in sorted(directories, key=lambda item: len(item.parts), reverse=True):
+                directory = dest_dir / relative
+                try:
+                    info = directory.lstat()
+                except FileNotFoundError:
+                    continue
+                if _is_reparse_point(directory, info) or not stat.S_ISDIR(info.st_mode):
+                    raise ValueError(f"Texture source directory changed during normalization: {relative}")
+                with os.scandir(directory) as children:
+                    empty = next(children, None) is None
+                if empty:
+                    directory.rmdir()
+        except BaseException as exc:
+            rollback_errors = []
+            for relative, mapped in reversed(removed_sources):
+                try:
+                    original = dest_dir / relative
+                    if original.exists() or original.is_symlink():
+                        raise FileExistsError(f"Original path reappeared: {original}")
+                    backup = staging / mapped
+                    _copy_import_file(backup, original, backup.lstat())
+                except BaseException as rollback_exc:
+                    rollback_errors.append(f"{relative}: {rollback_exc}")
+            if not rollback_errors:
+                for created in reversed(created_files):
+                    try:
+                        created.unlink()
+                    except OSError as rollback_exc:
+                        rollback_errors.append(f"{created}: {rollback_exc}")
+                for created in sorted(created_directories, key=lambda item: len(item.parts), reverse=True):
+                    try:
+                        created.rmdir()
+                    except OSError:
+                        if created.exists():
+                            rollback_errors.append(f"could not remove {created}")
+            if rollback_errors:
+                keep_staging = True
+                raise _TextureNormalizationUncertainError(
+                    f"Texture normalization failed ({exc}); rollback incomplete: "
+                    + "; ".join(rollback_errors)
+                ) from exc
+            raise
+        finally:
+            if not keep_staging:
+                shutil.rmtree(staging, ignore_errors=True)
 
     def refresh_thumbnail(self, mod_id: str, region: str = "EN") -> bool:
         """Re-fetch the thumbnail for *mod_id* from GameTDB. Returns True on success."""
@@ -1629,6 +1931,7 @@ class ModManager:
     # Apply mods (deploy to PCSX2 folders)
     # ------------------------------------------------------------------
 
+    @_deployment_operation
     def deploy(self, mod_type: ModType, target_path: str) -> Tuple[int, List[str]]:
         self._begin_deployment()
         try:
@@ -2177,6 +2480,7 @@ class ModManager:
                     results[mod.id] = all_issues
         return results
 
+    @_deployment_operation
     def resolve_conflict(
         self,
         conflict: ConflictInfo,
@@ -2219,6 +2523,7 @@ class ModManager:
         self.db.update(winner)
         return True
 
+    @_deployment_operation
     def resolve_conflict_disable_loser(
         self,
         conflict: ConflictInfo,
@@ -2286,13 +2591,12 @@ class ModManager:
 
     @staticmethod
     def _list_files(directory: Path) -> List[str]:
-        """Return relative file paths inside *directory*."""
-        result = []
-        if directory.is_dir():
-            for f in directory.rglob("*"):
-                if f.is_file():
-                    result.append(str(f.relative_to(directory)))
-        return result
+        """Return relative regular-file paths without following links."""
+        return [
+            str(relative)
+            for relative, kind, _ in _scan_import_tree(directory)
+            if kind == "file"
+        ]
 
     @staticmethod
     def file_hash(path: str) -> str:

@@ -16,6 +16,8 @@ Public API::
         preview_restore,
         restore_backup,
         list_restore_snapshots,
+        discover_restore_snapshots,
+        inspect_restore_snapshot,
         recover_restore_snapshot,
         delete_backup,
     )
@@ -28,9 +30,7 @@ Public API::
 
     restore_backup(entry, config)
 
-    # The Recovery Center lists snapshots without changing them.
-    # recover_restore_snapshot(snapshot_path, entry, config) requires the
-    # original archive and configuration, explicitly supplied by the caller.
+    # Recovery requires the original archive and configuration.
     delete_backup(entry)
 """
 
@@ -201,20 +201,27 @@ def list_restore_snapshots(config):
     return snapshots, warning
 
 
+def _list_preserved_snapshot_files(path):
+    truncated = False
+    preserved = []
+    with os.scandir(path) as entries:
+        for index, entry in enumerate(entries):
+            if index >= _SNAPSHOT_SCAN_LIMIT:
+                truncated = True
+                break
+            if entry.name.endswith(".backup"):
+                if len(preserved) >= _SNAPSHOT_DETAIL_LIMIT:
+                    truncated = True
+                    break
+                kind = "file" if entry.is_file(follow_symlinks=False) else "not a regular file"
+                preserved.append(f"{entry.name[:_SNAPSHOT_TEXT_LIMIT]} ({kind})")
+    return preserved, truncated
+
+
 def _inspect_restore_snapshot(path, item):
     truncated = False
     try:
-        with os.scandir(path) as entries:
-            for index, entry in enumerate(entries):
-                if index >= _SNAPSHOT_SCAN_LIMIT:
-                    truncated = True
-                    break
-                if entry.name.endswith(".backup"):
-                    if len(item.preserved_files) >= _SNAPSHOT_DETAIL_LIMIT:
-                        truncated = True
-                        break
-                    kind = "file" if entry.is_file(follow_symlinks=False) else "not a regular file"
-                    item.preserved_files.append(f"{entry.name[:_SNAPSHOT_TEXT_LIMIT]} ({kind})")
+        item.preserved_files, truncated = _list_preserved_snapshot_files(path)
     except OSError as exc:
         item.status = f"Cannot list preserved files: {exc}"
         return
@@ -223,7 +230,8 @@ def _inspect_restore_snapshot(path, item):
         info = manifest_path.lstat()
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("manifest is not a regular file")
-        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         fd = os.open(manifest_path, flags)
         with os.fdopen(fd, "rb") as source:
             opened = os.fstat(source.fileno())
@@ -259,10 +267,38 @@ def _inspect_restore_snapshot(path, item):
     if truncated:
         item.status += " Details truncated."
 
+@dataclass
+class RestoreSnapshotInfo:
+    """Bounded, advisory metadata; support does not guarantee safe recovery."""
+
+    path: str
+    created_at: str = ""
+    snapshot_type: str = "Restore recovery"
+    manifest_version: object = None
+    supported: bool = False
+    file_count: int = 0
+    paths: list[str] = field(default_factory=list)
+    diagnostic: str = ""
+    preserved_files: list[str] = field(default_factory=list)
+
+
+@dataclass
+class RestoreSnapshotDiscovery:
+    snapshots: list[RestoreSnapshotInfo] = field(default_factory=list)
+    truncated: bool = False
+
+
+_SNAPSHOT_PATH_LIMIT = 20
+
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+def _backup_dir_path() -> Path:
+    from src.core.config_manager import get_exe_dir
+    return Path(get_exe_dir()) / BACKUP_SUBDIR
+
 
 def get_backup_dir(config) -> Path:
     """Return the backup directory, creating it if it does not yet exist.
@@ -274,10 +310,113 @@ def get_backup_dir(config) -> Path:
         placed next to the executable).  Kept for API symmetry with the
         other functions.
     """
-    from src.core.config_manager import get_exe_dir
-    backup_dir = Path(get_exe_dir()) / BACKUP_SUBDIR
+    backup_dir = _backup_dir_path()
     backup_dir.mkdir(parents=True, exist_ok=True)
     return backup_dir
+
+
+def inspect_restore_snapshot(snapshot_path, config) -> RestoreSnapshotInfo:
+    """Inspect one immediate restore snapshot without modifying its contents.
+
+    Metadata is bounded and advisory. The guarded recovery API revalidates
+    the archive, configuration, journal and destinations before any writes.
+    """
+    path = Path(snapshot_path).absolute()
+    root = _backup_dir_path().absolute()
+    info = RestoreSnapshotInfo(path=str(path))
+    preserved_truncated = False
+    if path.parent != root or not path.name.startswith("restore-recovery-"):
+        info.diagnostic = "Not a restore recovery snapshot in the backups folder."
+        return info
+    try:
+        directory = path.lstat()
+        if not stat.S_ISDIR(directory.st_mode):
+            raise ValueError("Snapshot is not a plain directory.")
+        info.created_at = datetime.datetime.fromtimestamp(
+            directory.st_mtime, datetime.timezone.utc
+        ).isoformat(timespec="seconds")
+        info.preserved_files, preserved_truncated = _list_preserved_snapshot_files(path)
+        manifest_path = path / "manifest.json"
+        before = manifest_path.lstat()
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("Manifest is not a regular file.")
+        if before.st_size > _SNAPSHOT_MANIFEST_LIMIT:
+            raise ValueError("Manifest exceeds the inspection size limit.")
+        fd = os.open(
+            manifest_path,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        )
+        with os.fdopen(fd, "rb") as source:
+            if _stat_identity(os.fstat(source.fileno())) != _stat_identity(before):
+                raise OSError("Manifest changed while opening.")
+            data = source.read(_SNAPSHOT_MANIFEST_LIMIT + 1)
+            if len(data) > _SNAPSHOT_MANIFEST_LIMIT:
+                raise ValueError("Manifest exceeds the inspection size limit.")
+            if _stat_identity(os.fstat(source.fileno())) != _stat_identity(before):
+                raise OSError("Manifest changed while reading.")
+        manifest = json.loads(data)
+        if not isinstance(manifest, dict):
+            raise ValueError("Manifest is not an object.")
+        version = manifest.get("version")
+        info.manifest_version = version if type(version) is int else None
+        records = manifest.get("files")
+        if not isinstance(records, list):
+            raise ValueError("Manifest file list is invalid.")
+        info.file_count = len(records)
+        for record in records[:_SNAPSHOT_PATH_LIMIT]:
+            if isinstance(record, dict) and isinstance(record.get("destination"), str):
+                info.paths.append(record["destination"][:1000])
+        paths_truncated = len(records) > _SNAPSHOT_PATH_LIMIT or any(
+            isinstance(record, dict) and isinstance(record.get("destination"), str)
+            and len(record["destination"]) > _SNAPSHOT_TEXT_LIMIT
+            for record in records[:_SNAPSHOT_PATH_LIMIT]
+        )
+        journal = (path / "commits.jsonl").lstat()
+        if type(version) is not int or version != 3:
+            raise ValueError("Manifest version is not supported for guarded recovery.")
+        if not stat.S_ISREG(journal.st_mode):
+            raise ValueError("Recovery journal is not a regular file.")
+        if not all(
+            isinstance(record, dict)
+            and isinstance(record.get("archive_entry"), str)
+            and isinstance(record.get("destination"), str)
+            for record in records
+        ):
+            raise ValueError("Manifest contains invalid file records.")
+        info.supported = True
+        info.diagnostic = (
+            "Version 3 and journal present; contents and archive match are not verified. "
+            "Guarded recovery performs additional checks."
+        )
+        if paths_truncated:
+            info.diagnostic += " Destination list truncated."
+    except (OSError, ValueError, UnicodeError, OverflowError, RecursionError) as exc:
+        info.diagnostic = f"Uncertain: {exc}"
+    if preserved_truncated:
+        info.diagnostic += " Preserved file list truncated."
+    return info
+
+
+def discover_restore_snapshots(config) -> RestoreSnapshotDiscovery:
+    """Read bounded restore snapshot metadata; never create or remove files."""
+    root = _backup_dir_path().absolute()
+    result = RestoreSnapshotDiscovery()
+    try:
+        with os.scandir(root) as entries:
+            for index, entry in enumerate(entries):
+                if index >= _SNAPSHOT_SCAN_LIMIT:
+                    result.truncated = True
+                    break
+                if not entry.name.startswith("restore-recovery-"):
+                    continue
+                if len(result.snapshots) >= _SNAPSHOT_LIMIT:
+                    result.truncated = True
+                    break
+                result.snapshots.append(inspect_restore_snapshot(root / entry.name, config))
+    except FileNotFoundError:
+        return result
+    result.snapshots.sort(key=lambda item: (item.created_at, item.path), reverse=True)
+    return result
 
 
 def _collect_paths(config) -> List[Path]:
@@ -1185,9 +1324,7 @@ def recover_restore_snapshot(snapshot_path, entry: BackupEntry, config) -> int:
     Ordinary ``recovery=False`` restores do not hash payloads or write a
     journal. Other platforms retain the manual snapshot but automatic
     interrupted recovery is disabled until separately tested.
-    The GUI Recovery Center is read-only; callers must supply the original
-    archive and configuration to invoke this API explicitly.
-
+    The GUI Recovery Center requires explicit selection of the original archive.
     The snapshot is retained for inspection/manual recovery. Returns the
     number of files changed.
     """

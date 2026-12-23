@@ -547,7 +547,7 @@ class TestModManager(unittest.TestCase):
         for failure in ("copy", "inventory", "archive", "normalization"):
             with self.subTest(failure=failure):
                 target = {
-                    "copy": "src.core.mod_manager.shutil.copy2",
+                    "copy": "src.core.mod_manager._copy_import_file",
                     "inventory": "src.core.mod_manager.ModManager._list_files",
                     "archive": "src.core.mod_manager.extract_archive",
                     "normalization": "src.core.mod_manager.ModManager._normalize_texture_structure",
@@ -18326,23 +18326,19 @@ class TestCatalogueIntegrity(unittest.TestCase):
         self.assertTrue(expected.exists())
         self.assertEqual(len(list(expected.iterdir())), 2)
 
-    def test_texture_structure_inspection_failure_logs_and_keeps_layout(self):
+    def test_texture_structure_inspection_failure_propagates_and_keeps_layout(self):
         from src.core.mod_manager import ModManager
         dest = self._make_dest()
         (dest / "replacement").mkdir()
         (dest / "replacement" / "hash.png").write_bytes(b"A")
 
-        with patch("pathlib.Path.iterdir", side_effect=OSError("denied")):
-            with self.assertLogs("src.core.mod_manager", level="WARNING") as logs:
+        with patch("src.core.mod_manager.os.scandir", side_effect=PermissionError("denied")):
+            with self.assertRaises(PermissionError):
                 ModManager._normalize_texture_structure(dest, "SLUS-21228")
 
         self.assertTrue((dest / "replacement").exists())
         self.assertTrue((dest / "replacement" / "hash.png").exists())
         self.assertFalse((dest / "SLUS-21228").exists())
-        self.assertTrue(
-            any("Could not inspect" in msg for msg in logs.output),
-            logs.output,
-        )
 
     def test_already_correct_structure_unchanged(self):
         from src.core.mod_manager import ModManager

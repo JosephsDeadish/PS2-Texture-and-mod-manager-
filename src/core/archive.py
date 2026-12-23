@@ -65,10 +65,14 @@ _7Z_MULTI_RE = _re.compile(r"^(?P<base>.+\.7z)\.(?P<num>\d{3,})$", _re.IGNORECAS
 
 # Zip split volumes: Pack.z01, Pack.z02 …  (final piece is Pack.zip)
 _ZIP_SPLIT_RE = _re.compile(r"^(?P<base>.+)\.z(?P<num>\d{2,})$", _re.IGNORECASE)
+# Extraction remains useful for large texture packs while bounding pathological
+# metadata and providing a common preflight path for every archive format.
+_MAX_ARCHIVE_MEMBERS = 1_000_000
+_MAX_UNCOMPRESSED_SIZE = 1 << 40
 _WINDOWS_RESERVED_NAMES = frozenset({
-    "con", "prn", "aux", "nul", "conin$", "conout$",
-    *(f"com{number}" for number in range(1, 10)),
-    *(f"lpt{number}" for number in range(1, 10)),
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+    *(f"COM{number}" for number in range(1, 10)),
+    *(f"LPT{number}" for number in range(1, 10)),
 })
 
 
@@ -205,6 +209,10 @@ def check_multipart_completeness(path: str) -> Tuple[bool, List[str], int]:
     if not nums:
         return False, parts, 1
 
+    duplicates = _duplicate_part_numbers(parts)
+    if duplicates:
+        return False, parts, max(1, sum(len(names) - 1 for names in duplicates.values()))
+
     part_numbers = set(nums)
     valid_numbers = {num for num in part_numbers if num > 0}
     missing = max(valid_numbers, default=0) - len(valid_numbers)
@@ -215,6 +223,30 @@ def check_multipart_completeness(path: str) -> Tuple[bool, List[str], int]:
     if is_zip_split_archive(path) and all(_parse_multipart(p) for p in parts):
         missing += 1
     return missing == 0, parts, missing
+
+
+def _duplicate_part_numbers(parts: List[str]):
+    """Return duplicated numbered siblings, keyed by their numeric part number."""
+    numbers = {}
+    for part in parts:
+        parsed = _parse_multipart(part)
+        if parsed is not None:
+            numbers.setdefault(parsed[2], []).append(part)
+    return {number: siblings for number, siblings in numbers.items() if len(siblings) > 1}
+
+
+def _reject_duplicate_part_numbers(parts: List[str]) -> None:
+    duplicates = _duplicate_part_numbers(parts)
+    if not duplicates:
+        return
+    details = "; ".join(
+        f"part {number}: {', '.join(Path(part).name for part in siblings)}"
+        for number, siblings in sorted(duplicates.items())
+    )
+    raise ArchiveError(
+        f"Duplicate multipart part number(s) detected ({details}). "
+        "Keep exactly one sibling file for each part number."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -259,6 +291,7 @@ def extract_archive(source_path: str, dest_dir: str) -> List[str]:
     if is_multipart_archive(source_path):
         if is_zip_split_archive(source_path):
             complete, parts, missing = check_multipart_completeness(source_path)
+            _reject_duplicate_part_numbers(parts)
             final_zip = next(
                 (Path(part) for part in parts if Path(part).suffix.lower() == ".zip"),
                 None,
@@ -275,15 +308,18 @@ def extract_archive(source_path: str, dest_dir: str) -> List[str]:
 
         if kind == "7z_multi":
             # py7zr finds sibling volumes automatically from the first-part path
+            _reject_duplicate_part_numbers(find_multipart_parts(source_path))
             return _extract_7z(src, dest)
 
         if kind in ("named_zip", "named_7z"):
             complete, parts, missing = check_multipart_completeness(source_path)
+            _reject_duplicate_part_numbers(parts)
             if not complete or src not in (Path(part) for part in parts):
                 raise ArchiveError(
                     f"Multi-part archive is incomplete or unavailable ({missing} missing part(s) detected). "
                     "Ensure all parts are in the same folder before importing."
                 )
+            _preflight_named_parts(parts, dest)
             all_extracted: List[str] = []
             # Validate and extract every piece into a private staging tree first.
             # Publishing each archive as it is processed can leave an installed
@@ -358,6 +394,7 @@ def _extract_split_zip(src: Path, dest: Path) -> List[str]:
         destination_root = dest.resolve()
         staged_files = []
         staged_entries = []
+        staged_members = []
         for item in Path(staging).rglob("*"):
             relative = item.relative_to(staging).as_posix()
             if not _safe_name(relative):
@@ -368,12 +405,17 @@ def _extract_split_zip(src: Path, dest: Path) -> List[str]:
                 item.resolve().relative_to(staging_root)
             except ValueError as exc:
                 raise ArchiveError(f"Split ZIP contains an unsafe path: {item}") from exc
-            if item.is_file():
+            if item.is_dir():
+                staged_entries.append((relative, True))
+                staged_members.append((relative, True, None))
+            elif item.is_file():
                 staged_files.append(item)
                 staged_entries.append((relative, False))
-            elif item.is_dir():
-                staged_entries.append((relative, True))
+                staged_members.append((relative, False, item.stat().st_size))
         _validate_member_collisions(staged_entries)
+        _preflight_member_entries(
+            staged_members, dest, src.name, check_staging_space=False
+        )
 
         planned_outputs = []
         for item in staged_files:
@@ -531,7 +573,7 @@ def _safe_name(member_path: str) -> bool:
             continue
         if part.endswith((".", " ")) or any(char in part for char in '<>:"|?*'):
             return False
-        device_name = part.split(".", 1)[0].rstrip(" .").casefold()
+        device_name = part.split(".", 1)[0].rstrip(" .").upper()
         if device_name in _WINDOWS_RESERVED_NAMES:
             return False
     return True
@@ -772,6 +814,241 @@ def _publish_regular_extraction(staging: Path, dest: Path) -> None:
         _publish_file(item, target)
 
 
+def _reliable_size(value) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _validate_archive_component(component: str, member_name: str) -> None:
+    """Reject names that alias or are invalid on Windows filesystems."""
+    device_stem = component.split(".", 1)[0].rstrip(" .").upper()
+    if (
+        not component
+        or component in (".", "..")
+        or component[-1:] in (" ", ".")
+        or any(ord(char) < 32 or char in '<>:"/\\|?*' for char in component)
+        or device_stem in _WINDOWS_RESERVED_NAMES
+    ):
+        raise ArchiveError(
+            f"Archive contains an unsafe Windows path component in {member_name!r}: "
+            f"{component!r}"
+        )
+
+
+def _preflight_member_entries(
+    entries, dest: Path, label: str, *, check_staging_space: bool = True
+) -> None:
+    """Validate all archive destinations and declared resource requirements."""
+    if len(entries) > _MAX_ARCHIVE_MEMBERS:
+        raise ArchiveError(
+            f"Archive contains too many members ({len(entries)}; "
+            f"limit is {_MAX_ARCHIVE_MEMBERS}): {label}"
+        )
+
+    destinations = {}
+    spellings = {}
+    descendant_counts = {}
+    total_size = 0
+    for member_name, is_dir, declared_size in entries:
+        if not _safe_name(member_name):
+            raise ArchiveError(
+                "Archive contains an unsafe path (unsafe Windows path component "
+                f"or traversal): {member_name!r}"
+            )
+        if _is_root_directory_entry(member_name, is_dir):
+            continue
+
+        normalized = member_name.replace("\\", "/")
+        if is_dir and normalized.endswith("/"):
+            normalized = normalized[:-1]
+        components = tuple(normalized.split("/"))
+        if not components:
+            raise ArchiveError(f"Archive contains an empty member path: {member_name!r}")
+        for component in components:
+            _validate_archive_component(component, member_name)
+        key = tuple(component.casefold() for component in components)
+
+        for index in range(1, len(components) + 1):
+            prefix_key = key[:index]
+            spelling = components[:index]
+            prior_spelling = spellings.get(prefix_key)
+            if prior_spelling is not None and prior_spelling != spelling:
+                raise ArchiveError(
+                    "Archive contains a Windows-case-insensitive path collision: "
+                    f"{'/'.join(prior_spelling)!r} and {'/'.join(spelling)!r}"
+                )
+            spellings[prefix_key] = spelling
+
+        if key in destinations:
+            raise ArchiveError(
+                f"Archive contains duplicate member destination: {member_name!r} "
+                f"(also {destinations[key][0]!r})"
+            )
+        for index in range(1, len(key)):
+            parent_key = key[:index]
+            if destinations.get(parent_key, (None, True))[1] is False:
+                raise ArchiveError(
+                    f"Archive file/directory path conflict: {destinations[parent_key][0]!r} "
+                    f"is a file, but {member_name!r} is below it"
+                )
+        if not is_dir and descendant_counts.get(key, 0):
+            raise ArchiveError(
+                f"Archive file/directory path conflict: {member_name!r} is a file "
+                "and another member is below it"
+            )
+
+        destinations[key] = (member_name, bool(is_dir))
+        for index in range(1, len(key)):
+            parent_key = key[:index]
+            descendant_counts[parent_key] = descendant_counts.get(parent_key, 0) + 1
+        if not is_dir:
+            size = _reliable_size(declared_size)
+            if size is not None:
+                total_size += size
+
+    if total_size > _MAX_UNCOMPRESSED_SIZE:
+        raise ArchiveError(
+            f"Archive declares too much extracted data ({total_size} bytes; "
+            f"limit is {_MAX_UNCOMPRESSED_SIZE}): {label}"
+        )
+    _check_archive_disk_space(total_size, dest, label, check_staging_space)
+
+
+def _nearest_existing_path(path: Path) -> Path:
+    candidate = Path(os.path.abspath(path))
+    while not candidate.exists():
+        parent = candidate.parent
+        if parent == candidate:
+            return candidate
+        candidate = parent
+    return candidate.parent if candidate.is_file() else candidate
+
+
+def _check_archive_disk_space(
+    required: int, dest: Path, label: str, check_staging_space: bool
+) -> None:
+    """Best-effort check for enough space on staging and publication filesystems."""
+    if required <= 0:
+        return
+    locations = (Path(tempfile.gettempdir()), Path(dest)) if check_staging_space else (Path(dest),)
+    device_requirements = {}
+    device_paths = {}
+    for location in locations:
+        try:
+            existing = _nearest_existing_path(location)
+            device = existing.stat().st_dev
+        except (OSError, AttributeError, TypeError):
+            continue
+        device_requirements[device] = device_requirements.get(device, 0) + required
+        device_paths.setdefault(device, existing)
+
+    for device, device_required in device_requirements.items():
+        existing = device_paths[device]
+        try:
+            available = shutil.disk_usage(existing).free
+        except (OSError, AttributeError, TypeError):
+            continue
+        if available < device_required:
+            raise ArchiveError(
+                f"Insufficient disk space for {label}: archive declares up to "
+                f"{device_required} bytes for staging and publication, but only "
+                f"{available} bytes are available at {existing}"
+            )
+
+
+def _zip_member_entries(members):
+    entries = []
+    for member in members:
+        mode = member.external_attr >> 16
+        unix_type = stat.S_IFMT(mode) if member.create_system == 3 else 0
+        if unix_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+            raise ArchiveError(f"Archive contains a link or special file: {member.filename!r}")
+        is_dir = member.is_dir() or (
+            member.filename == "." and unix_type == stat.S_IFDIR
+        )
+        if unix_type and is_dir != (unix_type == stat.S_IFDIR):
+            raise ArchiveError(f"Archive entry type is inconsistent: {member.filename!r}")
+        entries.append((member.filename, is_dir, getattr(member, "file_size", None)))
+    return entries
+
+
+def _is_root_directory_entry(member_name: str, is_dir: bool) -> bool:
+    return bool(is_dir and member_name in (".", "./"))
+
+
+def _seven_zip_member_entries(members):
+    entries = []
+    for member in members:
+        if (member.is_symlink or member.is_junction or member.is_socket
+                or member.st_fmt not in (None, 0, stat.S_IFREG, stat.S_IFDIR)):
+            raise ArchiveError(f"Archive contains a link or special file: {member.filename!r}")
+        entries.append((
+            member.filename,
+            member.is_directory,
+            getattr(member, "uncompressed", None),
+        ))
+    return entries
+
+
+def _rar_member_entries(members, rarfile):
+    entries = []
+    for member in members:
+        mode = getattr(member, "mode", None)
+        unix_type = (
+            stat.S_IFMT(mode) if isinstance(mode, int)
+            and getattr(member, "host_os", None) == getattr(rarfile, "RAR_OS_UNIX", 3)
+            else 0
+        )
+        if (member.is_symlink() or member.file_redir is not None
+                or unix_type not in (0, stat.S_IFREG, stat.S_IFDIR)
+                or not (member.is_file() or member.is_dir())):
+            raise ArchiveError(f"Archive contains a link or special file: {member.filename!r}")
+        entries.append((member.filename, member.is_dir(), getattr(member, "file_size", None)))
+    return entries
+
+
+def _inspect_archive_entries(src: Path):
+    """Read member metadata without extracting any files."""
+    ext = src.suffix.lower()
+    if ext == ".zip":
+        with zipfile.ZipFile(str(src), "r") as archive:
+            return _zip_member_entries(archive.infolist())
+    if ext == ".7z":
+        try:
+            import py7zr  # type: ignore[import]
+        except ImportError:
+            raise ArchiveError(
+                "py7zr is required for .7z extraction.\n"
+                "Install it with:  pip install py7zr"
+            )
+        with py7zr.SevenZipFile(str(src), mode="r") as archive:
+            return _seven_zip_member_entries(list(archive.files))
+    if ext == ".rar":
+        try:
+            import rarfile  # type: ignore[import]
+        except ImportError:
+            raise ArchiveError(
+                "RAR extraction requires the 'rarfile' Python package.\n"
+                "Install it with:  pip install rarfile"
+            )
+        with rarfile.RarFile(str(src)) as archive:
+            return _rar_member_entries(archive.infolist(), rarfile)
+    raise ArchiveError(f"Unsupported archive format for multipart preflight: {ext!r}")
+
+
+def _preflight_named_parts(parts: List[str], dest: Path) -> None:
+    entries = []
+    for part in parts:
+        try:
+            entries.extend(_inspect_archive_entries(Path(part)))
+        except ArchiveError:
+            raise
+        except Exception as exc:
+            raise ArchiveError(
+                f"Could not preflight multipart archive {Path(part).name}: {exc}"
+            ) from exc
+    _preflight_member_entries(entries, dest, "multipart archive")
+
+
 def _extract_zip(src: Path, dest: Path) -> List[str]:
     """Extract a ZIP archive, rejecting unsafe member paths."""
     if not zipfile.is_zipfile(str(src)):
@@ -781,27 +1058,15 @@ def _extract_zip(src: Path, dest: Path) -> List[str]:
     try:
         with zipfile.ZipFile(str(src), "r") as zf:
             members = zf.infolist()
-            for member in members:
-                if not _safe_name(member.filename):
-                    raise ArchiveError(
-                        f"Archive contains unsafe path: {member.filename!r}"
-                    )
-                mode = member.external_attr >> 16
-                unix_type = stat.S_IFMT(mode) if member.create_system == 3 else 0
-                if unix_type not in (0, stat.S_IFREG, stat.S_IFDIR):
-                    raise ArchiveError(
-                        f"Archive contains a link or special file: {member.filename!r}"
-                    )
-                if unix_type and member.is_dir() != (unix_type == stat.S_IFDIR):
-                    raise ArchiveError(f"Archive entry type is inconsistent: {member.filename!r}")
-            _validate_member_collisions(
-                (member.filename, member.is_dir()) for member in members
-            )
+            member_entries = _zip_member_entries(members)
+            _preflight_member_entries(member_entries, dest, src.name)
             with tempfile.TemporaryDirectory(prefix="ps2mod_zip_") as staging:
-                for member in members:
+                for member, (member_name, is_dir, _size) in zip(members, member_entries):
+                    if _is_root_directory_entry(member_name, is_dir):
+                        continue
                     zf.extract(member, staging)
-                    if not member.is_dir():
-                        extracted.append(member.filename)
+                    if not is_dir:
+                        extracted.append(member_name)
                 _publish_regular_extraction(Path(staging), dest)
     except zipfile.BadZipFile as exc:
         raise ArchiveError(f"Corrupt ZIP file: {exc}") from exc
@@ -825,17 +1090,7 @@ def _extract_7z(src: Path, dest: Path) -> List[str]:
     try:
         with py7zr.SevenZipFile(str(src), mode="r") as archive:
             members = list(archive.files)
-            for member in members:
-                if not _safe_name(member.filename):
-                    raise ArchiveError(
-                        f"Archive contains unsafe path: {member.filename!r}"
-                    )
-                if (member.is_symlink or member.is_junction or member.is_socket
-                        or member.st_fmt not in (None, 0, stat.S_IFREG, stat.S_IFDIR)):
-                    raise ArchiveError(f"Archive contains a link or special file: {member.filename!r}")
-            _validate_member_collisions(
-                (member.filename, member.is_directory) for member in members
-            )
+            _preflight_member_entries(_seven_zip_member_entries(members), dest, src.name)
             with tempfile.TemporaryDirectory(prefix="ps2mod_7z_") as staging:
                 archive.extractall(path=staging)
                 _publish_regular_extraction(Path(staging), dest)
@@ -875,23 +1130,8 @@ def _extract_rar(src: Path, dest: Path) -> List[str]:
     try:
         with rarfile.RarFile(str(src)) as rf:
             members = rf.infolist()
-            for member in members:
-                if not _safe_name(member.filename):
-                    raise ArchiveError(
-                        f"Archive contains unsafe path: {member.filename!r}"
-                    )
-                mode = getattr(member, "mode", None)
-                unix_type = (
-                    stat.S_IFMT(mode) if isinstance(mode, int)
-                    and getattr(member, "host_os", None) == getattr(rarfile, "RAR_OS_UNIX", 3)
-                    else 0
-                )
-                if (member.is_symlink() or member.file_redir is not None
-                        or unix_type not in (0, stat.S_IFREG, stat.S_IFDIR)
-                        or not (member.is_file() or member.is_dir())):
-                    raise ArchiveError(f"Archive contains a link or special file: {member.filename!r}")
-            _validate_member_collisions(
-                (member.filename, member.is_dir()) for member in members
+            _preflight_member_entries(
+                _rar_member_entries(members, rarfile), dest, src.name
             )
             with tempfile.TemporaryDirectory(prefix="ps2mod_rar_") as staging:
                 rf.extractall(staging)
