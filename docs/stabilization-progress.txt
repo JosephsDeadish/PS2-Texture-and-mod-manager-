@@ -1237,3 +1237,49 @@ organization; hosted Windows runtime verification and a downloadable
 executable. No Windows build was verified in this tranche.
 
 Browser implementation commits: df2ace4, 779d0d1, 9f367d5.
+
+Texture provider comparison and integration boundary (7d2ff88)
+----------------------------------------------------------------
+Completed: the existing texture browser groups conflicting enabled providers
+by deployment-relative path rather than basename and orders all providers by
+priority and stable database order. This avoids conflating same-named files in
+different directories and permits comparison among three or more providers.
+The comparison selector can show an original dump or another enabled pack,
+using local images only. Both previews show transparency on a checkerboard
+and support mouse-wheel zoom, drag pan and double-click reset. Priority labels
+explicitly state that deployment has not been verified; the earlier wording
+above describing a "currently winning" pack should be read as priority leader,
+not proof that the corresponding file was deployed.
+
+Real offscreen Qt interactions exercised gallery/table navigation, original
+and alternate selection, asynchronous loading and zoom/reset. A themed
+screenshot using synthetic local textures is available at:
+https://github.com/user-attachments/assets/a35c6675-a7a4-4085-8e6c-2f8dc3664c87
+The screenshot is an inspector, not a completed conflict-resolution workspace.
+Preview images are bounded to 240 pixels before zooming; this is not a
+full-resolution inspection. Conflict data comes from recorded file lists for
+enabled packs and can be stale; disabled providers are not included.
+
+An optional read-only internal metadata provider protocol was added, separate
+from mod state. It is not an importer, does not define an interchange format,
+and does not establish PS2 Texture Database interoperability. Implementation
+requires the other application's actual versioned export specification and
+representative files, identifier and game-serial matching rules, attribution
+and provenance conventions, version compatibility and update/removal rules,
+and fixtures covering conflicting claims. Its source database must not be
+modified implicitly.
+
+Partially implemented: conflict inspection and side-by-side previews. Manual
+per-texture decisions, disabled-provider discovery, deployment previews,
+profile-specific decisions, entity/category preferences and ambiguity
+handling remain outstanding. So do global recoverable deployment
+transactions, ownership/recovery completion, resumable downloads, queue
+recovery and broader mod-workspace improvements.
+
+Validation: 48 focused browser, managed-conflict and deployment tests passed.
+Full discovery ran 4,651 tests successfully, including 5 skips, in 185.687
+seconds. Python and Actions CodeQL reported zero alerts; secret scan found no
+secrets.
+Hosted Windows build and CI runs for 7d2ff88 are action_required with no jobs
+started. Approval is needed before hosted verification; no executable or
+Windows startup/shutdown result is claimed.
