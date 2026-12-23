@@ -3746,6 +3746,143 @@ class _BackupOperationResult(QObject):
     finished = pyqtSignal(str, object, str)
 
 
+class RestoreRecoveryCenter(QDialog):
+    """Read-only, bounded inspection of retained restore snapshots."""
+
+    def __init__(self, config, parent=None):
+        super().__init__(parent)
+        self._config = deepcopy(config)
+        self._snapshots = []
+        self._loading = False
+        self.setWindowTitle("Restore Recovery Center")
+        self.resize(800, 550)
+        layout = QVBoxLayout(self)
+        explanation = QLabel(
+            "Read-only diagnostics. Dates are snapshot folder modification times; "
+            "details are advisory, not a recovery safety check. This center cannot "
+            "perform recovery. The guarded recovery API requires the original archive "
+            "and destination configuration; older snapshots and unsupported platforms "
+            "require manual review. Never overwrite files changed since the restore."
+        )
+        explanation.setWordWrap(True)
+        explanation.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(explanation)
+        self._status = QLabel()
+        self._status.setWordWrap(True)
+        self._status.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self._status)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._list = QListWidget()
+        self._list.currentRowChanged.connect(self._selection_changed)
+        splitter.addWidget(self._list)
+        self._details = QTextEdit()
+        self._details.setReadOnly(True)
+        splitter.addWidget(self._details)
+        splitter.setStretchFactor(1, 2)
+        layout.addWidget(splitter)
+        controls = QHBoxLayout()
+        self._reload = QPushButton("Reload")
+        self._reload.clicked.connect(self._refresh)
+        controls.addWidget(self._reload)
+        self._copy = QPushButton("Copy Diagnostics")
+        self._copy.clicked.connect(lambda: QApplication.clipboard().setText(self._details.toPlainText()))
+        controls.addWidget(self._copy)
+        self._open = QPushButton("Open Snapshot Folder")
+        self._open.clicked.connect(self._open_snapshot)
+        controls.addWidget(self._open)
+        controls.addStretch()
+        close = QPushButton("Close")
+        close.clicked.connect(self.reject)
+        controls.addWidget(close)
+        layout.addLayout(controls)
+        self._selection_changed(-1)
+        self._refresh()
+
+    def _refresh(self):
+        if self._loading:
+            return
+        from src.core.backup_manager import list_restore_snapshots
+        self._loading = True
+        self._reload.setEnabled(False)
+        self._status.setText("Reading snapshot diagnostics…")
+        relay = _BackupOperationResult()
+        relay.finished.connect(self._finished)
+
+        def run():
+            try:
+                result, error = list_restore_snapshots(self._config), ""
+            except Exception as exc:
+                result, error = None, str(exc) or type(exc).__name__
+            relay.finished.emit("snapshots", result, error)
+            relay.deleteLater()
+
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except Exception as exc:
+            relay.deleteLater()
+            self._finished("snapshots", None, str(exc) or type(exc).__name__)
+
+    @pyqtSlot(str, object, str)
+    def _finished(self, kind, result, error):
+        self._loading = False
+        self._reload.setEnabled(True)
+        if error:
+            self._status.setText(f"Could not read snapshots: {error}")
+            return
+        self._snapshots, warning = result
+        self._list.clear()
+        for item in self._snapshots:
+            self._list.addItem(f"{Path(item.path).name}\n{item.date} • {item.snapshot_type}")
+        self._status.setText(
+            f"{len(self._snapshots)} snapshot(s)."
+            + (f"\n{warning}" if warning else "")
+        )
+        if self._snapshots:
+            self._list.setCurrentRow(0)
+        else:
+            self._selection_changed(-1)
+
+    def _selection_changed(self, row):
+        item = self._snapshots[row] if 0 <= row < len(self._snapshots) else None
+        self._copy.setEnabled(item is not None)
+        self._open.setEnabled(item is not None)
+        if item is None:
+            self._details.setPlainText("Select a snapshot to inspect its diagnostics.")
+            return
+        self._details.setPlainText(
+            f"Snapshot: {item.path}\nDate (folder modified): {item.date}\n"
+            f"Type: {item.snapshot_type}\nStatus: {item.status}\n"
+            f"Listing: {self._status.text()}\n\n"
+            "Affected destinations (manifest, up to 50):\n"
+            + ("\n".join(item.affected_paths) or "(none listed)")
+            + "\n\nPreserved .backup entries (up to 50):\n"
+            + ("\n".join(item.preserved_files) or "(none listed)")
+            + "\n\nNo archive, journal, or destination has been verified. "
+            "Snapshots are retained; this center makes no changes. "
+            "Guarded recovery is only available through recover_restore_snapshot "
+            "with the original backup archive and configuration."
+        )
+
+    def _open_snapshot(self):
+        row = self._list.currentRow()
+        if 0 <= row < len(self._snapshots):
+            _open_local_folder(
+                Path(self._snapshots[row].path), self, context="recovery snapshot",
+                failure_title="Snapshot Folder Unavailable",
+                failure_message="Could not open the recovery snapshot folder.",
+            )
+
+    def reject(self):
+        if not self._loading:
+            super().reject()
+
+    def closeEvent(self, event):
+        if self._loading:
+            event.ignore()
+        else:
+            super().closeEvent(event)
+
+
 def _backup_matches(entry, query):
     values = (entry.label, entry.note, entry.path, entry.created_at)
     compact = ["".join(ch for ch in value.casefold() if ch.isalnum()) for value in values]
@@ -3906,6 +4043,10 @@ class BackupManagerDialog(QDialog):
         open_dir_btn.clicked.connect(self._on_open_dir)
         right_layout.addLayout(action_row)
         right_layout.addWidget(open_dir_btn)
+        recovery_btn = QPushButton("Restore Recovery Center")
+        recovery_btn.setToolTip("Inspect retained restore snapshots (read-only)")
+        recovery_btn.clicked.connect(self._on_recovery_center)
+        right_layout.addWidget(recovery_btn)
         self._copy_path_btn = QPushButton("Copy Archive Path")
         self._copy_path_btn.clicked.connect(self._copy_path)
         right_layout.addWidget(self._copy_path_btn)
@@ -4022,6 +4163,10 @@ class BackupManagerDialog(QDialog):
 
     def _copy_result(self):
         QApplication.clipboard().setText(self._result_text)
+
+    def _on_recovery_center(self):
+        if not self._busy and not self._confirming:
+            RestoreRecoveryCenter(self._config, self).exec()
 
     def _start_operation(self, kind, work, details=""):
         import threading
@@ -4155,9 +4300,9 @@ class BackupManagerDialog(QDialog):
             )
             snapshot = (
                 f"\nRecovery snapshot: {result.recovery_path}\n"
-                "To recover manually, use manifest.json to copy entries with a recovery_file to their "
-                "destination. Entries marked absent did not exist before restore; review "
-                "them manually. Keep this snapshot until you have verified the restored files."
+                "Open the read-only Restore Recovery Center for diagnostics, including manifest.json. Guarded recovery "
+                "requires the original archive and configuration via the recovery API. "
+                "Do not overwrite files changed since restore. Keep this snapshot for review."
                 if result.recovery_path else ""
             )
             rollback = (

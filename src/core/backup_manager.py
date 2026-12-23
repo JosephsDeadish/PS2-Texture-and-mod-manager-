@@ -15,6 +15,7 @@ Public API::
         list_backups,
         preview_restore,
         restore_backup,
+        list_restore_snapshots,
         recover_restore_snapshot,
         delete_backup,
     )
@@ -27,10 +28,9 @@ Public API::
 
     restore_backup(entry, config)
 
-    # There is no GUI action for interrupted restore recovery yet. Callers can
-    # find a durable snapshot and invoke the guarded API explicitly:
-    # for snapshot_path in get_backup_dir(config).glob("restore-recovery-*"):
-    # recover_restore_snapshot(snapshot_path, entry, config)
+    # The Recovery Center lists snapshots without changing them.
+    # recover_restore_snapshot(snapshot_path, entry, config) requires the
+    # original archive and configuration, explicitly supplied by the caller.
     delete_backup(entry)
 """
 
@@ -134,6 +134,130 @@ class RestorePreview:
     destination_conflict_paths: list[str] = field(default_factory=list)
     duplicate_destinations: int = 0
     duplicate_destination_paths: list[str] = field(default_factory=list)
+
+
+@dataclass
+class RestoreSnapshotDiagnostic:
+    """Bounded, advisory inspection; not a recovery safety validation."""
+
+    path: str
+    date: str = "unknown"
+    snapshot_type: str = "Restore recovery"
+    status: str = ""
+    affected_paths: list[str] = field(default_factory=list)
+    preserved_files: list[str] = field(default_factory=list)
+
+
+_SNAPSHOT_SCAN_LIMIT = 2000
+_SNAPSHOT_LIMIT = 100
+_SNAPSHOT_DETAIL_LIMIT = 50
+_SNAPSHOT_MANIFEST_LIMIT = 1024 * 1024
+_SNAPSHOT_TEXT_LIMIT = 1000
+
+
+def list_restore_snapshots(config):
+    """Return bounded read-only diagnostics and a listing warning, if any.
+
+    Manifest data is untrusted and advisory; this does not verify that a
+    snapshot can be recovered or inspect archive contents.
+    """
+    from src.core.config_manager import get_exe_dir
+
+    directory = Path(get_exe_dir()) / BACKUP_SUBDIR
+    snapshots = []
+    warning = ""
+    try:
+        with os.scandir(directory) as entries:
+            for index, entry in enumerate(entries):
+                if index >= _SNAPSHOT_SCAN_LIMIT or len(snapshots) >= _SNAPSHOT_LIMIT:
+                    warning = "Listing truncated; additional snapshots may exist."
+                    break
+                if not entry.name.startswith("restore-recovery-"):
+                    continue
+                path = Path(entry.path)
+                item = RestoreSnapshotDiagnostic(path=str(path))
+                snapshots.append(item)
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    item.date = datetime.datetime.fromtimestamp(
+                        info.st_mtime
+                    ).astimezone().isoformat(timespec="seconds")
+                    if not stat.S_ISDIR(info.st_mode):
+                        item.status = "Not a plain directory; not inspected."
+                        continue
+                    _inspect_restore_snapshot(path, item)
+                except (OSError, ValueError, OverflowError) as exc:
+                    item.status = f"Cannot inspect snapshot: {exc}"
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        warning = f"Cannot list recovery snapshots: {exc}"
+    snapshots.sort(key=lambda item: (item.date, item.path), reverse=True)
+    if not _supports_interrupted_restore_recovery():
+        warning = (warning + "\n" if warning else "") + (
+            "Guarded recovery is unsupported on this platform; snapshots remain "
+            "available for manual inspection."
+        )
+    return snapshots, warning
+
+
+def _inspect_restore_snapshot(path, item):
+    truncated = False
+    try:
+        with os.scandir(path) as entries:
+            for index, entry in enumerate(entries):
+                if index >= _SNAPSHOT_SCAN_LIMIT:
+                    truncated = True
+                    break
+                if entry.name.endswith(".backup"):
+                    if len(item.preserved_files) >= _SNAPSHOT_DETAIL_LIMIT:
+                        truncated = True
+                        break
+                    kind = "file" if entry.is_file(follow_symlinks=False) else "not a regular file"
+                    item.preserved_files.append(f"{entry.name[:_SNAPSHOT_TEXT_LIMIT]} ({kind})")
+    except OSError as exc:
+        item.status = f"Cannot list preserved files: {exc}"
+        return
+    try:
+        manifest_path = path / "manifest.json"
+        info = manifest_path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("manifest is not a regular file")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(manifest_path, flags)
+        with os.fdopen(fd, "rb") as source:
+            opened = os.fstat(source.fileno())
+            if not stat.S_ISREG(opened.st_mode) or (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino):
+                raise ValueError("manifest changed while opening")
+            data = source.read(_SNAPSHOT_MANIFEST_LIMIT + 1)
+        if len(data) > _SNAPSHOT_MANIFEST_LIMIT:
+            raise ValueError("manifest exceeds inspection size limit")
+        manifest = json.loads(data)
+        if not isinstance(manifest, dict) or type(manifest.get("version")) is not int or not isinstance(manifest.get("files"), list):
+            raise ValueError("invalid manifest structure")
+        records = manifest["files"]
+        if any(not isinstance(record, dict) or not isinstance(record.get("destination"), str)
+               for record in records):
+            raise ValueError("invalid manifest file record")
+        item.affected_paths = [
+            record["destination"][:_SNAPSHOT_TEXT_LIMIT]
+            for record in records[:_SNAPSHOT_DETAIL_LIMIT]
+        ]
+        if any(len(record["destination"]) > _SNAPSHOT_TEXT_LIMIT
+               for record in records[:_SNAPSHOT_DETAIL_LIMIT]):
+            truncated = True
+        version = manifest["version"]
+        item.status = (
+            "Version 3 manifest; recovery eligibility has not been verified."
+            if version == 3 else
+            f"Version {version} manifest; unsupported by guarded version-3 recovery."
+        )
+        if len(records) > _SNAPSHOT_DETAIL_LIMIT:
+            truncated = True
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
+        item.status = f"Malformed, missing, or unreadable manifest: {exc}"
+    if truncated:
+        item.status += " Details truncated."
 
 
 # ---------------------------------------------------------------------------
@@ -1061,8 +1185,8 @@ def recover_restore_snapshot(snapshot_path, entry: BackupEntry, config) -> int:
     Ordinary ``recovery=False`` restores do not hash payloads or write a
     journal. Other platforms retain the manual snapshot but automatic
     interrupted recovery is disabled until separately tested.
-    There is currently no GUI workflow for this helper: callers must locate
-    the snapshot directory and invoke this API explicitly.
+    The GUI Recovery Center is read-only; callers must supply the original
+    archive and configuration to invoke this API explicitly.
 
     The snapshot is retained for inspection/manual recovery. Returns the
     number of files changed.
