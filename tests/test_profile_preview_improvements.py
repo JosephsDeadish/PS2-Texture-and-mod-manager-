@@ -1,9 +1,13 @@
 """Focused tests for safer profile data and actionable apply previews."""
 
 import unittest
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from pathlib import Path
 
+from PyQt6.QtWidgets import QApplication
+from src.core import config_manager
 from src.core.mod_profile import ModProfile
 from src.ui.widgets import ModProfilesDialog
 
@@ -23,6 +27,19 @@ class TestProfileEnabledMods(unittest.TestCase):
 
 
 class TestProfileApplyPreview(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_profile_dialog_constructs_with_the_real_qt_layout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with patch.object(config_manager, "PROFILES_FILE", Path(temp) / "profiles.json"):
+                dialog = ModProfilesDialog(SimpleNamespace(all=lambda: []))
+                try:
+                    self.assertEqual(dialog.windowTitle(), "Mod Profiles")
+                finally:
+                    dialog.close()
+
     def test_profile_dialog_size_is_clamped_to_available_geometry(self):
         dialog = ModProfilesDialog.__new__(ModProfilesDialog)
         screen = MagicMock()

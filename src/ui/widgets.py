@@ -5713,8 +5713,6 @@ class ModProfilesDialog(QDialog):
         bbox = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         bbox.rejected.connect(self.accept)
         root.addWidget(bbox)
-        dialog_layout.addWidget(scroll)
-        scroll.setWidget(content)
 
     # ------------------------------------------------------------------
     def _refresh(self, selected=None):
