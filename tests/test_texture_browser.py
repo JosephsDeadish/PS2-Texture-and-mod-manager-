@@ -14,7 +14,6 @@ from PyQt6.QtWidgets import QApplication, QPushButton
 from src.models.mod import ModType
 from src.ui.texture_browser import TexturePackBrowserDialog
 from src.ui.widgets import ModDetailsDialog
-from src.ui.mod_panel import ModPanel
 
 
 class TextureBrowserQtTests(unittest.TestCase):
@@ -75,6 +74,7 @@ class TextureBrowserQtTests(unittest.TestCase):
 
                 dialog._view.setCurrentIndex(1)
                 self.assertEqual(dialog._stack.currentIndex(), 1)
+                self.assertEqual(dialog._table.item(0, 5).text(), "Winning")
                 dialog._page_size = 1
                 dialog._apply_filter()
                 self.assertEqual(dialog._table.rowCount(), 1)
@@ -134,6 +134,8 @@ class TextureBrowserQtTests(unittest.TestCase):
                 dialog.close()
 
     def test_texture_panel_passes_prioritized_conflicts_to_browser(self):
+        from src.ui.mod_panel import ModPanel
+
         primary = SimpleNamespace(
             id="pack-a", name="Pack A", path="/tmp/a", priority=2,
             mod_type=ModType.TEXTURE_PACK,

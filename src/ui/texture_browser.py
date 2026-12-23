@@ -219,6 +219,8 @@ class TexturePackBrowserDialog(QDialog):
         self._table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self._table.verticalHeader().setVisible(False)
+        for column, width in enumerate((150, 70, 92, 60, 58, 110)):
+            self._table.setColumnWidth(column, width)
         self._table.currentCellChanged.connect(self._table_selection_changed)
         self._table.verticalScrollBar().valueChanged.connect(self._schedule_visible_thumbnails)
 
@@ -322,7 +324,7 @@ class TexturePackBrowserDialog(QDialog):
                 while len(self._cache) > _THUMBNAIL_CACHE_LIMIT:
                     self._cache.popitem(last=False)
                 self._update_items_for_path(path, image_data[0])
-                if path == self._selected_path:
+                if path == self._selected_path or self._is_selected_original(path):
                     self._show_selected()
         else:
             path = self._task_paths.pop(token, "")
@@ -330,7 +332,7 @@ class TexturePackBrowserDialog(QDialog):
             if path:
                 self._failed_paths.add(path)
                 self._update_failed_items(path)
-                if path == self._selected_path:
+                if path == self._selected_path or self._is_selected_original(path):
                     self._show_selected()
         self._schedule_visible_thumbnails()
 
@@ -384,9 +386,8 @@ class TexturePackBrowserDialog(QDialog):
                 "Yes" if cached and details[2] else "No" if cached else "—"
             ))
             self._table.setItem(row, 5, QTableWidgetItem(
-                self._conflict_status(record.name) or "—"
+                self._conflict_table_label(record.name)
             ))
-        self._table.resizeColumnsToContents()
         total = len(self._filtered_records)
         if self._records:
             if total:
@@ -523,6 +524,13 @@ class TexturePackBrowserDialog(QDialog):
         except (OSError, ValueError):
             return ""
 
+    def _is_selected_original(self, path):
+        record = next(
+            (item for item in self._records if item.path == self._selected_path),
+            None,
+        )
+        return bool(record and self._original_dump(record) == path)
+
     def _conflict_status(self, filename):
         matches = self._conflicts.get(filename.casefold(), [])
         if not matches:
@@ -536,6 +544,16 @@ class TexturePackBrowserDialog(QDialog):
         if not descriptions:
             return "Conflicts with another enabled pack."
         return "Conflict: " + "; ".join(dict.fromkeys(descriptions))
+
+    def _conflict_table_label(self, filename):
+        status = self._conflict_status(filename)
+        if not status:
+            return "—"
+        if "wins over" in status:
+            return "Winning"
+        if "overridden by" in status:
+            return "Overridden"
+        return "Conflict"
 
     def _schedule_visible_thumbnails(self, *_):
         if self._closed or len(self._pending_paths) >= _MAX_PENDING_THUMBNAILS:
