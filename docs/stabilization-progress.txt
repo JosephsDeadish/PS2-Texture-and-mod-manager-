@@ -937,3 +937,68 @@ either independently committed history. No database or profile schema change,
 new project dependency, catalogue change or automatic recovery is introduced.
 The previously listed release blockers remain; this is a bounded safety
 continuation, not completion of all sixteen requested repository-wide stages.
+
+Final reconciliation results
+----------------------------
+Merge 1c6e9ca5c47847fbc08bcea087dcad8c18359366 has both parents:
+36893fc6deff0edb16f48fff4d1af13d63cf2d8c and
+aeeea593c092519c6c829e15d822b0df6bf14c7c.
+The merged baseline-to-current change adds 27 regression test methods across
+download operations, profile portability, PNACH merges and texture imports.
+
+Resolved profile owner validation:
+  TMPDIR="$PWD/.git/profile-test-work" PYTHONDONTWRITEBYTECODE=1
+    QT_QPA_PLATFORM=offscreen python -m unittest
+    tests.test_profile_portability tests.test_profile_preview_improvements
+    tests.test_core.TestWave53ModProfiles
+    tests.test_core.TestModProfilesDialogWorkflows
+    tests.test_core.TestModProfileBatchDeployment
+    tests.test_core.TestWave57ModProfilesUI
+  93 tests passed, zero skips, 0.620 seconds.
+Resolved PNACH owner validation:
+  TMPDIR="$PWD/.pnach-test-scratch" PYTHONDONTWRITEBYTECODE=1
+    python -m unittest discover -s tests -p 'test_pnach_conflict*.py' -v
+  19 tests passed, zero skips, 0.100 seconds.
+Final descriptor-checked import/archive owner validation repeated the earlier
+86-test command: 86 passed, zero skips, 1.252 seconds.
+These are separate, partly overlapping validation workloads, not a complete
+post-merge discovery run or proof of cross-platform behavior.
+
+Real-file scanner benchmark, additional three-repeat run:
+  python -m tests.test_texture_scanner_performance --benchmark --compare
+    --repeats 3
+Linux x86_64/Python 3.12.3, 100,000 temporary 4 KiB files in 1,000 serial
+folders, 84,800 managed paths, zero mod-database records, 200 returned packs.
+                         HEAD 36893fc   working tree
+  Lightweight median     2.621129       2.589185 seconds
+  Full median            2.903514       2.935220 seconds
+Scanner source is unchanged between those versions. Differences are run
+variability, not an optimization claim. Neither this scanner fixture nor the
+separate metadata fixture is an end-to-end benchmark of 1,000 persisted mods,
+image decoding, startup, search rendering or actual deployment.
+
+Security and release verification:
+- Secret scans passed for all changed source/test/documentation files before
+  commits. Generated benchmark/dependency scratch files were excluded and
+  removed; the final working tree contains no such additions.
+- Bounded read-only security review found no confirmed vulnerabilities in the
+  reviewed changes. Independent read-only review found no high-confidence
+  bugs in the download and profile persistence changes.
+- The final non-trivial merged CodeQL request timed out. Its tool explicitly
+  instructed not to rerun; no clean final CodeQL result is claimed.
+- GitHub MCP reports the merged-source CI and Windows build as action_required:
+    https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/actions/runs/51400508239
+    https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/actions/runs/51400508823
+  These require approval; no Windows artifact or successful matrix is claimed.
+  Earlier manual dispatch attempts returned "Session suspended" and were not
+  blindly retried.
+
+Remaining priorities are unchanged: persistent globally transactional
+deployment/recovery and cross-process exclusion; HTTP resume; real-format
+memory-card filesystem/ECC round trips; broader PCSX2 layout validation;
+PNACH/address-data and catalogue provenance; expanded per-texture/profile UX;
+complete end-to-end large-library measurements; successful supported hosted
+Python/platform matrix; and a packaged Windows startup/core-workflow check.
+No new format migration or dependency is required for these completed fixes.
+Close PCSX2 and external editors before writes; snapshot checks do not exclude
+concurrent writers or guarantee recovery from power loss.
