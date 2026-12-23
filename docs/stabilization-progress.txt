@@ -1136,7 +1136,8 @@ Local validation for this follow-up:
 - Workflow YAML, extracted PowerShell, and its embedded native helper compiled
   locally after resolving the stable-HWND implementation.
 - Full post-change suite, packaged database/core workflows, Windows executable
-artifact, hosted Windows verification, and final CodeQL analysis remain
-unverified. Attempts to dispatch the hosted Windows build and CI returned
-"Session suspended"; approval/hosted runner availability is still required.
-No Windows runtime pass or downloadable executable is claimed.
+artifact, and hosted Windows verification remain unverified. The current-tree
+CodeQL run on commit 2c8e7b7 reported zero alerts for Actions and Python.
+Attempts to dispatch the hosted Windows build and CI returned "Session
+suspended"; approval/hosted runner availability is still required. No
+Windows runtime pass or downloadable executable is claimed.
