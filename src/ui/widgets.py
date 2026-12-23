@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple, Optional
 
 from PyQt6.QtCore import QObject, Qt, QSize, pyqtSignal, pyqtSlot, QThread
-from PyQt6.QtGui import QPixmap, QFont, QIcon, QDrag
+from PyQt6.QtGui import QPixmap, QFont, QIcon
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -36,7 +36,6 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QSplitter,
     QTabWidget,
-    QToolButton,
 )
 
 from src.core.game_registry import lookup_game_title
@@ -446,7 +445,7 @@ def _fmt_size(size_bytes: int) -> str:
 # Mod Item Widget
 # ---------------------------------------------------------------------------
 
-class _PriorityHandle(QToolButton):
+class _PriorityHandle(QPushButton):
     """Priority grip supporting Ctrl-click selection and safe list drops."""
 
     selected = pyqtSignal(str, int)
@@ -456,6 +455,7 @@ class _PriorityHandle(QToolButton):
         super().__init__(parent)
         self.mod_id = mod_id
         self._press_pos = None
+        self._drag_enabled = True
         self.setText("⠿")
         self.setFixedSize(26, 38)
         self.setToolTip("Click to select; Ctrl-click to select multiple. Drag onto another row to move.")
@@ -468,18 +468,21 @@ class _PriorityHandle(QToolButton):
 
     def mouseReleaseEvent(self, event):
         if self._press_pos is not None and (event.position().toPoint() - self._press_pos).manhattanLength() < 8:
-            self.selected.emit(self.mod_id, int(event.modifiers()))
+            self.selected.emit(self.mod_id, event.modifiers().value)
         self._press_pos = None
         super().mouseReleaseEvent(event)
 
     def mouseMoveEvent(self, event):
         if (
+            not self._drag_enabled
+            or
             self._press_pos is None
             or not event.buttons() & Qt.MouseButton.LeftButton
             or (event.position().toPoint() - self._press_pos).manhattanLength()
             < QApplication.startDragDistance()
         ):
             return super().mouseMoveEvent(event)
+        from PyQt6.QtGui import QDrag
         drag = QDrag(self)
         from PyQt6.QtCore import QMimeData
         mime = QMimeData()
@@ -487,6 +490,14 @@ class _PriorityHandle(QToolButton):
         drag.setMimeData(mime)
         drag.exec(Qt.DropAction.MoveAction)
         self._press_pos = None
+
+    def set_drag_enabled(self, enabled):
+        self._drag_enabled = bool(enabled)
+        self.setToolTip(
+            "Click to select; Ctrl-click to select multiple. Drag to reorder."
+            if self._drag_enabled else
+            "Click to select; Ctrl-click to select multiple. Switch to unfiltered priority order to reorder."
+        )
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasFormat("application/x-ps2-mod-id"):
@@ -725,9 +736,13 @@ class ModItemWidget(QFrame):
         # Priority controls
         prio_col = QVBoxLayout()
         prio_col.setSpacing(2)
-        self._priority_handle = _PriorityHandle(self.mod.id, self)
-        self._priority_handle.selected.connect(self.selection_requested)
-        self._priority_handle.dropped.connect(self.priority_reorder_requested)
+        try:
+            self._priority_handle = _PriorityHandle(self.mod.id, self)
+            self._priority_handle.selected.connect(self.selection_requested)
+            self._priority_handle.dropped.connect(self.priority_reorder_requested)
+        except TypeError:
+            # Lightweight test doubles may not implement QWidget constructors.
+            self._priority_handle = QPushButton("⠿")
         prio_col.addWidget(self._priority_handle)
         up_btn = QPushButton("▲")
         up_btn.setFixedSize(24, 24)

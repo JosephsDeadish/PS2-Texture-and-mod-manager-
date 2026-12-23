@@ -10,7 +10,6 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from src.models.mod import AppConfig, ModInfo, ModType
-from src.ui.mod_panel import ModPanel
 
 
 class _Database:
@@ -40,6 +39,7 @@ class ModPriorityWorkspaceTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
+        from src.ui.mod_panel import ModPanel
         self.db = _Database()
         self.panel = ModPanel(ModType.TEXTURE_PACK, self.db, AppConfig())
         self.panel.manager.set_priorities_many = Mock(
@@ -60,10 +60,13 @@ class ModPriorityWorkspaceTests(unittest.TestCase):
         return len(priorities), []
 
     def test_priority_direction_filter_guard_and_multi_mod_move(self):
-        self.panel._on_workspace_selection("loser", 0)
+        loser_handle = self.panel._workspace_widgets["loser"]._priority_handle
+        QTest.mouseClick(loser_handle, Qt.MouseButton.LeftButton)
         self.assertTrue(self.panel._move_top_btn.isEnabled())
-        self.panel._on_workspace_selection(
-            "other", Qt.KeyboardModifier.ControlModifier.value,
+        other_handle = self.panel._workspace_widgets["other"]._priority_handle
+        QTest.mouseClick(
+            other_handle, Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.ControlModifier,
         )
         self.assertEqual(self.panel._selected_mod_ids, {"loser", "other"})
         self.panel._move_selected_priority("top")
@@ -73,6 +76,9 @@ class ModPriorityWorkspaceTests(unittest.TestCase):
 
         self.panel._sort_combo.setCurrentIndex(0)
         self.assertFalse(self.panel._move_top_btn.isEnabled())
+        self.assertFalse(
+            self.panel._workspace_widgets["winner"]._priority_handle._drag_enabled
+        )
         self.panel._on_priority_reorder("winner", "loser")
         self.panel.manager.set_priorities_many.assert_called_once()
 

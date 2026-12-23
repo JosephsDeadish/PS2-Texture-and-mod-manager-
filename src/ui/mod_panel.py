@@ -881,7 +881,7 @@ class ModPanel(BasePanel):
                     is_shadowed=(mod.id in shadowed_ids),
                     validation_errors=v.get("errors", 0),
                     validation_warnings=v.get("warnings", 0),
-                    workspace_selected=(mod.id in self._selected_mod_ids),
+                    workspace_selected=(mod.id in self.__dict__.get("_selected_mod_ids", set())),
                     conflict_role=self._workspace_conflict_role(
                         mod, issue_state["conflicts"], mods_by_id, stable_order,
                     ),
@@ -900,7 +900,8 @@ class ModPanel(BasePanel):
                 self._list_layout.insertWidget(i, widget)
                 self._workspace_widgets[mod.id] = widget
 
-        self._update_priority_controls()
+        if "_priority_hint" in self.__dict__:
+            self._update_priority_controls()
 
         enabled_count = sum(1 for m in all_mods if m.enabled)
         total_count = len(all_mods)
@@ -944,13 +945,14 @@ class ModPanel(BasePanel):
             if has_any_issue else
             "color: #7070a0; font-size: 12px; text-align: left; border: none;"
         )
-        self._update_mod_inspector()
+        if "_inspector_name" in self.__dict__:
+            self._update_mod_inspector()
 
     def _workspace_conflict_role(self, mod, conflicts, mods_by_id, stable_order):
-        selected_id = self._active_selected_mod_id
+        selected_id = self.__dict__.get("_active_selected_mod_id", "")
         if not selected_id or selected_id == mod.id:
             return ""
-        wins = losses = 0
+        wins = losses = manual_wins = manual_losses = 0
         for conflict in conflicts:
             pair = {conflict.mod_a_id, conflict.mod_b_id}
             if mod.id not in pair or selected_id not in pair:
@@ -966,7 +968,13 @@ class ModPanel(BasePanel):
                         preferred = self.manager.get_texture_winner(relative_path)
                         preferred_mod = mods_by_id.get(preferred)
                         if preferred_mod and preferred_mod.enabled:
+                            if preferred not in pair:
+                                continue
                             winner_id = preferred
+                            if winner_id == mod.id:
+                                manual_wins += 1
+                            elif winner_id == other_id:
+                                manual_losses += 1
                     except (TypeError, ValueError):
                         pass
                 if winner_id not in (mod.id, other_id):
@@ -980,6 +988,10 @@ class ModPanel(BasePanel):
                     losses += 1
         if wins and losses:
             return "Mixed conflicts with selected"
+        if manual_wins:
+            return "Manual override of selected"
+        if manual_losses:
+            return "Manually overridden by selected"
         if wins:
             return "Overrides selected"
         if losses:
@@ -1013,6 +1025,8 @@ class ModPanel(BasePanel):
 
     def _update_priority_controls(self):
         enabled = self._can_reorder_visible()
+        for widget in self._workspace_widgets.values():
+            widget._priority_handle.set_drag_enabled(enabled)
         selection_count = len(self._selected_mod_ids)
         self._priority_hint.setText(
             "Priority order: highest wins and appears first. Drag ⠿ handles to reorder; "
