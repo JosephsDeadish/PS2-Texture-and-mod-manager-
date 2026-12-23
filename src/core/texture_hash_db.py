@@ -64,6 +64,9 @@ TEXTURE_EXTENSIONS: frozenset[str] = frozenset({
     ".png", ".dds", ".bmp", ".tga", ".jpg", ".jpeg",
 })
 
+_UNKNOWN_CONTENT_HASH = ""
+_EMPTY_CONTENT_HASH = hashlib.sha256(b"").hexdigest()
+
 
 # ---------------------------------------------------------------------------
 # Data structures
@@ -83,7 +86,8 @@ class TextureEntry:
     file_path:
         Absolute path to the texture file on disk.
     content_hash:
-        SHA-256 hex-digest of the file's raw bytes.
+        SHA-256 hex-digest of the file's raw bytes, or an empty string if
+        the file could not be read and its content is unknown.
     size_bytes:
         File size in bytes at the time of registration.
     broken:
@@ -122,8 +126,9 @@ class TextureConflict:
     entries:
         All registered :class:`TextureEntry` objects with this id.
     is_duplicate_content:
-        ``True`` when all competing entries have identical
-        ``content_hash`` values (same image, different packs).
+        ``True`` when all competing entries have the same known
+        ``content_hash`` (same image, different packs). Unknown hashes are
+        never treated as proof of identical content.
     """
 
     texture_id: str
@@ -148,9 +153,15 @@ class TextureHashDB:
     db_path:
         Path to the JSON file used for persistence.  The file is
         created on first :meth:`save`.
+
+    Persistence
+    -----------
+    Version 2 uses an empty ``content_hash`` for unreadable files. Loading
+    version 1 converts broken entries with SHA-256(empty) to that unknown
+    marker, since version 1 used that digest as a fallback.
     """
 
-    _VERSION = 1
+    _VERSION = 2
 
     def __init__(self, db_path: str) -> None:
         self._db_path = Path(db_path)
@@ -158,6 +169,8 @@ class TextureHashDB:
         self._by_texture_id: Dict[str, List[TextureEntry]] = {}
         #: content_hash → list[TextureEntry]
         self._by_hash: Dict[str, List[TextureEntry]] = {}
+        #: pack_id → list[TextureEntry]
+        self._by_pack: Dict[str, List[TextureEntry]] = {}
         self._load_error = None
         self._load()
 
@@ -173,6 +186,7 @@ class TextureHashDB:
             raw = json.loads(self._db_path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict) or not isinstance(raw.get("entries"), list):
                 raise ValueError("expected an object containing an entries list")
+            version = raw.get("version", 1)
             entries = []
             for rec in raw["entries"]:
                 if not isinstance(rec, dict):
@@ -188,6 +202,14 @@ class TextureHashDB:
                     or not isinstance(entry.broken, bool)
                 ):
                     raise ValueError("invalid texture entry fields")
+                # Version 1 assigned SHA-256(empty) to every broken or
+                # unreadable texture. Those digests cannot identify bytes.
+                if (
+                    version == 1
+                    and entry.broken
+                    and entry.content_hash == _EMPTY_CONTENT_HASH
+                ):
+                    entry.content_hash = _UNKNOWN_CONTENT_HASH
                 entries.append(entry)
             for entry in entries:
                 self._index(entry)
@@ -235,7 +257,9 @@ class TextureHashDB:
 
     def _index(self, entry: TextureEntry) -> None:
         self._by_texture_id.setdefault(entry.texture_id, []).append(entry)
-        self._by_hash.setdefault(entry.content_hash, []).append(entry)
+        if entry.content_hash:
+            self._by_hash.setdefault(entry.content_hash, []).append(entry)
+        self._by_pack.setdefault(entry.pack_id, []).append(entry)
 
     @staticmethod
     def _hash_file(path: Path) -> str:
@@ -278,22 +302,24 @@ class TextureHashDB:
             The newly created entry.
         """
         p = Path(file_path)
+        stat_succeeded = True
         try:
             size = p.stat().st_size
         except OSError as exc:
             logger.warning("Could not stat texture file %s: %s", p, exc)
             size = 0
+            stat_succeeded = False
 
         broken = size < MIN_TEXTURE_BYTES
 
-        if broken or size == 0:
-            content_hash = hashlib.sha256(b"").hexdigest()
-        else:
+        content_hash = _UNKNOWN_CONTENT_HASH
+        if stat_succeeded:
             try:
+                # Small files are still hashed from their actual bytes. Their
+                # size affects the broken flag, not the content fingerprint.
                 content_hash = self._hash_file(p)
             except OSError as exc:
                 logger.warning("Could not hash texture file %s: %s", p, exc)
-                content_hash = hashlib.sha256(b"").hexdigest()
                 broken = True
 
         entry = TextureEntry(
@@ -360,28 +386,41 @@ class TextureHashDB:
         int
             Number of entries removed.
         """
-        removed = 0
-        for tid in list(self._by_texture_id):
-            lst = [e for e in self._by_texture_id[tid] if e.pack_id != pack_id]
-            removed += len(self._by_texture_id[tid]) - len(lst)
-            if lst:
-                self._by_texture_id[tid] = lst
-            else:
-                del self._by_texture_id[tid]
+        pack_entries = self._by_pack.pop(pack_id, [])
+        if not pack_entries:
+            return 0
 
-        for h in list(self._by_hash):
-            lst = [e for e in self._by_hash[h] if e.pack_id != pack_id]
-            if lst:
-                self._by_hash[h] = lst
+        # Visit only the texture/hash buckets touched by this pack, rather
+        # than scanning every bucket in either global index.
+        entry_ids = {id(entry) for entry in pack_entries}
+        texture_ids = {entry.texture_id for entry in pack_entries}
+        hashes = {entry.content_hash for entry in pack_entries if entry.content_hash}
+        for texture_id in texture_ids:
+            remaining = [
+                entry for entry in self._by_texture_id[texture_id]
+                if id(entry) not in entry_ids
+            ]
+            if remaining:
+                self._by_texture_id[texture_id] = remaining
             else:
-                del self._by_hash[h]
+                del self._by_texture_id[texture_id]
+        for content_hash in hashes:
+            remaining = [
+                entry for entry in self._by_hash[content_hash]
+                if id(entry) not in entry_ids
+            ]
+            if remaining:
+                self._by_hash[content_hash] = remaining
+            else:
+                del self._by_hash[content_hash]
 
-        return removed
+        return len(pack_entries)
 
     def clear(self) -> None:
         """Remove all entries from the in-memory database."""
         self._by_texture_id.clear()
         self._by_hash.clear()
+        self._by_pack.clear()
 
     # ------------------------------------------------------------------
     # Querying
@@ -392,8 +431,8 @@ class TextureHashDB:
         return [e for lst in self._by_texture_id.values() for e in lst]
 
     def entries_for_pack(self, pack_id: str) -> List[TextureEntry]:
-        """Return all entries belonging to *pack_id*."""
-        return [e for e in self.all_entries() if e.pack_id == pack_id]
+        """Return a snapshot of *pack_id* entries in registration order."""
+        return list(self._by_pack.get(pack_id, ()))
 
     def find_broken_textures(self) -> List[TextureEntry]:
         """Return all entries flagged as broken (zero/very small files)."""
@@ -442,7 +481,9 @@ class TextureHashDB:
             conflicts.append(TextureConflict(
                 texture_id=tid,
                 entries=list(lst),
-                is_duplicate_content=len(hashes) == 1,
+                is_duplicate_content=(
+                    len(hashes) == 1 and bool(next(iter(hashes)))
+                ),
             ))
         return sorted(conflicts, key=lambda c: c.texture_id)
 
