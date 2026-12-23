@@ -1460,7 +1460,9 @@ Final validation after these failure-path fixes: 26 focused tests passed for
 profile switching, metadata-save failure, partial deployment failure,
 portability and legacy UI compatibility. Full discovery passed 4,671 tests
 with 5 skipped in 154.401 seconds. Secret scan found no secrets and CodeQL
-reported zero Python alerts. This does not complete cross-file transaction
+reported zero Python alerts on the earlier profile-snapshot implementation.
+The final CodeQL request after complete-state rollback changes timed out and
+did not return a result. This does not complete cross-file transaction
 journaling or guarantee recovery after process interruption; partial deployed
 files may still need manual review. Windows build and packaged execution
 remain approval-blocked; no executable was verified.
