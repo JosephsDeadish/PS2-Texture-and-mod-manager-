@@ -6356,7 +6356,19 @@ class ModProfilesDialog(QDialog):
         self.profile_applied.emit(name)
         if not saved:
             self._refresh(name)
-            self._status_lbl.setText("Mod states changed, but the last-used profile could not be saved.")
+            try:
+                manager.apply_texture_winner_snapshot(current_winners, self._config)
+            except Exception as exc:
+                logger.warning("Could not restore texture choices after profile metadata save failure: %s", exc)
+                self._status_lbl.setText(
+                    "Mod states changed, but the last-used profile could not be saved and "
+                    "the previous texture choices could not be restored. Review deployment state."
+                )
+            else:
+                self._status_lbl.setText(
+                    "Mod states changed, but the last-used profile could not be saved; "
+                    "the previous texture choices were restored."
+                )
         if warnings:
             self._status_lbl.setText("Mod states changed with deployment warnings. Check PCSX2 paths and files.")
             detail = "<br>".join(escape(notice) for notice in dict.fromkeys(warnings))

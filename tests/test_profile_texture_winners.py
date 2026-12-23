@@ -188,6 +188,27 @@ class ProfileTextureWinnerTests(unittest.TestCase):
                     )
                     dialog._on_apply()
                     self.assertEqual((target / "shared.png").read_bytes(), b"pack-b")
+
+                    dialog._profile_list.setCurrentRow(
+                        next(
+                            row for row in range(dialog._profile_list.count())
+                            if dialog._profile_list.item(row).data(256) == "A"
+                        )
+                    )
+                    with patch(
+                        "src.ui.widgets.QMessageBox.question",
+                        return_value=QMessageBox.StandardButton.Yes,
+                    ), patch(
+                        "src.core.mod_profile.ModProfileManager.save",
+                        side_effect=OSError("profile save failed"),
+                    ), patch("src.ui.widgets.QMessageBox.critical"):
+                        dialog._on_apply()
+                    self.assertEqual((target / "shared.png").read_bytes(), b"pack-b")
+                    self.assertEqual(manager.get_texture_winner("shared.png"), "pack-b")
+                    self.assertEqual(
+                        ModProfileManager(str(profiles_path)).get_active_name(),
+                        "B",
+                    )
                 dialog.close()
                 self.app.processEvents()
 
@@ -218,6 +239,45 @@ class ProfileTextureWinnerTests(unittest.TestCase):
                 self.assertEqual((target / "shared.png").read_bytes(), b"available")
                 self.assertEqual(manager.get_texture_winner("shared.png"), "provider-not-installed")
                 self.assertEqual(warnings, [])
+
+    def test_failed_texture_reconciliation_restores_previous_preferences(self):
+        with tempfile.TemporaryDirectory(dir=".") as temporary:
+            root = Path(temporary)
+            data = root / "data"
+            target = root / "target"
+            target.mkdir()
+            source_a = root / "pack-a"
+            source_b = root / "pack-b"
+            source_a.mkdir()
+            source_b.mkdir()
+            (source_a / "shared.png").write_bytes(b"pack-a")
+            (source_b / "shared.png").write_bytes(b"pack-b")
+
+            with patch("src.core.config_manager.MODS_DB_FILE", data / "mods.json"), patch(
+                "src.core.config_manager.get_data_dir", return_value=data,
+            ), patch("src.core.config_manager.ensure_dirs"):
+                db = ModDatabase()
+                for mod_id, folder, priority in (
+                    ("pack-a", source_a, 10), ("pack-b", source_b, 20),
+                ):
+                    db.add(ModInfo(
+                        mod_id, mod_id, ModType.TEXTURE_PACK, str(folder),
+                        enabled=True, priority=priority,
+                    ))
+                manager = ModManager(db)
+                config = AppConfig(textures_path=str(target))
+                manager.deploy(ModType.TEXTURE_PACK, str(target))
+                manager.set_texture_winner("shared.png", "pack-a", config)
+
+                with patch.object(
+                    manager, "_reconcile_deployment", side_effect=OSError("deployment failed"),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "previous texture preference"):
+                        manager.apply_texture_winner_snapshot(
+                            {"shared.png": "pack-b"}, config,
+                        )
+                self.assertEqual(manager.get_texture_winner("shared.png"), "pack-a")
+                self.assertEqual((target / "shared.png").read_bytes(), b"pack-a")
 
 
 if __name__ == "__main__":

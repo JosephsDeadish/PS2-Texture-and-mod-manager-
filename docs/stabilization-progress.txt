@@ -1442,10 +1442,15 @@ invalid-path rejection, and unavailable-provider fallback. Profile preview
 screenshot:
 https://github.com/user-attachments/assets/afe7dd34-7f5a-47f7-9cd6-f272ceefdfb1
 
-Validation: 129 focused profile, UI, and texture deployment tests passed.
-Full discovery passed 4,670 tests with 5 skipped in 161.235 seconds. Secret
-scan and CodeQL results are pending for the final commit. This does not
-complete cross-file transaction journaling or rollback: a failure midway
-through multi-file profile deployment may still leave partial deployment
-state, and no new interruption-recovery behavior is claimed. Windows build
-and packaged execution remain approval-blocked; no executable was verified.
+Validation before the failure-path follow-up: 129 focused profile, UI, and
+texture deployment tests passed. Full discovery passed 4,670 tests with 5
+skipped in 161.235 seconds. A subsequent review identified that a failed
+winner reconciliation or profile metadata save could leave effective global
+choices out of sync with the active profile. Winner-snapshot replacement now
+restores the previous preferences if reconciliation raises; if saving the new
+active-profile marker fails, the UI attempts to restore and redeploy the
+previous choices. Failure-injection tests cover both paths. This does not
+complete cross-file transaction journaling or guarantee rollback after a
+multi-file deployment is interrupted; such a failure can still require review.
+Windows build and packaged execution remain approval-blocked; no executable
+was verified.
