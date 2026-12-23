@@ -1820,6 +1820,7 @@ class ModManager:
 
         created_directories = []
         created_files = []
+        published_directories = dict(directories)
         removed_sources = []
         keep_staging = False
         staging = Path(tempfile.mkdtemp(prefix=".texture-normalize-", dir=dest_dir))
@@ -1842,6 +1843,7 @@ class ModManager:
                     continue
                 final.mkdir(parents=True, exist_ok=False)
                 created_directories.append(final)
+                published_directories[directory] = final.lstat()
 
             for relative, mapped in mapping.items():
                 if relative not in files or relative == mapped:
@@ -1849,7 +1851,6 @@ class ModManager:
                 staged_file = staging / mapped
                 final = dest_dir / mapped
                 _copy_import_file(staged_file, final, staged_file.lstat())
-                created_files.append(final)
                 try:
                     os.utime(
                         final,
@@ -1858,6 +1859,7 @@ class ModManager:
                     )
                 except (OSError, AttributeError, NotImplementedError):
                     pass
+                created_files.append((final, mapped, final.lstat()))
 
             for relative, mapped in mapping.items():
                 if relative in files and relative != mapped:
@@ -1893,10 +1895,25 @@ class ModManager:
                 except BaseException as rollback_exc:
                     rollback_errors.append(f"{relative}: {rollback_exc}")
             if not rollback_errors:
-                for created in reversed(created_files):
+                for created, mapped, expected in reversed(created_files):
                     try:
+                        _assert_source_entry(
+                            dest_dir, mapped, expected, published_directories, root_info,
+                        )
+                        # Metadata alone cannot prove unchanged bytes on all platforms.
+                        with created.open("rb") as current, (staging / mapped).open("rb") as saved:
+                            while True:
+                                current_chunk = current.read(1024 * 1024)
+                                saved_chunk = saved.read(1024 * 1024)
+                                if current_chunk != saved_chunk:
+                                    raise ValueError(f"Published texture changed during normalization: {mapped}")
+                                if not current_chunk:
+                                    break
+                        _assert_source_entry(
+                            dest_dir, mapped, expected, published_directories, root_info,
+                        )
                         created.unlink()
-                    except OSError as rollback_exc:
+                    except (OSError, ValueError) as rollback_exc:
                         rollback_errors.append(f"{created}: {rollback_exc}")
                 for created in sorted(created_directories, key=lambda item: len(item.parts), reverse=True):
                     try:
@@ -1909,6 +1926,8 @@ class ModManager:
                 raise _TextureNormalizationUncertainError(
                     f"Texture normalization failed ({exc}); rollback incomplete: "
                     + "; ".join(rollback_errors)
+                    + f". Recovery copies retained at {staging}. Keep this folder and "
+                    "review changed files before retrying the import from the original source."
                 ) from exc
             raise
         finally:

@@ -241,6 +241,103 @@ class TextureImportSafetyTests(unittest.TestCase):
         self.assertEqual((replacement / "b.png").read_bytes(), b"b")
         self.assertFalse((folder / "SLUS-20062").exists())
 
+    def test_rollback_preserves_externally_edited_published_texture(self):
+        for replacement in (False, True):
+            with self.subTest(replacement=replacement):
+                folder = self.root / str(replacement)
+                sources = folder / "replacement"
+                sources.mkdir(parents=True)
+                (sources / "a.png").write_bytes(b"a")
+                (sources / "b.png").write_bytes(b"b")
+                published = folder / "SLUS-20062" / "replacements" / "a.png"
+                original_copy = _copy_import_file
+
+                def fail_second_publication(source, destination, *args, **kwargs):
+                    if destination.name == "b.png" and destination.parent.name == "replacements" and ".texture-normalize-" not in str(destination):
+                        if replacement:
+                            published.unlink()
+                        published.write_bytes(b"externally edited texture")
+                        raise OSError("second publication failed")
+                    return original_copy(source, destination, *args, **kwargs)
+
+                with patch("src.core.mod_manager._copy_import_file", side_effect=fail_second_publication):
+                    with self.assertRaises(_TextureNormalizationUncertainError):
+                        self._normalize(folder)
+
+                self.assertEqual(published.read_bytes(), b"externally edited texture")
+                self.assertEqual((sources / "a.png").read_bytes(), b"a")
+                self.assertEqual((sources / "b.png").read_bytes(), b"b")
+                snapshots = list(folder.glob(".texture-normalize-*"))
+                self.assertEqual(len(snapshots), 1)
+                self.assertEqual(
+                    (snapshots[0] / "SLUS-20062" / "replacements" / "a.png").read_bytes(),
+                    b"a",
+                )
+
+    def test_failed_import_retains_external_edits_without_registering_mod(self):
+        source = self.root / "source-external-edit"
+        source.mkdir()
+        (source / "a.png").write_bytes(b"a")
+        (source / "b.png").write_bytes(b"b")
+        storage = self.root / "storage-external-edit"
+        original_copy = _copy_import_file
+        published_files = []
+
+        def fail_second_publication(source_path, destination, *args, **kwargs):
+            if destination.name == "b.png" and destination.parent.name == "replacements" and ".texture-normalize-" not in str(destination):
+                published = destination.with_name("a.png")
+                published.write_bytes(b"keep external edit")
+                published_files.append(published)
+                raise PermissionError("second publication denied")
+            return original_copy(source_path, destination, *args, **kwargs)
+
+        class Database:
+            def add(self, mod):
+                raise AssertionError("An incomplete import must not be registered")
+
+        with patch("src.core.mod_manager._copy_import_file", side_effect=fail_second_publication):
+            with self.assertRaises(_TextureNormalizationUncertainError):
+                ModManager(Database()).install_from_folder(
+                    str(source), ModType.TEXTURE_PACK, str(storage), game_id="SLUS-20062",
+                )
+
+        self.assertEqual(len(published_files), 1)
+        self.assertEqual(published_files[0].read_bytes(), b"keep external edit")
+        self.assertEqual((source / "a.png").read_bytes(), b"a")
+        self.assertEqual((source / "b.png").read_bytes(), b"b")
+
+    def test_rollback_checks_bytes_even_if_published_metadata_appears_unchanged(self):
+        folder = self.root / "unchanged-metadata"
+        sources = folder / "replacement"
+        sources.mkdir(parents=True)
+        (sources / "a.png").write_bytes(b"a")
+        (sources / "b.png").write_bytes(b"b")
+        published = folder / "SLUS-20062" / "replacements" / "a.png"
+        original_copy, original_lstat = _copy_import_file, Path.lstat
+        published_stat = None
+
+        def fixed_lstat(path, *args, **kwargs):
+            if path == published and published_stat is not None:
+                return published_stat
+            return original_lstat(path, *args, **kwargs)
+
+        def fail_second_publication(source, destination, *args, **kwargs):
+            nonlocal published_stat
+            if destination.name == "b.png" and destination.parent.name == "replacements" and ".texture-normalize-" not in str(destination):
+                published_stat = published.lstat()
+                published.write_bytes(b"z")
+                raise OSError("second publication failed")
+            return original_copy(source, destination, *args, **kwargs)
+
+        with patch("src.core.mod_manager._copy_import_file", side_effect=fail_second_publication), patch.object(
+            Path, "lstat", fixed_lstat,
+        ):
+            with self.assertRaisesRegex(_TextureNormalizationUncertainError, "Recovery copies retained"):
+                self._normalize(folder)
+
+        self.assertEqual(published.read_bytes(), b"z")
+        self.assertEqual((sources / "a.png").read_bytes(), b"a")
+
     def test_large_move_plan_indexes_existing_directories_once(self):
         folder = self.root / "large-plan"
         sources = folder / "replacement"
