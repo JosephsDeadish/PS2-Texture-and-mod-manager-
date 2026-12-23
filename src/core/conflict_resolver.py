@@ -42,7 +42,7 @@ import tempfile
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +55,9 @@ def _atomic_write_text(path: Path, text: str) -> None:
     _atomic_write_bytes(path, text.encode("utf-8"))
 
 
-def _atomic_write_bytes(path: Path, content: bytes) -> None:
+def _atomic_write_bytes(
+    path: Path, content: bytes, before_replace: Optional[Callable[[], None]] = None
+) -> Tuple[int, int]:
     """Replace a file only after its complete contents have been written."""
     mode = stat.S_IMODE(path.stat().st_mode)
     fd, temp_path = tempfile.mkstemp(
@@ -69,7 +71,11 @@ def _atomic_write_bytes(path: Path, content: bytes) -> None:
             stream.flush()
             os.chmod(temp_path, mode)
             os.fsync(stream.fileno())
+            info = os.fstat(stream.fileno())
+        if before_replace is not None:
+            before_replace()
         os.replace(temp_path, path)
+        return info.st_dev, info.st_ino
     except BaseException:
         try:
             os.unlink(temp_path)
@@ -289,11 +295,50 @@ def _remove_pnach_addresses(path: Path, addresses: Set[str]) -> Tuple[int, int]:
     return removed, remaining_patches
 
 
+def _pnach_regular_file(info: os.stat_result) -> bool:
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_nlink == 1
+        and not (getattr(info, "st_file_attributes", 0) & 0x400)
+    )
+
+
+def _pnach_snapshot(path: Path) -> Tuple[bytes, Tuple[int, int]]:
+    """Read a regular, unlinked-to-others file without following its final symlink."""
+    before = path.lstat()
+    if not _pnach_regular_file(before):
+        raise OSError(f"{path} is not a single-link regular file")
+    flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0)
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        identity = (before.st_dev, before.st_ino)
+        if (not _pnach_regular_file(opened)
+                or (opened.st_dev, opened.st_ino) != identity):
+            raise OSError(f"{path} changed while opening")
+        content = stream.read()
+        after = os.fstat(stream.fileno())
+    current = path.lstat()
+    if (not _pnach_regular_file(after) or not _pnach_regular_file(current)
+            or (current.st_dev, current.st_ino) != identity
+            or (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+            != (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)):
+        raise OSError(f"{path} changed while reading")
+    return content, identity
+
+
+def _check_pnach_snapshot(path: Path, content: bytes, identity: Tuple[int, int]) -> None:
+    if _pnach_snapshot(path) != (content, identity):
+        raise OSError(f"{path} changed since it was read")
+
+
 def _merge_pnach_files(keep_path: Path, remove_path: Path) -> Tuple[bool, str]:
-    """Append the complete source in order, then delete it after a successful write."""
+    """Merge cautiously; checks narrow but cannot eliminate cross-process races."""
     try:
-        keep_content = keep_path.read_bytes()
-        remove_content = remove_path.read_bytes()
+        keep_content, keep_identity = _pnach_snapshot(keep_path)
+        remove_content, remove_identity = _pnach_snapshot(remove_path)
+        if keep_identity == remove_identity:
+            raise OSError("PNACH merge paths refer to the same file")
     except OSError as exc:
         return False, f"Could not read PNACH files for merge: {exc}"
 
@@ -303,16 +348,28 @@ def _merge_pnach_files(keep_path: Path, remove_path: Path) -> Tuple[bool, str]:
         else b""
     )
 
+    merged_content = keep_content + separator + remove_content
+
+    def check_originals() -> None:
+        _check_pnach_snapshot(remove_path, remove_content, remove_identity)
+        _check_pnach_snapshot(keep_path, keep_content, keep_identity)
+
     try:
-        _atomic_write_bytes(keep_path, keep_content + separator + remove_content)
+        merged_identity = _atomic_write_bytes(keep_path, merged_content, check_originals)
     except OSError as exc:
         return False, f"Could not write merged PNACH file {keep_path.name}: {exc}"
 
     try:
+        _check_pnach_snapshot(keep_path, merged_content, merged_identity)
+        _check_pnach_snapshot(remove_path, remove_content, remove_identity)
         remove_path.unlink()
     except OSError as exc:
         try:
-            _atomic_write_bytes(keep_path, keep_content)
+            _check_pnach_snapshot(keep_path, merged_content, merged_identity)
+            _atomic_write_bytes(
+                keep_path, keep_content,
+                lambda: _check_pnach_snapshot(keep_path, merged_content, merged_identity),
+            )
         except OSError as rollback_exc:
             return False, (
                 f"Merged codes but could not delete {remove_path.name}: {exc}. "
