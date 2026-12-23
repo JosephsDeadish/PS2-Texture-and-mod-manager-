@@ -1,0 +1,278 @@
+PS2 Texture and Mod Manager: staged stabilization
+================================================
+Branch: copilot/fix-gif-tool-error
+Reviewed starting HEAD: b118e72248691fc9b2a9a4382f9759f2895508a8
+Scope: implemented safety stages below, not completion of the entire roadmap.
+
+Completed, independently validated stages
+---------------------------------------
+1. New-card creation (b86a45d)
+   Replaced exists-then-truncate with exclusive creation. Existing files,
+   dangling symlinks, and files appearing at open are preserved. Sync new files
+   before success; cleanup checks file identity, and a post-creation directory
+   sync failure preserves the card and explicitly reports uncertain durability.
+
+2. Creator support (88931a5)
+   Shared Support Creator URL and README now use:
+   https://www.patreon.com/DeadOnTheInside
+   Dashboard, main window and settings already consume the shared constant.
+   No catalogue entries or individual Patreon post links were changed.
+
+3. Load-order persistence (43e7404)
+   Flush/fsync temporary JSON before replacement and sync parent directories
+   on supported POSIX filesystems. A failure after replacement reports applied
+   but unconfirmed durable state. JSON version and stored priorities unchanged.
+   44 tests passed (6 new durability tests, 38 existing load-order tests).
+   Command: TMPDIR="$PWD" python -m unittest
+     tests.test_load_order_durability tests.test_core.TestWave53LoadOrderManager
+
+4. Texture index correctness and scaling (96ade42)
+   Readable small files receive their actual byte digest, not a shared empty
+   digest. Missing/unreadable files and ambiguous legacy broken records do not
+   count as verified duplicates. Conflicting identifiers remain separate from
+   exact-content duplication. No image contents or PCSX2 identifiers changed.
+   Added an in-memory pack index, preserving existing query order, and guarded
+   inaccessible/dangling JSON stores against accidental overwrite.
+   JSON remains version 1; optional hash_verified is ignored by older readers.
+   Re-scan legacy small/broken entries to establish their actual content hashes.
+   35 tests passed (7 new, 28 existing texture-hash tests).
+   Command: TMPDIR="$PWD/.texture-hash-test-scratch" python -m unittest
+     tests.test_texture_hash_stabilization tests.test_core.TestWave53TextureHashDB -v
+
+5. Card filename safety (4479dc6)
+   The New Card filename field rejects directory traversal, absolute paths,
+   Windows device names, ADS/special characters and trailing periods.
+   Uppercase .PS2 extensions are preserved rather than doubled.
+   53 tests passed in 0.302 seconds (10 creation/filename/support tests and
+   43 existing panel tests):
+   QT_QPA_PLATFORM=offscreen python -m unittest -v
+     tests.test_memcard_creation_safety
+     tests.test_core.TestMemoryCardPanelStatePersistence
+   New tests isolate Qt module stubs; an intermediate run exposed and fixed
+   test pollution, not a production panel regression.
+
+6. Read-only Restore Recovery Center (f3079a3)
+   Backup Manager opens a background snapshot listing with operation type,
+   folder-modification date, affected destinations, preserved backup filenames,
+   malformed/older snapshot warnings, folder access and copyable diagnostics.
+   Does not execute rollback/retry or claim recovery eligibility. Original ZIP
+   association and externally modified destination verification remain API-only.
+   Limits: 100 snapshots; 2,000 scanned directory entries; 1 MiB per manifest;
+   50 displayed destinations/preserved files; 1,000 characters per detail.
+   7 new tests, including a real-Qt worker/dialog/clipboard smoke test, passed.
+   112 existing backup/browser/restore tests passed separately; no skips.
+   Commands (QT_QPA_PLATFORM=offscreen; local runtime library path was used
+   during this agent's validation, then removed):
+     python -m unittest -q tests.test_recovery_center
+     python -m unittest -q tests.test_restore_preview
+       tests.test_backup_symlink_safety tests.test_backup_recovery_improvements
+       tests.test_core.TestBackupBrowser tests.test_core.TestBackupManager
+
+7. Archive and download safety (f35c99b)
+   Removed duplicate _split_zip_timeout. Validate ZIP/7z/RAR member paths
+   before extraction/publication, including duplicate entries, file/directory
+   clashes, case-insensitive directory aliases, reserved Win32 devices,
+   alternate data streams and trailing-period/space aliases. Duplicate multipart
+   numbering is refused. Named multipart archives still cannot prove their tail.
+   Collision checking uses a path-component trie, not quadratic pair scans.
+   A 100,000-path trie validation sample took 0.781 seconds (not extraction).
+   Preserve existing download destinations on cancellation, including cancellation
+   after the final progress update. Keep the staging descriptor open and verify
+   its identity before publication/cleanup; do not follow a swapped staging link
+   or unlink an externally substituted regular file.
+   Passed: archive suites 25, real RAR fixtures 2, downloader reliability 13,
+   download-log privacy 4, existing multipart tests 23, cancellation regression 1.
+   Commands:
+     python -m unittest discover -s tests -p 'test_archive*.py' -v
+     python -m unittest discover -s tests -p 'test_rar_fixtures.py' -v
+     python -m unittest discover -s tests -p 'test_download_reliability_improvements.py' -v
+     python -m unittest discover -s tests -p 'test_download_log_privacy.py' -v
+     python -m unittest discover -s tests -p 'test_core.py' -k TestMultipartArchive -v
+     python -m unittest discover -s tests -p 'test_core.py' -k test_download_removes_partial_file_on_cancel -v
+
+8. Downloader operation isolation (70c2e3f)
+   Review found that restarting AsyncDownloader could clear the first worker's
+   cancellation event. A lock now refuses overlapping starts on one instance;
+   each worker captures a private event. Callback-triggered restarts are allowed
+   only after the prior file operation finishes. This is not global URL deduping.
+   Passed: 14 stabilization tests (including overlap/restart regressions),
+   33 existing downloader tests and 4 download-log privacy tests.
+   Commands:
+     python -m unittest discover -s tests -p 'test_archive_stabilization.py' -v
+     python -m unittest discover -s tests -p 'test_core.py' -k TestDownloader -v
+     python -m unittest discover -s tests -p 'test_download_log_privacy.py' -v
+
+9. Verified modern PCSX2 folder defaults (a1054fa)
+   Upstream source confirms sstates, snaps and gamesettings as modern default
+   directories. Added these to the existing hierarchy/scaffolder while retaining
+   legacy savestates/screenshots entries. Existing folders, saves, configured
+   paths and PCSX2 INI files are not changed or migrated.
+   Evidence fetched 2026-12-23:
+   https://raw.githubusercontent.com/PCSX2/pcsx2/master/pcsx2/Pcsx2Config.cpp
+   EmuFolders::LoadConfig, lines 2329-2346 in the retrieved file.
+   The same source confirms [Folders] values can be absolute or data-root
+   relative and portable.ini/portable.txt handling; custom-path integration is
+   not newly implemented or claimed.
+   23 tests passed in 0.010 seconds (1 new, 22 existing):
+     QT_QPA_PLATFORM=offscreen python -m unittest -v
+       tests.test_pcsx2_layout_defaults tests.test_core.TestPcsx2Layout
+
+10. Texture import preservation (e846979)
+    Removed the destructive normalization implementation. Validate a complete
+    move plan before changing staged files; unwind moves on errors/interruption;
+    remove only empty wrappers. Incomplete rollback retains the staging folder
+    with an actionable error and never registers it as a successful mod.
+    Preserve documentation/author/license files and original source data.
+    Support deep wrappers, flat packs, singular/plural replacement directories,
+    explicit nested or multi-serial layouts. Reject duplicate destinations,
+    ambiguous layouts, invalid serials and selected serials absent from the pack.
+    Folder imports reject links, junction/reparse points, special files, unsafe
+    Windows names, case collisions and recursive storage/source overlap.
+    Cache preflight directory indexes to avoid quadratic flat-pack processing.
+    26 targeted tests passed in 0.678 seconds (17 new, 9 existing):
+      python -m unittest tests.test_texture_import_safety
+        tests.test_core.TestModManager.test_folder_has_serial_structure_logs_permission_error
+      plus the eight normalization methods in tests.test_core.TestCatalogueIntegrity.
+
+Final integration validation
+----------------------------
+Implementing agent ran:
+  QT_QPA_PLATFORM=offscreen python -m unittest discover -v
+  Ran 4,525 tests in 155.528 seconds; OK (skipped=4).
+  4,521 successful tests and 4 skips, not 4,525 successful plus skipped tests.
+CI's Qt runtime verification and eight isolated UI suites also passed.
+The one additional modern-layout test landed after full discovery started;
+that stage's 23-test targeted run passed separately. There are 62 new test
+methods across seven new test modules in this pass.
+No parent reruns of completed agents' tests were performed.
+Security analysis and hosted workflow results are recorded below when available.
+
+Changed systems
+---------------
+Implementation: core mod_manager, archive, downloader, load_order_manager,
+memory_card, texture_hash_db, backup_manager, pcsx2_layout and app_info modules;
+UI memcard_panel and widgets. README and this progress document cover new
+behavior and remaining limits. Seven new focused test modules preserve the
+existing test suite. No bundled data, themes, existing profiles or settings
+were migrated/replaced; no project dependency or workflow files were changed.
+
+Measurements obtained
+---------------------
+Linux x86_64, Python 3.12.3. Synthetic fixtures, not a Windows runtime result.
+
+Existing scanner baseline:
+  python -m tests.test_texture_scanner_performance --benchmark --repeats 3
+  100,000 files of 4,096 bytes, 1,000 serial directories, 84,800 managed paths.
+  200 unmanaged/partly managed packs returned; zero ModDatabase records.
+  Lightweight scan samples: 3.3411, 3.2712, 4.1086 seconds; median 3.3411.
+  Full scan samples: 3.7043, 3.7893, 5.4560 seconds; median 3.7893.
+  Scanner implementation is unchanged in this pass; no scan speedup claimed.
+
+Texture pack-query benchmark:
+  python -m tests.test_texture_hash_stabilization --benchmark
+  100,000 synthetic entries, 1,000 packs, 20 shared conflicting identifiers.
+  Each sample performs one query for each pack, 1,000 queries in total.
+  Baseline samples: 12.4716, 12.4904, 10.0458 seconds; median 12.4716.
+  Indexed samples: 0.0268, 0.0279, 0.0271 seconds; median 0.0271.
+  Fixture does not measure disk hashing, deployment, actual mod records,
+  allocation overhead, startup, or process memory. No SQLite migration justified.
+
+Bundled-data inspection:
+  Parsed all bundled catalogue, regional serial and PNACH JSON files with
+  duplicate-key detection: no duplicate JSON object keys found.
+  Catalogue list sizes: 600 cheats, 146 texture packs, 1 save; covers/PNACH empty.
+  747 catalogue records: no duplicate IDs; 51 empty author fields and 13 empty
+  game_serial fields. All nonempty game_serial fields matched the single-serial
+  shape XXXX-NNNNN; that is syntax validation, not release compatibility.
+  Missing attribution/serials were not invented or silently replaced.
+  known_addresses.json: 27,083,786 bytes, 48,144 root records;
+  JSON parse with duplicate-key hook took 0.6497 seconds (one warm local sample).
+  All bundled JSON inventory/parsing took 0.7530 seconds in this sample.
+  All PNACH records were JSON objects. Existing verification_status labels were
+  community_verified (44,630) and estimated (3,514); those are stored claims,
+  not independently verified working addresses or evidence of provenance.
+  These are parse measurements, not address provenance/compatibility validation
+  or live link verification.
+
+Initial validation and environment
+----------------------------------
+Initial full discovery started before edits: 4,427 tests in 194.434 seconds,
+8 errors and 17 skips. Errors were missing PyQt6/Pillow dependencies; this is
+not a passing baseline. Existing runtime requirements were subsequently
+installed without changing requirements files. Newly resolved packages were
+checked with the GitHub advisory tool, which reported no vulnerabilities.
+A pristine b118e72 export in /tmp PASSED with those dependencies and the Qt
+system libraries already specified in CI:
+  cd /tmp/ps2-stabilization-baseline
+  QT_QPA_PLATFORM=offscreen python -m unittest discover -v
+  4,464 tests in 156.999 seconds; OK, 4 skipped.
+The first dependency-installed attempt was stopped when libEGL.so.1 was missing;
+it is not counted as a result. The pristine export excludes this pass's edits.
+
+Initial card/restore regression command:
+  QT_QPA_PLATFORM=offscreen python -m unittest -v
+    tests.test_memcard_creation_safety tests.test_core.TestMemoryCardCreate
+    tests.test_memcard_restore
+  50 tests passed in 0.192 seconds.
+
+Existing CI covers Linux Python 3.10/3.11/3.12 and Windows/macOS Python 3.11.
+Existing Windows packaging builds a PyInstaller distribution and smoke-tests
+its extracted GUI. At inspection, runs 51158206343 (Windows build) and
+51158206281 (CI) were action_required; the Windows run had no jobs/logs.
+No successful new Windows artifact or Windows-runtime compatibility claimed.
+
+Remaining roadmap / explicit blockers
+-------------------------------------
+Deployment:
+  Per-file staging/ownership guards already exist, but multi-file deployment
+  remains non-transactional. Output replacement precedes durable ownership
+  persistence; crash/save failure can leave an unowned output requiring review.
+  A persistent intent journal, operation locks, whole-deployment preview,
+  verified rollback and UI reconciliation need a separate coordinated stage.
+  Do not auto-adopt or delete an uncertain file.
+
+Archive/download:
+  Do not assume named multipart archives have a known final volume.
+  Extraction-size quotas, free-space preflights, resumable HTTP range downloads,
+  deduplicated operation coordination and retained-install retry need further work.
+  Server authentication/paywalls and provider restrictions are unchanged.
+
+PCSX2:
+  Existing layout detection/guidance retained. An attempted authoritative
+  pcsx2.net documentation fetch failed DNS/domain access in this environment.
+  Scoped upstream PCSX2 code searches also returned HTTP 403.
+  Raw upstream Pcsx2Config.cpp was accessible; the narrowly verified modern
+  folder defaults above were implemented. No silent INI edits.
+  Multiple installations, custom data paths, revisions and real disc formats
+  need verified fixtures/platform testing before extending detection.
+
+Memory cards:
+  Raw individual-save import/copy remains explicitly experimental: current
+  heuristic page transfers do not implement PS2 FAT/allocation/ECC semantics.
+  Backups and staged replacement do not prove filesystem/save integrity.
+  No real-format roundtrip validation or reliable cross-platform PCSX2
+  exclusive-access detection was obtained. Close PCSX2 and keep verified full
+  card backups; use a dedicated memory-card tool for reliable save transfers.
+
+Recovery:
+  Restore snapshots and Linux journal verification already exist. Snapshot
+  presence does not prove an operation failed or identify its original archive.
+  Windows automatic interrupted recovery is not validated; retain snapshots.
+
+Organization / texture UI / PNACH:
+  Existing profiles, filtering, previews, conflict pickers, parsers and address
+  indexes retained. Profile-specific priorities, portable conflict decisions,
+  richer texture browsing/comparison, address provenance review and verified
+  revision-aware patch generation are not implemented by these stages.
+  No inferred address descriptions are newly promoted to verified codes.
+
+Performance / UX / catalogue:
+  Full 1,000-registered-mod deployment/conflict benchmark, startup/search RSS,
+  image decoding, virtualized widgets and exhaustive every-panel review remain.
+  No creator metadata, links or compatibility was invented or removed.
+  Live source-link/account/free-paid verification is not complete.
+
+Final release:
+  Finish integration tests, isolated real-Qt validation, secret scan and CodeQL.
+  Run the existing hosted matrix and Windows packaging; inspect results and
+  obtain a successful packaged smoke-test artifact before a release claim.

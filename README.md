@@ -26,6 +26,7 @@
 - Import HD texture replacement packs (ZIP, 7z, folder)
 - **Multi-part archive support** — packs split across `_Part1.zip`, `_Part2.zip` … (or 7-zip volumes) are extracted automatically; the import dialog detects sibling parts and warns about numbered gaps. Complete split ZIPs can use an installed 7-Zip executable; without it, reassemble the volumes manually. Missing named-part tails cannot be inferred from filenames alone.
 - **Auto folder normalization** — packs that ship with a `replacement/` folder (common in Patreon releases) are automatically placed into the correct `textures/<SERIAL>/replacements/` layout when a Game ID is provided
+- Normalization validates destinations before moving staged files and preserves supplementary content; failed moves abort the import instead of deleting a nonempty wrapper. Source folders and archives are not reorganized.
 - **Import readiness** — inline source, Game ID, and source-URL guidance enables Import only when ready; scrollable fields keep the action buttons visible on smaller screens
 - Enable/disable individual packs without deleting them
 - Set priority order — higher-priority packs win conflicts
@@ -143,6 +144,7 @@
 - Imports that would extend past the end of the card fail rather than silently truncating the save
 - Raw memory-card writes stage and sync a complete replacement image before atomically replacing the original card
 - **Backup** any card with a timestamped copy. Repeated backups use unique names and never replace existing files, including when created within the same second
+- **New Card** uses exclusive creation, never truncates an existing file, and rejects paths or Windows-reserved filenames in the filename field. This does not validate the PS2 filesystem of an existing card.
 - **Restore Full Card** replaces the selected card only after confirmation and a fresh destination backup. It compares the recovery and staged copies byte-for-byte before replacement, requiring extra read time and space for two card images. Matching image sizes and PS2 headers do not prove image integrity; close PCSX2 first and verify the restored card.
 - Search save names and directory IDs, with saved sorting and selection preserved across filters
 - Clear empty-state actions and selection-aware controls; browsed cards survive refresh and new cards open automatically
@@ -256,7 +258,8 @@
 - Restore rejects archives when multiple entries map to the same destination; preview shows affected destinations. Choose another backup or inspect the archive before retrying.
 - Restores started in Backup Manager first create a recovery directory under `backups` with verified copies of existing mapped files and a `manifest.json` listing original destinations and previously absent files. The app checks available space for the recovery snapshot and largest per-destination staged file before writing; allow space for all existing mapped files in `backups` and a temporary restore file beside the destination. These estimates are best-effort and cannot account for quotas or concurrent disk use. If a check, snapshot creation, or synchronization fails, restore does not start. On a write failure, the app stops and attempts to roll back files already replaced, without overwriting destinations changed by another process. Check the result and retain the recovery directory until the restore is verified; rollback failures require manual recovery from its manifest. Snapshot files are synchronized before restore; directory synchronization is attempted where supported. In-process rollback cannot guarantee recovery from a crash, power loss, storage failure, or concurrent changes. Programmatic `restore_backup` callers must request `recovery=True` explicitly.
 - **After an interrupted restore:** close PCSX2 and the manager before inspecting files. In the application's `backups` folder, locate the relevant `restore-recovery-*` directory and keep it and the original ZIP. Review its `manifest.json`: `file` entries name the saved copy and original destination; `absent` means no file existed there when the snapshot was made. Compare the current files before taking action, preserve any newer or uncertain data separately, and manually copy back only the saved files you intend to recover. Do not automatically delete files listed as absent: they may have been created or changed after the interruption. A missing or unreadable manifest means the snapshot may be incomplete; keep it and seek help rather than guessing which files to replace. After confirming the game and restored content work and no further recovery is needed, you may manually delete that specific recovery directory. This does not delete the original ZIP; retain any other snapshots still needed.
-- Recovery-enabled restores on Linux also record a per-file journal for the `recover_restore_snapshot` API. It requires the original archive, matching configuration and verifiable file identities, and refuses uncertain changes. There is no recovery UI yet; other platforms and older snapshots still require manual recovery. Journaling adds an extra disk sync per file.
+- **Restore Recovery Center** in Backup Manager lists retained restore snapshots in the background, with bounded, copyable diagnostics, affected paths and preserved backup filenames. Inspection is read-only and advisory: it does not establish that an operation was interrupted, verify recovery eligibility, or offer automatic rollback.
+- Recovery-enabled restores on Linux also record a per-file journal for the `recover_restore_snapshot` API. It requires the original archive, matching configuration and verifiable file identities, and refuses uncertain changes. Recovery execution is API-only; other platforms and older snapshots still require manual recovery. Journaling adds an extra disk sync per file.
 - Keep the app open until file operations finish; closing the dialog is blocked during create/restore/delete. Restore integrity validation reads all archived payloads and may take time for large backups
 
 ---
@@ -335,7 +338,7 @@ Check the specific run to confirm the smoke test and artifact succeeded.
 - Memory-card backups are synchronized and verified before save writes; raw
   individual-save transfers remain experimental and may damage card data.
 - Linux recovery-enabled backup restores record an interruption journal for
-  guarded API recovery; no automatic recovery UI is available.
+  guarded API recovery; the Recovery Center only inspects snapshots and cannot execute recovery.
 - The test matrix and Windows packaged-app smoke test require successful
   Actions runs before cross-platform or release readiness can be claimed.
 - A Linux/Python 3.12.3 warm-cache scan benchmark with 100,000 temporary
