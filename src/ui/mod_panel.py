@@ -962,7 +962,38 @@ class ModPanel(BasePanel):
             dlg = ModDetailsDialog(mod, self)
             dlg.see_more_by_author.connect(self._on_see_more_by_author)
             dlg.edit_requested.connect(self._on_edit)
+            dlg.browse_textures_requested.connect(self._browse_textures)
             dlg.exec()
+
+    def _browse_textures(self, mod_id: str):
+        mod = self.db.get(mod_id)
+        if not mod or mod.mod_type != ModType.TEXTURE_PACK:
+            return
+        conflicts = {}
+        ordered_mods = self.db.by_type(ModType.TEXTURE_PACK)
+        try:
+            for conflict in self.manager.detect_conflicts(ModType.TEXTURE_PACK):
+                if mod_id not in (conflict.mod_a_id, conflict.mod_b_id):
+                    continue
+                pair = [
+                    item for item in ordered_mods
+                    if item.id in (conflict.mod_a_id, conflict.mod_b_id)
+                ]
+                if len(pair) != 2:
+                    continue
+                # Deployment orders higher priority first; stable database order
+                # keeps equal-priority results consistent with the normal deploy.
+                winner = max(pair, key=lambda item: item.priority)
+                loser = pair[1] if winner is pair[0] else pair[0]
+                for relative_path in conflict.conflicting_files:
+                    filename = Path(relative_path).name.casefold()
+                    conflicts.setdefault(filename, []).append(
+                        (winner.id, winner.name, loser.id, loser.name)
+                    )
+        except Exception as exc:
+            logger.warning("Could not prepare texture conflict details: %s", exc)
+        from src.ui.texture_browser import TexturePackBrowserDialog
+        TexturePackBrowserDialog(mod, self.config, conflicts, self).exec()
 
     def _on_see_more_by_author(self, author: str, target_type: object):
         """

@@ -710,6 +710,7 @@ class ModDetailsDialog(QDialog):
     # Emitted when the user clicks "See more by [author]" — (author, mod_type_or_None)
     see_more_by_author = pyqtSignal(str, object)
     edit_requested = pyqtSignal(str)
+    browse_textures_requested = pyqtSignal(str)
 
     def __init__(self, mod: ModInfo, parent=None):
         super().__init__(parent)
@@ -845,6 +846,18 @@ class ModDetailsDialog(QDialog):
             layout.addLayout(author_nav_row)
 
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        if self.mod.mod_type == ModType.TEXTURE_PACK:
+            browse_btn = QPushButton("Browse Textures")
+            browse_btn.setToolTip(
+                "Inspect texture files, image metadata and available original dumps."
+            )
+            browse_btn.clicked.connect(
+                lambda: (
+                    self.accept(),
+                    self.browse_textures_requested.emit(self.mod.id),
+                )
+            )
+            btns.addButton(browse_btn, QDialogButtonBox.ButtonRole.ActionRole)
         edit_btn = QPushButton("Edit Metadata")
         edit_btn.clicked.connect(lambda: (self.accept(), self.edit_requested.emit(self.mod.id)))
         btns.addButton(edit_btn, QDialogButtonBox.ButtonRole.ActionRole)
