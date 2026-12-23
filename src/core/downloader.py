@@ -9,6 +9,7 @@ import logging
 import json
 import os
 import re
+import shutil
 import tempfile
 import threading
 import urllib.parse
@@ -25,6 +26,8 @@ _GITHUB_HEADERS = {
     "Accept": "application/vnd.github.v3+json",
     "User-Agent": _USER_AGENT,
 }
+_destination_lock = threading.Lock()
+_reserved_destinations = set()
 
 
 class DownloadError(Exception):
@@ -106,7 +109,8 @@ def download_file(
 
     *progress_callback(bytes_received, total_bytes)* is called periodically.
     Returns the destination path on success.
-    Raises DownloadError on failure.
+    Raises DownloadError on failure or if another local download owns the
+    destination. Existing files are replaced only after a successful download.
     """
     if not isinstance(url, str) or not url.strip():
         raise DownloadError("Invalid download URL")
@@ -133,6 +137,17 @@ def download_file(
     if not parsed.netloc:
         raise DownloadError("Download URL must include a host")
 
+    # os.replace replaces the final directory entry, not a symlink's target.
+    destination_key = os.path.normcase(
+        os.path.join(os.path.realpath(dest.parent), dest.name)
+    )
+    with _destination_lock:
+        if destination_key in _reserved_destinations:
+            raise DownloadError(
+                f"A download to {dest} is already in progress; wait for it to finish."
+            )
+        _reserved_destinations.add(destination_key)
+
     staging_path: Optional[Path] = None
 
     def _remove_partial_file() -> None:
@@ -155,7 +170,11 @@ def download_file(
             content_type = resp.headers.get("Content-Type", "").lower()
             content_disp = resp.headers.get("Content-Disposition", "").lower()
             has_attachment = "attachment" in content_disp
-            content_length = resp.headers.get("Content-Length", 0)
+            response_headers = {
+                str(key).lower(): str(value).lower()
+                for key, value in resp.headers.items()
+            }
+            content_length = response_headers.get("content-length", 0)
             try:
                 total = int(content_length)
             except (TypeError, ValueError) as exc:
@@ -163,6 +182,19 @@ def download_file(
                 total = 0
             if total < 0:
                 total = 0
+            content_encoding = response_headers.get("content-encoding", "").strip()
+            transfer_encoding = response_headers.get("transfer-encoding", "").strip()
+            if total and content_encoding in ("", "identity") and not transfer_encoding:
+                try:
+                    free = shutil.disk_usage(dest.parent).free
+                except OSError:
+                    pass
+                else:
+                    if total > free:
+                        raise DownloadError(
+                            f"Not enough disk space for download: need {total} bytes, "
+                            f"only {free} bytes available."
+                        )
             received = 0
             try:
                 fd, staging_name = tempfile.mkstemp(
@@ -170,10 +202,10 @@ def download_file(
                     suffix=".part",
                     dir=dest.parent,
                 )
+                staging_path = Path(staging_name)
                 os.close(fd)
             except OSError as exc:
                 raise DownloadError(f"Could not create staging file: {exc}") from exc
-            staging_path = Path(staging_name)
             with open(staging_path, "wb") as f:
                 first_chunk = True
                 for chunk in resp.iter_content(chunk_size=65536):
@@ -194,16 +226,10 @@ def download_file(
                 raise DownloadError(
                     "Server returned an empty response instead of a file."
                 )
-            response_headers = {
-                str(key).lower(): str(value).lower()
-                for key, value in resp.headers.items()
-            }
-            content_encoding = response_headers.get("content-encoding", "").strip()
-            transfer_encoding = response_headers.get("transfer-encoding", "").strip()
             if (
                 total
                 and received != total
-                and not content_encoding
+                and content_encoding in ("", "identity")
                 and not transfer_encoding
             ):
                 raise DownloadError(
@@ -213,17 +239,21 @@ def download_file(
             staging_path = None
     except requests.RequestException as exc:
         logger.warning("Download failed (%s)", type(exc).__name__)
-        _remove_partial_file()
         response = getattr(exc, "response", None)
         status = getattr(response, "status_code", None)
         detail = f"HTTP {status}" if isinstance(status, int) else type(exc).__name__
         raise DownloadError(f"Download failed: {detail}") from None
     except Exception as exc:
         logger.warning("Download failed (%s)", type(exc).__name__)
-        _remove_partial_file()
         if isinstance(exc, DownloadError):
             raise
         raise DownloadError(f"Download failed: {exc}") from exc
+    finally:
+        try:
+            _remove_partial_file()
+        finally:
+            with _destination_lock:
+                _reserved_destinations.discard(destination_key)
 
     return str(dest)
 
@@ -234,6 +264,7 @@ class AsyncDownloader:
     def __init__(self):
         self._thread: Optional[threading.Thread] = None
         self._cancel_event = threading.Event()
+        self._lock = threading.Lock()
 
     def start(
         self,
@@ -250,13 +281,14 @@ class AsyncDownloader:
         the progress callback.  When set, the callback raises DownloadError
         which propagates up through download_file() and is caught here,
         invoking on_error with a "Download cancelled" message.
+        Raises DownloadError if this downloader is already running.
         """
-        self._cancel_event.clear()
+        cancel_event = threading.Event()
 
         def _run():
             try:
                 def _progress(received, total):
-                    if self._cancel_event.is_set():
+                    if cancel_event.is_set():
                         raise DownloadError("Download cancelled")
                     if on_progress:
                         on_progress(received, total)
@@ -273,15 +305,21 @@ class AsyncDownloader:
                 if on_error:
                     on_error(str(exc))
 
-        self._thread = threading.Thread(target=_run, daemon=True)
-        self._thread.start()
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                raise DownloadError("A download is already running; wait for it to finish.")
+            self._cancel_event = cancel_event
+            self._thread = threading.Thread(target=_run, daemon=True)
+            self._thread.start()
 
     def cancel(self):
-        self._cancel_event.set()
+        with self._lock:
+            self._cancel_event.set()
 
     @property
     def running(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
 
 
 def normalize_cover_serial(game_id: str) -> str:
