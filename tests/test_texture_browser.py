@@ -7,7 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from PyQt6.QtGui import QColor, QImage
+from PyQt6.QtCore import QPoint, QPointF, Qt
+from PyQt6.QtGui import QColor, QImage, QWheelEvent
 from PyQt6.QtTest import QSignalSpy, QTest
 from PyQt6.QtWidgets import QApplication, QPushButton
 
@@ -44,6 +45,8 @@ class TextureBrowserQtTests(unittest.TestCase):
             pack.mkdir()
             self._write_png(pack / "texture-a.png", "red")
             self._write_png(pack / "texture-b.png", "blue", width=16, height=16)
+            alternate = root / "alternate.png"
+            self._write_png(alternate, "yellow")
             (pack / "readme.txt").write_text("not a texture", encoding="utf-8")
             dumps = root / "pcsx2" / "SLUS-20062" / "dumps"
             dumps.mkdir(parents=True)
@@ -54,7 +57,10 @@ class TextureBrowserQtTests(unittest.TestCase):
             )
             config = SimpleNamespace(textures_path=str(root / "pcsx2"))
             conflicts = {
-                "texture-a.png": [("pack-a", "HD Pack", "pack-b", "Alternate Pack")],
+                "texture-a.png": [
+                    ("pack-a", "HD Pack", 10, str(pack / "texture-a.png")),
+                    ("pack-b", "Alternate Pack", 1, str(alternate)),
+                ],
             }
             dialog = TexturePackBrowserDialog(mod, config, conflicts)
             dialog.show()
@@ -69,12 +75,26 @@ class TextureBrowserQtTests(unittest.TestCase):
                 ))
                 self.assertIn("32 × 20", dialog._metadata.text())
                 self.assertIn("PNG", dialog._metadata.text())
-                self.assertIn("wins over Alternate Pack", dialog._conflict_label.text())
+                self.assertIn("Priority leader", dialog._conflict_label.text())
                 self.assertTrue(dialog._original.pixmap())
+                dialog._comparison.setCurrentIndex(1)
+                self.assertTrue(self._wait_until(lambda: str(alternate) in dialog._cache))
+                self.assertEqual(dialog._comparison.currentData(), str(alternate))
+
+                preview = dialog._replacement
+                wheel = QWheelEvent(
+                    QPointF(20, 20), QPointF(20, 20), QPoint(), QPoint(0, 120),
+                    Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                    Qt.ScrollPhase.NoScrollPhase, False,
+                )
+                QApplication.sendEvent(preview, wheel)
+                self.assertGreater(preview._zoom, 1)
+                QTest.mouseDClick(preview, Qt.MouseButton.LeftButton)
+                self.assertEqual(preview._zoom, 1)
 
                 dialog._view.setCurrentIndex(1)
                 self.assertEqual(dialog._stack.currentIndex(), 1)
-                self.assertEqual(dialog._table.item(0, 5).text(), "Winning")
+                self.assertEqual(dialog._table.item(0, 5).text(), "Priority leader")
                 dialog._page_size = 1
                 dialog._apply_filter()
                 self.assertEqual(dialog._table.rowCount(), 1)
@@ -167,10 +187,39 @@ class TextureBrowserQtTests(unittest.TestCase):
         browser.assert_called_once_with(
             primary,
             panel.config,
-            {"texture-a.png": [("pack-a", "Pack A", "pack-b", "Pack B")]},
+            {"SLUS-20062/replacements/texture-a.png": [
+                ("pack-a", "Pack A", 2, "/tmp/a/SLUS-20062/replacements/texture-a.png"),
+                ("pack-b", "Pack B", 1, "/tmp/b/SLUS-20062/replacements/texture-a.png"),
+            ]},
             panel,
         )
         browser.return_value.exec.assert_called_once()
+
+    def test_conflict_keys_distinguish_relative_paths_and_multiple_providers(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "game-a").mkdir()
+            (root / "game-b").mkdir()
+            self._write_png(root / "game-a" / "same.png", "red")
+            self._write_png(root / "game-b" / "same.png", "blue")
+            mod = SimpleNamespace(id="b", name="B", path=str(root), game_id="")
+            conflicts = {"game-a/same.png": [
+                ("a", "Pack A", 5, "/tmp/a.png"),
+                ("b", "Pack B", 2, str(root / "game-a" / "same.png")),
+                ("c", "Pack C", 1, "/tmp/c.png"),
+            ]}
+            dialog = TexturePackBrowserDialog(mod, conflicts=conflicts)
+            dialog.show()
+            try:
+                self.assertTrue(self._wait_until(lambda: len(dialog._records) == 2))
+                first, second = dialog._records
+                self.assertEqual(dialog._conflict_table_label(first), "Lower priority")
+                self.assertIn("3 enabled providers", dialog._conflict_status(first))
+                self.assertEqual(dialog._conflict_table_label(second), "—")
+                dialog._gallery.setCurrentRow(0)
+                self.assertEqual(dialog._comparison.count(), 3)
+            finally:
+                dialog.close()
 
 
 if __name__ == "__main__":

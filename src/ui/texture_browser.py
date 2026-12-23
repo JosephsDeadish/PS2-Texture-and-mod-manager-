@@ -10,9 +10,9 @@ from pathlib import Path
 from threading import Event
 
 from PyQt6.QtCore import (
-    QObject, QRunnable, QSize, QThreadPool, QTimer, Qt, pyqtSignal, pyqtSlot,
+    QObject, QPoint, QRunnable, QSize, QThreadPool, QTimer, Qt, pyqtSignal, pyqtSlot,
 )
-from PyQt6.QtGui import QIcon, QImage, QImageReader, QPixmap
+from PyQt6.QtGui import QColor, QIcon, QImage, QImageReader, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -41,6 +41,72 @@ _THUMBNAIL_CACHE_LIMIT = 32
 _MAX_PENDING_THUMBNAILS = 12
 _MAX_TEXTURES = 50_000
 _IMAGE_SIZE = 240
+
+
+class _ImagePreview(QLabel):
+    """Image preview with checkerboard transparency, wheel zoom and drag pan."""
+
+    def __init__(self, text):
+        super().__init__(text)
+        self._zoom = 1.0
+        self._offset = QPoint()
+        self._drag_origin = None
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setMinimumSize(120, 120)
+        self.setMaximumSize(240, 240)
+        self.setWordWrap(True)
+        self.setToolTip("Use the mouse wheel to zoom and drag to pan. Double-click to reset.")
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        tile = 12
+        for y in range(0, self.height(), tile):
+            for x in range(0, self.width(), tile):
+                painter.fillRect(x, y, tile, tile, QColor(
+                    "#737373" if (x // tile + y // tile) % 2 else "#a5a5a5"
+                ))
+        pixmap = self.pixmap()
+        if pixmap and not pixmap.isNull():
+            scaled = pixmap.scaled(
+                self.size() * self._zoom, Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            point = QPoint((self.width() - scaled.width()) // 2, (self.height() - scaled.height()) // 2)
+            painter.drawPixmap(point + self._offset, scaled)
+        else:
+            painter.setPen(QColor("#151515"))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self.text())
+        painter.end()
+
+    def wheelEvent(self, event):
+        self._zoom = min(8.0, max(1.0, self._zoom * (1.25 if event.angleDelta().y() > 0 else 0.8)))
+        if self._zoom == 1.0:
+            self._offset = QPoint()
+        self.update()
+        event.accept()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_origin = event.position().toPoint()
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._drag_origin is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            point = event.position().toPoint()
+            self._offset += point - self._drag_origin
+            self._drag_origin = point
+            self.update()
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        self._drag_origin = None
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        self._zoom = 1.0
+        self._offset = QPoint()
+        self.update()
+        event.accept()
 
 
 @dataclass(frozen=True)
@@ -171,6 +237,7 @@ class TexturePackBrowserDialog(QDialog):
         self.resize(1040, 680)
         self.setMinimumSize(680, 440)
         self._build()
+        self.finished.connect(self._cancel_tasks)
         self._start_scan()
 
     def _build(self):
@@ -239,9 +306,11 @@ class TexturePackBrowserDialog(QDialog):
         preview_layout.addWidget(self._preview_title)
         self._preview_grid = QGridLayout()
         self._replacement_title = QLabel("Installed replacement")
-        self._original_title = QLabel("PCSX2 original dump")
+        self._comparison = QComboBox()
+        self._comparison.setAccessibleName("Compare texture with")
+        self._comparison.currentIndexChanged.connect(self._show_selected)
         self._preview_grid.addWidget(self._replacement_title, 0, 0)
-        self._preview_grid.addWidget(self._original_title, 0, 1)
+        self._preview_grid.addWidget(self._comparison, 0, 1)
         self._replacement = self._preview_label("Replacement")
         self._original = self._preview_label("Original dump unavailable")
         self._preview_grid.addWidget(self._replacement, 1, 0)
@@ -280,13 +349,7 @@ class TexturePackBrowserDialog(QDialog):
 
     @staticmethod
     def _preview_label(text):
-        label = QLabel(text)
-        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        label.setMinimumSize(120, 120)
-        label.setMaximumSize(240, 240)
-        label.setWordWrap(True)
-        label.setStyleSheet("background:#0d0d1a; color:#8b8ba8; border:1px solid #30304a;")
-        return label
+        return _ImagePreview(text)
 
     def _start_scan(self):
         self._scan_token = self._submit("scan", self.mod.path)
@@ -324,7 +387,7 @@ class TexturePackBrowserDialog(QDialog):
                 while len(self._cache) > _THUMBNAIL_CACHE_LIMIT:
                     self._cache.popitem(last=False)
                 self._update_items_for_path(path, image_data[0])
-                if path == self._selected_path or self._is_selected_original(path):
+                if path == self._selected_path or path == self._comparison.currentData():
                     self._show_selected()
         else:
             path = self._task_paths.pop(token, "")
@@ -332,7 +395,7 @@ class TexturePackBrowserDialog(QDialog):
             if path:
                 self._failed_paths.add(path)
                 self._update_failed_items(path)
-                if path == self._selected_path or self._is_selected_original(path):
+                if path == self._selected_path or path == self._comparison.currentData():
                     self._show_selected()
         self._schedule_visible_thumbnails()
 
@@ -386,7 +449,7 @@ class TexturePackBrowserDialog(QDialog):
                 "Yes" if cached and details[2] else "No" if cached else "—"
             ))
             self._table.setItem(row, 5, QTableWidgetItem(
-                self._conflict_table_label(record.name)
+                self._conflict_table_label(record)
             ))
         total = len(self._filtered_records)
         if self._records:
@@ -455,16 +518,30 @@ class TexturePackBrowserDialog(QDialog):
             self._select_path(item.data(Qt.ItemDataRole.UserRole))
 
     def _select_path(self, path):
+        previous_comparison = self._comparison.currentData() if path == self._selected_path else None
         self._selected_path = path or ""
+        record = next((item for item in self._records if item.path == self._selected_path), None)
+        self._comparison.blockSignals(True)
+        self._comparison.clear()
+        original = self._original_dump(record) if record else ""
+        self._comparison.addItem("Original dump" if original else "Original dump unavailable", original)
+        for provider_id, name, priority, source in self._providers(record):
+            if provider_id != self.mod.id:
+                self._comparison.addItem(f"{name} · priority {priority}", source)
+        if previous_comparison:
+            index = self._comparison.findData(previous_comparison)
+            if index >= 0:
+                self._comparison.setCurrentIndex(index)
+        self._comparison.blockSignals(False)
         self._show_selected()
         self._schedule_visible_thumbnails()
 
-    def _show_selected(self):
+    def _show_selected(self, *_):
         record = next((item for item in self._records if item.path == self._selected_path), None)
         if not record:
             return
         self._preview_title.setText(record.name)
-        conflict = self._conflict_status(record.name)
+        conflict = self._conflict_status(record)
         self._conflict_label.setText(conflict)
         cached = self._cache.get(record.path)
         if cached:
@@ -490,7 +567,7 @@ class TexturePackBrowserDialog(QDialog):
                 self._replacement.setText("Loading replacement preview…")
                 self._metadata.setText(f"File size: {self._format_size(record.size)} • Loading image metadata…")
                 self._request_thumbnail(record.path)
-        original = self._original_dump(record)
+        original = self._comparison.currentData() or ""
         if original:
             original_data = self._cache.get(original)
             if original_data:
@@ -501,9 +578,9 @@ class TexturePackBrowserDialog(QDialog):
                 self._original.setText("")
             else:
                 if original in self._failed_paths:
-                    self._original.setText("Original dump preview unavailable")
+                    self._original.setText("Comparison preview unavailable")
                 else:
-                    self._original.setText("Loading original dump…")
+                    self._original.setText("Loading comparison preview…")
                     self._request_thumbnail(original)
         else:
             self._original.clear()
@@ -524,36 +601,29 @@ class TexturePackBrowserDialog(QDialog):
         except (OSError, ValueError):
             return ""
 
-    def _is_selected_original(self, path):
-        record = next(
-            (item for item in self._records if item.path == self._selected_path),
-            None,
-        )
-        return bool(record and self._original_dump(record) == path)
+    def _providers(self, record):
+        if record is None:
+            return []
+        root = Path(self.mod.path)
+        try:
+            key = Path(record.path).relative_to(root).as_posix() if root.is_dir() else record.name
+        except ValueError:
+            return []
+        return self._conflicts.get(key, [])
 
-    def _conflict_status(self, filename):
-        matches = self._conflicts.get(filename.casefold(), [])
-        if not matches:
+    def _conflict_status(self, record):
+        providers = self._providers(record)
+        if len(providers) < 2:
             return ""
-        descriptions = []
-        for winner_id, winner_name, loser_id, loser_name in matches:
-            if winner_id == self.mod.id:
-                descriptions.append(f"wins over {loser_name}")
-            elif loser_id == self.mod.id:
-                descriptions.append(f"overridden by {winner_name}")
-        if not descriptions:
-            return "Conflicts with another enabled pack."
-        return "Conflict: " + "; ".join(dict.fromkeys(descriptions))
+        leader = providers[0]
+        role = "Priority leader" if leader[0] == self.mod.id else f"Priority leader: {leader[1]}"
+        return f"{role} · {len(providers)} enabled providers · deployment not verified"
 
-    def _conflict_table_label(self, filename):
-        status = self._conflict_status(filename)
-        if not status:
+    def _conflict_table_label(self, record):
+        providers = self._providers(record)
+        if len(providers) < 2:
             return "—"
-        if "wins over" in status:
-            return "Winning"
-        if "overridden by" in status:
-            return "Overridden"
-        return "Conflict"
+        return "Priority leader" if providers[0][0] == self.mod.id else "Lower priority"
 
     def _schedule_visible_thumbnails(self, *_):
         if self._closed or len(self._pending_paths) >= _MAX_PENDING_THUMBNAILS:
@@ -575,10 +645,7 @@ class TexturePackBrowserDialog(QDialog):
         candidates = visible[:_MAX_PENDING_THUMBNAILS]
         if self._selected_path:
             candidates.append(self._selected_path)
-            original = self._original_dump(next(
-                (record for record in self._records if record.path == self._selected_path),
-                _Texture("", "", 0),
-            ))
+            original = self._comparison.currentData() or ""
             if original:
                 candidates.append(original)
         for path in dict.fromkeys(candidates):
@@ -623,6 +690,10 @@ class TexturePackBrowserDialog(QDialog):
                 break
 
     def closeEvent(self, event):
+        self._cancel_tasks()
+        super().closeEvent(event)
+
+    def _cancel_tasks(self, *_):
         self._closed = True
         for worker in self._workers.values():
             worker.cancel()
@@ -630,4 +701,3 @@ class TexturePackBrowserDialog(QDialog):
         self._workers.clear()
         self._task_paths.clear()
         self._pending_paths.clear()
-        super().closeEvent(event)

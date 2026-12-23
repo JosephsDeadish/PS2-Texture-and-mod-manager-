@@ -971,27 +971,32 @@ class ModPanel(BasePanel):
             return
         conflicts = {}
         ordered_mods = self.db.by_type(ModType.TEXTURE_PACK)
+        mods_by_id = {item.id: item for item in ordered_mods}
+        order = {item.id: index for index, item in enumerate(ordered_mods)}
         try:
             for conflict in self.manager.detect_conflicts(ModType.TEXTURE_PACK):
                 if mod_id not in (conflict.mod_a_id, conflict.mod_b_id):
                     continue
-                pair = [
-                    item for item in ordered_mods
-                    if item.id in (conflict.mod_a_id, conflict.mod_b_id)
-                ]
-                if len(pair) != 2:
-                    continue
-                # Deployment orders higher priority first; stable database order
-                # keeps equal-priority results consistent with the normal deploy.
-                winner = max(pair, key=lambda item: item.priority)
-                loser = pair[1] if winner is pair[0] else pair[0]
                 for relative_path in conflict.conflicting_files:
-                    filename = Path(relative_path).name.casefold()
-                    conflicts.setdefault(filename, []).append(
-                        (winner.id, winner.name, loser.id, loser.name)
+                    path = Path(relative_path)
+                    if path.is_absolute() or ".." in path.parts:
+                        continue
+                    providers = conflicts.setdefault(path.as_posix(), set())
+                    providers.update((conflict.mod_a_id, conflict.mod_b_id))
+            conflicts = {
+                path: [
+                    (item.id, item.name, item.priority,
+                     item.path if Path(item.path).is_file() else str(Path(item.path) / path))
+                    for item in sorted(
+                        (mods_by_id[mod_id] for mod_id in ids if mod_id in mods_by_id),
+                        key=lambda item: (-item.priority, order[item.id]),
                     )
+                ]
+                for path, ids in conflicts.items()
+            }
         except Exception as exc:
             logger.warning("Could not prepare texture conflict details: %s", exc)
+            conflicts = {}
         from src.ui.texture_browser import TexturePackBrowserDialog
         TexturePackBrowserDialog(mod, self.config, conflicts, self).exec()
 
