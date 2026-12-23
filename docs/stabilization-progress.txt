@@ -1339,3 +1339,39 @@ recovery; broader mod-priority workspace improvements; resumable downloads and
 queue recovery; and hosted Windows release verification. PS2 Texture Database
 import remains deferred until the actual versioned interchange specification
 and representative export fixtures are supplied.
+
+MO2-inspired priority workspace (df3d8a1, 880f054)
+--------------------------------------------------
+The existing mod panel now places the list beside a resizable, remembered
+inspector. Priority order explicitly states that the highest priority wins
+and appears first. Row grips support click selection, Ctrl-click multi-
+selection and drag/drop; selected mods can also move to the top or bottom.
+Priority changes are sent through the existing ModManager priority method.
+Reordering is disabled unless the list is complete, unfiltered and sorted by
+priority, so informational sorting cannot silently change deployment order.
+
+Selecting a mod highlights its winning, losing or mixed relationships against
+other mods, including manual texture overrides. The adjacent inspector links
+to existing details, texture browsing and conflict review, rather than
+introducing another comparison interface. The themed workspace screenshot
+shows the priority list, conflict indicators and inspector:
+https://github.com/user-attachments/assets/b6afe91e-a006-4209-ab3a-59d38650520a
+
+Real offscreen Qt interactions verified single and multi-selection, drag/drop
+reordering, move-to-top behavior, relationship highlighting, inspector
+updates, and guards against reordering filtered or informationally sorted
+lists. The real mouse path also exposed and fixed Qt 6 modifier conversion.
+The full-suite DownloadsPanel failures initially seen after adding these UI
+tests were caused by importing ModPanel at test-module collection time before
+legacy tests substituted Qt modules. Deferring that import to test setup
+preserves test isolation; the affected legacy history tests and workspace
+interactions then passed together (80 tests).
+
+Validation after the test-isolation fix: full discovery ran 4,660 tests
+successfully, with 5 skipped, in 129.203 seconds. This verifies the repository
+test suite, not packaged Windows behavior. Categories, favorites, groups,
+configurable columns, per-mod texture galleries and direct conflict-to-provider
+navigation remain unimplemented. Profile-specific decisions, global
+transaction/recovery completion, resumable downloads and queue recovery remain
+outstanding. Hosted Windows verification remains approval-blocked; no Windows
+executable has been built or verified.
