@@ -722,7 +722,21 @@ class MemoryCardPanel(BasePanel):
             return
 
         filename = name.strip()
-        if not filename.endswith(".ps2"):
+        if (
+            filename.endswith(".")
+            or any(ord(char) < 32 or char in '<>:"/\\|?*' for char in filename)
+            or filename.split(".")[0].upper() in (
+                "CON", "PRN", "AUX", "NUL",
+                *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10)),
+            )
+        ):
+            QMessageBox.warning(
+                self, "Invalid Card Filename",
+                "Enter a single filename, not a path. Avoid Windows reserved "
+                "names, special characters, and a trailing period.",
+            )
+            return
+        if not filename.lower().endswith(".ps2"):
             filename += ".ps2"
 
         dest_path = str(Path(cards_dir) / filename)

@@ -5,7 +5,8 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from src.core import memory_card
 
@@ -92,3 +93,46 @@ class CreatorLinkTests(unittest.TestCase):
         from src.core.app_info import PATREON_URL
 
         self.assertEqual(PATREON_URL, "https://www.patreon.com/DeadOnTheInside")
+
+
+class MemoryCardFilenameTests(unittest.TestCase):
+    def setUp(self):
+        import sys
+        from tests.test_core import TestMemoryCardPanelStatePersistence
+
+        modules = patch.dict(sys.modules)
+        modules.start()
+        self.addCleanup(modules.stop)
+        sys.modules.pop("src.ui.memcard_panel", None)
+        self.module = TestMemoryCardPanelStatePersistence()._import_memcard_panel()
+
+    def test_ui_rejects_paths_and_reserved_windows_filenames(self):
+        from src.models.mod import AppConfig
+
+        memcard_panel = self.module
+        panel = SimpleNamespace(config=AppConfig(memcards_path="/cards"))
+        for name in (
+            "../escape", "/absolute", r"..\escape", r"C:\card",
+            "card.", "CON", "lpt1.ps2", "NUL.extra", "tab\tname", "a:b",
+        ):
+            with self.subTest(name=name), \
+                 patch.object(memcard_panel.QInputDialog, "getText", return_value=(name, True), create=True), \
+                 patch.object(memcard_panel.QMessageBox, "warning", create=True) as warning, \
+                 patch.object(memcard_panel, "create_memcard") as create:
+                memcard_panel.MemoryCardPanel._create_card(panel)
+            create.assert_not_called()
+            warning.assert_called_once()
+
+    def test_ui_keeps_existing_uppercase_extension_and_selected_directory(self):
+        from src.models.mod import AppConfig
+
+        memcard_panel = self.module
+        panel = SimpleNamespace(
+            config=AppConfig(memcards_path="/cards"),
+            emit_status=MagicMock(), _select_card_path=MagicMock(),
+        )
+        with patch.object(memcard_panel.QInputDialog, "getText", return_value=("Card.PS2", True), create=True), \
+             patch.object(memcard_panel.QMessageBox, "information", create=True), \
+             patch.object(memcard_panel, "create_memcard", return_value="/cards/Card.PS2") as create:
+            memcard_panel.MemoryCardPanel._create_card(panel)
+        create.assert_called_once_with(str(Path("/cards") / "Card.PS2"))
