@@ -32,11 +32,13 @@
         "query": "",
         "sort_index": 3,
         "author": "",
+        "category": "",
+        "favorites_only": false,
         "library_only": false,
         "status": "all",
         "workspace_splitter_sizes": [
-          407,
-          160
+          568,
+          224
         ]
       }
     }

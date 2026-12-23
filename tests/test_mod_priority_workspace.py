@@ -10,17 +10,20 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from src.models.mod import AppConfig, ModInfo, ModType
+from src.core.mod_search import compile_mod_query
 
 
 class _Database:
     def __init__(self):
         self.mods = [
             ModInfo("winner", "High Priority Pack", ModType.TEXTURE_PACK, "/tmp/winner",
-                    priority=20, enabled=True, files=["SLUS-20062/replacements/shared.png"]),
+                    priority=20, enabled=True, favorite=True, category="Graphics",
+                    files=["SLUS-20062/replacements/shared.png"]),
             ModInfo("loser", "Base Texture Pack", ModType.TEXTURE_PACK, "/tmp/loser",
-                    priority=10, enabled=True, files=["SLUS-20062/replacements/shared.png"]),
+                    priority=10, enabled=True, category="Graphics",
+                    files=["SLUS-20062/replacements/shared.png"]),
             ModInfo("other", "Unrelated Pack", ModType.TEXTURE_PACK, "/tmp/other",
-                    priority=0, enabled=False, files=["other.png"]),
+                    priority=0, enabled=False, category="UI", files=["other.png"]),
         ]
 
     def all(self):
@@ -31,6 +34,9 @@ class _Database:
 
     def get(self, mod_id):
         return next((mod for mod in self.mods if mod.id == mod_id), None)
+
+    def update(self, mod):
+        return mod
 
 
 class ModPriorityWorkspaceTests(unittest.TestCase):
@@ -81,6 +87,31 @@ class ModPriorityWorkspaceTests(unittest.TestCase):
         )
         self.panel._on_priority_reorder("winner", "loser")
         self.panel.manager.set_priorities_many.assert_called_once()
+
+    def test_selected_mods_move_to_specific_priority_position(self):
+        self.panel._on_workspace_selection("loser", 0)
+        self.panel._on_workspace_selection(
+            "other", Qt.KeyboardModifier.ControlModifier.value,
+        )
+        self.panel._move_selected_to_position(1)
+        priorities = self.panel.manager.set_priorities_many.call_args.args[0]
+        self.assertGreater(priorities["loser"], priorities["other"])
+        self.assertGreater(priorities["other"], priorities["winner"])
+
+    def test_category_favorites_and_advanced_category_search(self):
+        category_index = self.panel._category_filter.findData("Graphics")
+        self.panel._category_filter.setCurrentIndex(category_index)
+        self.assertEqual(set(self.panel._workspace_widgets), {"winner", "loser"})
+        self.assertFalse(self.panel._move_top_btn.isEnabled())
+
+        self.panel._category_filter.setCurrentIndex(0)
+        self.panel._favorites_only.setChecked(True)
+        self.assertEqual(set(self.panel._workspace_widgets), {"winner"})
+        self.assertTrue(compile_mod_query("category:Graphics").matches(self.db.get("loser")))
+
+        self.panel._favorites_only.setChecked(False)
+        self.panel._set_favorite("loser", True)
+        self.assertTrue(self.db.get("loser").favorite)
 
     def test_conflict_selection_highlights_winning_and_overridden_pack(self):
         self.panel._on_workspace_selection("winner", 0)
