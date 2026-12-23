@@ -15,6 +15,8 @@ Public API::
         list_backups,
         preview_restore,
         restore_backup,
+        discover_restore_snapshots,
+        inspect_restore_snapshot,
         recover_restore_snapshot,
         delete_backup,
     )
@@ -27,10 +29,6 @@ Public API::
 
     restore_backup(entry, config)
 
-    # There is no GUI action for interrupted restore recovery yet. Callers can
-    # find a durable snapshot and invoke the guarded API explicitly:
-    # for snapshot_path in get_backup_dir(config).glob("restore-recovery-*"):
-    # recover_restore_snapshot(snapshot_path, entry, config)
     delete_backup(entry)
 """
 
@@ -136,9 +134,40 @@ class RestorePreview:
     duplicate_destination_paths: list[str] = field(default_factory=list)
 
 
+@dataclass
+class RestoreSnapshotInfo:
+    """Bounded, advisory metadata; support does not guarantee safe recovery."""
+
+    path: str
+    created_at: str = ""
+    snapshot_type: str = "Restore recovery"
+    manifest_version: object = None
+    supported: bool = False
+    file_count: int = 0
+    paths: list[str] = field(default_factory=list)
+    diagnostic: str = ""
+
+
+@dataclass
+class RestoreSnapshotDiscovery:
+    snapshots: list[RestoreSnapshotInfo] = field(default_factory=list)
+    truncated: bool = False
+
+
+_SNAPSHOT_LIMIT = 200
+_SNAPSHOT_SCAN_LIMIT = 5000
+_SNAPSHOT_MANIFEST_LIMIT = 1024 * 1024
+_SNAPSHOT_PATH_LIMIT = 20
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+def _backup_dir_path() -> Path:
+    from src.core.config_manager import get_exe_dir
+    return Path(get_exe_dir()) / BACKUP_SUBDIR
+
 
 def get_backup_dir(config) -> Path:
     """Return the backup directory, creating it if it does not yet exist.
@@ -150,10 +179,102 @@ def get_backup_dir(config) -> Path:
         placed next to the executable).  Kept for API symmetry with the
         other functions.
     """
-    from src.core.config_manager import get_exe_dir
-    backup_dir = Path(get_exe_dir()) / BACKUP_SUBDIR
+    backup_dir = _backup_dir_path()
     backup_dir.mkdir(parents=True, exist_ok=True)
     return backup_dir
+
+
+def inspect_restore_snapshot(snapshot_path, config) -> RestoreSnapshotInfo:
+    """Inspect one immediate restore snapshot without modifying its contents.
+
+    Metadata is bounded and advisory. The guarded recovery API revalidates
+    the archive, configuration, journal and destinations before any writes.
+    """
+    path = Path(snapshot_path).absolute()
+    root = _backup_dir_path().absolute()
+    info = RestoreSnapshotInfo(path=str(path))
+    if path.parent != root or not path.name.startswith("restore-recovery-"):
+        info.diagnostic = "Not a restore recovery snapshot in the backups folder."
+        return info
+    try:
+        directory = path.lstat()
+        if not stat.S_ISDIR(directory.st_mode):
+            raise ValueError("Snapshot is not a plain directory.")
+        info.created_at = datetime.datetime.fromtimestamp(
+            directory.st_mtime, datetime.timezone.utc
+        ).isoformat(timespec="seconds")
+        manifest_path = path / "manifest.json"
+        before = manifest_path.lstat()
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("Manifest is not a regular file.")
+        if before.st_size > _SNAPSHOT_MANIFEST_LIMIT:
+            raise ValueError("Manifest exceeds the inspection size limit.")
+        fd = os.open(
+            manifest_path,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        )
+        with os.fdopen(fd, "rb") as source:
+            if _stat_identity(os.fstat(source.fileno())) != _stat_identity(before):
+                raise OSError("Manifest changed while opening.")
+            data = source.read(_SNAPSHOT_MANIFEST_LIMIT + 1)
+            if len(data) > _SNAPSHOT_MANIFEST_LIMIT:
+                raise ValueError("Manifest exceeds the inspection size limit.")
+            if _stat_identity(os.fstat(source.fileno())) != _stat_identity(before):
+                raise OSError("Manifest changed while reading.")
+        manifest = json.loads(data)
+        if not isinstance(manifest, dict):
+            raise ValueError("Manifest is not an object.")
+        version = manifest.get("version")
+        info.manifest_version = version if type(version) is int else None
+        records = manifest.get("files")
+        if not isinstance(records, list):
+            raise ValueError("Manifest file list is invalid.")
+        info.file_count = len(records)
+        for record in records[:_SNAPSHOT_PATH_LIMIT]:
+            if isinstance(record, dict) and isinstance(record.get("destination"), str):
+                info.paths.append(record["destination"][:1000])
+        journal = (path / "commits.jsonl").lstat()
+        if type(version) is not int or version != 3:
+            raise ValueError("Manifest version is not supported for guarded recovery.")
+        if not stat.S_ISREG(journal.st_mode):
+            raise ValueError("Recovery journal is not a regular file.")
+        if not all(
+            isinstance(record, dict)
+            and isinstance(record.get("archive_entry"), str)
+            and isinstance(record.get("destination"), str)
+            for record in records
+        ):
+            raise ValueError("Manifest contains invalid file records.")
+        info.supported = True
+        info.diagnostic = (
+            "Version 3 and journal present; contents and archive match are not verified. "
+            "Guarded recovery performs additional checks."
+        )
+    except (OSError, ValueError, UnicodeError, OverflowError, RecursionError) as exc:
+        info.diagnostic = f"Uncertain: {exc}"
+    return info
+
+
+def discover_restore_snapshots(config) -> RestoreSnapshotDiscovery:
+    """Read bounded restore snapshot metadata; never create or remove files."""
+    root = _backup_dir_path().absolute()
+    result = RestoreSnapshotDiscovery()
+    try:
+        with os.scandir(root) as entries:
+            for index, entry in enumerate(entries):
+                if index >= _SNAPSHOT_SCAN_LIMIT:
+                    result.truncated = True
+                    break
+                if not entry.name.startswith("restore-recovery-"):
+                    continue
+                if len(result.snapshots) >= _SNAPSHOT_LIMIT:
+                    result.truncated = True
+                    break
+                result.snapshots.append(inspect_restore_snapshot(root / entry.name, config))
+    except FileNotFoundError:
+        return result
+    result.snapshots.sort(key=lambda item: (item.created_at, item.path), reverse=True)
+    return result
 
 
 def _collect_paths(config) -> List[Path]:
@@ -1061,9 +1182,6 @@ def recover_restore_snapshot(snapshot_path, entry: BackupEntry, config) -> int:
     Ordinary ``recovery=False`` restores do not hash payloads or write a
     journal. Other platforms retain the manual snapshot but automatic
     interrupted recovery is disabled until separately tested.
-    There is currently no GUI workflow for this helper: callers must locate
-    the snapshot directory and invoke this API explicitly.
-
     The snapshot is retained for inspection/manual recovery. Returns the
     number of files changed.
     """

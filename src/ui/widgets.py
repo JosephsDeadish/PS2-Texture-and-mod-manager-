@@ -3909,6 +3909,10 @@ class BackupManagerDialog(QDialog):
         self._copy_path_btn = QPushButton("Copy Archive Path")
         self._copy_path_btn.clicked.connect(self._copy_path)
         right_layout.addWidget(self._copy_path_btn)
+        recovery_btn = QPushButton("Restore Recovery Center…")
+        recovery_btn.setToolTip("Inspect retained restore snapshots; deployment recovery is separate")
+        recovery_btn.clicked.connect(self._on_recovery_center)
+        right_layout.addWidget(recovery_btn)
         splitter.addWidget(right)
 
         splitter.setStretchFactor(0, 2)
@@ -4155,6 +4159,8 @@ class BackupManagerDialog(QDialog):
             )
             snapshot = (
                 f"\nRecovery snapshot: {result.recovery_path}\n"
+                "Open Restore Recovery Center to inspect this snapshot and, on supported Linux "
+                "systems, explicitly request guarded rollback with the original archive. "
                 "To recover manually, use manifest.json to copy entries with a recovery_file to their "
                 "destination. Entries marked absent did not exist before restore; review "
                 "them manually. Keep this snapshot until you have verified the restored files."
@@ -4270,6 +4276,249 @@ class BackupManagerDialog(QDialog):
             failure_title="Backup Folder Unavailable",
             failure_message="Could not open the backup folder.",
         )
+
+    def _on_recovery_center(self):
+        if self._busy or self._confirming:
+            return
+        RecoveryCenterDialog(self._config, self).exec()
+        self._refresh_list()
+
+
+class RecoveryCenterDialog(QDialog):
+    """Inspect restore snapshots and explicitly invoke guarded rollback."""
+
+    def __init__(self, config, parent=None):
+        super().__init__(parent)
+        self._config = config
+        self._busy = ""
+        self._snapshots = []
+        self._entries = []
+        self._load_error = False
+        self._snapshot_path = ""
+        self._archive_path = ""
+        self._last_result = ""
+        self.setWindowTitle("Restore Recovery Center")
+        self.resize(820, 650)
+        layout = QVBoxLayout(self)
+        from src.core.backup_manager import _supports_interrupted_restore_recovery
+        self._recovery_supported = _supports_interrupted_restore_recovery()
+        explanation = QLabel(
+            "Restore recovery snapshots only; this does not cover deployment recovery. "
+            "Snapshots are retained. Select the original backup and use the same destination "
+            "configuration as the interrupted restore; no archive is matched automatically.\n"
+            "For manual recovery, inspect manifest.json: recovery_file entries contain prior "
+            "copies; absent entries did not exist before restore. Review destinations and "
+            "preserve the snapshot until recovery is verified.\n"
+            + ("Guarded rollback is verified on Linux only. Close PCSX2 first."
+               if self._recovery_supported else
+               "This platform is read-only here: guarded rollback is verified only on Linux. "
+               "Inspect the snapshot and recover manually.")
+        )
+        explanation.setWordWrap(True)
+        layout.addWidget(explanation)
+        self._status = QLabel()
+        self._status.setWordWrap(True)
+        self._status.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self._status)
+        layout.addWidget(QLabel("Restore recovery snapshots:"))
+        self._list = QListWidget()
+        self._list.setAccessibleName("Restore recovery snapshots")
+        self._list.currentRowChanged.connect(self._selection_changed)
+        layout.addWidget(self._list, 1)
+        self._details = QTextEdit()
+        self._details.setReadOnly(True)
+        self._details.setAccessibleName("Recovery diagnostics")
+        layout.addWidget(self._details, 1)
+        layout.addWidget(QLabel("Original backup archive (select explicitly):"))
+        self._archives = QComboBox()
+        self._archives.setAccessibleName("Original backup archive")
+        self._archives.currentIndexChanged.connect(self._archive_changed)
+        layout.addWidget(self._archives)
+        buttons = QHBoxLayout()
+        self._reload = QPushButton("Refresh")
+        self._reload.clicked.connect(self._refresh)
+        self._open = QPushButton("Open Snapshot Folder")
+        self._open.clicked.connect(self._open_snapshot)
+        self._copy = QPushButton("Copy Diagnostics")
+        self._copy.clicked.connect(lambda: QApplication.clipboard().setText(self._details.toPlainText()))
+        self._rollback = QPushButton("Guarded Rollback…")
+        self._rollback.clicked.connect(self._recover)
+        for button in (self._reload, self._open, self._copy, self._rollback):
+            buttons.addWidget(button)
+        layout.addLayout(buttons)
+        close = QPushButton("Close")
+        close.clicked.connect(self.reject)
+        layout.addWidget(close)
+        self._refresh()
+
+    def _selected_snapshot(self):
+        row = self._list.currentRow()
+        return self._snapshots[row] if 0 <= row < len(self._snapshots) else None
+
+    def _selected_archive(self):
+        index = self._archives.currentIndex() - 1
+        return self._entries[index] if 0 <= index < len(self._entries) else None
+
+    def _update_actions(self):
+        snapshot, entry = self._selected_snapshot(), self._selected_archive()
+        ready = not self._busy
+        self._reload.setEnabled(ready)
+        self._list.setEnabled(ready)
+        self._archives.setEnabled(ready)
+        self._open.setEnabled(ready and snapshot is not None)
+        self._rollback.setEnabled(bool(
+            ready and not self._load_error and self._recovery_supported and snapshot and snapshot.supported
+            and entry and not entry.inspection_error
+        ))
+
+    def _selection_changed(self, *_):
+        snapshot = self._selected_snapshot()
+        self._snapshot_path = snapshot.path if snapshot else ""
+        if snapshot:
+            paths = "\n".join(snapshot.paths) or "(none available)"
+            self._details.setPlainText(
+                f"Type: {snapshot.snapshot_type}\nSnapshot: {snapshot.path}\n"
+                f"Directory modified (UTC; approximate): {snapshot.created_at or 'unknown'}\n"
+                f"Manifest version: {snapshot.manifest_version if snapshot.manifest_version is not None else 'unknown'}\n"
+                f"Status: {'Supported format (not verified)' if snapshot.supported else 'Uncertain'}\n"
+                f"Recorded files: {snapshot.file_count}\n"
+                f"Destination examples (up to 20):\n{paths}\n\n{snapshot.diagnostic}"
+                + (f"\n\nLast result:\n{self._last_result}" if self._last_result else "")
+            )
+        else:
+            self._details.setPlainText(
+                "Select a restore snapshot to inspect its diagnostics."
+                + (f"\n\nLast result:\n{self._last_result}" if self._last_result else "")
+            )
+        self._update_actions()
+
+    def _archive_changed(self, *_):
+        entry = self._selected_archive()
+        self._archive_path = entry.path if entry else ""
+        self._update_actions()
+
+    def _start(self, kind, work):
+        if self._busy:
+            return
+        relay = _BackupOperationResult()
+        relay.finished.connect(self._finished)
+        self._busy = kind
+        self._status.setText("Reading recovery information…" if kind == "list" else "Running guarded rollback…")
+        self._update_actions()
+
+        def run():
+            try:
+                result, error = work(), ""
+            except Exception as exc:
+                logger.warning("Restore recovery %s failed: %s", kind, exc)
+                result, error = None, str(exc) or type(exc).__name__
+            relay.finished.emit(kind, result, error)
+            relay.deleteLater()
+
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except Exception as exc:
+            relay.deleteLater()
+            self._finished(kind, None, str(exc) or type(exc).__name__)
+
+    def _refresh(self):
+        from src.core.backup_manager import discover_restore_snapshots, list_backups
+        config = deepcopy(self._config)
+        self._start("list", lambda: (discover_restore_snapshots(config), list_backups(config)))
+
+    @pyqtSlot(str, object, str)
+    def _finished(self, kind, result, error):
+        self._busy = ""
+        if kind == "list":
+            if error:
+                self._load_error = True
+                self._status.setText(f"Refresh failed: {error}. Previous results retained; retry.")
+            else:
+                self._load_error = False
+                discovery, entries = result
+                snapshot_path, archive_path = self._snapshot_path, self._archive_path
+                self._snapshots, self._entries = discovery.snapshots, entries
+                self._list.blockSignals(True)
+                self._list.clear()
+                for snapshot in self._snapshots:
+                    self._list.addItem(f"{snapshot.created_at or 'Unknown date'} — {Path(snapshot.path).name}"
+                                       f" — {'supported format' if snapshot.supported else 'uncertain'}")
+                row = next((i for i, item in enumerate(self._snapshots) if item.path == snapshot_path), -1)
+                self._list.setCurrentRow(row)
+                self._list.blockSignals(False)
+                self._archives.blockSignals(True)
+                self._archives.clear()
+                self._archives.addItem("Select the original backup…")
+                for entry in self._entries:
+                    self._archives.addItem(f"{entry.label} — {entry.path}")
+                index = next((i + 1 for i, entry in enumerate(entries) if entry.path == archive_path), 0)
+                self._archives.setCurrentIndex(index)
+                self._archives.blockSignals(False)
+                self._archive_changed()
+                self._selection_changed()
+                self._status.setText(
+                    f"{len(self._snapshots)} restore snapshot(s). "
+                    + ("Results limited; not all directory entries were inspected." if discovery.truncated
+                       else "Select a snapshot to inspect.")
+                )
+        else:
+            self._last_result = (
+                f"Snapshot: {self._snapshot_path}\nArchive: {self._archive_path}\n"
+                + (f"Guarded rollback failed: {error}\nSome files may already have changed. "
+                "Snapshot retained; inspect destinations before retrying."
+                if error else
+                f"Guarded rollback completed: {result} file(s) changed. Snapshot retained; verify destinations.")
+            )
+            self._status.setText(self._last_result)
+            self._selection_changed()
+        self._update_actions()
+
+    def _open_snapshot(self):
+        snapshot = self._selected_snapshot()
+        if snapshot:
+            _open_local_folder(Path(snapshot.path), self, context="restore recovery",
+                               failure_title="Snapshot Folder Unavailable",
+                               failure_message="Could not open the snapshot folder.")
+
+    def _recover(self):
+        snapshot, entry = self._selected_snapshot(), self._selected_archive()
+        if (self._busy or self._load_error or not self._recovery_supported or not snapshot
+                or not snapshot.supported or not entry or entry.inspection_error):
+            return
+        config = deepcopy(self._config)
+        destinations = "\n".join(
+            f"{attr}: {getattr(config, attr, '') or '(not configured)'}"
+            for attr in ("pnach_path", "cheats_path", "cover_art_path", "textures_path")
+        )
+        box = QMessageBox(self)
+        box.setWindowTitle("Confirm Guarded Restore Rollback")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(
+            "Roll back this interrupted restore? Close PCSX2 first. Select the original backup "
+            "and the same destination configuration used for the restore. Files may change; "
+            "checks can fail and a partial rollback is possible. The snapshot is retained."
+        )
+        box.setDetailedText(f"Snapshot:\n{snapshot.path}\n\nOriginal archive:\n{entry.path}\n\n{destinations}")
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            return
+        from src.core.backup_manager import recover_restore_snapshot
+        self._start("recover", lambda: recover_restore_snapshot(snapshot.path, entry, config))
+
+    def reject(self):
+        if self._busy:
+            self._status.setText("Please wait for the recovery operation to finish before closing.")
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if self._busy:
+            self._status.setText("Please wait for the recovery operation to finish before closing.")
+            event.ignore()
+        else:
+            super().closeEvent(event)
 
 
 # ---------------------------------------------------------------------------
