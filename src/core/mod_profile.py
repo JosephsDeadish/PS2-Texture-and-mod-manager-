@@ -77,18 +77,22 @@ class ModProfile:
     load_order:
         Per-serial load order: ``{serial: [pack_id, …]}``.
         Items are ordered from lowest priority (index 0) to highest.
+    priorities:
+        Optional saved global deployment priorities: ``{mod_id: integer}``.
     """
 
     name: str
     description: str = ""
     enabled_mods: List[str] = field(default_factory=list)
     load_order: Dict[str, List[str]] = field(default_factory=dict)
+    priorities: Dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
             "description": self.description,
             "enabled_mods": list(self.enabled_mods),
             "load_order": {k: list(v) for k, v in self.load_order.items()},
+            "priorities": dict(self.priorities),
         }
 
     @classmethod
@@ -99,12 +103,19 @@ class ModProfile:
         lo = data.get("load_order", {})
         if not isinstance(lo, dict):
             lo = {}
+        priorities = data.get("priorities", {})
+        if not isinstance(priorities, dict):
+            priorities = {}
         return cls(
             name=name,
             description=str(data.get("description", "")),
             enabled_mods=list(dict.fromkeys(str(x) for x in enabled)),
             load_order={k: [str(x) for x in v] for k, v in lo.items()
                         if isinstance(v, list)},
+            priorities={
+                mod_id: priority for mod_id, priority in priorities.items()
+                if isinstance(mod_id, str) and mod_id and type(priority) is int
+            },
         )
 
     def is_mod_enabled(self, mod_id: str) -> bool:
@@ -135,6 +146,7 @@ class ModProfile:
                     lo.remove(mod_id)
                     if not lo:
                         del self.load_order[serial]
+            self.priorities.pop(mod_id, None)
             return True
         return False
 
@@ -166,6 +178,12 @@ class ModProfile:
         remapped_enabled = [mapping.get(mid, mid) for mid in self.enabled_mods]
         if len(set(remapped_enabled)) != len(remapped_enabled):
             raise ValueError("A mapping would collide with another mod already in the profile")
+        remapped_priorities = {
+            mapping.get(mod_id, mod_id): priority
+            for mod_id, priority in self.priorities.items()
+        }
+        if len(remapped_priorities) != len(self.priorities):
+            raise ValueError("A mapping would collide with another saved mod priority")
         changed = sum(
             1 for mod_id in self.enabled_mods
             if mod_id in mapping and mapping[mod_id] != mod_id
@@ -175,11 +193,24 @@ class ModProfile:
             serial: list(dict.fromkeys(mapping.get(mid, mid) for mid in order))
             for serial, order in self.load_order.items()
         }
+        self.priorities = remapped_priorities
         return changed
 
     def get_load_order(self, serial: str) -> List[str]:
         """Return the load order for *serial* (copy, or ``[]`` if unset)."""
         return list(self.load_order.get(serial, []))
+
+    def set_priority(self, mod_id: str, priority: int) -> None:
+        """Save a deployment priority for one mod in this profile."""
+        if not isinstance(mod_id, str) or not mod_id:
+            raise ValueError("Mod ID must be a non-empty string")
+        if type(priority) is not int:
+            raise ValueError("Mod priority must be an integer")
+        self.priorities[mod_id] = priority
+
+    def get_priority(self, mod_id: str) -> Optional[int]:
+        """Return the saved deployment priority, or ``None`` if not captured."""
+        return self.priorities.get(mod_id)
 
 
 def map_unmatched_profile_mods(
@@ -268,6 +299,13 @@ class ModProfileManager:
                     not isinstance(value, list) for value in order.values()
                 ):
                     raise ValueError(f"profile {pname!r} has an invalid load order")
+                priorities = pdata.get("priorities", {})
+                if not isinstance(priorities, dict) or any(
+                    not isinstance(mod_id, str) or not mod_id
+                    or type(priority) is not int
+                    for mod_id, priority in priorities.items()
+                ):
+                    raise ValueError(f"profile {pname!r} has invalid mod priorities")
                 loaded[pname] = ModProfile.from_dict(pname, pdata)
             active = raw.get("active_profile")
             if active is not None and not isinstance(active, str):
@@ -360,6 +398,7 @@ class ModProfileManager:
         description = data.get("description", "")
         enabled = data.get("enabled_mods", [])
         load_order = data.get("load_order", {})
+        priorities = data.get("priorities", {})
         if not isinstance(name, str) or not name.strip():
             raise ValueError("Profile name must be a non-empty string")
         if not isinstance(description, str):
@@ -372,6 +411,12 @@ class ModProfileManager:
             for serial, order in load_order.items()
         ):
             raise ValueError("Load order must map serials to lists of non-empty string IDs")
+        if not isinstance(priorities, dict) or any(
+            not isinstance(mod_id, str) or not mod_id
+            or type(priority) is not int
+            for mod_id, priority in priorities.items()
+        ):
+            raise ValueError("Priorities must map non-empty mod IDs to integer priorities")
         name = name.strip()
         if name in self._profiles:
             raise ValueError(f"Profile already exists: {name!r}")
@@ -379,6 +424,7 @@ class ModProfileManager:
             "description": description,
             "enabled_mods": enabled,
             "load_order": load_order,
+            "priorities": priorities,
         })
         self._profiles[name] = profile
         return profile
@@ -543,6 +589,7 @@ class ModProfileManager:
             description=source.description,
             enabled_mods=list(source.enabled_mods),
             load_order={k: list(v) for k, v in source.load_order.items()},
+            priorities=dict(source.priorities),
         )
         self._profiles[new_name] = clone
         return clone

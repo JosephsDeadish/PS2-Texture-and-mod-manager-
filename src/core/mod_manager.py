@@ -1513,6 +1513,48 @@ class ModManager:
             raise
         return self._reconcile_deployment([mod], config)
 
+    @_deployment_operation
+    def set_priorities_many(
+        self, priorities: Dict[str, int], config=None,
+    ) -> Tuple[int, List[str]]:
+        """Persist a group of priorities and reconcile affected deployment types once."""
+        if not isinstance(priorities, dict) or any(
+            not isinstance(mod_id, str) or not mod_id
+            or type(priority) is not int
+            for mod_id, priority in priorities.items()
+        ):
+            raise ValueError("Priorities must map non-empty mod IDs to integer priorities")
+
+        mods_by_id = {mod.id: mod for mod in self.db.all()}
+        selected = [
+            (mods_by_id[mod_id], priority)
+            for mod_id, priority in priorities.items()
+            if mod_id in mods_by_id
+        ]
+        warnings = [
+            f"Mod not found while applying profile priority: {mod_id}"
+            for mod_id in priorities if mod_id not in mods_by_id
+        ]
+        if not selected:
+            return 0, warnings
+
+        changed = [(mod, priority) for mod, priority in selected if mod.priority != priority]
+        if changed:
+            previous = {mod.id: mod.priority for mod, _priority in changed}
+            for mod, priority in changed:
+                mod.priority = priority
+            try:
+                self.db.save()
+            except Exception:
+                for mod, _priority in changed:
+                    mod.priority = previous[mod.id]
+                raise
+
+        count, notices = self._reconcile_deployment(
+            [mod for mod, _priority in selected], config,
+        )
+        return count, list(dict.fromkeys(warnings + notices))
+
     # ------------------------------------------------------------------
     # Metadata update
     # ------------------------------------------------------------------

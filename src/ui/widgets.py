@@ -5589,7 +5589,7 @@ class ModProfilesDialog(QDialog):
         header = QLabel(
             "Save your current mod configuration as a named profile, or switch "
             "between saved profiles. Applying changes enabled mods across the whole "
-            "library, not just the current game. Priorities are unchanged; "
+            "library, not just the current game, and restores saved mod priorities; "
             "live memory-card files are never copied or removed."
         )
         header.setWordWrap(True)
@@ -5761,6 +5761,33 @@ class ModProfilesDialog(QDialog):
         to_disable = [mod for mod in mods.values() if mod.id not in enabled and mod.enabled]
         return mods, available, missing, to_enable, to_disable
 
+    def _profile_priority_preview(self, profile):
+        priorities = getattr(profile, "priorities", {})
+        db = self.__dict__.get("_db")
+        if db is None:
+            return [], set(priorities)
+        mods = {mod.id: mod for mod in db.all()}
+        changes = [
+            (mods[mod_id], priority)
+            for mod_id, priority in priorities.items()
+            if mod_id in mods and getattr(mods[mod_id], "priority", 0) != priority
+        ]
+        missing = set(priorities).difference(mods)
+        return changes, missing
+
+    @staticmethod
+    def _profile_priority_names(changes, limit=5):
+        labels = [
+            f"{mod.name or mod.id} [{mod.id}]: "
+            f"{getattr(mod, 'priority', 0)} → {priority}"
+            for mod, priority in changes
+        ]
+        if not labels:
+            return "none"
+        if len(labels) > limit:
+            return f"{'; '.join(labels[:limit])}; and {len(labels) - limit} more"
+        return "; ".join(labels)
+
     @staticmethod
     def _profile_mod_names(mods, limit=5):
         names = [
@@ -5823,9 +5850,18 @@ class ModProfilesDialog(QDialog):
                     f"{ModProfilesDialog._profile_mod_names(to_enable)}.",
                     f"Will disable {len(to_disable)}: "
                     f"{ModProfilesDialog._profile_mod_names(to_disable)}.",
-                    "Scope: all installed mods. Priorities are unchanged.",
+                    "Scope: all installed mods.",
                     "Save-file flags only: live memory cards are never copied or removed.",
                 ))
+                priority_changes, missing_priorities = self._profile_priority_preview(profile)
+                lines.extend((
+                    f"Priority changes: {len(priority_changes)}; "
+                    f"{len(missing_priorities)} saved priority target(s) missing.",
+                    f"Will change priorities: "
+                    f"{ModProfilesDialog._profile_priority_names(priority_changes)}.",
+                ))
+                if getattr(profile, "priorities", {}) and not priority_changes:
+                    lines.append("Saved priorities already match installed mods.")
                 if not to_enable and not to_disable:
                     lines.append("Enabled states already match this profile.")
                 if self._config is None:
@@ -5856,7 +5892,8 @@ class ModProfilesDialog(QDialog):
         if existing:
             reply = QMessageBox.question(
                 self, "Overwrite Profile",
-                f"<p>Replace the saved enabled-mod list for '{escape(name)}' with the current state?</p>",
+                f"<p>Replace the saved enabled mods and deployment priorities for "
+                f"'{escape(name)}' with the current state?</p>",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -5873,14 +5910,21 @@ class ModProfilesDialog(QDialog):
         # Snapshot the current mod enable state
         all_mods = self._db.all()
         enabled_ids = [m.id for m in all_mods if m.enabled]
+        priorities = {
+            mod.id: mod.priority for mod in all_mods
+            if isinstance(getattr(mod, "priority", None), int)
+            and not isinstance(mod.priority, bool)
+        }
 
         def update(manager):
             if manager.get_profile(name):
                 profile = manager.get_profile(name)
                 profile.enabled_mods = enabled_ids
                 profile.description = desc.strip()
+                profile.priorities = priorities
             else:
                 manager.create_profile(name, description=desc.strip(), enabled_mods=enabled_ids)
+                manager.get_profile(name).priorities = priorities
             manager.set_active(name)
         self._persist_profiles(update, name, f"Saved profile '{name}'.")
 
@@ -5975,6 +6019,7 @@ class ModProfilesDialog(QDialog):
             return
 
         mods, available, missing, to_enable, to_disable = self._profile_preview(profile)
+        priority_changes, missing_priorities = self._profile_priority_preview(profile)
         reply = QMessageBox.question(
             self,
             "Apply Profile",
@@ -5983,8 +6028,11 @@ class ModProfilesDialog(QDialog):
             f"{escape(ModProfilesDialog._profile_mod_names(to_enable))}.<br>"
             f"Disable {len(to_disable)}: "
             f"{escape(ModProfilesDialog._profile_mod_names(to_disable))}.<br>"
-            f"{len(missing)} saved mod(s) are missing and will be skipped.</p>"
-            + ("Configured PCSX2 folders will be updated. Priorities are unchanged. "
+            f"Restore {len(priority_changes)} priorities: "
+            f"{escape(ModProfilesDialog._profile_priority_names(priority_changes))}.<br>"
+            f"{len(missing)} enabled mod(s) and {len(missing_priorities)} priority target(s) "
+            f"are missing and will be skipped.</p>"
+            + ("Configured PCSX2 folders will be updated for affected content. "
                "Live memory cards are never copied or removed."
                if self._config is not None else "No deployment configuration supplied; disabling content is refused."),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -6000,6 +6048,13 @@ class ModProfilesDialog(QDialog):
             _count, warnings = manager.set_enabled_many(
                 {mid: mid in available for mid in mods}, self._config,
             )
+            priority_warnings = []
+            profile_priorities = getattr(profile, "priorities", {})
+            if profile_priorities:
+                _priority_count, priority_warnings = manager.set_priorities_many(
+                    profile_priorities, self._config,
+                )
+                warnings = list(dict.fromkeys(warnings + priority_warnings))
         except Exception as exc:
             logger.warning("Could not apply profile %s: %s", name, exc)
             self._status_lbl.setText("Profile application stopped. Some mods may have changed; review their state.")

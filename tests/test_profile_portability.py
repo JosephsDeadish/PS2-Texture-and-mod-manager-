@@ -126,6 +126,7 @@ class ProfilePortabilityTests(unittest.TestCase):
             enabled_mods=["mod-a", "mod-b"],
         )
         profile.set_load_order("SLUS-00001", ["mod-a", "mod-b"])
+        profile.set_priority("mod-a", 12)
         self.manager.set_active(profile.name)
         export = self.root / "portable.ps2profile.json"
         self.manager.export_profile(profile.name, str(export))
@@ -136,7 +137,41 @@ class ProfilePortabilityTests(unittest.TestCase):
         self.assertEqual(imported.description, "Portable setup")
         self.assertEqual(imported.enabled_mods, ["mod-a", "mod-b"])
         self.assertEqual(imported.get_load_order("SLUS-00001"), ["mod-a", "mod-b"])
+        self.assertEqual(imported.get_priority("mod-a"), 12)
         self.assertIsNone(imported_manager.get_active())
+
+    def test_priority_snapshots_round_trip_duplicate_and_remap(self):
+        profile = self.manager.create_profile("HD", enabled_mods=["source", "other"])
+        profile.set_priority("source", 25)
+        profile.set_priority("other", -3)
+        clone = self.manager.duplicate_profile("HD", "Copy")
+        self.assertEqual(clone.priorities, {"source": 25, "other": -3})
+
+        self.assertEqual(clone.remap_mod_ids({"source": "local"}), 1)
+        self.assertEqual(clone.priorities, {"local": 25, "other": -3})
+        clone.remove_mod("local")
+        self.assertEqual(clone.priorities, {"other": -3})
+
+        self.manager.save()
+        loaded = ModProfileManager(str(self.root / "profiles.json"))
+        self.assertEqual(loaded.get_profile("HD").get_priority("source"), 25)
+
+    def test_invalid_priorities_are_rejected_without_overwriting_profiles(self):
+        for priorities in ([], {"mod": True}, {"": 4}, {"mod": "high"}):
+            with self.subTest(priorities=priorities):
+                source = self.root / "invalid.json"
+                source.write_text(json.dumps({
+                    "format": "ps2-mod-manager-profile",
+                    "version": 1,
+                    "profile": {
+                        "name": "Bad", "description": "",
+                        "enabled_mods": [], "load_order": {},
+                        "priorities": priorities,
+                    },
+                }), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Priorities"):
+                    self.manager.import_profile(str(source))
+                self.assertEqual(self.manager.list_profiles(), [])
 
     def test_export_refuses_to_overwrite_existing_file(self):
         self.manager.create_profile("HD")
