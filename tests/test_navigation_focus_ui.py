@@ -178,9 +178,14 @@ class NavigationFocusUiTests(unittest.TestCase):
              patch.object(main_window, "ModDatabase"), \
              patch.object(main_window.MainWindow, "_check_first_run"), \
              patch.object(main_window.MainWindow, "_maybe_start_update_checker"), \
-             patch.object(main_window.MainWindow, "_activate_nav") as activate:
+             patch.object(main_window.MainWindow, "_activate_nav") as activate, \
+             patch(
+                 "src.core.deployment_transaction.list_deployment_transactions",
+                 return_value=([{"status": "in_progress"}], ""),
+             ):
             window = main_window.MainWindow(AppConfig())
             self.addCleanup(window.close)
+            self.assertIn("1 deployment transaction", window._status_bar.currentMessage())
             window.setMinimumSize(400, 200)
             window.resize(400, 240)
             window.show()

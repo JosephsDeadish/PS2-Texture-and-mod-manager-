@@ -12,6 +12,7 @@ from src.core import mod_manager
 from src.core.deployment_transaction import (
     DeploymentTransaction,
     _ACTIVE_TRANSACTION,
+    _prune_completed_transactions,
     list_deployment_transactions,
     recover_deployment_transaction,
 )
@@ -180,7 +181,46 @@ class DeploymentTransactionTests(unittest.TestCase):
         summaries = self._transaction_summaries()
         self.assertEqual(summaries[0]["status"], "completed")
         self.assertIn(str(self.target / "one.dds"), summaries[0]["files"])
+        self.assertEqual(summaries[0]["recovery_copies"], 0)
+        self.assertFalse(any(
+            item.name.startswith(("file-", "metadata-"))
+            for item in Path(summaries[0]["path"]).iterdir()
+        ))
         self.assertIn("already completed", recover_deployment_transaction(summaries[0]["path"]))
+
+    def test_completed_journal_retention_preserves_unfinished_recovery_records(self):
+        root = self.root / "deployment-transactions"
+        root.mkdir()
+        for index in range(102):
+            directory = root / f"transaction-{index:03d}"
+            directory.mkdir()
+            (directory / "manifest.json").write_text(json.dumps({
+                "version": 1,
+                "id": directory.name,
+                "status": "completed",
+                "files": {},
+                "metadata": {},
+                "allowed_roots": [],
+            }))
+        unfinished = root / "transaction-unfinished"
+        unfinished.mkdir()
+        (unfinished / "manifest.json").write_text(json.dumps({
+            "version": 1,
+            "id": unfinished.name,
+            "status": "recovery_required",
+            "files": {},
+            "metadata": {},
+            "allowed_roots": [],
+        }))
+
+        _prune_completed_transactions(root, keep=100)
+
+        retained = list(root.iterdir())
+        self.assertEqual(sum(
+            json.loads((path / "manifest.json").read_text())["status"] == "completed"
+            for path in retained
+        ), 100)
+        self.assertTrue(unfinished.exists())
 
 
 if __name__ == "__main__":

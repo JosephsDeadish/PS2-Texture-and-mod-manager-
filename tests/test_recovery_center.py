@@ -431,6 +431,7 @@ class RecoveryCenterQtTests(unittest.TestCase):
             target = root / "textures"
             target.mkdir()
             destination = target / "replacement.dds"
+            destination.write_bytes(b"old")
             database_patch = patch.object(config_manager, "MODS_DB_FILE", db_path)
             database_patch.start()
             self.addCleanup(database_patch.stop)
@@ -453,13 +454,17 @@ class RecoveryCenterQtTests(unittest.TestCase):
             self.assertEqual(dialog._deployment_list.count(), 1)
             dialog._deployment_list.setCurrentRow(0)
             self.assertIn("in_progress", dialog._deployment_details.toPlainText())
+            self.assertIn(
+                "Recovery copies available: 1",
+                dialog._deployment_details.toPlainText(),
+            )
             self.assertTrue(dialog._deployment_rollback.isEnabled())
             with patch.object(
                 QMessageBox, "exec", return_value=QMessageBox.StandardButton.Yes,
             ):
                 dialog._deployment_rollback.click()
                 self.wait_ready(dialog)
-            self.assertFalse(destination.exists())
+            self.assertEqual(destination.read_bytes(), b"old")
             self.assertIn("rolled back", dialog._status.text().lower())
             self.assertEqual(dialog._deployment_list.count(), 1)
             self.assertIn("rolled_back", dialog._deployment_list.item(0).text())
