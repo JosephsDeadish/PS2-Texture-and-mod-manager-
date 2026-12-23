@@ -33,6 +33,8 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import QApplication, QLabel, QSplashScreen, QWidget
 
+from src.core.app_info import APP_NAME
+
 logger = logging.getLogger(__name__)
 
 
@@ -55,6 +57,7 @@ class SplashWidget(QWidget):
 
     def __init__(self):
         super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.SplashScreen)
+        self.setWindowTitle(f"{APP_NAME} - Starting")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setFixedSize(480, 320)
 

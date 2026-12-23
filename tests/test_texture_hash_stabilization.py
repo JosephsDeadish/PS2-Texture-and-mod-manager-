@@ -84,7 +84,36 @@ class TextureHashStabilizationTests(unittest.TestCase):
         again = TextureHashDB(str(self.path))
         self.assertEqual(again.find_duplicates(), [])
         self.assertFalse(again.find_overwrite_conflicts()[0].is_duplicate_content)
-        self.assertEqual(json.loads(self.path.read_text())["version"], 1)
+        self.assertEqual(json.loads(self.path.read_text())["version"], 2)
+
+    def test_missing_version_is_loaded_as_legacy_v1(self):
+        self.path.write_text(json.dumps({
+            "entries": [{
+                "texture_id": "broken.png",
+                "pack_id": "legacy",
+                "file_path": "/missing/broken.png",
+                "content_hash": EMPTY_HASH,
+                "size_bytes": 0,
+                "broken": True,
+            }],
+        }), encoding="utf-8")
+
+        db = TextureHashDB(str(self.path))
+
+        self.assertEqual(db.all_entries()[0].content_hash, "")
+
+    def test_unsupported_versions_are_not_overwritten(self):
+        for version in (3, True, "2", -1):
+            with self.subTest(version=version):
+                original = json.dumps({"version": version, "entries": []}).encode("utf-8")
+                self.path.write_bytes(original)
+                with self.assertLogs("src.core.texture_hash_db", level="WARNING"):
+                    db = TextureHashDB(str(self.path))
+
+                with self.assertRaises(RuntimeError):
+                    db.save()
+
+                self.assertEqual(self.path.read_bytes(), original)
 
     def test_unreadable_store_is_not_overwritten(self):
         self.path.write_text("original", encoding="utf-8")

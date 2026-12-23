@@ -10,6 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication, QLabel, QLineEdit, QScrollArea
 
+from src.core.app_info import APP_NAME
 from src.models.mod import AppConfig
 
 
@@ -33,6 +34,23 @@ class SetupProgressUiTests(unittest.TestCase):
             sys.modules.pop(name, None)
             if module is not None:
                 sys.modules[name] = module
+
+    def test_splash_has_distinct_starting_title_and_splash_window_type(self):
+        from PyQt6.QtCore import Qt
+        from src.ui.splash import create_splash, destroy_splash
+
+        old_name = self.app.applicationName()
+        self.addCleanup(self.app.setApplicationName, old_name)
+        self.app.setApplicationName(APP_NAME)
+        splash = create_splash()
+        self.addCleanup(destroy_splash, splash)
+        self.assertTrue(splash.isVisible())
+        self.assertTrue(splash.windowTitle().strip())
+        self.assertNotEqual(splash.windowTitle(), APP_NAME)
+        self.assertIn("starting", splash.windowTitle().lower())
+        self.assertEqual(splash.windowType(), Qt.WindowType.SplashScreen)
+        splash.set_message("Building interface…", 0.65)
+        self.assertNotEqual(splash.windowTitle(), APP_NAME)
 
     def test_small_wizard_pages_scroll_and_navigation_stays_visible(self):
         wizard = self.SetupWizard(AppConfig())

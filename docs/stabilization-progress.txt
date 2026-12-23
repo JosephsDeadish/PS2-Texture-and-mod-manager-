@@ -553,3 +553,117 @@ its packaged GUI smoke test: the main window appeared responsive, but the
 process did not exit after the close request. This is not a successful build
 artifact or verification of the current code. Its failed-job logs were
 inspected; no speculative Windows-only workaround was applied.
+
+Combined-branch reconciliation and current verification
+=======================================================
+Publication discovered concurrent changes on this same branch. The failed
+automatic rebase was automatically aborted; no rebase state was discarded.
+A true merge was completed as b63ae37de1d3f35bd614a66384738c98fdd93501:
+  parent 1: 655761a9e247d6de3936a7667c91f2274d4e61b3
+  parent 2: 22e172ae3bfdb0dabe205382b098d6bbd01eb182
+Both sets of commits and regression suites were preserved, rather than
+overwriting the remote branch or choosing one complete implementation.
+
+Combined functionality supersedes the older tranche descriptions above:
+- Normalization inventories/plans first, stages copies before publication,
+  preserves supplements and sources, and rolls back interrupted publication.
+  An uncertain rollback retains staging without successful registration.
+- Deployment operations use process-local exclusion, not a crash-transactional
+  deployment journal or cross-process lock.
+- Archive preflight combines portable-name/collision checks, member/size caps
+  and staging/publication disk estimates.
+- Downloads combine per-run cancellation with process-local canonical output
+  reservations. HTTP resume and cross-process coordination remain absent.
+- One Recovery Center combines bounded diagnostics with explicit original-ZIP
+  selection and default-No guarded Linux rollback. Windows remains inspection/
+  manual recovery only. No snapshots are deleted automatically.
+- Texture JSON writes version 2, reads legacy version 1 conservatively, and
+  retains optional hash_verified metadata. Unknown content is not a verified
+  duplicate. Index ingestion is append-only; detached pack queries preserve
+  the legacy texture-group ordering without sorting growing buckets per insert.
+- Exclusive memory-card creation, filename guards, honest blank-filesystem
+  warnings, load-order synchronization, modern PCSX2 default directories and
+  the requested main creator link are all retained.
+- A final narrowly scoped guard rejects unsupported/malformed texture-index
+  versions before loading so a later save cannot silently downgrade the store.
+  Existing malformed-store write protection preserves the original bytes.
+
+Merge validation received so far:
+  Texture import: 42 tests passed; deployment/compatibility: 8 passed.
+  Archive stabilization: 14 passed; preflight: 12 passed.
+  Download operations: 7 passed, 1 case-sensitive-platform skip.
+  Recovery Center: 15 real-Qt tests passed, zero skips.
+  Backup/browser/restore: 112 tests passed, zero skips.
+Combined full-suite, isolated-widget and fresh benchmark results follow when
+the responsible implementation agents finish; pre-merge counts above are not
+silently reused as validation of the merged tree.
+
+Security and hosted verification:
+  Secret scanning of all merged files reported no secrets.
+  Final merged CodeQL request: BUDGET EXHAUSTED; no analysis started, and the
+  tool expressly prohibited retries. The parallel branch's reported zero-alert
+  pre-merge analysis above is NOT a CodeQL result for this combined tree.
+  Read-only merge review completed; its accepted archive finding is fixed
+  and independently validated below. No remaining must-fix merge issue reported.
+  Hosted matrix requested successfully for merge b63ae37:
+    https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/actions/runs/51391210501
+  Hosted Windows packaging requested successfully for merge b63ae37:
+    https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/actions/runs/51391203214
+  These requests supersede the older action_required runs; the first Windows
+  run failed shutdown verification as detailed below.
+  Follow-up commits must be distinguished from the exact tested/build SHA.
+
+Final merged hash benchmark (Python 3.12.3, Linux x86_64)
+------------------------------------------------------
+Existing benchmark CLI, three samples each against b118e722 and the merged
+working tree. Fixture: 100,000 synthetic index entries, 1,000 pack IDs,
+100 cross-pack texture identifiers, 1,000 synthetic ModInfo records and
+5,000 deployment metadata records; zero real texture files scanned.
+The benchmark asserts 100 entries per pack, 100 conflicts and 100 removals.
+ModInfo/deployment fixtures are metadata, NOT a fully registered/deployed
+1,000-mod library or end-to-end startup/render/deployment benchmark.
+
+Median seconds, baseline -> merged:
+  JSON load:                0.509121 -> 0.650510
+  1,000 pack queries:       8.383350 -> 0.040062
+  Conflict query:           0.018076 -> 0.029804
+  Remove one 100-file pack: 0.063330 -> 0.000213
+  JSON save:                0.707482 -> 0.795925
+Pack lookup improves approximately 209x and removal approximately 298x in
+this workload; loading, conflict queries and saving are slower. No overall
+application-startup improvement is claimed.
+
+Tracemalloc current/peak on load, MiB:
+  baseline: 65.381121 / 92.844313
+  merged:   73.729326 / 122.085678
+Additional indexes cost memory. These are Python-allocation measurements,
+not total application memory. Observed process RSS before/after, MiB:
+baseline 30.304688/139.136719; merged 265.425781/308.531250. Allocation history
+differs between observations, so absolute RSS values are not an isolated
+baseline-versus-merged application-memory comparison.
+
+Post-merge review and focused follow-up
+--------------------------------------
+Review caught overly strict repeated-directory preflight across named
+multipart ZIPs. Exact same-spelling directory entries are now shareable;
+duplicate files, case aliases and file/directory conflicts remain rejected.
+Owner validation: archive stabilization 16 passed, preflight 12 passed,
+multipart safety 1 passed. Hash/card focused validation: 33 passed, including
+the future/malformed-version write guard. One stale test expecting JSON v1
+was updated to the actual v2 format; its migration assertions are preserved.
+Reviewer withdrew the hash-order concern after baseline comparison confirmed
+that grouped texture-ID order, not original ingestion order, is the existing
+public API contract.
+
+Windows build 51391203214 compiled and produced a ZIP but FAILED packaged
+GUI shutdown verification. Logs show the initial target HWND differs from
+the later responsive main HWND, both presented as "PS2 Mod Manager". Source
+inspection found an untitled startup splash preceding synchronous main-window
+construction. A distinct descriptive splash title is being validated to
+prevent confusing startup UI with a ready main window; this is not yet a
+verified Windows fix. No successful Windows artifact is available from this
+run, and assets/database/core workflows are not verified by compilation alone.
+The distinct splash title and its regression inside CI's existing isolated
+SetupProgressUiTests class now pass all 7 exact-class real-Qt tests. The main
+window title and readiness/close requirements were not changed or weakened.
+Additional staging disk/IO during import is a deliberate preservation cost.

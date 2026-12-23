@@ -212,6 +212,44 @@ class ArchiveStabilizationTests(unittest.TestCase):
         self.assertEqual((destination / "keep.txt").read_bytes(), b"installed")
         self.assertEqual({item.name for item in destination.iterdir()}, {"keep.txt"})
 
+    def test_named_multipart_parts_can_share_an_identical_directory_entry(self):
+        first = self.root / "Shared_Part1.zip"
+        second = self.root / "Shared_Part2.zip"
+        with zipfile.ZipFile(first, "w") as archive:
+            archive.writestr("Pack/", b"")
+            archive.writestr("Pack/first.png", b"first")
+        with zipfile.ZipFile(second, "w") as archive:
+            archive.writestr("Pack/", b"")
+            archive.writestr("Pack/second.png", b"second")
+        destination = self.root / "shared-out"
+
+        extracted = extract_archive(str(first), str(destination))
+
+        self.assertEqual(extracted, ["Pack/first.png", "Pack/second.png"])
+        self.assertEqual((destination / "Pack/first.png").read_bytes(), b"first")
+        self.assertEqual((destination / "Pack/second.png").read_bytes(), b"second")
+
+    def test_named_multipart_rejects_directory_case_alias_and_file_conflicts(self):
+        for label, second_members in (
+            ("case", (("pack/", b""), ("pack/second.png", b"second"))),
+            ("file", (("Pack", b"not a directory"),)),
+        ):
+            with self.subTest(conflict=label):
+                first = self.root / f"Conflict-{label}_Part1.zip"
+                second = self.root / f"Conflict-{label}_Part2.zip"
+                with zipfile.ZipFile(first, "w") as archive:
+                    archive.writestr("Pack/", b"")
+                    archive.writestr("Pack/first.png", b"first")
+                with zipfile.ZipFile(second, "w") as archive:
+                    for name, content in second_members:
+                        archive.writestr(name, content)
+                destination = self.root / f"conflict-{label}-out"
+
+                with self.assertRaises(ArchiveError):
+                    extract_archive(str(first), str(destination))
+
+                self.assertEqual(list(destination.iterdir()), [])
+
 
 class DownloaderStabilizationTests(unittest.TestCase):
     def setUp(self):

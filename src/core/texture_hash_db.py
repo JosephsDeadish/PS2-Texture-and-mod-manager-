@@ -200,6 +200,8 @@ class TextureHashDB:
             if not isinstance(raw, dict) or not isinstance(raw.get("entries"), list):
                 raise ValueError("expected an object containing an entries list")
             version = raw.get("version", 1)
+            if type(version) is not int or version not in (1, self._VERSION):
+                raise ValueError(f"unsupported texture hash DB version: {version!r}")
             entries = []
             for rec in raw["entries"]:
                 if not isinstance(rec, dict):

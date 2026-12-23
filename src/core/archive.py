@@ -878,10 +878,17 @@ def _preflight_member_entries(
                 )
             spellings[prefix_key] = spelling
 
-        if key in destinations:
+        existing = destinations.get(key)
+        if existing is not None:
+            if (
+                is_dir
+                and existing[1]
+                and spellings.get(key) == components
+            ):
+                continue
             raise ArchiveError(
                 f"Archive contains duplicate member destination: {member_name!r} "
-                f"(also {destinations[key][0]!r})"
+                f"(also {existing[0]!r})"
             )
         for index in range(1, len(key)):
             parent_key = key[:index]
