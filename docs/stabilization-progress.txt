@@ -1143,3 +1143,39 @@ The initial local full-suite attempt before installing the declared packages
 and Qt runtime failed while importing PyQt6 (`libEGL.so.1` unavailable); it is
 not counted as a failure against application behavior. The subsequent complete
 run above passed.
+
+Profile priority snapshots and dialog verification (72f8cad)
+-------------------------------------------------------------
+Added optional per-mod deployment priorities to profile JSON while continuing
+to load existing version-1 profiles that omit the field. Saving/overwriting a
+profile now captures installed priorities; the details pane and apply
+confirmation show named changes and missing priority targets. Applying restores
+enabled states and priorities in batches. The manager persists changed
+priorities before reconciling affected deployments and restores in-memory
+values if persistence fails. Explicit portable-profile ID mapping now includes
+priority-only and load-order-only mod references; removing a profile mod clears
+all of its saved references even when it is not enabled.
+
+Real Qt verification exposed stale `dialog_layout`/`scroll` references at the
+end of the profile dialog builder, which prevented the dialog from opening.
+Removed the stale statements and added a real-Qt construction regression.
+Captured the updated profile-priority workspace:
+https://github.com/user-attachments/assets/6617aa5d-2c28-4bf0-86ac-5682d39c1d4d
+
+Validation:
+- Focused profile portability, managed deployment, and dialog workflow tests:
+  66 passed.
+- Complete post-change discovery: 4,646 tests passed, 5 skipped, in 170.864
+  seconds. Used the declared `requirements.txt` packages and a temporary,
+  non-repository extraction of Ubuntu's `libegl1` because system package
+  installation was not permitted in this runner.
+- CodeQL: zero Python alerts; Actions analysis was skipped because there were
+  no Actions changes since the prior analysis. Secret scan: no findings.
+- No benchmark or Windows executable was produced. Hosted Windows verification
+  remains blocked by approval/runner availability; no Windows runtime pass or
+  downloadable build is claimed.
+
+Commits for this tranche: 9ecea87, 456a9c0, 559c42b, 72f8cad.
+Other roadmap items—including deployment recovery/ownership, the texture
+gallery and comparison tools, resumable downloads, and hosted Windows release
+verification—remain outstanding and are not represented as complete here.
