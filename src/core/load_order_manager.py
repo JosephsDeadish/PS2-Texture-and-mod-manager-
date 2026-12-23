@@ -51,6 +51,7 @@ Public API::
 
 from __future__ import annotations
 
+import errno
 import logging
 import json
 import os
@@ -60,6 +61,28 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
+
+def _sync_directory(path: Path) -> None:
+    """Persist directory entries where POSIX directory fsync is supported."""
+    if os.name != "posix":
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        unsupported = {
+            errno.EINVAL,
+            getattr(errno, "ENOTSUP", errno.EINVAL),
+            getattr(errno, "EOPNOTSUPP", errno.EINVAL),
+            getattr(errno, "ENOSYS", errno.EINVAL),
+        }
+        if exc.errno not in unsupported:
+            raise
+        logger.warning("Directory sync is not supported for %s: %s", path, exc)
 
 
 class LoadOrderManager:
@@ -156,7 +179,7 @@ class LoadOrderManager:
                 raise
 
     def save(self) -> None:
-        """Persist the current load orders to disk atomically."""
+        """Persist the current load orders atomically and sync them to disk."""
         payload = json.dumps(
             {"version": self._VERSION, "orders": self._orders},
             indent=2,
@@ -167,12 +190,24 @@ class LoadOrderManager:
             dir=str(self._path.parent),
             prefix=".loadorder_tmp_",
         )
+        replaced = False
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp, str(self._path))
+            replaced = True
             self._load_failed = False
+            _sync_directory(self._path.parent)
         except Exception as exc:
+            if replaced:
+                message = (
+                    f"Load-order file {self._path} was updated, but its directory "
+                    f"entry could not be confirmed durable: {exc}"
+                )
+                logger.error(message)
+                raise OSError(message) from exc
             logger.warning("Failed to save load-order file %s: %s", self._path, exc)
             try:
                 os.unlink(tmp)
