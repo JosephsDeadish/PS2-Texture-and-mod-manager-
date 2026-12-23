@@ -86,6 +86,68 @@ jobs:
           $appDir = Join-Path $root 'app'
           $homeDir = Join-Path $root 'home'
           $process = $null
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class SmokeWindowDiagnostics {
+              private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr param);
+              [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr param);
+              [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+              [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+              [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr hwnd);
+              [DllImport("user32.dll")] private static extern bool IsHungAppWindow(IntPtr hwnd);
+              [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+              [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int maxCount);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, StringBuilder text, int maxCount);
+              private static string Title(IntPtr hwnd) {
+                  var title = new StringBuilder(1024);
+                  GetWindowText(hwnd, title, title.Capacity);
+                  return title.ToString();
+              }
+              public static IntPtr FindMainWindow(uint processId) {
+                  IntPtr found = IntPtr.Zero;
+                  EnumWindows((hwnd, param) => {
+                      uint pid;
+                      GetWindowThreadProcessId(hwnd, out pid);
+                      if (pid == processId && IsWindowVisible(hwnd) &&
+                          IsWindowEnabled(hwnd) && !IsHungAppWindow(hwnd) &&
+                          Title(hwnd) == "PS2 Mod Manager") {
+                          found = hwnd;
+                          return false;
+                      }
+                      return true;
+                  }, IntPtr.Zero);
+                  return found;
+              }
+              public static bool CloseMainWindow(uint processId, IntPtr hwnd) {
+                  uint pid;
+                  GetWindowThreadProcessId(hwnd, out pid);
+                  if (hwnd == IntPtr.Zero || pid != processId ||
+                      !IsWindowVisible(hwnd) || !IsWindowEnabled(hwnd) ||
+                      IsHungAppWindow(hwnd) || Title(hwnd) != "PS2 Mod Manager") {
+                      return false;
+                  }
+                  return PostMessage(hwnd, 0x0010, IntPtr.Zero, IntPtr.Zero);
+              }
+              public static void Dump(uint processId) {
+                  EnumWindows((hwnd, param) => {
+                      uint pid;
+                      uint tid = GetWindowThreadProcessId(hwnd, out pid);
+                      if (pid != processId) return true;
+                      var title = new StringBuilder(1024);
+                      var name = new StringBuilder(256);
+                      GetWindowText(hwnd, title, title.Capacity);
+                      GetClassName(hwnd, name, name.Capacity);
+                      Console.WriteLine("Window: HWND={0} ThreadID={1} OwnerHWND={2} Visible={3} Enabled={4} Hung={5} Class='{6}' Title='{7}'",
+                          hwnd, tid, GetWindow(hwnd, 4), IsWindowVisible(hwnd), IsWindowEnabled(hwnd),
+                          IsHungAppWindow(hwnd), name, title);
+                      return true;
+                  }, IntPtr.Zero);
+              }
+          }
+          '@
           function Show-SmokeTimeoutDiagnostics($process, $targetHandle) {
             try {
               $process.Refresh()
@@ -104,38 +166,6 @@ jobs:
               } catch {
                 Write-Host "Process responsiveness or thread diagnostics unavailable: $($_.Exception.Message)"
               }
-              Add-Type -TypeDefinition @'
-          using System;
-          using System.Runtime.InteropServices;
-          using System.Text;
-          public static class SmokeWindowDiagnostics {
-              private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr param);
-              [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr param);
-              [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
-              [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
-              [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr hwnd);
-              [DllImport("user32.dll")] private static extern bool IsHungAppWindow(IntPtr hwnd);
-              [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hwnd, uint command);
-              [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int maxCount);
-              [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, StringBuilder text, int maxCount);
-
-              public static void Dump(uint processId) {
-                  EnumWindows((hwnd, param) => {
-                      uint pid;
-                      uint tid = GetWindowThreadProcessId(hwnd, out pid);
-                      if (pid != processId) return true;
-                      var title = new StringBuilder(1024);
-                      var name = new StringBuilder(256);
-                      GetWindowText(hwnd, title, title.Capacity);
-                      GetClassName(hwnd, name, name.Capacity);
-                      Console.WriteLine("Window: HWND={0} ThreadID={1} OwnerHWND={2} Visible={3} Enabled={4} Hung={5} Class='{6}' Title='{7}'",
-                          hwnd, tid, GetWindow(hwnd, 4), IsWindowVisible(hwnd), IsWindowEnabled(hwnd),
-                          IsHungAppWindow(hwnd), name, title);
-                      return true;
-                  }, IntPtr.Zero);
-              }
-          }
-          '@
               Write-Host 'Top-level windows belonging to the smoke process:'
               [SmokeWindowDiagnostics]::Dump([uint32]$process.Id)
             } catch {
@@ -175,16 +205,22 @@ jobs:
             $process = Start-Process -FilePath $exe -WorkingDirectory $appDir -PassThru
             $clock = [Diagnostics.Stopwatch]::StartNew()
             $visibleSince = $null
+            $candidateHandle = [IntPtr]::Zero
             while ($clock.Elapsed.TotalSeconds -lt 120) {
               if ($process.WaitForExit(250)) {
                 throw "Packaged EXE exited before the smoke test completed (exit code $($process.ExitCode))."
               }
-              $process.Refresh()
-              if ($process.MainWindowHandle -ne [IntPtr]::Zero -and
-                  $process.MainWindowTitle -eq 'PS2 Mod Manager') {
-                if ($null -eq $visibleSince) { $visibleSince = $clock.Elapsed }
+              $mainHandle = [SmokeWindowDiagnostics]::FindMainWindow([uint32]$process.Id)
+              if ($mainHandle -ne [IntPtr]::Zero) {
+                if ($mainHandle -ne $candidateHandle) {
+                  $candidateHandle = $mainHandle
+                  $visibleSince = $clock.Elapsed
+                } elseif ($null -eq $visibleSince) {
+                  $visibleSince = $clock.Elapsed
+                }
                 if (($clock.Elapsed - $visibleSince).TotalSeconds -ge 5) { break }
               } else {
+                $candidateHandle = [IntPtr]::Zero
                 $visibleSince = $null
               }
             }
@@ -193,9 +229,10 @@ jobs:
               Show-SmokeTimeoutDiagnostics $process ([IntPtr]::Zero)
               throw 'Timed out waiting for the packaged main window to remain visible.'
             }
-            $targetHandle = $process.MainWindowHandle
-            if (-not $process.CloseMainWindow()) {
-              throw 'Could not request the packaged main window to close.'
+            $targetHandle = [SmokeWindowDiagnostics]::FindMainWindow([uint32]$process.Id)
+            if ($targetHandle -eq [IntPtr]::Zero -or
+                -not [SmokeWindowDiagnostics]::CloseMainWindow([uint32]$process.Id, $targetHandle)) {
+              throw 'Could not post WM_CLOSE to the verified packaged main window.'
             }
             if (-not $process.WaitForExit(15000)) {
               Show-SmokeTimeoutDiagnostics $process $targetHandle

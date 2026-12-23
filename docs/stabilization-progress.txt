@@ -1112,3 +1112,21 @@ final merged-tree security analysis is claimed. Earlier 0-alert results apply
 only to their analyzed pre-merge snapshots. Full discovery, final security
 analysis and the approval-blocked cross-platform/Windows checks remain
 release blockers. No Windows artifact is available from this follow-up.
+
+Windows shutdown smoke follow-up (current worktree)
+--------------------------------------------------
+Inspected the failed Windows build 51391203214 job logs. It waited for a main
+window title, but `Process.CloseMainWindow()` later acted on a different cached
+HWND than the visible main window; timeout diagnostics showed the replacement
+main window was responsive and not hung. Updated the smoke test to enumerate
+visible, enabled, responsive top-level windows owned by the launched PID, require
+the exact main-window title and a stable HWND for five seconds, then revalidate
+that same HWND before posting WM_CLOSE. The existing 15-second process-exit
+assertion remains unchanged.
+
+Local validation: workflow YAML parsed, extracted PowerShell parsed, and the
+P/Invoke helper compiled under PowerShell 7. A Windows GUI execution has not
+been possible in this Linux worktree. Attempts to dispatch the hosted Windows
+build and CI from this session returned "Session suspended"; approval/hosted
+verification is still required. No Windows runtime pass or downloadable
+executable is claimed.
