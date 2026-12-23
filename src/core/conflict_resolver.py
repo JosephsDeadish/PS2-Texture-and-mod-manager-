@@ -42,7 +42,7 @@ import tempfile
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +55,9 @@ def _atomic_write_text(path: Path, text: str) -> None:
     _atomic_write_bytes(path, text.encode("utf-8"))
 
 
-def _atomic_write_bytes(path: Path, content: bytes) -> None:
+def _atomic_write_bytes(
+    path: Path, content: bytes, before_replace: Optional[Callable[[], None]] = None
+) -> Tuple[int, int]:
     """Replace a file only after its complete contents have been written."""
     mode = stat.S_IMODE(path.stat().st_mode)
     fd, temp_path = tempfile.mkstemp(
@@ -69,7 +71,11 @@ def _atomic_write_bytes(path: Path, content: bytes) -> None:
             stream.flush()
             os.chmod(temp_path, mode)
             os.fsync(stream.fileno())
+            info = os.fstat(stream.fileno())
+        if before_replace is not None:
+            before_replace()
         os.replace(temp_path, path)
+        return info.st_dev, info.st_ino
     except BaseException:
         try:
             os.unlink(temp_path)
@@ -289,34 +295,93 @@ def _remove_pnach_addresses(path: Path, addresses: Set[str]) -> Tuple[int, int]:
     return removed, remaining_patches
 
 
+def _is_regular_pnach_file(info: os.stat_result) -> bool:
+    return stat.S_ISREG(info.st_mode) and not (
+        getattr(info, "st_file_attributes", 0)
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    )
+
+
+def _pnach_snapshot(path: Path) -> Tuple[int, int, bytes]:
+    """Read a regular file without accepting a changed path or file identity."""
+    info = path.lstat()
+    if not _is_regular_pnach_file(info):
+        raise OSError(f"{path} is not a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags |= getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not _is_regular_pnach_file(opened) or (
+            opened.st_dev, opened.st_ino
+        ) != (info.st_dev, info.st_ino):
+            raise OSError(f"{path} changed while opening")
+        content = stream.read()
+        after = os.fstat(stream.fileno())
+    current = path.lstat()
+    if (
+        not _is_regular_pnach_file(current)
+        or not _is_regular_pnach_file(after)
+        or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+        or (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+        != (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)
+    ):
+        raise OSError(f"{path} changed while reading")
+    return info.st_dev, info.st_ino, content
+
+
+def _require_pnach_snapshot(path: Path, expected: Tuple[int, int, bytes]) -> None:
+    if _pnach_snapshot(path) != expected:
+        raise OSError(f"{path} changed since it was read")
+
+
 def _merge_pnach_files(keep_path: Path, remove_path: Path) -> Tuple[bool, str]:
-    """Append the complete source in order, then delete it after a successful write."""
+    """Append the source and delete it, checking snapshots at mutation boundaries.
+
+    These checks do not lock out other processes; narrow races remain.
+    """
     try:
-        keep_content = keep_path.read_bytes()
-        remove_content = remove_path.read_bytes()
+        keep_snapshot = _pnach_snapshot(keep_path)
+        remove_snapshot = _pnach_snapshot(remove_path)
+        if keep_snapshot[:2] == remove_snapshot[:2]:
+            raise OSError("PNACH files refer to the same file")
     except OSError as exc:
         return False, f"Could not read PNACH files for merge: {exc}"
 
+    keep_content = keep_snapshot[2]
+    remove_content = remove_snapshot[2]
     separator = (
         b"\n"
         if keep_content and remove_content and not keep_content.endswith((b"\n", b"\r"))
         else b""
     )
 
+    merged_content = keep_content + separator + remove_content
+
+    def check_originals() -> None:
+        _require_pnach_snapshot(keep_path, keep_snapshot)
+        _require_pnach_snapshot(remove_path, remove_snapshot)
+
     try:
-        _atomic_write_bytes(keep_path, keep_content + separator + remove_content)
+        merged_identity = _atomic_write_bytes(keep_path, merged_content, check_originals)
     except OSError as exc:
         return False, f"Could not write merged PNACH file {keep_path.name}: {exc}"
 
+    merged_snapshot = (*merged_identity, merged_content)
     try:
+        _require_pnach_snapshot(keep_path, merged_snapshot)
+        _require_pnach_snapshot(remove_path, remove_snapshot)
         remove_path.unlink()
     except OSError as exc:
         try:
-            _atomic_write_bytes(keep_path, keep_content)
+            _atomic_write_bytes(
+                keep_path, keep_content,
+                lambda: _require_pnach_snapshot(keep_path, merged_snapshot),
+            )
         except OSError as rollback_exc:
             return False, (
                 f"Merged codes but could not delete {remove_path.name}: {exc}. "
-                f"Could not restore {keep_path.name}: {rollback_exc}; review both files before retrying."
+                f"Could not restore {keep_path.name}: {rollback_exc}; "
+                "preserved current files; manual review required before retrying."
             )
         return False, f"Could not delete {remove_path.name}: {exc}. Merge was rolled back."
 
