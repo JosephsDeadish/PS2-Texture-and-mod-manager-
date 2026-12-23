@@ -1179,3 +1179,61 @@ Commits for this tranche: 9ecea87, 456a9c0, 559c42b, 72f8cad.
 Other roadmap items—including deployment recovery/ownership, the texture
 gallery and comparison tools, resumable downloads, and hosted Windows release
 verification—remain outstanding and are not represented as complete here.
+
+Installed texture-pack browser (9f367d5)
+-----------------------------------------
+Added a searchable texture inspector through the existing Texture Pack details
+action; no duplicate top-level navigation section was introduced. Users can
+switch between gallery and table layouts, change thumbnail size, page through
+large packs, inspect dimensions/format/alpha-channel/file size, and compare a
+replacement with its same-filename PCSX2 dump when that dump exists. Unreadable
+or unsupported images are called out instead of remaining in a perpetual
+loading state. Conflict rows identify the currently winning or overridden
+pack using the established priority and stable database order. This display
+does not modify texture files or PCSX2 identifiers.
+
+Scanning and thumbnail decoding run off the UI thread. Directory scans skip
+symlinked child directories/files, stop at 50,000 textures, and check
+cancellation while walking. The per-dialog pool is limited to two workers,
+visible-row/selected-image thumbnail work is capped at 12 outstanding paths,
+the image cache is capped at 32 entries, and only 200 table/gallery rows are
+materialized per page. Closing cancels scanning and queued tasks; at most two
+image reads already in progress may finish without publishing results.
+
+Real-Qt interactions exercised detail-action navigation, asynchronous scan,
+gallery/table switching, thumbnail resizing, paging, search, corrupt-image
+feedback, conflict display, and original/replacement comparison. Screenshots:
+- Gallery: https://github.com/user-attachments/assets/38305611-257f-44a8-a0cd-ac0d410dddfb
+- Table: https://github.com/user-attachments/assets/5bb12d7b-c7e5-49f6-ba66-c5dfa66d8f29
+
+Validation:
+- Focused browser plus managed-conflict tests: 20 passed.
+- Complete post-change discovery: 4,650 tests passed, 5 skipped, in 167.550
+  seconds. Used the repository requirements and a temporary extraction of
+  Ubuntu `libegl1` for headless Qt; no repository dependency was added.
+- No texture gallery performance benchmark was run; the full suite duration
+  is not a browser performance measurement.
+- Secret scan: no findings. Python CodeQL and workflow analysis are run after
+  this tranche's commits.
+
+Roadmap status after this tranche
+--------------------------------
+Completed in this phase: installed-pack texture gallery/table inspection,
+thumbnail sizing and pagination, image metadata, optional original-dump
+comparison, read-only identification of current pack-level conflict winners,
+and integration with the existing mod-details workflow.
+
+Partially implemented: conflict information is pack-wide and read-only; there
+are no persisted per-texture winner choices. Duplicate-content analysis is not
+surfaced in this UI. Profile priority snapshots exist, but profile-specific
+conflict decisions do not. Existing deployment/rollback protections remain,
+but a global recoverable ownership transaction is not complete.
+
+Outstanding: per-texture conflict choices and persistent ownership/recovery
+transactions; profile-specific conflict snapshots/comparison/restoration;
+duplicate/missing texture checks and broader creator/export workflows;
+resumable downloads and persistent queue recovery; further game-centric UI
+organization; hosted Windows runtime verification and a downloadable
+executable. No Windows build was verified in this tranche.
+
+Browser implementation commits: df2ace4, 779d0d1, 9f367d5.
