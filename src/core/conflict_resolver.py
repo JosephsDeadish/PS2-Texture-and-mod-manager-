@@ -295,53 +295,60 @@ def _remove_pnach_addresses(path: Path, addresses: Set[str]) -> Tuple[int, int]:
     return removed, remaining_patches
 
 
-def _pnach_regular_file(info: os.stat_result) -> bool:
-    return (
-        stat.S_ISREG(info.st_mode)
-        and info.st_nlink == 1
-        and not (getattr(info, "st_file_attributes", 0) & 0x400)
+def _is_regular_pnach_file(info: os.stat_result) -> bool:
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not (
+        getattr(info, "st_file_attributes", 0)
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     )
 
 
-def _pnach_snapshot(path: Path) -> Tuple[bytes, Tuple[int, int]]:
-    """Read a regular, unlinked-to-others file without following its final symlink."""
-    before = path.lstat()
-    if not _pnach_regular_file(before):
-        raise OSError(f"{path} is not a single-link regular file")
-    flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0)
-             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+def _pnach_snapshot(path: Path) -> Tuple[int, int, bytes]:
+    """Read a regular file without accepting a changed path or file identity."""
+    info = path.lstat()
+    if not _is_regular_pnach_file(info):
+        raise OSError(f"{path} is not a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags |= getattr(os, "O_BINARY", 0)
     with os.fdopen(os.open(path, flags), "rb") as stream:
         opened = os.fstat(stream.fileno())
-        identity = (before.st_dev, before.st_ino)
-        if (not _pnach_regular_file(opened)
-                or (opened.st_dev, opened.st_ino) != identity):
+        if not _is_regular_pnach_file(opened) or (
+            opened.st_dev, opened.st_ino
+        ) != (info.st_dev, info.st_ino):
             raise OSError(f"{path} changed while opening")
         content = stream.read()
         after = os.fstat(stream.fileno())
     current = path.lstat()
-    if (not _pnach_regular_file(after) or not _pnach_regular_file(current)
-            or (current.st_dev, current.st_ino) != identity
-            or (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
-            != (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)):
+    if (
+        not _is_regular_pnach_file(current)
+        or not _is_regular_pnach_file(after)
+        or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+        or (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+        != (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)
+    ):
         raise OSError(f"{path} changed while reading")
-    return content, identity
+    return info.st_dev, info.st_ino, content
 
 
-def _check_pnach_snapshot(path: Path, content: bytes, identity: Tuple[int, int]) -> None:
-    if _pnach_snapshot(path) != (content, identity):
+def _require_pnach_snapshot(path: Path, expected: Tuple[int, int, bytes]) -> None:
+    if _pnach_snapshot(path) != expected:
         raise OSError(f"{path} changed since it was read")
 
 
 def _merge_pnach_files(keep_path: Path, remove_path: Path) -> Tuple[bool, str]:
-    """Merge cautiously; checks narrow but cannot eliminate cross-process races."""
+    """Append the source and delete it, checking snapshots at mutation boundaries.
+
+    These checks do not lock out other processes; narrow races remain.
+    """
     try:
-        keep_content, keep_identity = _pnach_snapshot(keep_path)
-        remove_content, remove_identity = _pnach_snapshot(remove_path)
-        if keep_identity == remove_identity:
-            raise OSError("PNACH merge paths refer to the same file")
+        keep_snapshot = _pnach_snapshot(keep_path)
+        remove_snapshot = _pnach_snapshot(remove_path)
+        if keep_snapshot[:2] == remove_snapshot[:2]:
+            raise OSError("PNACH files refer to the same file")
     except OSError as exc:
         return False, f"Could not read PNACH files for merge: {exc}"
 
+    keep_content = keep_snapshot[2]
+    remove_content = remove_snapshot[2]
     separator = (
         b"\n"
         if keep_content and remove_content and not keep_content.endswith((b"\n", b"\r"))
@@ -351,29 +358,31 @@ def _merge_pnach_files(keep_path: Path, remove_path: Path) -> Tuple[bool, str]:
     merged_content = keep_content + separator + remove_content
 
     def check_originals() -> None:
-        _check_pnach_snapshot(remove_path, remove_content, remove_identity)
-        _check_pnach_snapshot(keep_path, keep_content, keep_identity)
+        _require_pnach_snapshot(remove_path, remove_snapshot)
+        _require_pnach_snapshot(keep_path, keep_snapshot)
 
     try:
         merged_identity = _atomic_write_bytes(keep_path, merged_content, check_originals)
     except OSError as exc:
         return False, f"Could not write merged PNACH file {keep_path.name}: {exc}"
 
+    merged_snapshot = (*merged_identity, merged_content)
     try:
-        _check_pnach_snapshot(keep_path, merged_content, merged_identity)
-        _check_pnach_snapshot(remove_path, remove_content, remove_identity)
+        _require_pnach_snapshot(keep_path, merged_snapshot)
+        _require_pnach_snapshot(remove_path, remove_snapshot)
         remove_path.unlink()
     except OSError as exc:
         try:
-            _check_pnach_snapshot(keep_path, merged_content, merged_identity)
+            _require_pnach_snapshot(keep_path, merged_snapshot)
             _atomic_write_bytes(
                 keep_path, keep_content,
-                lambda: _check_pnach_snapshot(keep_path, merged_content, merged_identity),
+                lambda: _require_pnach_snapshot(keep_path, merged_snapshot),
             )
         except OSError as rollback_exc:
             return False, (
                 f"Merged codes but could not delete {remove_path.name}: {exc}. "
-                f"Could not restore {keep_path.name}: {rollback_exc}; review both files before retrying."
+                f"Could not restore {keep_path.name}: {rollback_exc}; "
+                "preserved current files; manual review both files before retrying."
             )
         return False, f"Could not delete {remove_path.name}: {exc}. Merge was rolled back."
 

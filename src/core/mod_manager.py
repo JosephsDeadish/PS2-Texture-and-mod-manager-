@@ -1901,7 +1901,17 @@ class ModManager:
                             dest_dir, mapped, expected, published_directories, root_info,
                         )
                         # Metadata alone cannot prove unchanged bytes on all platforms.
-                        with created.open("rb") as current, (staging / mapped).open("rb") as saved:
+                        flags = (
+                            os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                            | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                        )
+                        with os.fdopen(os.open(created, flags), "rb") as current, (staging / mapped).open("rb") as saved:
+                            opened = os.fstat(current.fileno())
+                            if (
+                                not stat.S_ISREG(opened.st_mode)
+                                or (opened.st_dev, opened.st_ino) != (expected.st_dev, expected.st_ino)
+                            ):
+                                raise ValueError(f"Published texture was replaced during rollback: {mapped}")
                             while True:
                                 current_chunk = current.read(1024 * 1024)
                                 saved_chunk = saved.read(1024 * 1024)

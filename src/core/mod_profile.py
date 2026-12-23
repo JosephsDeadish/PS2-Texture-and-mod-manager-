@@ -280,7 +280,7 @@ class ModProfileManager:
             logger.warning("Failed to load mod profiles file %s: %s", self._path, exc)
 
     def save(self) -> None:
-        """Persist all profiles to disk atomically."""
+        """Sync profile contents before atomic replacement, without directory fsync."""
         if self._load_error:
             raise ValueError(
                 f"Profiles could not be loaded from {self._path}: {self._load_error}. "

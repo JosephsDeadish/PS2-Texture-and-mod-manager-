@@ -5,58 +5,119 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
+from unittest.mock import patch
 
 from src.core.mod_profile import ModProfileManager, map_unmatched_profile_mods
 
 
 class ProfilePortabilityTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = tempfile.TemporaryDirectory(dir=".")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.manager = ModProfileManager(str(self.root / "profiles.json"))
 
-    def test_save_flushes_and_syncs_staged_file_before_replace(self):
-        self.manager.create_profile("HD")
-        destination = self.root / "profiles.json"
+    def test_save_flushes_and_syncs_complete_contents_before_replacement(self):
+        profile = self.manager.create_profile("HD", enabled_mods=["base", "override"])
+        profile.set_load_order("SLUS-00001", ["base", "override"])
+        self.manager.set_active("HD")
+        expected = {
+            "version": 1,
+            "active_profile": "HD",
+            "profiles": {"HD": profile.to_dict()},
+        }
         events = []
-        real_fsync, real_replace = os.fsync, os.replace
+        real_fsync = os.fsync
+        real_replace = os.replace
 
         def sync(fd):
             staged = list(self.root.glob(".profiles_tmp_*"))
             self.assertEqual(len(staged), 1)
-            self.assertIn("HD", json.loads(staged[0].read_text(encoding="utf-8"))["profiles"])
-            events.append("fsync")
+            self.assertEqual(json.loads(staged[0].read_text(encoding="utf-8")), expected)
+            self.assertFalse((self.root / "profiles.json").exists())
             real_fsync(fd)
+            events.append("fsync")
 
-        def replace(source, target):
+        def replace(source, destination):
             self.assertEqual(events, ["fsync"])
+            real_replace(source, destination)
             events.append("replace")
-            real_replace(source, target)
 
-        with mock.patch("src.core.mod_profile.os.fsync", side_effect=sync), \
-             mock.patch("src.core.mod_profile.os.replace", side_effect=replace):
+        with patch("src.core.mod_profile.os.fsync", side_effect=sync), patch(
+            "src.core.mod_profile.os.replace", side_effect=replace
+        ):
             self.manager.save()
 
         self.assertEqual(events, ["fsync", "replace"])
-        self.assertIn("HD", json.loads(destination.read_text(encoding="utf-8"))["profiles"])
+        reloaded = ModProfileManager(str(self.root / "profiles.json"))
+        self.assertEqual(reloaded.get_active().to_dict(), profile.to_dict())
+        self.assertEqual(reloaded.get_active().name, "HD")
         self.assertEqual(list(self.root.glob(".profiles_tmp_*")), [])
 
-    def test_save_failures_preserve_original_and_remove_staged_file(self):
+    def test_save_serialization_failure_preserves_original_without_tempfile(self):
+        self.manager.create_profile("Original")
+        self.manager.save()
+        path = self.root / "profiles.json"
+        original = path.read_bytes()
+        self.manager.get_profile("Original").description = object()
+
+        with patch("src.core.mod_profile.tempfile.mkstemp") as create_temp, patch(
+            "src.core.mod_profile.os.replace"
+        ) as replace:
+            with self.assertRaises(TypeError):
+                self.manager.save()
+
+        create_temp.assert_not_called()
+        replace.assert_not_called()
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(list(self.root.glob(".profiles_tmp_*")), [])
+
+    def test_save_fsync_failure_preserves_original_and_removes_tempfile(self):
+        self.manager.create_profile("Original")
+        self.manager.save()
+        path = self.root / "profiles.json"
+        original = path.read_bytes()
+        self.manager.create_profile("New")
+
+        with patch(
+            "src.core.mod_profile.os.fsync", side_effect=OSError("sync failed")
+        ), patch("src.core.mod_profile.os.replace") as replace:
+            with self.assertRaisesRegex(OSError, "sync failed"):
+                self.manager.save()
+
+        replace.assert_not_called()
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(list(self.root.glob(".profiles_tmp_*")), [])
+
+    def test_save_replace_failure_preserves_original_and_removes_tempfile(self):
+        self.manager.create_profile("Original")
+        self.manager.save()
+        path = self.root / "profiles.json"
+        original = path.read_bytes()
+        self.manager.create_profile("New")
+
+        with patch(
+            "src.core.mod_profile.os.replace", side_effect=OSError("replace failed")
+        ):
+            with self.assertRaisesRegex(OSError, "replace failed"):
+                self.manager.save()
+
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(list(self.root.glob(".profiles_tmp_*")), [])
+
+    def test_save_interruptions_preserve_original_and_remove_staged_file(self):
         destination = self.root / "profiles.json"
         original = b'{"profiles": {"Original": {}}}'
         destination.write_bytes(original)
         self.manager.create_profile("HD")
 
         for operation in ("json.dumps", "os.fsync", "os.replace"):
-            for error in (OSError("save failed"), KeyboardInterrupt()):
-                with self.subTest(operation=operation, error=type(error).__name__):
-                    with mock.patch(f"src.core.mod_profile.{operation}", side_effect=error):
-                        with self.assertRaises(type(error)):
-                            self.manager.save()
-                    self.assertEqual(destination.read_bytes(), original)
-                    self.assertEqual(list(self.root.glob(".profiles_tmp_*")), [])
+            with self.subTest(operation=operation):
+                with patch(f"src.core.mod_profile.{operation}", side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.manager.save()
+                self.assertEqual(destination.read_bytes(), original)
+                self.assertEqual(list(self.root.glob(".profiles_tmp_*")), [])
 
     def test_export_import_round_trip_preserves_profile_data_without_activating(self):
         profile = self.manager.create_profile(
