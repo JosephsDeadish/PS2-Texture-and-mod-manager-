@@ -1125,19 +1125,21 @@ for five seconds before revalidating and posting WM_CLOSE. The 15-second exit
 deadline and exit-code check remain intact.
 
 Local validation for this follow-up:
-- Project Python dependencies installed successfully.
-- Real Qt tests cannot load here because libEGL.so.1 is absent. Installing the
-  same system Qt libraries as CI was attempted, but this sandbox user cannot
-  acquire the apt package lock. The focused combined UI/download invocation
-  ran 25 tests: 21 passed, 1 skipped, and 3 errored while importing Qt-dependent
-  tests; no assertion failed. The isolated download safety/reliability subset
-  ran 16 tests: 15 passed and 1 skipped. Full discovery was stopped rather
-  than record a misleading result.
+- Project Python dependencies and the Linux Qt runtime libraries used by CI
+  installed successfully. With QT_QPA_PLATFORM=offscreen,
+  `python -m unittest discover -q` ran 4,638 tests in 139.656 seconds:
+  OK, 5 skips.
 - Workflow YAML, extracted PowerShell, and its embedded native helper compiled
   locally after resolving the stable-HWND implementation.
-- Full post-change suite, packaged database/core workflows, Windows executable
-artifact, and hosted Windows verification remain unverified. The current-tree
-CodeQL run on commit 2c8e7b7 reported zero alerts for Actions and Python.
+- CodeQL on the current workflow change reported zero alerts for Actions and
+  Python.
+- Packaged database/core workflows, Windows executable artifact and hosted
+  Windows verification remain unverified.
 Attempts to dispatch the hosted Windows build and CI returned "Session
 suspended"; approval/hosted runner availability is still required. No
 Windows runtime pass or downloadable executable is claimed.
+
+The initial local full-suite attempt before installing the declared packages
+and Qt runtime failed while importing PyQt6 (`libEGL.so.1` unavailable); it is
+not counted as a failure against application behavior. The subsequent complete
+run above passed.
