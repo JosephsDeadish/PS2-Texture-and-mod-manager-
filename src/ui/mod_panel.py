@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
     QComboBox,
+    QSplitter,
 )
 
 from src.core.config_manager import save_config
@@ -191,6 +192,9 @@ class ModPanel(BasePanel):
         self._library_serials_cache = frozenset()
         self._issue_state_cache = None
         self._shown_mod_ids = ()
+        self._workspace_widgets = {}
+        self._selected_mod_ids = set()
+        self._active_selected_mod_id = ""
         self._batch_busy = False
         self._batch_retry_states = {}
         self._update_checker = None
@@ -232,7 +236,9 @@ class ModPanel(BasePanel):
 
         # Sort
         self._sort_combo = QComboBox()
-        self._sort_combo.addItems(["Name ↑", "Name ↓", "Priority ↑", "Priority ↓", "Size"])
+        self._sort_combo.addItems([
+            "Name ↑", "Name ↓", "Priority ↑", "Priority ↓ · highest wins", "Size",
+        ])
         self._sort_combo.currentIndexChanged.connect(self._apply_filter)
         toolbar.addWidget(self._sort_combo)
 
@@ -398,7 +404,41 @@ class ModPanel(BasePanel):
         self._list_layout.setSpacing(4)
         self._list_layout.addStretch()
         self._scroll.setWidget(self._list_container)
-        content.addWidget(self._scroll, 1)
+        self._workspace_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._workspace_splitter.setObjectName("mod_workspace_splitter")
+        self._workspace_splitter.addWidget(self._scroll)
+        self._inspector = self._build_mod_inspector()
+        self._workspace_splitter.addWidget(self._inspector)
+        self._workspace_splitter.setStretchFactor(0, 4)
+        self._workspace_splitter.setStretchFactor(1, 1)
+        self._workspace_splitter.setSizes([760, 300])
+        state = _mod_panel_state_bucket(self.config, self.mod_type)
+        saved_sizes = state.get("workspace_splitter_sizes", [])
+        if isinstance(saved_sizes, list) and len(saved_sizes) == 2 and all(
+            type(size) is int and size > 0 for size in saved_sizes
+        ):
+            self._workspace_splitter.setSizes(saved_sizes)
+        self._workspace_splitter.splitterMoved.connect(self._save_workspace_layout)
+        content.addWidget(self._workspace_splitter, 1)
+
+        self._priority_hint = QLabel(
+            "Priority order: highest wins and appears first. Drag the ⠿ grip to reorder; "
+            "name/size sorts are display-only."
+        )
+        self._priority_hint.setWordWrap(True)
+        self._priority_hint.setStyleSheet("color:#8094b8; font-size:11px;")
+        content.insertWidget(content.indexOf(self._workspace_splitter), self._priority_hint)
+        priority_actions = QHBoxLayout()
+        self._selection_count = QLabel("Select with ⠿; Ctrl-click adds/removes")
+        self._selection_count.setStyleSheet("color:#8291ae; font-size:11px;")
+        priority_actions.addWidget(self._selection_count, 1)
+        self._move_top_btn = QPushButton("Move selected to top")
+        self._move_top_btn.clicked.connect(lambda: self._move_selected_priority("top"))
+        priority_actions.addWidget(self._move_top_btn)
+        self._move_bottom_btn = QPushButton("Move selected to bottom")
+        self._move_bottom_btn.clicked.connect(lambda: self._move_selected_priority("bottom"))
+        priority_actions.addWidget(self._move_bottom_btn)
+        content.insertLayout(content.indexOf(self._workspace_splitter), priority_actions)
 
         # Apply mode-aware tooltips to toolbar buttons (issue #31)
         self._apply_panel_tooltips(import_btn, conflict_btn, enable_all, disable_all)
@@ -407,6 +447,87 @@ class ModPanel(BasePanel):
         self._restore_filter_state()
         self.refresh()
         self._state_persistence_enabled = True
+
+    def _build_mod_inspector(self):
+        panel = QFrame()
+        panel.setObjectName("mod_inspector")
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(14, 12, 12, 12)
+        layout.setSpacing(8)
+        heading = QLabel("MOD INSPECTOR")
+        heading.setStyleSheet("font-weight:bold; color:#8195bb; font-size:11px;")
+        layout.addWidget(heading)
+        self._inspector_name = QLabel("Select a mod")
+        self._inspector_name.setWordWrap(True)
+        self._inspector_name.setStyleSheet("font-weight:bold; font-size:16px;")
+        layout.addWidget(self._inspector_name)
+        self._inspector_meta = QLabel("Details, deployment state and texture conflicts appear here.")
+        self._inspector_meta.setWordWrap(True)
+        self._inspector_meta.setStyleSheet("color:#8e9bb2; font-size:11px;")
+        layout.addWidget(self._inspector_meta)
+        self._inspector_description = QLabel("")
+        self._inspector_description.setWordWrap(True)
+        self._inspector_description.setTextFormat(Qt.TextFormat.PlainText)
+        self._inspector_description.setStyleSheet("color:#c2cad8;")
+        layout.addWidget(self._inspector_description)
+        layout.addSpacing(8)
+        self._inspector_details_btn = QPushButton("Open full details")
+        self._inspector_details_btn.clicked.connect(
+            lambda: self._on_details(self._active_selected_mod_id)
+        )
+        layout.addWidget(self._inspector_details_btn)
+        self._inspector_textures_btn = QPushButton("Browse textures")
+        self._inspector_textures_btn.clicked.connect(
+            lambda: self._browse_textures(self._active_selected_mod_id)
+        )
+        layout.addWidget(self._inspector_textures_btn)
+        self._inspector_conflicts_btn = QPushButton("Review conflicts")
+        self._inspector_conflicts_btn.clicked.connect(self._show_conflicts)
+        layout.addWidget(self._inspector_conflicts_btn)
+        layout.addStretch()
+        return panel
+
+    def _save_workspace_layout(self, *_):
+        if getattr(self, "_state_persistence_enabled", False):
+            state = _mod_panel_state_bucket(self.config, self.mod_type)
+            state["workspace_splitter_sizes"] = list(self._workspace_splitter.sizes())
+
+    def _persist_workspace_layout(self):
+        state = _mod_panel_state_bucket(self.config, self.mod_type)
+        state["workspace_splitter_sizes"] = list(self._workspace_splitter.sizes())
+        _save_mod_panel_config(self.config, "saving mod workspace layout")
+
+    def hideEvent(self, event):
+        if getattr(self, "_state_persistence_enabled", False):
+            self._persist_workspace_layout()
+        super().hideEvent(event)
+
+    def _update_mod_inspector(self):
+        mod = self.db.get(self._active_selected_mod_id) if self._active_selected_mod_id else None
+        if mod is None:
+            self._inspector_name.setText("Select a mod")
+            self._inspector_meta.setText("Details, deployment state and texture conflicts appear here.")
+            self._inspector_description.setText("")
+            self._inspector_details_btn.setEnabled(False)
+            self._inspector_textures_btn.setEnabled(False)
+            self._inspector_conflicts_btn.setEnabled(False)
+            return
+        self._inspector_name.setText(mod.name)
+        self._inspector_meta.setText(
+            "  •  ".join(part for part in (
+                f"Priority {mod.priority} · higher wins",
+                "Enabled" if mod.enabled else "Disabled",
+                f"Version {mod.version}" if mod.version else "",
+                f"By {mod.author}" if mod.author else "Author unknown",
+                f"{len(mod.files)} files" if mod.files else "",
+                f"Game {mod.game_id}" if mod.game_id else "",
+            ) if part)
+        )
+        self._inspector_description.setText(mod.description or "No description provided.")
+        is_texture = mod.mod_type == ModType.TEXTURE_PACK
+        self._inspector_details_btn.setEnabled(True)
+        self._inspector_textures_btn.setEnabled(is_texture)
+        self._inspector_conflicts_btn.setEnabled(mod.id in self._issue_state()["conflicting_ids"])
 
     def _apply_panel_tooltips(
         self,
@@ -729,6 +850,9 @@ class ModPanel(BasePanel):
             item = self._list_layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
+        self._workspace_widgets = {}
+        mods_by_id = {mod.id: mod for mod in all_mods}
+        stable_order = {mod.id: index for index, mod in enumerate(all_mods)}
 
         if not mods:
             empty = EmptyStateWidget(
@@ -757,6 +881,10 @@ class ModPanel(BasePanel):
                     is_shadowed=(mod.id in shadowed_ids),
                     validation_errors=v.get("errors", 0),
                     validation_warnings=v.get("warnings", 0),
+                    workspace_selected=(mod.id in self._selected_mod_ids),
+                    conflict_role=self._workspace_conflict_role(
+                        mod, issue_state["conflicts"], mods_by_id, stable_order,
+                    ),
                     tooltip_mode=tip_mode,
                 )
                 widget.toggled.connect(self._on_toggle)
@@ -767,7 +895,12 @@ class ModPanel(BasePanel):
                 widget.edit_requested.connect(self._on_edit)
                 widget.filter_by_author.connect(self._filter_by_author)
                 widget.conflicts_requested.connect(self._show_conflicts)
+                widget.selection_requested.connect(self._on_workspace_selection)
+                widget.priority_reorder_requested.connect(self._on_priority_reorder)
                 self._list_layout.insertWidget(i, widget)
+                self._workspace_widgets[mod.id] = widget
+
+        self._update_priority_controls()
 
         enabled_count = sum(1 for m in all_mods if m.enabled)
         total_count = len(all_mods)
@@ -811,6 +944,130 @@ class ModPanel(BasePanel):
             if has_any_issue else
             "color: #7070a0; font-size: 12px; text-align: left; border: none;"
         )
+        self._update_mod_inspector()
+
+    def _workspace_conflict_role(self, mod, conflicts, mods_by_id, stable_order):
+        selected_id = self._active_selected_mod_id
+        if not selected_id or selected_id == mod.id:
+            return ""
+        wins = losses = 0
+        for conflict in conflicts:
+            pair = {conflict.mod_a_id, conflict.mod_b_id}
+            if mod.id not in pair or selected_id not in pair:
+                continue
+            other_id = selected_id
+            other = mods_by_id.get(other_id)
+            if other is None:
+                continue
+            for relative_path in conflict.conflicting_files:
+                winner_id = None
+                if mod.mod_type == ModType.TEXTURE_PACK:
+                    try:
+                        preferred = self.manager.get_texture_winner(relative_path)
+                        preferred_mod = mods_by_id.get(preferred)
+                        if preferred_mod and preferred_mod.enabled:
+                            winner_id = preferred
+                    except (TypeError, ValueError):
+                        pass
+                if winner_id not in (mod.id, other_id):
+                    winner_id = max(
+                        (mod, other),
+                        key=lambda item: (item.priority, -stable_order.get(item.id, 0)),
+                    ).id
+                if winner_id == mod.id:
+                    wins += 1
+                else:
+                    losses += 1
+        if wins and losses:
+            return "Mixed conflicts with selected"
+        if wins:
+            return "Overrides selected"
+        if losses:
+            return "Overridden by selected"
+        return ""
+
+    def _on_workspace_selection(self, mod_id: str, modifiers: int):
+        ctrl = Qt.KeyboardModifier.ControlModifier.value
+        if modifiers & ctrl:
+            if mod_id in self._selected_mod_ids:
+                self._selected_mod_ids.remove(mod_id)
+            else:
+                self._selected_mod_ids.add(mod_id)
+                self._active_selected_mod_id = mod_id
+        else:
+            self._selected_mod_ids = {mod_id}
+            self._active_selected_mod_id = mod_id
+        if self._active_selected_mod_id not in self._selected_mod_ids:
+            self._active_selected_mod_id = next(iter(self._selected_mod_ids), "")
+        self._apply_filter()
+
+    def _can_reorder_visible(self):
+        return (
+            self._sort_combo.currentIndex() == 3
+            and not self._search.text().strip()
+            and not (self._author_filter.currentData() or "")
+            and not self._library_filter_check.isChecked()
+            and (self._status_filter.currentData() or "all") == "all"
+            and len(self._shown_mod_ids) == len(self._all_mods())
+        )
+
+    def _update_priority_controls(self):
+        enabled = self._can_reorder_visible()
+        selection_count = len(self._selected_mod_ids)
+        self._priority_hint.setText(
+            "Priority order: highest wins and appears first. Drag ⠿ handles to reorder; "
+            "name/size sorts are display-only."
+            if enabled else
+            "Reordering is available only in “Priority ↓ · highest wins” with filters cleared."
+        )
+        self._move_top_btn.setEnabled(enabled and selection_count > 0)
+        self._move_bottom_btn.setEnabled(enabled and selection_count > 0)
+        self._selection_count.setText(
+            f"{selection_count} selected · higher priority overrides lower priority"
+            if selection_count else "Select with ⠿; Ctrl-click adds/removes"
+        )
+
+    def _on_priority_reorder(self, source_id: str, target_id: str):
+        if not self._can_reorder_visible() or source_id not in self._shown_mod_ids \
+                or target_id not in self._shown_mod_ids:
+            self.emit_status("Clear filters and use priority order before dragging mods.")
+            return
+        selected = set(self._selected_mod_ids)
+        selected.add(source_id)
+        order = list(self._shown_mod_ids)
+        moving = [mod_id for mod_id in order if mod_id in selected]
+        remaining = [mod_id for mod_id in order if mod_id not in selected]
+        target_index = remaining.index(target_id) if target_id in remaining else len(remaining)
+        order = remaining[:target_index] + moving + remaining[target_index:]
+        self._apply_priority_order(order)
+
+    def _move_selected_priority(self, destination: str):
+        if not self._can_reorder_visible() or not self._selected_mod_ids:
+            return
+        selected = set(self._selected_mod_ids)
+        order = list(self._shown_mod_ids)
+        moving = [mod_id for mod_id in order if mod_id in selected]
+        remaining = [mod_id for mod_id in order if mod_id not in selected]
+        order = moving + remaining if destination == "top" else remaining + moving
+        self._apply_priority_order(order)
+
+    def _apply_priority_order(self, order):
+        priorities = {
+            mod_id: len(order) - index
+            for index, mod_id in enumerate(order)
+        }
+        try:
+            _count, warnings = self.manager.set_priorities_many(priorities, self.config)
+        except Exception as exc:
+            QMessageBox.warning(self, "Priority update incomplete", str(exc))
+            warnings = []
+        if warnings:
+            QMessageBox.warning(
+                self, "Priority deployment warnings",
+                "Some deployed files need attention:\n\n" + "\n".join(warnings),
+            )
+        self._invalidate_issue_state_cache()
+        self._apply_filter()
         self._save_filter_state("updating mod panel filters")
 
     def _clear_filters(self):

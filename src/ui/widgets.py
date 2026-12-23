@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple, Optional
 
 from PyQt6.QtCore import QObject, Qt, QSize, pyqtSignal, pyqtSlot, QThread
-from PyQt6.QtGui import QPixmap, QFont, QIcon
+from PyQt6.QtGui import QPixmap, QFont, QIcon, QDrag
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -36,6 +36,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QSplitter,
     QTabWidget,
+    QToolButton,
 )
 
 from src.core.game_registry import lookup_game_title
@@ -445,6 +446,73 @@ def _fmt_size(size_bytes: int) -> str:
 # Mod Item Widget
 # ---------------------------------------------------------------------------
 
+class _PriorityHandle(QToolButton):
+    """Priority grip supporting Ctrl-click selection and safe list drops."""
+
+    selected = pyqtSignal(str, int)
+    dropped = pyqtSignal(str, str)
+
+    def __init__(self, mod_id, parent=None):
+        super().__init__(parent)
+        self.mod_id = mod_id
+        self._press_pos = None
+        self.setText("⠿")
+        self.setFixedSize(26, 38)
+        self.setToolTip("Click to select; Ctrl-click to select multiple. Drag onto another row to move.")
+        self.setAccessibleName("Select or drag mod priority")
+        self.setAcceptDrops(True)
+
+    def mousePressEvent(self, event):
+        self._press_pos = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._press_pos is not None and (event.position().toPoint() - self._press_pos).manhattanLength() < 8:
+            self.selected.emit(self.mod_id, int(event.modifiers()))
+        self._press_pos = None
+        super().mouseReleaseEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if (
+            self._press_pos is None
+            or not event.buttons() & Qt.MouseButton.LeftButton
+            or (event.position().toPoint() - self._press_pos).manhattanLength()
+            < QApplication.startDragDistance()
+        ):
+            return super().mouseMoveEvent(event)
+        drag = QDrag(self)
+        from PyQt6.QtCore import QMimeData
+        mime = QMimeData()
+        mime.setData("application/x-ps2-mod-id", self.mod_id.encode("utf-8"))
+        drag.setMimeData(mime)
+        drag.exec(Qt.DropAction.MoveAction)
+        self._press_pos = None
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasFormat("application/x-ps2-mod-id"):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        self.dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        if not event.mimeData().hasFormat("application/x-ps2-mod-id"):
+            event.ignore()
+            return
+        try:
+            source = bytes(event.mimeData().data("application/x-ps2-mod-id")).decode("utf-8")
+        except UnicodeError:
+            event.ignore()
+            return
+        if source and source != self.mod_id:
+            self.dropped.emit(source, self.mod_id)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+
 class ModItemWidget(QFrame):
     """A single row in the mod list showing mod info + toggle + action buttons."""
 
@@ -456,6 +524,8 @@ class ModItemWidget(QFrame):
     edit_requested = pyqtSignal(str)       # mod_id
     filter_by_author = pyqtSignal(str)     # author name — quick "see more by" filter
     conflicts_requested = pyqtSignal()
+    selection_requested = pyqtSignal(str, int)
+    priority_reorder_requested = pyqtSignal(str, str)
 
     def __init__(
         self,
@@ -464,6 +534,8 @@ class ModItemWidget(QFrame):
         is_shadowed: bool = False,
         validation_errors: int = 0,
         validation_warnings: int = 0,
+        workspace_selected: bool = False,
+        conflict_role: str = "",
         tooltip_mode: str = "normal",  # "normal" | "dumbed_down" | "no_filter"
         parent=None,
     ):
@@ -474,6 +546,8 @@ class ModItemWidget(QFrame):
         self.validation_errors = validation_errors
         self.validation_warnings = validation_warnings
         self.tooltip_mode = tooltip_mode
+        self.workspace_selected = workspace_selected
+        self.conflict_role = conflict_role
         self._build_ui()
 
     def _build_ui(self):
@@ -488,6 +562,12 @@ class ModItemWidget(QFrame):
         outer = QHBoxLayout(self)
         outer.setContentsMargins(8, 6, 8, 6)
         outer.setSpacing(10)
+
+        self._selection_marker = QLabel("▌")
+        self._selection_marker.setFixedWidth(8)
+        self._selection_marker.setStyleSheet("color:#5ea7ff; font-size:24px;")
+        self._selection_marker.setVisible(self.workspace_selected or bool(self.conflict_role))
+        outer.addWidget(self._selection_marker)
 
         # Type icon
         icon_lbl = QLabel(_icon_for_type(self.mod.mod_type))
@@ -531,6 +611,8 @@ class ModItemWidget(QFrame):
 
         badges = QHBoxLayout()
         badges.setSpacing(6)
+        self._badges_layout = badges
+        self._relationship_badge = None
 
         if self.is_shadowed:
             shadow_badge = QLabel("🚫 Completely Shadowed")
@@ -556,6 +638,16 @@ class ModItemWidget(QFrame):
             warn.setAccessibleName(f"Review conflicts for {self.mod.name}")
             warn.clicked.connect(lambda: self.conflicts_requested.emit())
             badges.addWidget(warn)
+
+        if self.conflict_role:
+            relation = QLabel(self.conflict_role)
+            relation.setObjectName("selected_mod_relationship")
+            relation.setStyleSheet(
+                "background:#1c3858; color:#9bcaff; border-radius:9px;"
+                "padding:2px 8px; font-size:11px;"
+            )
+            badges.addWidget(relation)
+            self._relationship_badge = relation
 
         if self.validation_errors and not self.is_shadowed:
             n = self.validation_errors
@@ -633,6 +725,10 @@ class ModItemWidget(QFrame):
         # Priority controls
         prio_col = QVBoxLayout()
         prio_col.setSpacing(2)
+        self._priority_handle = _PriorityHandle(self.mod.id, self)
+        self._priority_handle.selected.connect(self.selection_requested)
+        self._priority_handle.dropped.connect(self.priority_reorder_requested)
+        prio_col.addWidget(self._priority_handle)
         up_btn = QPushButton("▲")
         up_btn.setFixedSize(24, 24)
         up_btn.clicked.connect(lambda: self.priority_up.emit(self.mod.id))
@@ -698,6 +794,28 @@ class ModItemWidget(QFrame):
             author_btn.setToolTip(
                 get_tip("author_filter", _m) + f"\n({self.mod.author})"
             )
+
+    def set_workspace_state(self, selected: bool, conflict_role: str = ""):
+        self.workspace_selected = selected
+        self.conflict_role = conflict_role
+        self._selection_marker.setVisible(selected or bool(conflict_role))
+        self._selection_marker.setStyleSheet(
+            "color:#5ea7ff; font-size:24px;" if selected
+            else "color:#d79b48; font-size:24px;"
+        )
+        if self._relationship_badge:
+            self._badges_layout.removeWidget(self._relationship_badge)
+            self._relationship_badge.deleteLater()
+            self._relationship_badge = None
+        if conflict_role:
+            relation = QLabel(conflict_role)
+            relation.setObjectName("selected_mod_relationship")
+            relation.setStyleSheet(
+                "background:#1c3858; color:#9bcaff; border-radius:9px;"
+                "padding:2px 8px; font-size:11px;"
+            )
+            self._badges_layout.insertWidget(0, relation)
+            self._relationship_badge = relation
 
 
 # ---------------------------------------------------------------------------
