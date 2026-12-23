@@ -37,9 +37,38 @@ def _deployment_operation(method):
                 "Another deployment operation is running. Wait for it to finish, "
                 "then retry; this request has not changed any files or enabled flags."
             )
+        transaction = None
+        token = None
         try:
-            return method(*args, **kwargs)
+            from src.core.deployment_transaction import (
+                DeploymentTransaction, active_transaction, _ACTIVE_TRANSACTION,
+            )
+            if active_transaction() is None and args:
+                transaction = DeploymentTransaction(
+                    args[0], method.__name__, args, kwargs,
+                )
+                token = _ACTIVE_TRANSACTION.set(transaction)
+            result = method(*args, **kwargs)
+            if transaction is not None:
+                transaction.finish()
+            return result
+        except BaseException as exc:
+            if transaction is not None:
+                try:
+                    transaction.rollback()
+                except BaseException as rollback_error:
+                    try:
+                        exc.add_note(
+                            "Deployment rollback needs review: "
+                            f"{rollback_error}. Recovery journal: {transaction.directory}"
+                        )
+                    except AttributeError:
+                        pass
+            raise
         finally:
+            if token is not None:
+                from src.core.deployment_transaction import _ACTIVE_TRANSACTION
+                _ACTIVE_TRANSACTION.reset(token)
             _DEPLOYMENT_OPERATION_LOCK.release()
     return guarded
 
@@ -354,6 +383,11 @@ def _atomic_json_write(path: Path, data) -> None:
     If writing fails the temporary file is removed and the exception is
     re-raised, leaving the original file intact.
     """
+    from src.core.deployment_transaction import active_transaction, _sync_directory
+    transaction = active_transaction()
+    serialized = json.dumps(data, indent=2).encode("utf-8")
+    if transaction is not None:
+        transaction.before_metadata_write(path, serialized)
     fd, tmp_path = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -361,6 +395,9 @@ def _atomic_json_write(path: Path, data) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, str(path))
+        _sync_directory(path.parent)
+        if transaction is not None:
+            transaction.after_metadata_write(path)
     except BaseException:
         try:
             os.unlink(tmp_path)
@@ -379,6 +416,7 @@ def _normalise_texture_key(key: str) -> str:
 
 
 def _atomic_copy_file(source: Path, destination: Path, *, validate_png: bool = False) -> None:
+    from src.core.deployment_transaction import active_transaction, _sync_directory
     source_size = Path(source).stat().st_size
     available = shutil.disk_usage(destination.parent).free
     if available < source_size + 1024 * 1024:
@@ -387,6 +425,9 @@ def _atomic_copy_file(source: Path, destination: Path, *, validate_png: bool = F
             f"approximately {source_size + 1024 * 1024} bytes required, "
             f"{available} bytes available."
         )
+    transaction = active_transaction()
+    if transaction is not None:
+        transaction.before_copy(Path(source), Path(destination))
     fd, temporary = tempfile.mkstemp(dir=destination.parent, suffix=".tmp")
     os.close(fd)
     try:
@@ -395,12 +436,68 @@ def _atomic_copy_file(source: Path, destination: Path, *, validate_png: bool = F
             invalid_png = _validate_png(Path(temporary))
             if invalid_png:
                 raise ValueError(invalid_png)
+        with Path(temporary).open("rb") as staged:
+            os.fsync(staged.fileno())
         os.replace(temporary, destination)
+        _sync_directory(destination.parent)
+        if transaction is not None:
+            transaction.after_copy(Path(destination))
     finally:
         try:
             Path(temporary).unlink(missing_ok=True)
         except OSError as exc:
             logger.warning("Could not remove temporary deployment file %s: %s", temporary, exc)
+
+
+def _transactional_unlink(path: Path):
+    from src.core.deployment_transaction import active_transaction, _sync_directory
+    transaction = active_transaction()
+    if transaction is not None:
+        transaction.before_delete(path)
+    path.unlink()
+    if transaction is not None:
+        transaction.after_delete(path)
+        _sync_directory(path.parent)
+
+
+def _transactional_remove_tree(root: Path):
+    """Journal and remove a plain file tree without following links."""
+    from src.core.deployment_transaction import active_transaction
+    root = Path(root)
+    transaction = active_transaction()
+    if transaction is None:
+        shutil.rmtree(root)
+        return
+    files, directories = [], []
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        info = directory.lstat()
+        if _is_reparse_point(directory, info) or not stat.S_ISDIR(info.st_mode):
+            raise OSError(f"Refusing to remove a linked or changed mod directory: {directory}")
+        directories.append(directory)
+        with os.scandir(directory) as children:
+            entries = sorted(children, key=lambda item: item.name)
+        for entry in entries:
+            path = directory / entry.name
+            child_info = entry.stat(follow_symlinks=False)
+            if _is_reparse_point(path, child_info):
+                raise OSError(f"Refusing to remove a mod tree containing a link: {path}")
+            if stat.S_ISDIR(child_info.st_mode):
+                pending.append(path)
+            elif stat.S_ISREG(child_info.st_mode):
+                files.append(path)
+            else:
+                raise OSError(f"Refusing to remove a mod tree containing a special file: {path}")
+    for path in files:
+        transaction.before_delete(path)
+    for path in directories:
+        transaction.before_directory_delete(path)
+    for path in files:
+        _transactional_unlink(path)
+    for path in reversed(directories):
+        path.rmdir()
+        transaction.after_directory_delete(path)
 
 
 def _validate_png(source: Path) -> Optional[str]:
@@ -602,6 +699,17 @@ class ModDatabase:
             _atomic_json_write(db_file, data)
             self._recovery_required = False
             self._recovery_backup = None
+
+    def reload(self):
+        """Reload mod and texture-preference state after an explicit recovery."""
+        with self._lock:
+            self._mods = {}
+            self._recovery_required = False
+            self._recovery_backup = None
+            self._texture_winners = {}
+            self._texture_winners_recovery_required = False
+            self._load()
+            self._load_texture_winners()
 
     @staticmethod
     def _texture_winners_file() -> Path:
@@ -1409,9 +1517,9 @@ class ModManager:
             try:
                 if delete_files:
                     if is_folder:
-                        shutil.rmtree(source)
+                        _transactional_remove_tree(source)
                     else:
-                        source.unlink()
+                        _transactional_unlink(source)
             except Exception as exc:
                 try:
                     self.db.add(mod)
@@ -1489,9 +1597,9 @@ class ModManager:
             if delete_files:
                 p = Path(mod.path)
                 if p.is_dir():
-                    shutil.rmtree(str(p))
+                    _transactional_remove_tree(p)
                 elif p.is_file():
-                    p.unlink(missing_ok=True)
+                    _transactional_unlink(p)
         except Exception as exc:
             try:
                 mod.enabled = previous_enabled if config is not None and mod.mod_type != ModType.SAVE_FILE else mod.enabled
@@ -1828,7 +1936,14 @@ class ModManager:
                 warnings.append(f"Skipped destination overlapping a mod source: {dest}")
                 continue
             try:
+                from src.core.deployment_transaction import active_transaction, _sync_directory
+                transaction = active_transaction()
+                if transaction is not None:
+                    transaction.before_delete(dest)
                 dest.unlink()
+                _sync_directory(dest.parent)
+                if transaction is not None:
+                    transaction.after_delete(dest)
                 mod.deployed_files.pop(key, None)
             except OSError as exc:
                 message = f"Could not remove deployed file {dest}: {exc}"

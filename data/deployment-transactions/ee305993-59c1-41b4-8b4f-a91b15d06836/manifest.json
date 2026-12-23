@@ -1,0 +1,67 @@
+{
+  "before_mods": {
+    "pack": {
+      "author": "Unknown",
+      "category": "",
+      "deployed_files": {
+        "/tmp/tmpqabbj9og/textures/texture.dds": {
+          "sources": [
+            [
+              "/tmp/tmpqabbj9og/source/texture.dds",
+              [
+                2049,
+                4525324,
+                7,
+                1798068801760405235,
+                1798068801760405235
+              ]
+            ]
+          ],
+          "stat": [
+            2049,
+            4525428,
+            7,
+            1798068801760405235,
+            1798068801764567269
+          ]
+        }
+      },
+      "description": "",
+      "discovered": false,
+      "enabled": true,
+      "favorite": false,
+      "files": [],
+      "game_id": "",
+      "has_update": false,
+      "id": "pack",
+      "installed": true,
+      "installed_at": 1798068801.7604244,
+      "mod_type": "texture_pack",
+      "name": "Pack",
+      "path": "/tmp/tmpqabbj9og/source",
+      "priority": 0,
+      "size_bytes": 0,
+      "source_url": "",
+      "tags": [],
+      "thumbnail_path": "",
+      "thumbnail_url": "",
+      "version": "1.0.0"
+    }
+  },
+  "before_texture_winners": {},
+  "completed": [],
+  "created_at": "2026-12-23T23:33:21.762924+00:00",
+  "diagnostics": [],
+  "files": {
+    "/tmp/tmpqabbj9og/textures/texture.dds": {
+      "before": null,
+      "intended_sha256": "38a3c50b7c1f9635ef1550743eca97c388dc207829c5c204db4f3c1511db77f9",
+      "kind": "file"
+    }
+  },
+  "id": "ee305993-59c1-41b4-8b4f-a91b15d06836",
+  "metadata": {},
+  "operation": "deploy",
+  "status": "completed",
+  "version": 1
+}

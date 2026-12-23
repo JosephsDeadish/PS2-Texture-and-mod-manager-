@@ -50,7 +50,7 @@ class ModDatabaseDurabilityTests(unittest.TestCase):
             "src.core.mod_manager.os.replace", side_effect=publish
         ):
             self.database.save()
-        self.assertEqual(events, ["sync", "replace"])
+        self.assertEqual(events, ["sync", "replace", "sync"])
         loaded = ModDatabase().get("pack")
         self.assertEqual(loaded.name, "Updated")
         self.assertEqual(loaded.deployed_files, self.mod.deployed_files)

@@ -395,6 +395,10 @@ class ModProfileManager:
                 for name, prof in self._profiles.items()
             },
         }, indent=2)
+        from src.core.deployment_transaction import active_transaction, _sync_directory
+        transaction = active_transaction()
+        if transaction is not None:
+            transaction.before_metadata_write(self._path, payload.encode("utf-8"))
         self._path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(
             dir=str(self._path.parent),
@@ -406,6 +410,9 @@ class ModProfileManager:
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, str(self._path))
+            _sync_directory(self._path.parent)
+            if transaction is not None:
+                transaction.after_metadata_write(self._path)
         except BaseException as exc:
             logger.warning("Failed to save mod profiles file %s: %s", self._path, exc)
             try:

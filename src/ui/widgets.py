@@ -4455,15 +4455,32 @@ class RecoveryCenterDialog(QDialog):
     def __init__(self, config, parent=None):
         super().__init__(parent)
         self._config = config
+        self._database = None
+        current = parent
+        while current is not None and self._database is None:
+            try:
+                candidate = getattr(current, "db", None)
+            except RuntimeError:
+                candidate = None
+            try:
+                from src.core.mod_manager import ModDatabase
+                if isinstance(candidate, ModDatabase):
+                    self._database = candidate
+                    break
+                current = current.parent()
+            except (RuntimeError, AttributeError):
+                current = None
         self._busy = ""
         self._snapshots = []
         self._entries = []
+        self._deployment_transactions = []
+        self._deployment_last_result = ""
         self._load_error = False
         self._snapshot_path = ""
         self._archive_path = ""
         self._last_result = ""
         self.setWindowTitle("Restore Recovery Center")
-        self.resize(820, 650)
+        self.resize(900, 820)
         layout = QVBoxLayout(self)
         from src.core.backup_manager import _supports_interrupted_restore_recovery
         self._recovery_supported = _supports_interrupted_restore_recovery()
@@ -4485,6 +4502,17 @@ class RecoveryCenterDialog(QDialog):
         self._status.setWordWrap(True)
         self._status.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self._status)
+        layout.addWidget(QLabel("Interrupted or failed deployments:"))
+        self._deployment_list = QListWidget()
+        self._deployment_list.setAccessibleName("Interrupted deployment transactions")
+        self._deployment_list.setMaximumHeight(110)
+        self._deployment_list.currentRowChanged.connect(self._deployment_selection_changed)
+        layout.addWidget(self._deployment_list)
+        self._deployment_details = QTextEdit()
+        self._deployment_details.setReadOnly(True)
+        self._deployment_details.setMaximumHeight(110)
+        self._deployment_details.setAccessibleName("Deployment recovery diagnostics")
+        layout.addWidget(self._deployment_details)
         layout.addWidget(QLabel("Restore recovery snapshots:"))
         self._list = QListWidget()
         self._list.setAccessibleName("Restore recovery snapshots")
@@ -4508,8 +4536,14 @@ class RecoveryCenterDialog(QDialog):
         self._copy.clicked.connect(lambda: QApplication.clipboard().setText(self._details.toPlainText()))
         self._rollback = QPushButton("Guarded Rollback…")
         self._rollback.clicked.connect(self._recover)
+        self._deployment_open = QPushButton("Open Deployment Journal")
+        self._deployment_open.clicked.connect(self._open_deployment_journal)
+        self._deployment_rollback = QPushButton("Roll Back Deployment…")
+        self._deployment_rollback.clicked.connect(self._recover_deployment)
         for button in (self._reload, self._open, self._copy, self._rollback):
             buttons.addWidget(button)
+        buttons.addWidget(self._deployment_open)
+        buttons.addWidget(self._deployment_rollback)
         layout.addLayout(buttons)
         close = QPushButton("Close")
         close.clicked.connect(self.reject)
@@ -4530,11 +4564,59 @@ class RecoveryCenterDialog(QDialog):
         self._reload.setEnabled(ready)
         self._list.setEnabled(ready)
         self._archives.setEnabled(ready)
+        deployment = self._selected_deployment()
+        deployment_ready = bool(
+            ready and deployment and deployment.get("status") in
+            ("in_progress", "rollback_in_progress", "recovery_in_progress", "recovery_required")
+        )
+        deployment_open = self.__dict__.get("_deployment_open")
+        deployment_rollback = self.__dict__.get("_deployment_rollback")
+        if deployment_open is not None:
+            deployment_open.setEnabled(bool(ready and deployment))
+        if deployment_rollback is not None:
+            deployment_rollback.setEnabled(deployment_ready)
         self._open.setEnabled(ready and snapshot is not None)
         self._rollback.setEnabled(bool(
             ready and not self._load_error and self._recovery_supported and snapshot and snapshot.supported
             and entry and not entry.inspection_error
         ))
+
+    def _selected_deployment(self):
+        deployment_list = self.__dict__.get("_deployment_list")
+        transactions = self.__dict__.get("_deployment_transactions", [])
+        if deployment_list is None:
+            return None
+        row = deployment_list.currentRow()
+        return transactions[row] if 0 <= row < len(transactions) else None
+
+    def _deployment_selection_changed(self, *_):
+        deployment = self._selected_deployment()
+        if deployment:
+            files = "\n".join(deployment.get("files", [])[:30]) or "(none recorded)"
+            mods = ", ".join(deployment.get("mods", [])[:30]) or "(no mod names recorded)"
+            diagnostics = "\n".join(deployment.get("diagnostics", [])) or "(none)"
+            text = (
+                f"Operation: {deployment.get('operation', 'deployment')}\n"
+                f"Status: {deployment.get('status', 'unknown')}\n"
+                f"Started: {deployment.get('created_at') or 'unknown'}\n"
+                f"Affected mods (snapshot): {mods}\n"
+                f"Recorded destinations:\n{files}\n\n"
+                f"Diagnostics:\n{diagnostics}\n\n"
+                "Rollback restores only file states matching this journal's recorded "
+                "pre-state or intended transaction output. Unknown or externally changed "
+                "files are left untouched and require manual review."
+                + (
+                    f"\n\nLast deployment recovery result:\n{self._deployment_last_result}"
+                    if self._deployment_last_result else ""
+                )
+            )
+        else:
+            text = "No interrupted deployment transaction is selected."
+        details = self.__dict__.get("_deployment_details")
+        if details is not None:
+            details.setPlainText(text)
+        if "_deployment_list" in self.__dict__:
+            self._update_actions()
 
     def _selection_changed(self, *_):
         snapshot = self._selected_snapshot()
@@ -4590,8 +4672,14 @@ class RecoveryCenterDialog(QDialog):
 
     def _refresh(self):
         from src.core.backup_manager import discover_restore_snapshots, list_backups
+        from src.core.deployment_transaction import list_deployment_transactions
+        from src.core import config_manager
         config = deepcopy(self._config)
-        self._start("list", lambda: (discover_restore_snapshots(config), list_backups(config)))
+        self._start("list", lambda: (
+            discover_restore_snapshots(config),
+            list_backups(config),
+            list_deployment_transactions(Path(config_manager.MODS_DB_FILE)),
+        ))
 
     @pyqtSlot(str, object, str)
     def _finished(self, kind, result, error):
@@ -4602,7 +4690,20 @@ class RecoveryCenterDialog(QDialog):
                 self._status.setText(f"Refresh failed: {error}. Previous results retained; retry.")
             else:
                 self._load_error = False
-                discovery, entries = result
+                discovery, entries, deployment_result = result
+                transactions, transaction_warning = deployment_result
+                self._deployment_transactions = transactions
+                self._deployment_list.blockSignals(True)
+                self._deployment_list.clear()
+                for transaction in transactions:
+                    self._deployment_list.addItem(
+                        f"{transaction.get('created_at') or 'Unknown date'} — "
+                        f"{transaction.get('operation', 'deployment')} — "
+                        f"{transaction.get('status', 'unknown')}"
+                    )
+                self._deployment_list.setCurrentRow(0 if transactions else -1)
+                self._deployment_list.blockSignals(False)
+                self._deployment_selection_changed()
                 snapshot_path, archive_path = self._snapshot_path, self._archive_path
                 self._snapshots, self._entries = discovery.snapshots, entries
                 self._list.blockSignals(True)
@@ -4627,8 +4728,19 @@ class RecoveryCenterDialog(QDialog):
                     f"{len(self._snapshots)} restore snapshot(s). "
                     + ("Results limited; not all directory entries were inspected." if discovery.truncated
                        else "Select a snapshot to inspect.")
+                    + (f" {transaction_warning}" if transaction_warning else "")
+                    + (f" {self._deployment_last_result}" if self._deployment_last_result else "")
                 )
         else:
+            if kind == "deployment_recover":
+                self._deployment_last_result = (
+                    f"Deployment journal: {self._deployment_path}\n"
+                    + (f"Rollback failed: {error}. Preserve the journal and review affected files."
+                       if error else f"{result} The journal and recovery copies were retained.")
+                )
+                self._status.setText(self._deployment_last_result)
+                self._refresh()
+                return
             self._last_result = (
                 f"Snapshot: {self._snapshot_path}\nArchive: {self._archive_path}\n"
                 + (f"Guarded rollback failed: {error}\nSome files may already have changed. "
@@ -4646,6 +4758,47 @@ class RecoveryCenterDialog(QDialog):
             _open_local_folder(Path(snapshot.path), self, context="restore recovery",
                                failure_title="Snapshot Folder Unavailable",
                                failure_message="Could not open the snapshot folder.")
+
+    def _open_deployment_journal(self):
+        deployment = self._selected_deployment()
+        if deployment:
+            _open_local_folder(Path(deployment["path"]), self, context="deployment recovery",
+                               failure_title="Deployment Journal Unavailable",
+                               failure_message="Could not open the deployment journal folder.")
+
+    def _recover_deployment(self):
+        deployment = self._selected_deployment()
+        if not deployment or deployment.get("status") not in (
+            "in_progress", "rollback_in_progress", "recovery_in_progress", "recovery_required",
+        ):
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Confirm Deployment Rollback")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(
+            "Roll back this interrupted deployment to its saved pre-operation state? "
+            "Files that no longer match recorded transaction states will be preserved "
+            "and reported instead of overwritten. Keep the journal until you verify the result."
+        )
+        box.setDetailedText(
+            f"Operation: {deployment.get('operation')}\n"
+            f"Status: {deployment.get('status')}\n"
+            f"Journal: {deployment.get('path')}\n"
+            + "\n".join(deployment.get("files", [])[:100])
+        )
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            return
+        from src.core.deployment_transaction import recover_deployment_transaction
+        self._deployment_path = deployment["path"]
+        self._start(
+            "deployment_recover",
+            lambda: recover_deployment_transaction(
+                deployment["path"], self._database,
+            ),
+        )
 
     def _recover(self):
         snapshot, entry = self._selected_snapshot(), self._selected_archive()
@@ -6358,40 +6511,57 @@ class ModProfilesDialog(QDialog):
         manager = ModManager(self._db)
         warnings = []
         try:
-            _count, warnings = manager.set_enabled_many(
-                {mid: mid in available for mid in mods}, self._config,
-            )
-            priority_warnings = []
-            profile_priorities = getattr(profile, "priorities", {})
-            if profile_priorities:
-                _priority_count, priority_warnings = manager.set_priorities_many(
-                    profile_priorities, self._config,
+            from src.core.deployment_transaction import deployment_transaction_scope
+            with deployment_transaction_scope(
+                manager, "profile_switch", (manager, self._config),
+            ):
+                _count, warnings = manager.set_enabled_many(
+                    {mid: mid in available for mid in mods}, self._config,
                 )
-                warnings = list(dict.fromkeys(warnings + priority_warnings))
-            texture_result = manager.apply_texture_winner_snapshot(
-                desired_winners, self._config,
-            )
-            texture_warnings = (
-                texture_result[1]
-                if isinstance(texture_result, tuple) and len(texture_result) == 2
-                else []
-            )
-            warnings = list(dict.fromkeys(warnings + texture_warnings))
+                priority_warnings = []
+                profile_priorities = getattr(profile, "priorities", {})
+                if profile_priorities:
+                    _priority_count, priority_warnings = manager.set_priorities_many(
+                        profile_priorities, self._config,
+                    )
+                    warnings = list(dict.fromkeys(warnings + priority_warnings))
+                texture_result = manager.apply_texture_winner_snapshot(
+                    desired_winners, self._config,
+                )
+                texture_warnings = (
+                    texture_result[1]
+                    if isinstance(texture_result, tuple) and len(texture_result) == 2
+                    else []
+                )
+                warnings = list(dict.fromkeys(warnings + texture_warnings))
+
+                def activate_profile(pm):
+                    previous_active = pm.get_active()
+                    if previous_active and previous_active.name != name:
+                        previous_active.texture_winners = dict(current_winners)
+                    target = pm.get_profile(name)
+                    if target:
+                        target.texture_winners = dict(desired_winners)
+                    pm.set_active(name)
+
+                saved = self._persist_profiles(
+                    activate_profile, name,
+                    f"Profile '{name}': {len(available)} installed mods enabled; {len(missing)} missing.",
+                )
+                if not saved:
+                    raise RuntimeError("The active profile could not be saved.")
         except Exception as exc:
             logger.warning("Could not apply profile %s: %s", name, exc)
-            restore_warnings = ModProfilesDialog._restore_profile_deployment_state(
-                manager, previous_enabled, previous_priorities,
-                current_winners, self._config,
-            )
-            if restore_warnings:
+            rollback_warnings = getattr(exc, "__notes__", [])
+            if rollback_warnings:
                 self._status_lbl.setText(
-                    "Profile application stopped; Some mods may have changed and restoration "
-                    "reported warnings. "
-                    "Review enabled states, priorities, texture choices and deployed files."
+                    "Profile application failed; rollback needs review. "
+                    "Inspect Recovery Center and verify enabled states, priorities, texture "
+                    "choices and deployed files."
                 )
                 message = (
-                    f"<p>{escape(str(exc))}</p><p>Restoration warnings:</p><ul>"
-                    + "".join(f"<li>{escape(item)}</li>" for item in restore_warnings)
+                    f"<p>{escape(str(exc))}</p><p>Rollback diagnostics:</p><ul>"
+                    + "".join(f"<li>{escape(item)}</li>" for item in rollback_warnings)
                     + "</ul>"
                 )
             else:
@@ -6404,41 +6574,7 @@ class ModProfilesDialog(QDialog):
             self._refresh(name)
             self.profile_applied.emit(name)
             return
-        def activate_profile(pm):
-            previous_active = pm.get_active()
-            if previous_active and previous_active.name != name:
-                previous_active.texture_winners = dict(current_winners)
-            target = pm.get_profile(name)
-            if target:
-                target.texture_winners = dict(desired_winners)
-            pm.set_active(name)
-
-        saved = self._persist_profiles(
-            activate_profile, name,
-            f"Profile '{name}': {len(available)} installed mods enabled; {len(missing)} missing.",
-        )
         self.profile_applied.emit(name)
-        if not saved:
-            self._refresh(name)
-            restore_warnings = ModProfilesDialog._restore_profile_deployment_state(
-                manager, previous_enabled, previous_priorities,
-                current_winners, self._config,
-            )
-            if restore_warnings:
-                logger.warning(
-                    "Profile metadata save failed and restoration reported warnings: %s",
-                    "; ".join(str(item) for item in restore_warnings),
-                )
-                self._status_lbl.setText(
-                    "Mod states changed, but the last-used profile could not be saved and "
-                    "the previous configuration could not be fully restored. "
-                    "Review deployment state and warnings."
-                )
-            else:
-                self._status_lbl.setText(
-                    "The last-used profile could not be saved; previous enabled states, priorities, "
-                    "texture choices and deployed files were restored."
-                )
         if warnings:
             self._status_lbl.setText("Mod states changed with deployment warnings. Check PCSX2 paths and files.")
             detail = "<br>".join(escape(notice) for notice in dict.fromkeys(warnings))

@@ -416,6 +416,54 @@ class RecoveryCenterQtTests(unittest.TestCase):
             release.set()
             self.wait_ready(dialog)
 
+    def test_deployment_journal_selection_and_guarded_rollback(self):
+        from PyQt6.QtWidgets import QMessageBox
+        from src.core import config_manager, mod_manager
+        from src.core.deployment_transaction import DeploymentTransaction, _ACTIVE_TRANSACTION
+        from src.core.mod_manager import ModDatabase, ModManager
+        from src.models.mod import ModType
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            db_path = root / "mods.json"
+            source = root / "source.dds"
+            source.write_bytes(b"new")
+            target = root / "textures"
+            target.mkdir()
+            destination = target / "replacement.dds"
+            database_patch = patch.object(config_manager, "MODS_DB_FILE", db_path)
+            database_patch.start()
+            self.addCleanup(database_patch.stop)
+            ensure_patch = patch("src.core.mod_manager._cfg.ensure_dirs")
+            ensure_patch.start()
+            self.addCleanup(ensure_patch.stop)
+            database = ModDatabase()
+            manager = ModManager(database)
+            transaction = DeploymentTransaction(
+                manager, "test_interruption",
+                (manager, ModType.TEXTURE_PACK, str(target)),
+            )
+            token = _ACTIVE_TRANSACTION.set(transaction)
+            try:
+                mod_manager._atomic_copy_file(source, destination)
+            finally:
+                _ACTIVE_TRANSACTION.reset(token)
+
+            dialog = self.make_dialog()
+            self.assertEqual(dialog._deployment_list.count(), 1)
+            dialog._deployment_list.setCurrentRow(0)
+            self.assertIn("in_progress", dialog._deployment_details.toPlainText())
+            self.assertTrue(dialog._deployment_rollback.isEnabled())
+            with patch.object(
+                QMessageBox, "exec", return_value=QMessageBox.StandardButton.Yes,
+            ):
+                dialog._deployment_rollback.click()
+                self.wait_ready(dialog)
+            self.assertFalse(destination.exists())
+            self.assertIn("rolled back", dialog._status.text().lower())
+            self.assertEqual(dialog._deployment_list.count(), 1)
+            self.assertIn("rolled_back", dialog._deployment_list.item(0).text())
+
     def test_backup_manager_exposes_recovery_center_action(self):
         from PyQt6.QtWidgets import QPushButton
         with patch.object(backup, "list_backups", return_value=[]), \
