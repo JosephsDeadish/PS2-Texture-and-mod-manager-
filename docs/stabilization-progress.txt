@@ -1086,3 +1086,29 @@ Python/platform matrix; and a packaged Windows startup/core-workflow check.
 No new format migration or dependency is required for these completed fixes.
 Close PCSX2 and external editors before writes; snapshot checks do not exclude
 concurrent writers or guarantee recovery from power loss.
+
+Final same-branch merge of both reports and the database durability fix
+--------------------------------------------------------------------
+Publication encountered the concurrent ea46d23 report after this run committed
+6066cbb and 7777f22. The publication tool aborted its failed automatic rebase;
+a true merge was then completed as 7df64049ee556e7d3528fe249ae0c07aa0a45217.
+Its parents are 7777f228767bbc6f64aa44f3da6614e9715de725 and
+ea46d23da5eec116b3174912875b51b22e165796. Only the progress document conflicted;
+both independently measured histories and all substantive fixes were kept.
+Relative to ea46d23, production code adds only the mod-database file sync;
+the remaining differences are its three tests and documentation.
+The combined e4cd1ef-to-merge changes add 30 regression test methods.
+
+Post-merge owner-scoped verification:
+  QT_QPA_PLATFORM=offscreen python -m unittest -q
+    tests.test_deployment_operation_safety tests.test_core.TestModDatabase
+    tests.test_download_operation_safety tests.test_core.TestDownloader
+  44 tests in 0.590 seconds; OK, 1 intentional skip (43 passed).
+PNACH, profile and import owners' completed validation is recorded above;
+these workloads are not a complete post-merge discovery run.
+Merged changed files passed the pre-commit secret scan. The final merged
+CodeQL request timed out and explicitly prohibited retry, so no successful
+final merged-tree security analysis is claimed. Earlier 0-alert results apply
+only to their analyzed pre-merge snapshots. Full discovery, final security
+analysis and the approval-blocked cross-platform/Windows checks remain
+release blockers. No Windows artifact is available from this follow-up.
