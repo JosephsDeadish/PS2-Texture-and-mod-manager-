@@ -1112,3 +1112,29 @@ final merged-tree security analysis is claimed. Earlier 0-alert results apply
 only to their analyzed pre-merge snapshots. Full discovery, final security
 analysis and the approval-blocked cross-platform/Windows checks remain
 release blockers. No Windows artifact is available from this follow-up.
+
+Windows shutdown smoke follow-up (current worktree, based on 2eb66bd)
+--------------------------------------------------------------------
+The failed packaged run 51391203214 (tested SHA b63ae37) built successfully,
+then timed out after the close request. Its diagnostics recorded the requested
+Process.MainWindowHandle as 131428 but enumerated the live visible main window
+as HWND 196732, still responsive and titled "PS2 Mod Manager". The smoke step
+now enumerates visible/enabled top-level windows owned by the launched PID,
+requires the exact main-window title, and posts WM_CLOSE to the current match.
+The existing five-second readiness check, 15-second exit deadline, and exit-code
+check remain intact. PowerShell syntax, workflow YAML, and the embedded C#
+helper compile locally; a Windows runner is still required to verify packaged
+shutdown. Dispatch attempts returned "Session suspended"; approval/runner
+availability is still blocking the hosted Windows run.
+
+Validation environment for this follow-up:
+- Project Python dependencies installed successfully.
+- Real Qt tests cannot load here because libEGL.so.1 is absent. Installing the
+  same system Qt libraries as CI was attempted, but this sandbox user cannot
+  acquire the apt package lock. The focused combined UI/download invocation
+  ran 25 tests: 21 passed, 1 skipped, and 3 errored while importing Qt-dependent
+  tests; no assertion failed. The isolated download safety/reliability subset
+  ran 16 tests: 15 passed and 1 skipped. Full discovery was stopped rather
+  than record a misleading result.
+- Full post-change suite, packaged database/core workflows, Windows executable
+  artifact, and final CodeQL analysis remain unverified.

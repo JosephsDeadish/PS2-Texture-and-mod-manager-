@@ -86,6 +86,35 @@ jobs:
           $appDir = Join-Path $root 'app'
           $homeDir = Join-Path $root 'home'
           $process = $null
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class SmokeWindowCloser {
+              private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr param);
+              [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr param);
+              [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+              [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+              [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr hwnd);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int maxCount);
+              [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+
+              public static IntPtr RequestClose(uint processId, string expectedTitle) {
+                  IntPtr target = IntPtr.Zero;
+                  EnumWindows((hwnd, param) => {
+                      uint pid;
+                      GetWindowThreadProcessId(hwnd, out pid);
+                      if (pid != processId || !IsWindowVisible(hwnd) || !IsWindowEnabled(hwnd)) return true;
+                      var title = new StringBuilder(1024);
+                      GetWindowText(hwnd, title, title.Capacity);
+                      if (!String.Equals(title.ToString(), expectedTitle, StringComparison.Ordinal)) return true;
+                      if (PostMessage(hwnd, 0x0010, IntPtr.Zero, IntPtr.Zero)) target = hwnd;
+                      return false;
+                  }, IntPtr.Zero);
+                  return target;
+              }
+          }
+          '@
           function Show-SmokeTimeoutDiagnostics($process, $targetHandle) {
             try {
               $process.Refresh()
@@ -194,11 +223,15 @@ jobs:
               throw 'Timed out waiting for the packaged main window to remain visible.'
             }
             $targetHandle = $process.MainWindowHandle
-            if (-not $process.CloseMainWindow()) {
-              throw 'Could not request the packaged main window to close.'
+            $closeHandle = [SmokeWindowCloser]::RequestClose(
+              [uint32]$process.Id, 'PS2 Mod Manager'
+            )
+            if ($closeHandle -eq [IntPtr]::Zero) {
+              throw 'Could not find and close the current visible packaged main window.'
             }
+            Write-Host "Posted WM_CLOSE to current packaged main window HWND=$closeHandle (Process.MainWindowHandle=$targetHandle)."
             if (-not $process.WaitForExit(15000)) {
-              Show-SmokeTimeoutDiagnostics $process $targetHandle
+              Show-SmokeTimeoutDiagnostics $process $closeHandle
               throw 'Timed out waiting for the packaged EXE to exit.'
             }
             if ($process.ExitCode -ne 0) {
