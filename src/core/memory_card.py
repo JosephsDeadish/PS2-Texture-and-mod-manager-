@@ -646,13 +646,13 @@ def create_memcard(dest_path: str, size_mb: int = 8) -> str:
         logger.warning("Could not create memory card directory %s: %s", dest.parent, exc)
         raise MemoryCardError(f"Failed to create memory card: {exc}") from exc
 
-    if dest.exists():
-        logger.warning("Memory card file already exists: %s", dest_path)
-        raise MemoryCardError(f"File already exists: {dest_path}")
-
     total_bytes = size_mb * 1024 * 1024
+    created_identity = None
+    complete = False
     try:
-        with open(dest, "wb") as f:
+        with open(dest, "xb") as f:
+            info = os.fstat(f.fileno())
+            created_identity = (info.st_dev, info.st_ino)
             # Write superblock magic followed by zeroes
             f.write(MC_SUPERBLOCK_MAGIC)
             remaining = total_bytes - len(MC_SUPERBLOCK_MAGIC)
@@ -662,12 +662,26 @@ def create_memcard(dest_path: str, size_mb: int = 8) -> str:
                 to_write = min(remaining, 65536)
                 f.write(chunk[:to_write])
                 remaining -= to_write
+            f.flush()
+            os.fsync(f.fileno())
+        complete = True
+        _sync_directory(dest.parent)
+    except FileExistsError as exc:
+        raise MemoryCardError(f"File already exists: {dest_path}") from exc
     except OSError as exc:
         logger.warning("Failed to create memory card %s: %s", dest_path, exc)
-        try:
-            dest.unlink(missing_ok=True)
-        except OSError as cleanup_exc:
-            logger.warning("Could not remove partially created memory card %s: %s", dest, cleanup_exc)
+        if complete:
+            raise MemoryCardError(
+                f"Memory card was created at {dest_path}, but its directory entry "
+                f"could not be confirmed durable: {exc}. Inspect the file before retrying."
+            ) from exc
+        if created_identity is not None:
+            try:
+                info = dest.lstat()
+                if (info.st_dev, info.st_ino) == created_identity:
+                    dest.unlink()
+            except OSError as cleanup_exc:
+                logger.warning("Could not remove partially created memory card %s: %s", dest, cleanup_exc)
         raise MemoryCardError(f"Failed to create memory card: {exc}") from exc
 
     return str(dest)
