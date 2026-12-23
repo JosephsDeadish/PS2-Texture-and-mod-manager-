@@ -1447,10 +1447,20 @@ texture deployment tests passed. Full discovery passed 4,670 tests with 5
 skipped in 161.235 seconds. A subsequent review identified that a failed
 winner reconciliation or profile metadata save could leave effective global
 choices out of sync with the active profile. Winner-snapshot replacement now
-restores the previous preferences if reconciliation raises; if saving the new
-active-profile marker fails, the UI attempts to restore and redeploy the
-previous choices. Failure-injection tests cover both paths. This does not
-complete cross-file transaction journaling or guarantee rollback after a
-multi-file deployment is interrupted; such a failure can still require review.
-Windows build and packaged execution remain approval-blocked; no executable
-was verified.
+restores the previous preferences and retries affected deployment if
+reconciliation raises. The UI also attempts to restore prior enabled states,
+priorities and texture choices if any stage of application or profile metadata
+persistence fails. Failure-injection GUI tests verify complete restoration
+when the deployment and persistence stores remain writable. When a partial
+write is detected as an external modification, existing ownership protection
+preserves it rather than overwriting it; the rollback warning explicitly
+requires review.
+
+Final validation after these failure-path fixes: 26 focused tests passed for
+profile switching, metadata-save failure, partial deployment failure,
+portability and legacy UI compatibility. Full discovery passed 4,671 tests
+with 5 skipped in 154.401 seconds. Secret scan found no secrets and CodeQL
+reported zero Python alerts. This does not complete cross-file transaction
+journaling or guarantee recovery after process interruption; partial deployed
+files may still need manual review. Windows build and packaged execution
+remain approval-blocked; no executable was verified.
