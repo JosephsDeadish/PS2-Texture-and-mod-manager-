@@ -296,7 +296,7 @@ def _remove_pnach_addresses(path: Path, addresses: Set[str]) -> Tuple[int, int]:
 
 
 def _is_regular_pnach_file(info: os.stat_result) -> bool:
-    return stat.S_ISREG(info.st_mode) and not (
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not (
         getattr(info, "st_file_attributes", 0)
         & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     )
@@ -358,8 +358,8 @@ def _merge_pnach_files(keep_path: Path, remove_path: Path) -> Tuple[bool, str]:
     merged_content = keep_content + separator + remove_content
 
     def check_originals() -> None:
-        _require_pnach_snapshot(keep_path, keep_snapshot)
         _require_pnach_snapshot(remove_path, remove_snapshot)
+        _require_pnach_snapshot(keep_path, keep_snapshot)
 
     try:
         merged_identity = _atomic_write_bytes(keep_path, merged_content, check_originals)
@@ -373,6 +373,7 @@ def _merge_pnach_files(keep_path: Path, remove_path: Path) -> Tuple[bool, str]:
         remove_path.unlink()
     except OSError as exc:
         try:
+            _require_pnach_snapshot(keep_path, merged_snapshot)
             _atomic_write_bytes(
                 keep_path, keep_content,
                 lambda: _require_pnach_snapshot(keep_path, merged_snapshot),
@@ -381,7 +382,7 @@ def _merge_pnach_files(keep_path: Path, remove_path: Path) -> Tuple[bool, str]:
             return False, (
                 f"Merged codes but could not delete {remove_path.name}: {exc}. "
                 f"Could not restore {keep_path.name}: {rollback_exc}; "
-                "preserved current files; manual review required before retrying."
+                "preserved current files; manual review both files before retrying."
             )
         return False, f"Could not delete {remove_path.name}: {exc}. Merge was rolled back."
 

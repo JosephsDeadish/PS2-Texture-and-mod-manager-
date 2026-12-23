@@ -105,6 +105,20 @@ class ProfilePortabilityTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), original)
         self.assertEqual(list(self.root.glob(".profiles_tmp_*")), [])
 
+    def test_save_interruptions_preserve_original_and_remove_staged_file(self):
+        destination = self.root / "profiles.json"
+        original = b'{"profiles": {"Original": {}}}'
+        destination.write_bytes(original)
+        self.manager.create_profile("HD")
+
+        for operation in ("json.dumps", "os.fsync", "os.replace"):
+            with self.subTest(operation=operation):
+                with patch(f"src.core.mod_profile.{operation}", side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.manager.save()
+                self.assertEqual(destination.read_bytes(), original)
+                self.assertEqual(list(self.root.glob(".profiles_tmp_*")), [])
+
     def test_export_import_round_trip_preserves_profile_data_without_activating(self):
         profile = self.manager.create_profile(
             "HD & Widescreen",

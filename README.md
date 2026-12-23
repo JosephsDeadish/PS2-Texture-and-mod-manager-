@@ -26,6 +26,7 @@
 - Import HD texture replacement packs (ZIP, 7z, folder)
 - **Multi-part archive support** — packs split across `_Part1.zip`, `_Part2.zip` … (or 7-zip volumes) are extracted automatically; the import dialog detects sibling parts and warns about numbered gaps. Complete split ZIPs can use an installed 7-Zip executable; without it, reassemble the volumes manually. Missing named-part tails cannot be inferred from filenames alone.
 - **Auto folder normalization** — packs that ship with a `replacement/` folder (common in Patreon releases) are automatically placed into the correct `textures/<SERIAL>/replacements/` layout when a Game ID is provided
+- Failed normalization preserves externally changed published textures and retains recovery copies instead of deleting uncertain data. The error identifies the recovery folder; keep it and review changed files before retrying from the untouched original source. These checks do not provide cross-process locking.
 - Normalization validates destinations before moving staged files and preserves supplementary content; failed moves abort the import instead of deleting a nonempty wrapper. Source folders and archives are not reorganized.
 - **Import readiness** — inline source, Game ID, and source-URL guidance enables Import only when ready; scrollable fields keep the action buttons visible on smaller screens
 - Enable/disable individual packs without deleting them

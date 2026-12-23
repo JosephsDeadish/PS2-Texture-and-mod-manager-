@@ -944,3 +944,145 @@ introduced to cover these gaps. Windows artifact publication remains blocked
 by workflow approval; no artifact link or platform-compatibility claim is
 fabricated. Existing feature/data preservation and these bounded safeguards
 are the implemented outcome of this follow-up.
+
+Separately published concurrent-run report
+-----------------------------------------
+The following independently measured results and security statuses describe
+the other run and its earlier merged snapshot. They are retained separately,
+not substituted for or combined with the preceding run's results.
+
+Concurrent-branch reconciliation and additional import preservation
+-----------------------------------------------------------------
+A second run published overlapping download/profile/PNACH changes while this
+run worked from e4cd1ef. Publication detected that divergence; the automatic
+rebase failed and was aborted by the publication tool. A true merge of
+origin/copilot/fix-gif-tool-error preserves both histories. Distinct profile
+and PNACH regressions are retained and owner-validated after resolving overlap.
+The earlier follow-up section's measurements are a separate run, not samples
+combined with the measurements below.
+
+Additional confirmed data-loss risk fixed in _normalize_texture_structure:
+rollback previously unlinked each published texture without checking for
+external edits or path replacement. A publication failure could therefore
+delete a newer file and allow prepare_install to delete the staging tree.
+Rollback now rechecks scanned path/parent identities and complete bytes against
+the retained staging copy before unlinking. Uncertain changes raise the
+existing uncertain-normalization error, retaining the import/recovery folder
+without registering the incomplete mod. Error text gives the recovery-copy
+path and advises reviewing files before retrying from the original source.
+Tests cover in-place edits, replaced files, changed bytes with identical
+reported metadata, and failure through install_from_folder. Original user
+source files remain unchanged. This is not a cross-process locking guarantee.
+
+Completed validation in this run (Linux/Python 3.12.3):
+- Immutable e4cd1ef baseline, exported under /tmp/ps2-audit-baseline:
+    QT_QPA_PLATFORM=offscreen python -m unittest discover -q
+  4,608 tests in 179.035 seconds; OK, 5 skips (4,603 executed successfully).
+  Runtime prerequisites were installed before this completed run. Earlier
+  missing-dependency attempts were interrupted, not counted as passing.
+- Download suites: 42 tests in 0.589 seconds; OK, 1 skip.
+- Import plus archive link/multipart/preflight/stabilization suites:
+    QT_QPA_PLATFORM=offscreen python -m unittest -q
+      tests.test_texture_import_safety tests.test_archive_link_safety
+      tests.test_archive_multipart_safety tests.test_archive_preflight_safety
+      tests.test_archive_stabilization
+  86 tests in 2.384 seconds; OK, no skips. Three new import test methods.
+- Before concurrent reconciliation, profile owner validated 90 tests in
+  0.316 seconds with no skips; PNACH owner validated 12 tests. Final resolved
+  owner-validation results follow below. Owner changes are not rerun by the
+  coordinating agent; no complete post-change discovery is claimed here.
+
+Additional independent three-repeat metadata benchmark:
+  python -m tests.test_texture_hash_index --benchmark --compare
+    --baseline-ref b118e72248691fc9b2a9a4382f9759f2895508a8 --repeats 3
+Linux x86_64/Python 3.12.3; median seconds:
+                         b118e722       current existing index
+  Load                   0.650751       0.676696
+  1,000 pack queries      8.394596       0.042972
+  Conflict grouping      0.016422       0.018589
+  Remove one pack        0.072058       0.000204
+  JSON save              0.734568       0.847294
+Tracemalloc current/peak load MiB: 65.38/92.84 -> 73.73/122.09.
+This confirms the existing pack-query/removal indexing benefit at increased
+memory cost, not a new speedup from this run. Loading, grouping and saving
+were slower in these samples. The synthetic workload has 100,000 texture
+records, 1,000 packs, 100 conflicting IDs and 5,000 deployment records on
+1,000 constructed ModInfo objects; it does not deploy those objects or scan
+real image files. Processes shared this runner with validation work. Sequential
+RSS samples are allocator-affected, not a controlled memory comparison.
+
+Locally validated implementation commits before reconciliation:
+  95807d1  Reject partial downloads and synchronize completed staging files
+  95e009f  Synchronize profile saves and clean interrupted saves
+  c45c978  Preserve externally changed published textures during import rollback
+  36893fc  Guard PNACH merge snapshots and rollback against newer edits
+The true merge retains overlapping remote commits rather than discarding
+either independently committed history. No database or profile schema change,
+new project dependency, catalogue change or automatic recovery is introduced.
+The previously listed release blockers remain; this is a bounded safety
+continuation, not completion of all sixteen requested repository-wide stages.
+
+Final reconciliation results
+----------------------------
+Merge 1c6e9ca5c47847fbc08bcea087dcad8c18359366 has both parents:
+36893fc6deff0edb16f48fff4d1af13d63cf2d8c and
+aeeea593c092519c6c829e15d822b0df6bf14c7c.
+The merged baseline-to-current change adds 27 regression test methods across
+download operations, profile portability, PNACH merges and texture imports.
+
+Resolved profile owner validation:
+  TMPDIR="$PWD/.git/profile-test-work" PYTHONDONTWRITEBYTECODE=1
+    QT_QPA_PLATFORM=offscreen python -m unittest
+    tests.test_profile_portability tests.test_profile_preview_improvements
+    tests.test_core.TestWave53ModProfiles
+    tests.test_core.TestModProfilesDialogWorkflows
+    tests.test_core.TestModProfileBatchDeployment
+    tests.test_core.TestWave57ModProfilesUI
+  93 tests passed, zero skips, 0.620 seconds.
+Resolved PNACH owner validation:
+  TMPDIR="$PWD/.pnach-test-scratch" PYTHONDONTWRITEBYTECODE=1
+    python -m unittest discover -s tests -p 'test_pnach_conflict*.py' -v
+  19 tests passed, zero skips, 0.100 seconds.
+Final descriptor-checked import/archive owner validation repeated the earlier
+86-test command: 86 passed, zero skips, 1.252 seconds.
+These are separate, partly overlapping validation workloads, not a complete
+post-merge discovery run or proof of cross-platform behavior.
+
+Real-file scanner benchmark, additional three-repeat run:
+  python -m tests.test_texture_scanner_performance --benchmark --compare
+    --repeats 3
+Linux x86_64/Python 3.12.3, 100,000 temporary 4 KiB files in 1,000 serial
+folders, 84,800 managed paths, zero mod-database records, 200 returned packs.
+                         HEAD 36893fc   working tree
+  Lightweight median     2.621129       2.589185 seconds
+  Full median            2.903514       2.935220 seconds
+Scanner source is unchanged between those versions. Differences are run
+variability, not an optimization claim. Neither this scanner fixture nor the
+separate metadata fixture is an end-to-end benchmark of 1,000 persisted mods,
+image decoding, startup, search rendering or actual deployment.
+
+Security and release verification:
+- Secret scans passed for all changed source/test/documentation files before
+  commits. Generated benchmark/dependency scratch files were excluded and
+  removed; the final working tree contains no such additions.
+- Bounded read-only security review found no confirmed vulnerabilities in the
+  reviewed changes. Independent read-only review found no high-confidence
+  bugs in the download and profile persistence changes.
+- The final non-trivial merged CodeQL request timed out. Its tool explicitly
+  instructed not to rerun; no clean final CodeQL result is claimed.
+- GitHub MCP reports the merged-source CI and Windows build as action_required:
+    https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/actions/runs/51400508239
+    https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/actions/runs/51400508823
+  These require approval; no Windows artifact or successful matrix is claimed.
+  Earlier manual dispatch attempts returned "Session suspended" and were not
+  blindly retried.
+
+Remaining priorities are unchanged: persistent globally transactional
+deployment/recovery and cross-process exclusion; HTTP resume; real-format
+memory-card filesystem/ECC round trips; broader PCSX2 layout validation;
+PNACH/address-data and catalogue provenance; expanded per-texture/profile UX;
+complete end-to-end large-library measurements; successful supported hosted
+Python/platform matrix; and a packaged Windows startup/core-workflow check.
+No new format migration or dependency is required for these completed fixes.
+Close PCSX2 and external editors before writes; snapshot checks do not exclude
+concurrent writers or guarantee recovery from power loss.

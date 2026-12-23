@@ -305,7 +305,7 @@ class ModProfileManager:
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, str(self._path))
-        except Exception as exc:
+        except BaseException as exc:
             logger.warning("Failed to save mod profiles file %s: %s", self._path, exc)
             try:
                 os.unlink(tmp)
