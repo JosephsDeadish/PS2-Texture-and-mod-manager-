@@ -1328,7 +1328,8 @@ Validation after the decision integration:
 - Focused ownership, preference persistence/fallback and deployment tests:
   32 passed.
 - Full discovery: 4,657 passed, 5 skipped, in 136.958 seconds.
-- Secret scan: no findings. CodeQL is pending for the final committed changes.
+- Secret scan: no findings. CodeQL on implementation commit `36abebc` found
+  zero Python or Actions alerts.
 - Windows build/runtime remains approval-blocked; no packaged executable or
   Windows startup/shutdown verification is claimed.
 
