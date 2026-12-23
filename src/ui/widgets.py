@@ -6262,6 +6262,40 @@ class ModProfilesDialog(QDialog):
 
         return map_unmatched_profile_mods(profile, list(installed), choose_target)
 
+    @staticmethod
+    def _restore_profile_deployment_state(
+        manager, enabled, priorities, texture_winners, config,
+    ):
+        """Best-effort restore of the pre-apply profile state, reporting every failure."""
+        warnings = []
+
+        def restore(label, operation):
+            try:
+                result = operation()
+            except Exception as exc:
+                warnings.append(f"Could not restore {label}: {exc}")
+                return
+            if isinstance(result, tuple) and len(result) == 2:
+                warnings.extend(
+                    f"Could not restore {label}: {notice}"
+                    for notice in (result[1] or [])
+                )
+
+        restore(
+            "enabled states",
+            lambda: manager.set_enabled_many(enabled, config),
+        )
+        if priorities:
+            restore(
+                "priorities",
+                lambda: manager.set_priorities_many(priorities, config),
+            )
+        restore(
+            "texture choices",
+            lambda: manager.apply_texture_winner_snapshot(texture_winners, config),
+        )
+        return warnings
+
     def _on_apply(self):
         from src.core.mod_manager import ModManager
 
@@ -6274,6 +6308,16 @@ class ModProfilesDialog(QDialog):
 
         mods, available, missing, to_enable, to_disable = self._profile_preview(profile)
         priority_changes, missing_priorities = self._profile_priority_preview(profile)
+        previous_enabled = {
+            mod_id: bool(getattr(mod, "enabled", False))
+            for mod_id, mod in mods.items()
+        }
+        saved_priorities = getattr(profile, "priorities", {})
+        previous_priorities = {
+            mod_id: mods[mod_id].priority
+            for mod_id in saved_priorities
+            if mod_id in mods and type(getattr(mods[mod_id], "priority", None)) is int
+        }
         db = self.__dict__.get("_db")
         getter = getattr(db, "get_texture_winners", None) if db is not None else None
         current_winners = getter() if callable(getter) else {}
@@ -6335,8 +6379,28 @@ class ModProfilesDialog(QDialog):
             warnings = list(dict.fromkeys(warnings + texture_warnings))
         except Exception as exc:
             logger.warning("Could not apply profile %s: %s", name, exc)
-            self._status_lbl.setText("Profile application stopped. Some mods may have changed; review their state.")
-            QMessageBox.critical(self, "Profile Partially Applied", f"<p>{escape(str(exc))}</p>")
+            restore_warnings = ModProfilesDialog._restore_profile_deployment_state(
+                manager, previous_enabled, previous_priorities,
+                current_winners, self._config,
+            )
+            if restore_warnings:
+                self._status_lbl.setText(
+                    "Profile application stopped; Some mods may have changed and restoration "
+                    "reported warnings. "
+                    "Review enabled states, priorities, texture choices and deployed files."
+                )
+                message = (
+                    f"<p>{escape(str(exc))}</p><p>Restoration warnings:</p><ul>"
+                    + "".join(f"<li>{escape(item)}</li>" for item in restore_warnings)
+                    + "</ul>"
+                )
+            else:
+                self._status_lbl.setText(
+                    "Profile application failed; previous enabled states, priorities, "
+                    "texture choices and deployed files were restored."
+                )
+                message = f"<p>{escape(str(exc))}</p><p>Previous profile state was restored.</p>"
+            QMessageBox.critical(self, "Profile Application Failed", message)
             self._refresh(name)
             self.profile_applied.emit(name)
             return
@@ -6356,18 +6420,24 @@ class ModProfilesDialog(QDialog):
         self.profile_applied.emit(name)
         if not saved:
             self._refresh(name)
-            try:
-                manager.apply_texture_winner_snapshot(current_winners, self._config)
-            except Exception as exc:
-                logger.warning("Could not restore texture choices after profile metadata save failure: %s", exc)
+            restore_warnings = ModProfilesDialog._restore_profile_deployment_state(
+                manager, previous_enabled, previous_priorities,
+                current_winners, self._config,
+            )
+            if restore_warnings:
+                logger.warning(
+                    "Profile metadata save failed and restoration reported warnings: %s",
+                    "; ".join(str(item) for item in restore_warnings),
+                )
                 self._status_lbl.setText(
                     "Mod states changed, but the last-used profile could not be saved and "
-                    "the previous texture choices could not be restored. Review deployment state."
+                    "the previous configuration could not be fully restored. "
+                    "Review deployment state and warnings."
                 )
             else:
                 self._status_lbl.setText(
-                    "Mod states changed, but the last-used profile could not be saved; "
-                    "the previous texture choices were restored."
+                    "The last-used profile could not be saved; previous enabled states, priorities, "
+                    "texture choices and deployed files were restored."
                 )
         if warnings:
             self._status_lbl.setText("Mod states changed with deployment warnings. Check PCSX2 paths and files.")

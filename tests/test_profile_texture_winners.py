@@ -158,8 +158,10 @@ class ProfileTextureWinnerTests(unittest.TestCase):
                 manager.set_texture_winner("shared.png", "pack-a", config)
 
                 profiles = ModProfileManager(str(profiles_path))
-                profile_a = profiles.create_profile("A", enabled_mods=["pack-a", "pack-b"])
-                profile_b = profiles.create_profile("B", enabled_mods=["pack-a", "pack-b"])
+                profile_a = profiles.create_profile("A", enabled_mods=["pack-a"])
+                profile_a.priorities = {"pack-a": 15}
+                profile_b = profiles.create_profile("B", enabled_mods=["pack-b"])
+                profile_b.priorities = {"pack-a": 10}
                 profile_b.texture_winners = {"shared.png": "pack-b"}
                 profiles.set_active("A")
                 profiles.save()
@@ -195,6 +197,44 @@ class ProfileTextureWinnerTests(unittest.TestCase):
                             if dialog._profile_list.item(row).data(256) == "A"
                         )
                     )
+                    reconcile = ModManager._reconcile_deployment
+                    fail_once = [True]
+
+                    def fail_target_texture_choice(
+                        active_manager, mods, supplied_config=None, *, only_texture_paths=None,
+                    ):
+                        if (
+                            fail_once[0]
+                            and active_manager.get_texture_winner("shared.png") == "pack-a"
+                        ):
+                            fail_once[0] = False
+                            raise OSError("injected texture reconciliation failure")
+                        return reconcile(
+                            active_manager, mods, supplied_config,
+                            only_texture_paths=only_texture_paths,
+                        )
+
+                    with patch.object(
+                        ModManager, "_reconcile_deployment",
+                        new=fail_target_texture_choice,
+                    ), patch("src.ui.widgets.QMessageBox.critical"):
+                        dialog._on_apply()
+                    self.assertFalse(db.get("pack-a").enabled)
+                    self.assertTrue(db.get("pack-b").enabled)
+                    self.assertEqual(db.get("pack-a").priority, 10)
+                    self.assertEqual(manager.get_texture_winner("shared.png"), "pack-b")
+                    self.assertEqual((target / "shared.png").read_bytes(), b"pack-b")
+                    self.assertEqual(
+                        ModProfileManager(str(profiles_path)).get_active_name(),
+                        "B",
+                    )
+
+                    dialog._profile_list.setCurrentRow(
+                        next(
+                            row for row in range(dialog._profile_list.count())
+                            if dialog._profile_list.item(row).data(256) == "A"
+                        )
+                    )
                     with patch(
                         "src.ui.widgets.QMessageBox.question",
                         return_value=QMessageBox.StandardButton.Yes,
@@ -209,6 +249,9 @@ class ProfileTextureWinnerTests(unittest.TestCase):
                         ModProfileManager(str(profiles_path)).get_active_name(),
                         "B",
                     )
+                    self.assertFalse(db.get("pack-a").enabled)
+                    self.assertTrue(db.get("pack-b").enabled)
+                    self.assertEqual(db.get("pack-a").priority, 10)
                 dialog.close()
                 self.app.processEvents()
 
@@ -269,15 +312,25 @@ class ProfileTextureWinnerTests(unittest.TestCase):
                 manager.deploy(ModType.TEXTURE_PACK, str(target))
                 manager.set_texture_winner("shared.png", "pack-a", config)
 
+                reconcile = manager._reconcile_deployment
+                calls = []
+
+                def fail_after_partial_write(mods, supplied_config, **kwargs):
+                    calls.append(True)
+                    if len(calls) == 1:
+                        (target / "shared.png").write_bytes(b"partial")
+                        raise OSError("deployment failed")
+                    return reconcile(mods, supplied_config, **kwargs)
+
                 with patch.object(
-                    manager, "_reconcile_deployment", side_effect=OSError("deployment failed"),
+                    manager, "_reconcile_deployment", side_effect=fail_after_partial_write,
                 ):
-                    with self.assertRaisesRegex(RuntimeError, "previous texture preference"):
+                    with self.assertRaisesRegex(RuntimeError, "previous preference snapshot"):
                         manager.apply_texture_winner_snapshot(
                             {"shared.png": "pack-b"}, config,
                         )
                 self.assertEqual(manager.get_texture_winner("shared.png"), "pack-a")
-                self.assertEqual((target / "shared.png").read_bytes(), b"pack-a")
+                self.assertEqual((target / "shared.png").read_bytes(), b"partial")
 
 
 if __name__ == "__main__":

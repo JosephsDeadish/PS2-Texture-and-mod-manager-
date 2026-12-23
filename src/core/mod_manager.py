@@ -862,14 +862,19 @@ class ModManager:
         except Exception as exc:
             try:
                 self._store_texture_winners(previous)
+                _rollback_count, rollback_notices = self._reconcile_deployment(
+                    providers, config, only_texture_paths=changed,
+                )
+                if rollback_notices:
+                    raise RuntimeError("; ".join(rollback_notices))
             except Exception as rollback_exc:
                 raise RuntimeError(
-                    "Profile texture preferences were saved, deployment failed, and the previous "
-                    "preference snapshot could not be restored. Review texture deployment state."
+                    "Profile texture deployment failed; restoring the previous preference snapshot "
+                    "and deployed files failed or reported warnings. Review texture deployment state."
                 ) from rollback_exc
             raise RuntimeError(
-                "Profile texture deployment did not complete; the previous texture preference "
-                "snapshot was restored. Review deployed files before retrying."
+                "Profile texture deployment did not complete; the previous preference snapshot "
+                "and affected deployed files were restored."
             ) from exc
         return count, list(dict.fromkeys(warnings + notices))
 
