@@ -1408,8 +1408,44 @@ tracked local config during UI initialization; it was restored before commit.
 Still outstanding: user-defined separator/group management, configurable
 columns, full batch deploy/uninstall actions, context menus/shortcut coverage,
 integrated navigation from exact conflict entries, and explicit deployment
-state indicators. Profile-specific texture choices and remapping, unified
-durable deployment transactions/recovery, resumable downloads/queue recovery,
-and hosted Windows executable verification are also not completed by this
-phase. The future metadata-provider boundary remains unchanged; no speculative
-database importer or identity schema was added.
+state indicators. Unified durable deployment transactions/recovery, resumable
+downloads/queue recovery, and hosted Windows executable verification remain
+uncompleted. The future metadata-provider boundary remains unchanged; no
+speculative database importer or identity schema was added.
+
+Profile-specific individual texture choices (a937ff9)
+------------------------------------------------------
+Profiles now store an optional mapping from normalized deployment-relative
+texture path to provider mod ID. The optional field preserves compatibility
+with old profile JSON and portable profile exports. New saved profiles capture
+the current global choices; the first time a legacy profile is applied, its
+missing snapshot inherits the existing global choices rather than discarding
+them. Texture-browser apply/reset operations keep the active profile snapshot
+in sync. Profile duplication, import/export, ID remapping, unresolved provider
+retention, and decision comparison all include texture choices.
+
+The profile detail preview reports changed texture paths, provider names,
+priority resets, and unresolved provider decisions before confirmation.
+Applying a profile replaces the effective preference snapshot and reconciles
+the affected deployed texture paths through existing managed deployment
+ownership checks. If a saved provider is missing, disabled by the profile, or
+no longer contains the path, its preference remains saved and deployment
+falls back to the normal enabled-provider priority order. The profile UI does
+not silently discard these unresolved preferences.
+
+An actual offscreen Qt workflow test applied two profiles over the same two
+installed packs and verified the shared deployed file changed from Pack A to
+Pack B. Tests also cover legacy global-choice migration, active-profile
+updates and reset from the texture browser, persistence across reload,
+portable import/export, duplication, explicit remapping of provider-only IDs,
+invalid-path rejection, and unavailable-provider fallback. Profile preview
+screenshot:
+https://github.com/user-attachments/assets/afe7dd34-7f5a-47f7-9cd6-f272ceefdfb1
+
+Validation: 129 focused profile, UI, and texture deployment tests passed.
+Full discovery passed 4,670 tests with 5 skipped in 161.235 seconds. Secret
+scan and CodeQL results are pending for the final commit. This does not
+complete cross-file transaction journaling or rollback: a failure midway
+through multi-file profile deployment may still leave partial deployment
+state, and no new interruption-recovery behavior is claimed. Windows build
+and packaged execution remain approval-blocked; no executable was verified.

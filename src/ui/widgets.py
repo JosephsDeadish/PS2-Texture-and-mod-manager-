@@ -5971,10 +5971,21 @@ class ModProfilesDialog(QDialog):
                 unresolved[path] = provider_id
         return current, desired, changed, unresolved
 
-    @staticmethod
-    def _profile_texture_change_names(changes, limit=5):
+    def _profile_texture_change_names(self, changes, limit=5):
+        db = self.__dict__.get("_db")
+        providers = {
+            mod.id: (mod.name or mod.id)
+            for mod in (db.all() if db is not None else [])
+        }
+
+        def provider_name(provider_id):
+            if not provider_id:
+                return "priority"
+            name = providers.get(provider_id, provider_id)
+            return f"{name} [{provider_id}]" if name != provider_id else name
+
         labels = [
-            f"{path}: {before or 'priority'} → {after or 'priority'}"
+            f"{path}: {provider_name(before)} → {provider_name(after)}"
             for path, (before, after) in changes.items()
         ]
         if not labels:
@@ -6073,7 +6084,7 @@ class ModProfilesDialog(QDialog):
                     f"Texture preference changes: {len(texture_changes)}; "
                     f"{len(unresolved_winners)} provider preference(s) unresolved.",
                     f"Will change texture choices: "
-                    f"{ModProfilesDialog._profile_texture_change_names(texture_changes)}.",
+                    f"{ModProfilesDialog._profile_texture_change_names(self, texture_changes)}.",
                 ))
                 active_profile = self._pm.get_active()
                 compare_texture_winners = getattr(profile, "compare_texture_winners", None)
@@ -6288,7 +6299,7 @@ class ModProfilesDialog(QDialog):
             f"{escape(ModProfilesDialog._profile_priority_names(priority_changes))}.<br>"
             f"Change {len(texture_changes)} individual texture choice(s); "
             f"{len(unresolved_winners)} provider preference(s) are unresolved: "
-            f"{escape(ModProfilesDialog._profile_texture_change_names(texture_changes))}.<br>"
+            f"{escape(ModProfilesDialog._profile_texture_change_names(self, texture_changes))}.<br>"
             f"{len(missing)} enabled mod(s) and {len(missing_priorities)} priority target(s) "
             f"are missing and will be skipped.</p>"
             + ("Configured PCSX2 folders will be updated for affected content. "

@@ -119,6 +119,10 @@ class ProfileTextureWinnerTests(unittest.TestCase):
                 restored = ModProfileManager(str(profiles_path)).get_profile("Active")
                 self.assertEqual(restored.texture_winners, {"shared.png": "pack-a"})
                 self.assertEqual((target / "shared.png").read_bytes(), b"pack-a")
+                manager.reset_texture_winner("shared.png", config)
+                restored = ModProfileManager(str(profiles_path)).get_profile("Active")
+                self.assertEqual(restored.texture_winners, {})
+                self.assertEqual((target / "shared.png").read_bytes(), b"pack-b")
 
     def test_profile_dialog_switches_individual_deployed_winner(self):
         with tempfile.TemporaryDirectory(dir=".") as temporary:
