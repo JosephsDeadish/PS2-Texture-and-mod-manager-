@@ -23,6 +23,61 @@ def response(chunks=(b"new",), headers=None):
 
 
 class DownloadOperationSafetyTests(unittest.TestCase):
+    def test_unsolicited_partial_responses_preserve_destination_and_allow_retry(self):
+        cases = (
+            (206, {"Content-Length": "3"}),
+            (200, {"Content-Length": "3", "Content-Range": "bytes 7-9/10"}),
+            (200, {"content-range": "bytes 7-9/10"}),
+            (200, {"Content-Type": "multipart/byteranges; boundary=example"}),
+        )
+        for status, headers in cases:
+            with self.subTest(status=status, headers=headers), tempfile.TemporaryDirectory(dir=".") as root:
+                dest = Path(root) / "file"
+                dest.write_bytes(b"old")
+                partial = response(headers=headers)
+                partial.status_code = status
+                with patch("src.core.downloader.requests.get", return_value=partial):
+                    with self.assertRaisesRegex(DownloadError, "only part of the file"):
+                        download_file(URL, str(dest))
+                partial.iter_content.assert_not_called()
+                self.assertEqual(dest.read_bytes(), b"old")
+                self.assertEqual(list(Path(root).iterdir()), [dest])
+                with patch("src.core.downloader.requests.get", return_value=response()):
+                    download_file(URL, str(dest))
+                self.assertEqual(dest.read_bytes(), b"new")
+
+    def test_sync_failure_preserves_destination_and_cleans_staging(self):
+        with tempfile.TemporaryDirectory(dir=".") as root:
+            dest = Path(root) / "file"
+            dest.write_bytes(b"old")
+            with patch("src.core.downloader.requests.get", return_value=response()), patch(
+                "src.core.downloader.os.fsync", side_effect=OSError("disk full")
+            ):
+                with self.assertRaisesRegex(DownloadError, "disk full"):
+                    download_file(URL, str(dest))
+            self.assertEqual(dest.read_bytes(), b"old")
+            self.assertEqual(list(Path(root).iterdir()), [dest])
+            with patch("src.core.downloader.requests.get", return_value=response()):
+                download_file(URL, str(dest))
+            self.assertEqual(dest.read_bytes(), b"new")
+
+    def test_completed_download_is_synced_before_publication(self):
+        with tempfile.TemporaryDirectory(dir=".") as root:
+            dest = Path(root) / "file"
+            events = []
+            replace = os.replace
+
+            def publish(source, target):
+                events.append("replace")
+                replace(source, target)
+
+            with patch("src.core.downloader.requests.get", return_value=response()), patch(
+                "src.core.downloader.os.fsync", side_effect=lambda fd: events.append("fsync")
+            ), patch("src.core.downloader.os.replace", side_effect=publish):
+                download_file(URL, str(dest))
+            self.assertEqual(events, ["fsync", "replace"])
+            self.assertEqual(dest.read_bytes(), b"new")
+
     def test_interruption_and_callback_failures_clean_up_and_allow_retry(self):
         failures = (KeyboardInterrupt(), SystemExit(), RuntimeError("callback failed"),
                     DownloadError("Download cancelled"))
