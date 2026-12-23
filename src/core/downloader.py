@@ -194,6 +194,16 @@ def download_file(
                 str(key).lower(): str(value).lower()
                 for key, value in resp.headers.items()
             }
+            if (
+                resp.status_code == 206
+                or "content-range" in response_headers
+                or response_headers.get("content-type", "").startswith("multipart/byteranges")
+            ):
+                raise DownloadError(
+                    "Server returned only part of the file although a complete download "
+                    "was requested. The existing destination was not replaced. "
+                    "Retry the original download link or obtain a fresh link from the provider."
+                )
             content_length = response_headers.get("content-length", 0)
             try:
                 total = int(content_length)
@@ -254,6 +264,8 @@ def download_file(
                     received += len(chunk)
                     if progress_callback:
                         progress_callback(received, total)
+                f.flush()
+                os.fsync(f.fileno())
             if received == 0:
                 raise DownloadError(
                     "Server returned an empty response instead of a file."
