@@ -22,8 +22,11 @@ PCSX2 Folder Hierarchy
     ├── logs/               Log files (auto-created by PCSX2)
     ├── memcards/           PS2 memory card images (.ps2 / .mcd)
     ├── patches/            Additional game patches / cheat codes (alternate)
-    ├── savestates/         Save state files
-    ├── screenshots/        In-game screenshots (snaps/)
+    ├── gamesettings/      Per-game configuration files
+    ├── sstates/           Save state files (modern Qt default)
+    ├── snaps/             In-game screenshots (modern Qt default)
+    ├── savestates/        Legacy/custom save state folder
+    ├── screenshots/       Legacy/custom screenshot folder
     └── textures/           Texture replacement packs
         └── <SERIAL>/       One folder per game, named after its disc serial
             ├── replacements/   Full / partial texture replacements (PNG/DDS)
@@ -77,8 +80,12 @@ PCSX2_HIERARCHY: Dict[str, str] = {
     "logs": "Emulator log files",
     "memcards": "PS2 memory card images (.ps2 / .mcd)",
     "patches": "Additional game patches / cheat codes (alternate cheats folder)",
-    "savestates": "Save state files",
-    "screenshots": "In-game screenshots captured by PCSX2",
+    # Modern defaults: pcsx2/Pcsx2Config.cpp, EmuFolders::LoadConfig.
+    "gamesettings": "Per-game PCSX2 configuration files",
+    "sstates": "Save state files (modern PCSX2 default)",
+    "snaps": "In-game screenshots (modern PCSX2 default)",
+    "savestates": "Legacy/custom save state folder",
+    "screenshots": "Legacy/custom screenshot folder",
     "textures": (
         "Texture replacement packs.  "
         "Layout: textures/<SERIAL>/replacements/<file> "
