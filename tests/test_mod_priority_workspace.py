@@ -7,7 +7,7 @@ from unittest.mock import Mock
 from PyQt6.QtCore import QMimeData, QPointF, Qt
 from PyQt6.QtGui import QDropEvent
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QPushButton
 
 from src.models.mod import AppConfig, ModInfo, ModType
 from src.core.mod_search import compile_mod_query
@@ -110,7 +110,10 @@ class ModPriorityWorkspaceTests(unittest.TestCase):
         self.assertTrue(compile_mod_query("category:Graphics").matches(self.db.get("loser")))
 
         self.panel._favorites_only.setChecked(False)
-        self.panel._set_favorite("loser", True)
+        favorite_button = self.panel._workspace_widgets["loser"].findChild(
+            QPushButton, "mod_favorite_button",
+        )
+        QTest.mouseClick(favorite_button, Qt.MouseButton.LeftButton)
         self.assertTrue(self.db.get("loser").favorite)
 
     def test_conflict_selection_highlights_winning_and_overridden_pack(self):

@@ -45,6 +45,8 @@ class TestModInfoSerialization(unittest.TestCase):
             priority=5,
             files=["tex/a.png", "tex/b.png"],
             tags=["hd", "ui"],
+            category="Graphics",
+            favorite=True,
             size_bytes=1024,
         )
         data = mod.to_dict()
@@ -56,6 +58,16 @@ class TestModInfoSerialization(unittest.TestCase):
         self.assertEqual(restored.priority, mod.priority)
         self.assertEqual(restored.files, mod.files)
         self.assertEqual(restored.tags, mod.tags)
+        self.assertEqual(restored.category, "Graphics")
+        self.assertTrue(restored.favorite)
+
+    def test_legacy_mod_data_defaults_category_and_favorite(self):
+        data = ModInfo("legacy", "Legacy", ModType.TEXTURE_PACK, "/mods/legacy").to_dict()
+        data.pop("category")
+        data.pop("favorite")
+        restored = ModInfo.from_dict(data)
+        self.assertEqual(restored.category, "")
+        self.assertFalse(restored.favorite)
 
     def test_all_mod_types_serialize(self):
         for mt in ModType:

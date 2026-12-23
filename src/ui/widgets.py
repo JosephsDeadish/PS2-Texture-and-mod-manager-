@@ -619,20 +619,6 @@ class ModItemWidget(QFrame):
         name_lbl.setMinimumWidth(0)
         name_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         name_row.addWidget(name_lbl)
-        favorite_btn = QPushButton("★" if getattr(self.mod, "favorite", False) else "☆")
-        favorite_btn.setFlat(True)
-        favorite_btn.setFixedSize(26, 26)
-        favorite_btn.setAccessibleName(
-            f"{'Remove from' if getattr(self.mod, 'favorite', False) else 'Add to'} favorites"
-        )
-        favorite_btn.setToolTip("Favorite this mod" if not getattr(self.mod, "favorite", False)
-                                else "Remove this mod from favorites")
-        favorite_btn.clicked.connect(
-            lambda: self.favorite_requested.emit(
-                self.mod.id, not bool(getattr(self.mod, "favorite", False)),
-            )
-        )
-        name_row.addWidget(favorite_btn)
         info.addLayout(name_row)
 
         badges = QHBoxLayout()
@@ -712,6 +698,22 @@ class ModItemWidget(QFrame):
         if badges.count():
             badges.addStretch()
             info.addLayout(badges)
+
+        favorite = bool(getattr(self.mod, "favorite", False))
+        favorite_btn = QPushButton("★" if favorite else "☆")
+        favorite_btn.setObjectName("mod_favorite_button")
+        favorite_btn.setFlat(True)
+        favorite_btn.setFixedSize(26, 26)
+        favorite_btn.setAccessibleName(
+            f"{'Remove from' if favorite else 'Add to'} favorites"
+        )
+        favorite_btn.setToolTip(
+            "Remove this mod from favorites" if favorite else "Favorite this mod"
+        )
+        favorite_btn.clicked.connect(
+            lambda: self.favorite_requested.emit(self.mod.id, not favorite)
+        )
+        name_row.addWidget(favorite_btn)
 
         meta_parts = []
         if self.mod.author:

@@ -727,20 +727,23 @@ class ModPanel(BasePanel):
         _block_signals(self._author_filter, False)
 
     def _refresh_category_filter(self):
-        current = self._category_filter.currentData() or ""
-        _block_signals(self._category_filter, True)
-        self._category_filter.clear()
-        self._category_filter.addItem("All Categories", "")
+        category_filter = self.__dict__.get("_category_filter")
+        if category_filter is None:
+            return
+        current = category_filter.currentData() or ""
+        _block_signals(category_filter, True)
+        category_filter.clear()
+        category_filter.addItem("All Categories", "")
         categories = sorted({
             category.strip()
             for mod in self._all_mods()
             if isinstance((category := getattr(mod, "category", "")), str) and category.strip()
         }, key=str.casefold)
         for category in categories:
-            self._category_filter.addItem(category, category)
-        index = self._category_filter.findData(current)
-        self._category_filter.setCurrentIndex(max(0, index))
-        _block_signals(self._category_filter, False)
+            category_filter.addItem(category, category)
+        index = category_filter.findData(current)
+        category_filter.setCurrentIndex(max(0, index))
+        _block_signals(category_filter, False)
 
     def _restore_filter_state(self):
         """Restore the saved search/sort/author/library filter state."""
@@ -749,11 +752,13 @@ class ModPanel(BasePanel):
             return
 
         should_save = False
+        category_filter = self.__dict__.get("_category_filter")
+        favorites_only_filter = self.__dict__.get("_favorites_only")
         _block_signals(self._search, True)
         _block_signals(self._sort_combo, True)
         _block_signals(self._author_filter, True)
-        _block_signals(self._category_filter, True)
-        _block_signals(self._favorites_only, True)
+        _block_signals(category_filter, True)
+        _block_signals(favorites_only_filter, True)
         _block_signals(self._library_filter_check, True)
         _block_signals(self._status_filter, True)
         try:
@@ -796,21 +801,23 @@ class ModPanel(BasePanel):
                 self._author_filter.setCurrentIndex(0)
                 state["author"] = ""
 
-            category = str(state.get("category", "") or "")
-            category_idx = self._category_filter.findData(category)
-            if category and category_idx < 0:
-                logger.warning(
-                    "Saved mod-panel category filter %r is no longer available; using All Categories",
-                    category,
-                )
-                category = ""
-                should_save = True
-            self._category_filter.setCurrentIndex(max(0, category_idx))
-            state["category"] = category
+            if category_filter is not None:
+                category = str(state.get("category", "") or "")
+                category_idx = category_filter.findData(category)
+                if category and category_idx < 0:
+                    logger.warning(
+                        "Saved mod-panel category filter %r is no longer available; using All Categories",
+                        category,
+                    )
+                    category = ""
+                    should_save = True
+                category_filter.setCurrentIndex(max(0, category_idx))
+                state["category"] = category
 
-            favorites_only = bool(state.get("favorites_only", False))
-            self._favorites_only.setChecked(favorites_only)
-            state["favorites_only"] = favorites_only
+            if favorites_only_filter is not None:
+                favorites_only = bool(state.get("favorites_only", False))
+                favorites_only_filter.setChecked(favorites_only)
+                state["favorites_only"] = favorites_only
 
             library_only = bool(state.get("library_only", False))
             self._library_filter_check.setChecked(library_only)
@@ -831,8 +838,8 @@ class ModPanel(BasePanel):
             _block_signals(self._search, False)
             _block_signals(self._sort_combo, False)
             _block_signals(self._author_filter, False)
-            _block_signals(self._category_filter, False)
-            _block_signals(self._favorites_only, False)
+            _block_signals(category_filter, False)
+            _block_signals(favorites_only_filter, False)
             _block_signals(self._library_filter_check, False)
             _block_signals(self._status_filter, False)
 
@@ -843,22 +850,28 @@ class ModPanel(BasePanel):
         if not getattr(self, "_state_persistence_enabled", False):
             return
         state = _mod_panel_state_bucket(self.config, self.mod_type)
+        category_filter = self.__dict__.get("_category_filter")
+        favorites_only_filter = self.__dict__.get("_favorites_only")
         state.update({
             "query": self._search.text(),
             "sort_index": self._sort_combo.currentIndex(),
             "author": self._author_filter.currentData() or "",
-            "category": self._category_filter.currentData() or "",
-            "favorites_only": self._favorites_only.isChecked(),
             "library_only": self._library_filter_check.isChecked(),
             "status": self._status_filter.currentData() or "all",
         })
+        if category_filter is not None:
+            state["category"] = category_filter.currentData() or ""
+        if favorites_only_filter is not None:
+            state["favorites_only"] = favorites_only_filter.isChecked()
         _save_mod_panel_config(self.config, context)
 
     def _apply_filter(self):
         query = self._search.text()
         author_filter = self._author_filter.currentData() or ""
-        category_filter = self._category_filter.currentData() or ""
-        favorites_only = self._favorites_only.isChecked()
+        category_widget = self.__dict__.get("_category_filter")
+        favorites_widget = self.__dict__.get("_favorites_only")
+        category_filter = category_widget.currentData() or "" if category_widget else ""
+        favorites_only = favorites_widget.isChecked() if favorites_widget else False
         library_only = self._library_filter_check.isChecked()
         all_mods = self._all_mods()
         mods = all_mods
@@ -1077,12 +1090,14 @@ class ModPanel(BasePanel):
         self._apply_filter()
 
     def _can_reorder_visible(self):
+        category_filter = self.__dict__.get("_category_filter")
+        favorites_only = self.__dict__.get("_favorites_only")
         return (
             self._sort_combo.currentIndex() == 3
             and not self._search.text().strip()
             and not (self._author_filter.currentData() or "")
-            and not (self._category_filter.currentData() or "")
-            and not self._favorites_only.isChecked()
+            and not (category_filter.currentData() if category_filter else "")
+            and not (favorites_only.isChecked() if favorites_only else False)
             and not self._library_filter_check.isChecked()
             and (self._status_filter.currentData() or "all") == "all"
             and len(self._shown_mod_ids) == len(self._all_mods())
@@ -1101,7 +1116,9 @@ class ModPanel(BasePanel):
         )
         self._move_top_btn.setEnabled(enabled and selection_count > 0)
         self._move_bottom_btn.setEnabled(enabled and selection_count > 0)
-        self._move_position_btn.setEnabled(enabled and selection_count > 0)
+        move_position = self.__dict__.get("_move_position_btn")
+        if move_position is not None:
+            move_position.setEnabled(enabled and selection_count > 0)
         self._selection_count.setText(
             f"{selection_count} selected · higher priority overrides lower priority"
             if selection_count else "Select with ⠿; Ctrl-click adds/removes"
@@ -1184,22 +1201,26 @@ class ModPanel(BasePanel):
 
     def _clear_filters(self):
         """Reset the mod search, sort, author, library-only, and status filters."""
-        for widget in (self._search, self._sort_combo, self._author_filter,
-                       self._category_filter, self._favorites_only,
-                       self._library_filter_check, self._status_filter):
+        category_filter = self.__dict__.get("_category_filter")
+        favorites_only = self.__dict__.get("_favorites_only")
+        widgets = [self._search, self._sort_combo, self._author_filter,
+                   category_filter, favorites_only,
+                   self._library_filter_check, self._status_filter]
+        widgets = [widget for widget in widgets if widget is not None]
+        for widget in widgets:
             _block_signals(widget, True)
 
         self._search.clear()
         self._sort_combo.setCurrentIndex(0)
         self._author_filter.setCurrentIndex(0)
-        self._category_filter.setCurrentIndex(0)
-        self._favorites_only.setChecked(False)
+        if category_filter is not None:
+            category_filter.setCurrentIndex(0)
+        if favorites_only is not None:
+            favorites_only.setChecked(False)
         self._library_filter_check.setChecked(False)
         self._status_filter.setCurrentIndex(0)
 
-        for widget in (self._search, self._sort_combo, self._author_filter,
-                       self._category_filter, self._favorites_only,
-                       self._library_filter_check, self._status_filter):
+        for widget in widgets:
             _block_signals(widget, False)
 
         self._save_filter_state("clearing mod panel filters")

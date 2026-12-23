@@ -32,10 +32,10 @@
         "query": "",
         "sort_index": 3,
         "author": "",
-        "category": "",
-        "favorites_only": false,
         "library_only": false,
         "status": "all",
+        "category": "",
+        "favorites_only": false,
         "workspace_splitter_sizes": [
           568,
           224

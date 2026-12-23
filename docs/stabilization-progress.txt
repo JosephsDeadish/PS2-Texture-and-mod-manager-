@@ -1375,3 +1375,41 @@ navigation remain unimplemented. Profile-specific decisions, global
 transaction/recovery completion, resumable downloads and queue recovery remain
 outstanding. Hosted Windows verification remains approval-blocked; no Windows
 executable has been built or verified.
+
+Installed mod organization and specific-position ordering (811f156,
+follow-up test-compatibility fixes)
+---------------------------------------------------------------------------
+Installed mods now have backward-compatible persisted category and favorite
+metadata. Existing tags remain editable; categories are editable in the
+existing metadata dialog, searchable using category:/cat: advanced query
+fields, and filterable using the workspace category selector. A row star
+toggles favorites through the normal metadata persistence path, and the
+favorites-only filter and category selection are remembered per mod panel.
+
+The priority workspace adds “Move to position” using 1-based rank, where 1 is
+highest. Multi-selected mods remain together in their existing relative order.
+Like drag/drop and top/bottom moves, this operation is enabled only for the
+complete, unfiltered priority-order view; category/favorites filters and
+informational sorts cannot alter deployment order. Metadata fields default
+safely when loading older mod records.
+
+The updated workspace was exercised with real offscreen Qt interactions for
+filtering, favorite changes, conflict highlighting, and specific-position
+movement. Screenshot:
+https://github.com/user-attachments/assets/c0246a4d-e9fc-4248-a2b0-1451d4628ea8
+Focused workspace, metadata editor, and search tests passed (119 before the
+additional legacy-record serialization test; the final focused run passed
+32). Full discovery passed 4,662 tests with 5 skipped in 113.668 seconds.
+The first full run exposed test-double compatibility failures; optional
+workspace state access was guarded without weakening real-widget behavior,
+then targeted tests and full discovery passed. Test execution modified the
+tracked local config during UI initialization; it was restored before commit.
+
+Still outstanding: user-defined separator/group management, configurable
+columns, full batch deploy/uninstall actions, context menus/shortcut coverage,
+integrated navigation from exact conflict entries, and explicit deployment
+state indicators. Profile-specific texture choices and remapping, unified
+durable deployment transactions/recovery, resumable downloads/queue recovery,
+and hosted Windows executable verification are also not completed by this
+phase. The future metadata-provider boundary remains unchanged; no speculative
+database importer or identity schema was added.
