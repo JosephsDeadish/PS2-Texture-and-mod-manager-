@@ -8627,6 +8627,31 @@ class TestPcsx2PnachFetcher(unittest.TestCase):
         )
 
     @patch("src.core.downloader.requests.get")
+    def test_patch_index_paginates_and_preserves_serial_crc_filename(self, mock_get):
+        from src.core.downloader import list_pcsx2_widescreen_patches
+
+        first = self._index_response([{
+            "name": "F0A235B4.pnach",
+            "download_url": "https://raw.githubusercontent.com/PCSX2/pcsx2_patches/abc/patches/F0A235B4.pnach",
+        }])
+        first.headers = {
+            "Link": (
+                '<https://api.github.com/repos/PCSX2/pcsx2_patches/contents/patches?'
+                'per_page=100&page=2>; rel="next"'
+            )
+        }
+        second = self._index_response([{
+            "name": "SLUS-20062_A94060E1.pnach",
+            "download_url": "https://raw.githubusercontent.com/PCSX2/pcsx2_patches/abc/patches/SLUS-20062_A94060E1.pnach",
+        }])
+        mock_get.side_effect = [first, second]
+
+        patches = list_pcsx2_widescreen_patches(strict=True)
+        self.assertEqual([patch["crc"] for patch in patches], ["F0A235B4", "A94060E1"])
+        self.assertEqual(patches[1]["filename"], "SLUS-20062_A94060E1.pnach")
+        self.assertEqual(mock_get.call_count, 2)
+
+    @patch("src.core.downloader.requests.get")
     def test_list_patches_network_error_returns_empty(self, mock_get):
         from src.core.downloader import list_pcsx2_widescreen_patches
         mock_get.side_effect = Exception("network error")
@@ -8773,7 +8798,7 @@ class TestPnachBrowserFlows(unittest.TestCase):
     def _fixture(self):
         module = TestBrowsePanelStatePersistence()._import_browse_panel()
         dialog = module.PnachGitHubDialog.__new__(module.PnachGitHubDialog)
-        dialog.config = AppConfig(pnach_path="/patches")
+        dialog.config = AppConfig(pnach_path="/patches", mods_storage_path="/storage")
         dialog.db = MagicMock()
         dialog.parent = MagicMock(return_value=None)
         dialog._patches = []
@@ -8981,7 +9006,10 @@ class TestPnachBrowserFlows(unittest.TestCase):
         module, _dialog = self._fixture()
         for failure in ("", "transfer", "registration", "history"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as root:
-                config = AppConfig(pnach_path=str(Path(root) / "cheats"))
+                config = AppConfig(
+                    pnach_path=str(Path(root) / "cheats"),
+                    mods_storage_path=str(Path(root) / "storage"),
+                )
                 db = MagicMock()
                 relay = module._PnachInstallResult.__new__(module._PnachInstallResult)
                 relay._request_id = "request"
@@ -9016,30 +9044,40 @@ class TestPnachBrowserFlows(unittest.TestCase):
                     record.assert_not_called()
                     self.assertEqual(module.ActiveDownloads.count(), 1)
                     relay.finished.emit.assert_not_called()
-                    relay._complete_install(*relay.transferred.emit.call_args.args)
+                    with patch("src.core.mod_manager.ModManager.deploy_mod", return_value=(1, [])):
+                        relay._complete_install(*relay.transferred.emit.call_args.args)
                     self.assertEqual(module.ActiveDownloads.all(), [])
                     self.assertFalse(staged[0].exists())
-                    destination = Path(config.pnach_path) / "F0A235B4.pnach"
                     request, payload, error = relay.finished.emit.call_args.args
                     self.assertEqual(request, "request")
                     if failure == "transfer":
-                        self.assertFalse(destination.exists())
                         self.assertIsNone(payload)
                         self.assertTrue(error)
                         db.add.assert_not_called()
                         relay.installed.emit.assert_not_called()
                         self.assertEqual(record.call_args.kwargs["status"], "failed")
                     else:
-                        self.assertEqual(destination.read_bytes(), b"// patch")
                         self.assertFalse(error)
                         self.assertEqual(bool(payload["warnings"]), failure in ("registration", "history"))
-                        self.assertEqual(db.add.call_args.args[0].path, str(destination))
+                        mod = db.add.call_args.args[0]
+                        self.assertEqual(mod.path, payload["path"])
+                        self.assertTrue(Path(mod.path).is_relative_to(Path(config.mods_storage_path)))
                         self.assertEqual(
-                            db.add.call_args.args[0].source_url,
+                            (Path(mod.path) / "F0A235B4.pnach").read_bytes(),
+                            b"// patch",
+                        )
+                        self.assertEqual(
+                            mod.source_url,
                             "https://github.com/PCSX2/pcsx2_patches",
                         )
-                        self.assertEqual(record.call_args.kwargs["status"], "success")
-                        relay.installed.emit.assert_called_once()
+                        self.assertEqual(
+                            record.call_args.kwargs["status"],
+                            "failed" if failure == "registration" else "success",
+                        )
+                        if failure == "registration":
+                            relay.installed.emit.assert_not_called()
+                        else:
+                            relay.installed.emit.assert_called_once()
                     relay.deleteLater.assert_called_once()
 
     def test_existing_patch_and_symlink_are_never_downloaded_over(self):
@@ -9054,16 +9092,25 @@ class TestPnachBrowserFlows(unittest.TestCase):
                 else:
                     destination.write_bytes(b"existing")
                 relay, db = MagicMock(), MagicMock()
-                with patch.object(module, "download_pcsx2_widescreen_patch") as transfer, patch(
-                    "src.core.download_history.record_event",
-                ):
+                config = AppConfig(
+                    pnach_path=root,
+                    mods_storage_path=str(Path(root) / "storage"),
+                )
+                def download(crc, folder, timeout):
+                    target = Path(folder) / f"{crc}.pnach"
+                    target.write_bytes(b"// managed patch")
+                    return str(target)
+                with patch.object(
+                    module, "download_pcsx2_widescreen_patch", side_effect=download,
+                ) as transfer:
                     module._run_pnach_install(
-                        relay, "request", "F0A235B4", AppConfig(pnach_path=root),
+                        relay, "request", "F0A235B4", config,
                     )
-                transfer.assert_not_called()
+                transfer.assert_called_once()
                 db.add.assert_not_called()
                 self.assertEqual(destination.read_bytes(), b"existing")
-                self.assertIn("No file was replaced", relay.transferred.emit.call_args.args[1])
+                self.assertTrue(relay.transferred.emit.call_args.args[0])
+                self.assertEqual(relay.transferred.emit.call_args.args[1], "")
 
     def test_patch_created_during_transfer_is_not_replaced(self):
         module, _dialog = self._fixture()
@@ -9077,39 +9124,49 @@ class TestPnachBrowserFlows(unittest.TestCase):
                 return str(staged)
 
             relay = MagicMock()
-            with patch.object(module, "download_pcsx2_widescreen_patch", side_effect=download), patch(
-                "src.core.download_history.record_event",
-            ):
+            config = AppConfig(
+                pnach_path=root,
+                mods_storage_path=str(Path(root) / "storage"),
+            )
+            with patch.object(module, "download_pcsx2_widescreen_patch", side_effect=download):
                 module._run_pnach_install(
-                    relay, "request", "F0A235B4", AppConfig(pnach_path=root),
+                    relay, "request", "F0A235B4", config,
                 )
             self.assertEqual(destination.read_bytes(), b"another install")
-            self.assertTrue(relay.transferred.emit.call_args.args[1])
+            self.assertFalse(relay.transferred.emit.call_args.args[1])
 
-    def test_failed_copy_removes_only_new_partial_patch_and_allows_retry(self):
+    def test_failed_managed_staging_keeps_live_patch_untouched_and_allows_retry(self):
         module, _dialog = self._fixture()
         with tempfile.TemporaryDirectory() as root:
             destination = Path(root) / "F0A235B4.pnach"
+            destination.write_bytes(b"existing")
+            config = AppConfig(
+                pnach_path=root,
+                mods_storage_path=str(Path(root) / "storage"),
+            )
 
             def download(crc, folder, timeout):
                 staged = Path(folder) / "F0A235B4.pnach"
                 staged.write_bytes(b"new")
                 return str(staged)
 
-            with patch.object(module, "download_pcsx2_widescreen_patch", side_effect=download), patch(
-                "src.core.download_history.record_event",
-            ):
+            with patch.object(module, "download_pcsx2_widescreen_patch", side_effect=download):
                 relay = MagicMock()
-                with patch.object(module.shutil, "copyfileobj", side_effect=OSError("disk full")):
-                    module._run_pnach_install(
-                        relay, "request", "F0A235B4", AppConfig(pnach_path=root),
-                    )
-                self.assertFalse(destination.exists())
+                with patch(
+                    "src.core.mod_manager.ModManager.prepare_install",
+                    side_effect=OSError("disk full"),
+                ):
+                    module._run_pnach_install(relay, "request", "F0A235B4", config)
                 self.assertIn("disk full", relay.transferred.emit.call_args.args[1])
-                module._run_pnach_install(
-                    MagicMock(), "retry", "F0A235B4", AppConfig(pnach_path=root),
+                retry = MagicMock()
+                module._run_pnach_install(retry, "retry", "F0A235B4", config)
+                payload, error = retry.transferred.emit.call_args.args
+                self.assertFalse(error)
+                self.assertEqual(destination.read_bytes(), b"existing")
+                self.assertEqual(
+                    (Path(payload["mod"].path) / "F0A235B4.pnach").read_bytes(),
+                    b"new",
                 )
-                self.assertEqual(destination.read_bytes(), b"new")
 
 
 # =============================================================================

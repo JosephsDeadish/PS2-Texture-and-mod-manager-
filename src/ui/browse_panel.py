@@ -1366,6 +1366,12 @@ class CoverDownloadDialog(QDialog):
                 "⚠  No game library path configured. Set it in Settings → Paths."
             )
             return
+        if not getattr(self.config, "mods_storage_path", ""):
+            QMessageBox.warning(
+                self, "Mod Storage Not Configured",
+                "Configure a Mod Storage folder in Settings before installing patches.",
+            )
+            return
 
         self._bulk_status.setText("Scanning library…")
         self._bulk_list.clear()
@@ -2126,21 +2132,33 @@ class _PnachInstallResult(_PnachBrowserResult):
                 warnings = payload["warnings"]
                 if self._db is not None:
                     try:
-                        self._db.add(ModInfo(
-                            id=str(uuid.uuid4()), name=name, mod_type=ModType.PNACH,
-                            path=payload["path"], author="PCSX2 Team", source_url=source_url,
-                            files=[payload["path"]], size_bytes=payload["size"],
-                        ))
+                        self._db.add(payload["mod"])
+                        payload["registered"] = True
+                        from src.core.mod_manager import ModManager
+
+                        deployed_count, deploy_warnings = ModManager(self._db).deploy_mod(
+                            payload["mod"].id, self._config,
+                        )
+                        payload["deployed"] = True
+                        payload["deployed_count"] = deployed_count
+                        warnings.extend(deploy_warnings)
                     except Exception as exc:
-                        logger.warning("PNACH DB registration warning for %s: %s", crc, exc)
-                        warnings.append("The file was installed, but library registration could not be saved.")
+                        logger.warning("PNACH registration/deployment warning for %s: %s", crc, exc)
+                        warnings.append(
+                            "The download is retained in Mod Storage, but registration or "
+                            f"deployment needs attention: {exc}"
+                        )
                 else:
-                    warnings.append("The file was installed without a library record (database unavailable).")
+                    warnings.append("The download is retained in Mod Storage, but the database is unavailable.")
             try:
                 from src.core.download_history import record_event, STATUS_FAILED, STATUS_SUCCESS
                 record_event(
                     self._config, mod_name=name, mod_type="pnach", source_url=source_url,
-                    status=STATUS_SUCCESS if payload else STATUS_FAILED,
+                    status=(
+                        STATUS_SUCCESS
+                        if payload and payload.get("registered") and payload.get("deployed")
+                        else STATUS_FAILED
+                    ),
                     size_bytes=payload["size"] if payload else 0,
                     note="\n".join(payload["warnings"]) if payload else error,
                 )
@@ -2150,8 +2168,8 @@ class _PnachInstallResult(_PnachBrowserResult):
                 else:
                     logger.warning("Could not record failed PNACH download history for %s: %s", crc, exc)
                 if payload:
-                    payload["warnings"].append("The file was installed, but download history could not be saved.")
-            if payload:
+                    payload["warnings"].append("Download history could not be saved.")
+            if payload and payload.get("registered"):
                 self.installed.emit()
         finally:
             ActiveDownloads.finish(self._request_id)
@@ -2174,36 +2192,41 @@ def _run_pnach_lookup(result, request_id, crc):
 
 
 def _run_pnach_install(result, request_id, crc, config):
-    """Stage transfers away from live patches and never replace existing files."""
+    """Download into managed storage; the UI-thread completion deploys transactionally."""
     payload = None
     error = ""
     try:
         if not re.fullmatch(r"[0-9A-F]{8}", crc):
             raise DownloadError("A patch CRC must contain exactly 8 hexadecimal digits")
-        destination = Path(config.pnach_path) / f"{crc}.pnach"
-        if destination.exists() or destination.is_symlink():
+        storage = getattr(config, "mods_storage_path", "")
+        if not storage:
             raise DownloadError(
-                f"{destination} already exists. No file was replaced. "
-                "Review or back up the existing patch before trying again."
+                "Configure a Mod Storage folder before installing official patches."
             )
         with tempfile.TemporaryDirectory(prefix="ps2mm_pnach_") as staging:
             path = download_pcsx2_widescreen_patch(crc, staging, timeout=15)
             if not path:
                 raise DownloadError("The patch could not be downloaded. Check your connection and retry.")
             ActiveDownloads.set_installing(request_id)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            created = False
-            try:
-                with open(path, "rb") as source, destination.open("xb") as target:
-                    created = True
-                    shutil.copyfileobj(source, target)
-            except Exception:
-                if created:
-                    destination.unlink()
-                raise
+            from src.core.mod_manager import ModManager
+
+            mod = ModManager.prepare_install(
+                source_path=path,
+                mod_type=ModType.PNACH,
+                dest_base=storage,
+                name=f"Widescreen Patch ({crc})",
+                author="PCSX2 patch repository",
+                source_url="https://github.com/PCSX2/pcsx2_patches",
+            )
         payload = {
-            "crc": crc, "path": str(destination),
-            "size": destination.stat().st_size, "warnings": [],
+            "crc": crc,
+            "path": mod.path,
+            "mod": mod,
+            "size": mod.size_bytes,
+            "warnings": [],
+            "registered": False,
+            "deployed": False,
+            "deployed_count": 0,
         }
     except Exception as exc:
         error = str(exc) or type(exc).__name__
@@ -2220,7 +2243,7 @@ class PnachGitHubDialog(QDialog):
     Allows users to:
     - Load the full index of available patches from GitHub
     - Search by 8-digit game CRC
-    - Download and install patches into the configured PNACH folder
+    - Add patches to managed storage and deploy them through the manager
     """
 
     def __init__(
@@ -2424,8 +2447,20 @@ class PnachGitHubDialog(QDialog):
             else:
                 text = f"No patch found for {crc} (GitHub returned 404). Previous results are kept."
         else:
-            self._installed_paths[crc] = payload["path"]
-            text = f"✅  Installed: {payload['path']}"
+            if payload.get("registered"):
+                self._installed_paths[crc] = payload["path"]
+                text = (
+                    f"✅  Added to Mod Storage and deployed {payload.get('deployed_count', 0)} "
+                    "file(s) through the manager."
+                    if payload.get("deployed") else
+                    f"⚠  Download retained in Mod Storage: {payload['path']}. "
+                    "Registration or deployment needs attention."
+                )
+            else:
+                text = (
+                    f"⚠  Download retained in Mod Storage: {payload['path']}. "
+                    "It was not registered with the manager."
+                )
             if payload["warnings"]:
                 text += "\n" + "\n".join(payload["warnings"])
         self._status.setText(text)

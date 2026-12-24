@@ -6,7 +6,9 @@ from pathlib import Path
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QComboBox,
+    QHeaderView,
     QHBoxLayout,
+    QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
@@ -18,7 +20,7 @@ from PyQt6.QtWidgets import (
 )
 
 from src.core.mod_manager import ModManager
-from src.core.pnach import extract_game_crc
+from src.core.pnach import extract_game_crc, parse_pnach
 from src.models.mod import AppConfig, ModType
 from src.ui.base_panel import BasePanel
 
@@ -80,6 +82,7 @@ class CheatsPanel(BasePanel):
         self._selected_game_serial = ""
         self._selected_game_title = ""
         self._selected_game_crcs = []
+        self._game_crc_map = {}
         self._managed_by_id = {}
         self._build()
         self.refresh()
@@ -90,7 +93,7 @@ class CheatsPanel(BasePanel):
         self._game_combo = QComboBox()
         self._game_combo.setAccessibleName("Select game for cheats and patches")
         self._game_combo.addItem("All games", "")
-        self._game_combo.currentIndexChanged.connect(self._render_rows)
+        self._game_combo.currentIndexChanged.connect(self._on_game_filter_changed)
         toolbar.addWidget(self._game_combo)
 
         self._search = QLineEdit()
@@ -129,6 +132,15 @@ class CheatsPanel(BasePanel):
         )
         self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self._table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
+        self._table.verticalHeader().setVisible(False)
+        self._table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        header = self._table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        for column, width in {
+            0: 42, 2: 100, 3: 110, 4: 125, 5: 120, 6: 90,
+        }.items():
+            self._table.setColumnWidth(column, width)
         self._table.setSortingEnabled(True)
         self._table.itemChanged.connect(self._toggle_item)
         self._table.itemSelectionChanged.connect(self._show_details)
@@ -153,6 +165,8 @@ class CheatsPanel(BasePanel):
             str(crc).upper() for crc in getattr(game, "crcs", [])
             if len(str(crc)) == 8
         })
+        if self._selected_game_serial:
+            self._game_crc_map[self._selected_game_serial] = self._selected_game_crcs[:]
         self._populate_game_selector()
         index = self._game_combo.findData(self._selected_game_serial)
         if index >= 0:
@@ -163,6 +177,18 @@ class CheatsPanel(BasePanel):
                 self._selected_game_serial,
             )
             self._game_combo.setCurrentIndex(self._game_combo.count() - 1)
+        self._render_rows()
+
+    def _on_game_filter_changed(self, *_):
+        serial = (self._game_combo.currentData() or "").upper()
+        if not serial:
+            self._selected_game_serial = ""
+            self._selected_game_title = ""
+            self._selected_game_crcs = []
+        else:
+            self._selected_game_serial = serial
+            self._selected_game_title = self._game_combo.currentText().split("  ·  ", 1)[0]
+            self._selected_game_crcs = list(self._game_crc_map.get(serial, []))
         self._render_rows()
 
     def _populate_game_selector(self):
@@ -219,6 +245,7 @@ class CheatsPanel(BasePanel):
 
     def _on_scan_results(self, items, error):
         self._external_items = items
+        self._populate_game_selector()
         self._render_rows()
         if error:
             QMessageBox.warning(self, "Some folders could not be scanned", error)
@@ -230,14 +257,21 @@ class CheatsPanel(BasePanel):
 
     def _visible_managed(self, mod):
         selected_serial = self._game_combo.currentData() or ""
+        mod_crcs = self._mod_crcs(mod)
         if selected_serial and (mod.game_id or "").upper() != selected_serial:
-            return False
+            if not set(mod_crcs).intersection(self._selected_game_crcs):
+                return False
         query = self._search.text().strip().casefold()
         return not query or query in " ".join(
             (mod.name, mod.category, mod.author, mod.game_id, mod.path)
         ).casefold()
 
     def _render_rows(self, *_):
+        selected_items = {
+            self._table.item(index.row(), 0).data(Qt.ItemDataRole.UserRole)
+            for index in self._table.selectionModel().selectedRows()
+            if self._table.item(index.row(), 0)
+        }
         self._managed_by_id = {
             mod.id: mod
             for mod in self.db.all()
@@ -248,14 +282,16 @@ class CheatsPanel(BasePanel):
         query = self._search.text().strip().casefold()
         external = []
         managed_paths = {
-            str(Path(mod.path).resolve())
+            self._path_key(path)
             for mod in self._managed_by_id.values()
+            for path in [mod.path, *self._mod_source_paths(mod), *mod.deployed_files.keys()]
         }
         for item in self._external_items:
-            if str(item.path.resolve()) in managed_paths:
+            if self._path_key(item.path) in managed_paths:
                 continue
             if selected_serial and item.serial != selected_serial:
-                continue
+                if not item.crc or item.crc not in self._selected_game_crcs:
+                    continue
             if query and query not in " ".join(
                 (item.name, item.crc, item.serial, item.diagnostic, item.suggested_game)
             ).casefold():
@@ -266,21 +302,25 @@ class CheatsPanel(BasePanel):
         self._table.setSortingEnabled(False)
         self._table.setRowCount(len(records) + len(external))
         for row, mod in enumerate(records):
-            crc = extract_game_crc(mod.path)
+            crcs = self._mod_crcs(mod)
+            crc = ", ".join(crcs) or ""
             category = mod.category or "Uncategorized"
+            read_only = not self._is_manager_managed(mod)
             cells = [
                 ("", mod.enabled, mod.id),
                 (mod.name, False, mod.id),
                 (category, False, mod.id),
+                (self._compatibility(crcs), False, mod.id),
                 (
-                    "Compatible CRC" if crc and crc in self._selected_game_crcs
-                    else "CRC identified" if crc else "Unknown"
-                , False, mod.id),
-                ("Enabled" if mod.enabled else "Disabled", False, mod.id),
+                    "Direct PCSX2 · read only" if read_only else
+                    "Enabled" if mod.enabled else "Disabled",
+                    False,
+                    mod.id,
+                ),
                 (mod.author or "Unknown source", False, mod.id),
                 (crc or "—", False, mod.id),
             ]
-            self._set_row(row, cells, managed=True)
+            self._set_row(row, cells, managed=not read_only)
 
         offset = len(records)
         for row, item in enumerate(external, offset):
@@ -288,10 +328,7 @@ class CheatsPanel(BasePanel):
                 ("", False, str(item.path)),
                 (item.name, False, str(item.path)),
                 ("Uncategorized", False, str(item.path)),
-                (
-                    "Compatible CRC" if item.crc and item.crc in self._selected_game_crcs
-                    else "CRC identified" if item.crc else "Unknown"
-                , False, str(item.path)),
+                (self._compatibility([item.crc] if item.crc else []), False, str(item.path)),
                 ("External · read only", False, str(item.path)),
                 ("PCSX2 folder", False, str(item.path)),
                 (item.crc or "—", False, str(item.path)),
@@ -299,6 +336,10 @@ class CheatsPanel(BasePanel):
             self._set_row(row, cells, managed=False)
         self._table.setSortingEnabled(True)
         self._table.blockSignals(False)
+        for row in range(self._table.rowCount()):
+            first = self._table.item(row, 0)
+            if first and first.data(Qt.ItemDataRole.UserRole) in selected_items:
+                self._table.selectRow(row)
         self._count_label.setText(
             f"{len(records)} managed · {len(external)} external"
         )
@@ -307,6 +348,7 @@ class CheatsPanel(BasePanel):
     def _set_row(self, row, cells, *, managed):
         for column, (text, enabled, identity) in enumerate(cells):
             item = QTableWidgetItem(text)
+            item.setToolTip(text)
             item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             item.setData(Qt.ItemDataRole.UserRole, identity)
             if column == 0 and managed:
@@ -325,9 +367,59 @@ class CheatsPanel(BasePanel):
         for index in self._table.selectionModel().selectedRows():
             item = self._table.item(index.row(), 0)
             identity = item.data(Qt.ItemDataRole.UserRole) if item else ""
-            if identity in self._managed_by_id:
+            if identity in self._managed_by_id and self._is_manager_managed(
+                self._managed_by_id[identity]
+            ):
                 ids.add(identity)
         return ids
+
+    @staticmethod
+    def _path_key(path):
+        try:
+            return str(Path(path).resolve())
+        except (OSError, RuntimeError):
+            return str(Path(path).absolute())
+
+    @staticmethod
+    def _mod_source_paths(mod):
+        base = Path(mod.path)
+        return [
+            base / relative
+            for relative in mod.files
+            if str(relative).lower().endswith(".pnach")
+        ]
+
+    def _mod_crcs(self, mod):
+        paths = [Path(mod.path)] if Path(mod.path).suffix.lower() == ".pnach" else self._mod_source_paths(mod)
+        return sorted({
+            crc for crc in (extract_game_crc(str(path)) for path in paths) if crc
+        })
+
+    def _compatibility(self, crcs):
+        if self._selected_game_crcs:
+            if set(crcs).intersection(self._selected_game_crcs):
+                return "Compatible CRC"
+            return "CRC mismatch" if crcs else "Unknown"
+        return "CRC identified" if crcs else "Unknown"
+
+    def _is_manager_managed(self, mod):
+        if mod.discovered:
+            return False
+        source = Path(mod.path)
+        if source.suffix.lower() == ".pnach":
+            roots = [
+                getattr(self.config, "pnach_path", ""),
+                getattr(self.config, "cheats_path", ""),
+            ]
+            for root in roots:
+                if not root:
+                    continue
+                try:
+                    if source.resolve().is_relative_to(Path(root).resolve()):
+                        return False
+                except (OSError, RuntimeError):
+                    continue
+        return True
 
     def _set_action_state(self):
         has_selected = bool(self._selected_ids()) if hasattr(self, "_table") else False
@@ -338,7 +430,10 @@ class CheatsPanel(BasePanel):
         if item.column() != 0:
             return
         mod_id = item.data(Qt.ItemDataRole.UserRole)
-        if mod_id not in self._managed_by_id:
+        if (
+            mod_id not in self._managed_by_id
+            or not self._is_manager_managed(self._managed_by_id[mod_id])
+        ):
             return
         self._set_states({
             mod_id: item.checkState() == Qt.CheckState.Checked
@@ -372,22 +467,50 @@ class CheatsPanel(BasePanel):
         mod = self._managed_by_id.get(identity)
         if mod:
             path = Path(mod.path)
+            manager_managed = self._is_manager_managed(mod)
+            mod_crcs = self._mod_crcs(mod)
             details = [
                 mod.name,
                 f"Game: {mod.game_id or 'Unknown'}",
-                f"CRC: {extract_game_crc(mod.path) or 'Unknown'}",
-                f"Status: {'Enabled in manager' if mod.enabled else 'Disabled in manager'}",
+                f"CRC: {', '.join(mod_crcs) or 'Unknown'}",
+                (
+                    f"Status: {'Enabled in manager' if mod.enabled else 'Disabled in manager'}"
+                    if manager_managed else "Status: Direct PCSX2 content · read only"
+                ),
+                "Manager state does not confirm PCSX2 runtime activation.",
                 f"Source: {mod.author or 'Unknown'}",
                 f"Location: {mod.path}",
                 f"Description: {mod.description or 'No description provided.'}",
             ]
-            if path.is_file() and path.stat().st_size <= 1024 * 1024:
+            preview_path = path if path.suffix.lower() == ".pnach" else next(
+                (
+                    path / relative for relative in mod.files
+                    if str(relative).lower().endswith(".pnach")
+                ),
+                None,
+            )
+            if preview_path:
                 try:
-                    details.extend(["", "Raw PNACH preview:", path.read_text(
-                        encoding="utf-8", errors="replace"
-                    )[:64 * 1024]])
-                except OSError as exc:
-                    details.append(f"Could not read PNACH preview: {exc}")
+                    if preview_path.stat().st_size > 1024 * 1024:
+                        details.append(
+                            "Warning: file exceeds the 1 MiB inspection limit; "
+                            "only a bounded raw preview is shown."
+                        )
+                    else:
+                        parsed = parse_pnach(str(preview_path))
+                    if (
+                        preview_path.stat().st_size <= 1024 * 1024
+                        and parsed.unsupported_lines
+                    ):
+                        details.append(
+                            f"Warning: {len(parsed.unsupported_lines)} unrecognized line(s) "
+                            "are preserved and may not be interpreted by this manager."
+                        )
+                except (OSError, ValueError) as exc:
+                    details.append(f"Warning: PNACH parsing failed: {exc}")
+            preview = self._read_preview(preview_path) if preview_path else ""
+            if preview:
+                details.extend(["", "Raw PNACH preview:", preview])
         else:
             item = next(
                 (candidate for candidate in self._external_items
@@ -406,14 +529,22 @@ class CheatsPanel(BasePanel):
                 f"Location: {item.path}",
                 f"Diagnostic: {item.diagnostic or 'No scan warnings.'}",
             ]
-            try:
-                details.extend(["", "Raw PNACH preview:", item.path.read_text(
-                    encoding="utf-8", errors="replace"
-                )[:64 * 1024]])
-            except OSError as exc:
-                details.append(f"Could not read PNACH preview: {exc}")
+            preview = self._read_preview(item.path)
+            if preview:
+                details.extend(["", "Raw PNACH preview:", preview])
         self._details.setPlainText("\n".join(details))
         self._set_action_state()
+
+    @staticmethod
+    def _read_preview(path):
+        if path is None:
+            return ""
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as source:
+                return source.read(64 * 1024)
+        except OSError as exc:
+            logger.warning("Could not read PNACH preview from %s: %s", path, exc)
+            return f"Could not read PNACH preview: {exc}"
 
     def _browse_official(self):
         crcs = self._selected_game_crcs[:]
@@ -482,3 +613,9 @@ class CheatsPanel(BasePanel):
         if thread and thread.isRunning():
             thread.wait()
         super().closeEvent(event)
+
+    def resizeEvent(self, event):
+        compact = event.size().width() < 1000
+        self._table.setColumnHidden(2, compact)
+        self._table.setColumnHidden(5, compact)
+        super().resizeEvent(event)

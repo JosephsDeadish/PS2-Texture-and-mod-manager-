@@ -1912,3 +1912,68 @@ The GUI smoke test and isolated screenshot run used synthetic test data only.
 Secret scan reported no secrets. Post-commit CodeQL analyzed Python and
 Actions and found zero alerts. Hosted Windows verification remains outstanding.
 Published implementation commit: d5268f88945ead3ea610a0b177573f4bcebb47bc.
+
+2026-12-24 Cheats & Patches discovery/workspace tranche
+------------------------------------------------------
+Starting commits: d5268f8 and ac0dd78. Implementation commits in this tranche
+include 383986a (local PNACH discovery and syntax-preserving parser); later
+commit identifiers will be added after the remaining verification/commit.
+
+Implemented:
+- Local scanning now retains every `.pnach` file beneath configured PNACH and
+  widescreen-cheat roots, including nested collections, case-insensitive
+  extensions, unidentified names and files with unsupported syntax. Scanner
+  results expose explicit diagnostics instead of silently dropping uncertain
+  files. Recognizes CRC-only and SERIAL_CRC names while keeping the executable
+  CRC as the revision identity. Per-file parser inspection is capped at 1 MiB;
+  larger files remain visible with a diagnostic.
+- The PNACH parser preserves unknown directives and comments in a raw-line
+  representation when round-tripping, while understood patch lines remain
+  editable and removed patch lines are omitted. Unsupported lines are reported
+  as warnings rather than rewritten or silently discarded.
+- Replaced the generic PNACH card route with a dedicated game-centric workspace:
+  game selector, search, enabled state, compatibility/CRC/source/status columns,
+  multi-selection, batch enable/disable, import, upstream patch browsing, and a
+  read-only raw PNACH/details inspector. My Library now opens this workspace
+  with its selected game and executable CRCs. Local scanning starts
+  asynchronously, can be cancelled, and marks unmanaged external files
+  read-only rather than adopting them.
+- Updated the official patch browser to read the current `PCSX2/pcsx2_patches`
+  `patches/` directory, follow validated GitHub pagination, parse CRC-only and
+  SERIAL_CRC filenames, and download using upstream API-provided raw URLs.
+  Corrected the previous unverified “MIT licence” claim. The upstream README
+  says the repository controls patches distributed with PCSX2 and that patch
+  authors maintain the patches; no root `LICENSE` file was present when checked.
+  No redistribution license is inferred.
+
+Verification:
+- Focused parser/scanner/fetcher/browser and real-Qt workspace run:
+  `QT_QPA_PLATFORM=offscreen TMPDIR=/tmp python -m unittest -v
+  tests.test_cheats_panel tests.test_core.TestPnachParser
+  tests.test_core.TestInstalledScanner tests.test_core.TestPcsx2PnachFetcher
+  tests.test_core.TestPnachBrowserFlows`
+  Result: 73 tests passed. `compileall` passed for changed modules.
+- GitHub MCP read the live upstream patch index/tree and a current PNACH sample.
+  The application’s direct unauthenticated API request returned HTTP 403 here,
+  so live retrieval through the application was not verified. UI retrieval is
+  asynchronous and reports this source failure; no emulator runtime test was
+  performed.
+- Offscreen Qt screenshots were captured and visually inspected at 1280x760 and
+  840x540 using a synthetic local collection (two serial+CRC files, one
+  unidentified file). The compact layout hides lower-priority columns and has
+  no horizontal scrolling. These do not represent a user's actual installation:
+  Large: https://github.com/user-attachments/assets/66f8801f-fab6-49a5-a7ff-92736923c993
+  Compact: https://github.com/user-attachments/assets/91e6dcfc-9e68-4c4a-bbb9-cdb1b57cf2ea
+
+Not complete:
+- Individual logical-cheat grouping/toggles and the full structured/raw editor
+  are not implemented; manager enable/disable currently operates on whole
+  managed PNACH mods. The inspector does not claim PCSX2 runtime activation.
+- Detailed provenance/compatibility, conflict comparisons and per-cheat
+  profile selections are still outstanding. Unknown executable revisions are
+  not inferred from title or serial alone.
+- The official index has no new persistent offline cache in this tranche.
+  Live application retrieval is unverified due HTTP 403; licensing remains
+  unverified. No Windows GUI, packaged executable, restart persistence,
+  external-modification, deployment-recovery, full regression, secret-scan or
+  post-change CodeQL result is claimed here.

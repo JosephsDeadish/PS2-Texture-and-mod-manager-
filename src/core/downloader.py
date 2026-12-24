@@ -14,6 +14,7 @@ import shutil
 import tempfile
 import threading
 import urllib.parse
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -576,7 +577,7 @@ def lookup_game_title_online(serial: str, timeout: int = 5) -> str:
 
 # GitHub API endpoint for the maintained PCSX2 patch collection.
 _PCSX2_WS_API = (
-    "https://api.github.com/repos/PCSX2/pcsx2_patches/contents/patches"
+    "https://api.github.com/repos/PCSX2/pcsx2_patches/contents/patches?per_page=100"
 )
 # GitHub API endpoint for the PCSX2 community cheat database
 _PCSX2_CHEATDB_API = (
@@ -721,7 +722,9 @@ def _fetch_pcsx2_patch_entries(timeout: int) -> List[Dict[str, str]]:
                 raise DownloadError("GitHub returned an unexpected patch download URL")
             entries.append({"name": name, "download_url": download_url})
         headers = getattr(resp, "headers", {})
-        link_header = headers.get("Link", "") if isinstance(headers, dict) else ""
+        link_header = headers.get("Link", "") if isinstance(headers, Mapping) else ""
+        if not isinstance(link_header, str):
+            link_header = ""
         next_url = ""
         for link in link_header.split(","):
             if 'rel="next"' in link:
@@ -729,6 +732,14 @@ def _fetch_pcsx2_patch_entries(timeout: int) -> List[Dict[str, str]]:
                 if match:
                     next_url = match.group(1)
                     break
+        if next_url:
+            parsed_next = urllib.parse.urlparse(next_url)
+            if (
+                parsed_next.scheme != "https"
+                or parsed_next.hostname != "api.github.com"
+                or parsed_next.path != "/repos/PCSX2/pcsx2_patches/contents/patches"
+            ):
+                raise DownloadError("GitHub returned an unexpected patch-index page URL")
         url = next_url
     return entries
 
