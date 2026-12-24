@@ -16672,6 +16672,37 @@ class TestLibraryPanelStatePersistence(unittest.TestCase):
         )
         self.assertNotEqual(module._serial_key("prefix SCUS-97213"), "SCUS-97213")
 
+    def test_disc_reconciliation_uses_exact_serial_and_keeps_all_disc_paths(self):
+        module = self._import_library_panel()
+        entries = [
+            module.GameEntry(
+                "/games/Dark Cloud 2 disc 1.chd", "Dark Cloud 2 disc 1.chd",
+                "SCUS-97213", "Dark Cloud 2", size_bytes=100,
+                detected_crcs=["11111111"],
+            ),
+            module.GameEntry(
+                "/games/Dark Cloud 2 disc 2.chd", "Dark Cloud 2 disc 2.chd",
+                "SCUS-97213", "Dark Cloud 2", size_bytes=200,
+                detected_crcs=["22222222"],
+            ),
+            module.GameEntry(
+                "/games/Dark Chronicle.iso", "Dark Chronicle.iso",
+                "SCUS-97331", "Dark Chronicle (Dark Cloud 2)", size_bytes=300,
+            ),
+            module.GameEntry("/games/unknown.iso", "unknown.iso", "", "", size_bytes=400),
+        ]
+        reconciled = module._reconcile_disc_entries(entries)
+        self.assertEqual([game.serial for game in reconciled], [
+            "SCUS-97213", "SCUS-97331", "",
+        ])
+        self.assertEqual(reconciled[0].disc_paths, [
+            "/games/Dark Cloud 2 disc 1.chd",
+            "/games/Dark Cloud 2 disc 2.chd",
+        ])
+        self.assertEqual(reconciled[0].size_bytes, 300)
+        self.assertEqual(reconciled[0].detected_crcs, ["11111111", "22222222"])
+        self.assertEqual(reconciled[2].path, "/games/unknown.iso")
+
     def test_all_mods_filter_state_round_trip(self):
         library_panel = self._import_library_panel()
         AllModsPane = library_panel._AllModsPane
@@ -16980,6 +17011,7 @@ class TestLibraryPanelStatePersistence(unittest.TestCase):
             panel.config.ui_state["library_panel"],
             {
                 "mode": "all_mods",
+                "game_view": "gallery",
                 "all_mods": {"search": "gta", "type": "pnach", "status": "enabled"},
                 "by_game": {"search": "", "filter": "all", "sort": "title"},
             },
@@ -17263,13 +17295,11 @@ class TestLibraryPanelStatePersistence(unittest.TestCase):
         panel._library_scan_error = "permission <denied>"
         panel._populate_db_games = MagicMock()
         panel._restore_selected_game = MagicMock()
-        with patch.object(library_panel, "QLabel") as label:
-            panel._populate()
+        panel._populate()
         self.assertEqual(panel._count_lbl.setText.call_args.args[0], "Scan failed — showing installed mods only")
-        text = label.call_args.args[0]
-        self.assertTrue(text.startswith("Could not scan your game library folder."))
+        text = panel._game_empty.setText.call_args.args[0]
+        self.assertTrue(text.startswith("Could not scan this folder."))
         self.assertIn("permission <denied>", text)
-        label.return_value.setTextFormat.assert_called_once_with(library_panel.Qt.TextFormat.PlainText)
         panel._populate_db_games.assert_called_once()
         panel._restore_selected_game.assert_called_once()
         panel.emit_status.assert_called_once_with("Could not scan game library folder: /games")
@@ -19545,9 +19575,8 @@ class TestGameLibrary(unittest.TestCase):
             Path(d, "SLUS-20891.iso").write_bytes(b"\x00")
             g = self.scan_library(d)[0]
             dn = g.display_name
-            # Should include both serial and title
-            self.assertIn("SLUS-20891", dn)
-            self.assertIn("God of War", dn)
+            # The verified human-readable title is primary; identity stays secondary in the UI.
+            self.assertEqual(dn, "God of War")
 
     def test_display_name_fallback_to_filename(self):
         with tempfile.TemporaryDirectory() as d:
@@ -29989,7 +30018,7 @@ class TestWave56LibraryDbAutoPopulate(unittest.TestCase):
         )
         self.assertEqual(entry.serial, "SLUS-20062")
         self.assertEqual(entry.title, "God of War")
-        self.assertEqual(entry.display_name, "God of War  (SLUS-20062)")
+        self.assertEqual(entry.display_name, "God of War")
 
     def test_virtual_game_entry_without_title(self):
         """Virtual GameEntry falls back to serial in display_name if no title."""

@@ -1822,3 +1822,92 @@ redesign is the current completed workspace scope; the Game Library redesign
 and remaining release roadmap are not claimed complete. Hosted Windows
 approval/package verification remains pending; no Windows executable is
 available from this pass.
+
+2026-12-24 Game Library redesign tranche
+---------------------------------------
+Working from the requested 1da8d02 baseline. Changes in this tranche:
+- GameEntry display names now prioritize verified human-readable titles;
+  serials/regions remain secondary identity details. Disc path lists and
+  PCSX2-cache CRCs are retained without changing cache files or matching on
+  titles. Library records consolidate only by normalized exact serial;
+  unidentified paths and distinct serials (including SCUS-97213 and
+  SCUS-97331) remain separate.
+- The previous narrow game list is now a cover-forward responsive gallery,
+  with adjustable small/medium/large artwork, plus a compact sortable table.
+  Informational table sorting is presentation-only and does not change mod
+  priority. Table columns can be reordered, resized and hidden; view mode,
+  cover size, column state and splitter proportions persist in library UI state.
+- Added owned-disc, favorites and recently-managed filters; favorites and
+  recent selections persist. Selection and filtering continue using the full
+  game snapshot. Disc count diagnostics now distinguish image count from
+  serial-grouped game records.
+- Added a Library Covers menu for bulk missing-art downloads and selected-game
+  refresh. It directly uses the already-validated xlenore default-cover fetch,
+  skips local/configured/cache artwork, limits retry churn for unavailable
+  covers, runs downloads in a background worker with progress/cancellation,
+  and retains custom cover precedence. Cover image decode/downscaling is
+  scheduled on a two-worker Qt thread pool and scaled images are applied on
+  the GUI thread. Individual refresh bypasses the bulk failure cooldown.
+- Empty, scan-pending and scan-error states now use the library status area
+  rather than inserting placeholder widgets into the gallery layout.
+
+Validation completed in this environment:
+- `python -m py_compile` passed for the changed production and test modules.
+- Focused unittest run passed: 109 tests, covering library filters/state,
+  identity/cache behavior, game display naming, reconciliation, and cover-card
+  lookup. The Dark Cloud 2 / Dark Chronicle case is covered with exact serials,
+  multiple same-serial disc paths, and an unidentified image.
+- A real Qt smoke-test attempt could not start because PyQt6 is not installed
+  in this environment. No screenshots, real widget interaction verification,
+  bulk network download, restart persistence check, or live xlenore download
+  are claimed for this tranche. The earlier Mod Manager screenshots above do
+  not depict this Game Library change.
+- Windows packaging/GUI shutdown verification and hosted workflow approval
+  remain outstanding. Full regression, secret scanning and CodeQL are not yet
+  complete for this tranche.
+
+Remaining Game Library limitations:
+- No speculative catalogue-only identity synthesis was added; unmatched
+  catalogue entries are not represented as owned games.
+- xlenore's default-cover endpoint is used; optional 3D artwork is not fetched.
+- No live provider availability or multi-download result was verified here.
+- No Windows, high-DPI, hundreds-of-real-games, or application-restart
+  acceptance was performed here. The test data below is synthetic.
+- Remaining roadmap work (including Downloads, Cheats & Patches, Windows
+  acceptance and other listed redesigns) is not implied complete by this
+  focused Game Library tranche.
+
+Real offscreen Qt acceptance used synthetic records: two Dark Cloud 2 discs
+with serial SCUS-97213, a separate SCES-50003 game with missing artwork, one
+unidentified image, a locally cached synthetic cover, and a synthetic installed
+texture pack. Exact-serial grouping retained both disc paths and kept the
+unidentified entry separate. Gallery/table switching, table selection,
+cover-size changes, favorite persistence in UI state, and the asynchronous
+cover progress/cancel workflow were exercised. Table horizontal scrollbar
+maximum was zero at 1280x800. Artwork downloads in the progress screenshot were
+mocked; this does not verify xlenore network availability or received image
+quality. Screenshots were visually inspected:
+  Gallery and selected-game inspector:
+    https://github.com/user-attachments/assets/f3ca6c04-12b6-4d00-ab60-fcc865b7cd42
+  Compact table:
+    https://github.com/user-attachments/assets/d064a1c3-ff20-429d-98c7-ad3dc6adce35
+  Compact window:
+    https://github.com/user-attachments/assets/4a218d26-32eb-42ea-8be9-b2d0484f229d
+  Large window:
+    https://github.com/user-attachments/assets/7e379b1c-b074-4e20-be26-4df40497ab80
+  Synthetic cover download progress/cancel:
+    https://github.com/user-attachments/assets/034df62c-b5f1-49a3-9ec8-79cb00730b19
+
+The complete local regression suite passed after provisioning the already
+declared PyQt6/Pillow dependencies and a temporary, uninstalled EGL runtime:
+  QT_QPA_PLATFORM=offscreen LD_LIBRARY_PATH=/tmp/qt-runtime/usr/lib/x86_64-linux-gnu
+  python -m unittest discover -s tests -q
+  Ran 4,724 tests; OK (9 skipped), 191.455 seconds.
+The first full run before dependency provisioning had 14 import/runtime errors
+because PyQt6/Pillow were absent. The only error on the next full run exposed a
+test-only QTimer stub that did not accept a parent; timer construction was
+moved into the panel builder, the 17 installed-discovery tests passed, and the
+subsequent full run passed. No project dependency declarations changed.
+The GUI smoke test and isolated screenshot run used synthetic test data only.
+Secret scan and CodeQL remain pending after code commit; hosted Windows
+verification remains outstanding.

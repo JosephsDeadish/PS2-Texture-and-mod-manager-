@@ -174,13 +174,22 @@ class GameEntry:
     #: Source of the serial, or an explanation when identity is unavailable.
     identity_source: str = ""
 
+    #: All verified disc-image paths grouped into this serial's library record.
+    disc_paths: List[str] = field(default_factory=list, compare=False)
+
+    #: CRCs read from the matching PCSX2 cache entry, when present.
+    detected_crcs: List[str] = field(default_factory=list, compare=False)
+
+    #: Library favorite flag restored from UI configuration, not the PCSX2 cache.
+    favorite: bool = field(default=False, compare=False)
+
     @property
     def display_name(self) -> str:
-        """Return a UI-friendly label: ``"Title (SERIAL)"`` or just the filename."""
-        if self.title and self.serial:
-            return f"{self.title}  ({self.serial})"
+        """Return a title-first label, falling back only when metadata is absent."""
+        if self.title:
+            return self.title
         if self.serial:
-            return f"{self.serial}  —  {self.filename}"
+            return self.serial
         return self.filename
 
     @property
@@ -313,6 +322,9 @@ def scan_library(
                 "Unidentified: PCSX2 cache has no current identity for this image."
             )
             title = cached[1].strip() if cached and isinstance(cached[1], str) else ""
+            detected_crcs = []
+            if cached and isinstance(cached[3], int) and cached[3]:
+                detected_crcs.append(f"{cached[3]:08X}")
             crcs: List[str] = []
             if serial:
                 try:
@@ -337,9 +349,13 @@ def scan_library(
                 size_bytes=size,
                 crcs=crcs,
                 identity_source=identity_source,
+                disc_paths=[full],
+                detected_crcs=detected_crcs,
             ))
 
-    entries.sort(key=lambda e: e.display_name.lower())
+    entries.sort(key=lambda e: (
+        e.display_name.casefold(), e.serial.casefold(), e.path.casefold(),
+    ))
     log.debug("game_library: found %d file(s) in %s", len(entries), directory)
     return entries
 
