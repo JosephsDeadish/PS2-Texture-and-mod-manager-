@@ -2062,3 +2062,43 @@ installations and application-managed storage were not comprehensively
 reverified in this follow-up. No Windows package or emulator-runtime validation
 was performed. CodeQL reported zero Python or Actions alerts on the committed
 changes.
+
+2026-12-24 Follow-up: structured managed cheats and activation
+--------------------------------------------------------------
+Added an explicit structured-cheat editor for user-created cheat records. Each
+record remains one managed CHEAT mod with its own stable mod ID and may contain
+multiple patch lines. Users can create, edit/rename, duplicate, remove, and
+export individual records or collections; imports support structured JSON,
+versioned ZIP collections, and individual PNACH files. Unknown directives,
+comments, and unrelated PNACH lines are retained in the raw source. Existing
+unmanaged PCSX2 PNACH files remain inspectable and read-only; the application
+does not guess boundaries between their logical cheats.
+
+Managed records start disabled and have individual table checkboxes. Activation
+uses the existing batch state and deployment reconciliation APIs. Editing an
+enabled cheat now resolves the configured path for its actual mod type and
+redeploys through the manager; source and metadata are restored if deployment
+fails. The collection reader rejects unsafe paths, symlink entries, duplicate
+members, unsupported formats, invalid CRCs, and oversized content. Profile
+storage already records enabled mod IDs; tests verify distinct structured-cheat
+IDs survive profile save/load, but application-level profile switching and
+preview of cheat selections have not yet been verified.
+
+Verification:
+- `py_compile` passed for the PNACH parser, Cheats workspace, and focused tests.
+- 40 focused cheat panel, profile portability, and PNACH deployment/recovery
+  tests passed. This includes a real manager deployment test showing that one
+  enabled structured cheat deploys alone, enabling a second adds only its own
+  patch line, and disabling the first leaves the second active.
+- The UI creation test still attempts optional cover-art lookup; this
+  environment reports connection failure, so this is not live-source
+  verification.
+- No complete application screenshots, profile-switch interaction, external
+  edit detection workflow, malformed-collection rollback, full test suite,
+  Windows package, or emulator runtime verification was performed in this
+  tranche. CodeQL and final secret scanning are pending.
+
+Implementation commits for this tranche: `0db2e43`, `0009138`.
+The Cheats & Patches phase remains incomplete. Dedicated workspace polish,
+full profile activation/preview, broader compatibility and conflict reporting,
+live retrieval, screenshots, and Windows acceptance remain outstanding.
