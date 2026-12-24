@@ -1,17 +1,21 @@
 import os
+import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from zipfile import ZIP_DEFLATED, ZipFile
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication
 
 from src.core.installed_scanner import UnmanagedItem
-from src.models.mod import AppConfig, ModType
-from src.ui.cheats_panel import CheatsPanel
+from src.models.mod import AppConfig, ModInfo, ModType
+from src.ui.cheats_panel import CheatsPanel, PnachCheatEditor
 
 
 class _EmptyDB:
@@ -20,6 +24,26 @@ class _EmptyDB:
 
     def by_type(self, _mod_type):
         return []
+
+
+class _MemoryDB(_EmptyDB):
+    def __init__(self):
+        self.mods = {}
+
+    def all(self):
+        return list(self.mods.values())
+
+    def by_type(self, mod_type):
+        return [mod for mod in self.mods.values() if mod.mod_type == mod_type]
+
+    def get(self, mod_id):
+        return self.mods.get(mod_id)
+
+    def update(self, mod):
+        self.mods[mod.id] = mod
+
+    def add(self, mod):
+        self.mods[mod.id] = mod
 
 
 class TestCheatsPanel(unittest.TestCase):
@@ -105,6 +129,168 @@ class TestCheatsPanel(unittest.TestCase):
                     "SLUS-20062_F0A235B4.pnach", "F0A235B4.pnach",
                 })
                 self.assertIn("2 external", panel._count_label.text())
+            finally:
+                panel.close()
+                panel.deleteLater()
+                self.app.processEvents()
+
+    def test_structured_cheats_create_edit_activate_and_retain_raw_directives(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            storage = root / "storage"
+            storage.mkdir()
+            live = root / "live"
+            live.mkdir()
+            config = AppConfig(mods_storage_path=str(storage), pnach_path=str(live))
+            database = _MemoryDB()
+            with patch("src.ui.cheats_panel.QTimer.singleShot"):
+                panel = CheatsPanel(database, config)
+            try:
+                def install(source_path, mod_type, dest_base, **metadata):
+                    mod_id = f"cheat-{len(database.mods) + 1}"
+                    destination = Path(dest_base) / mod_id
+                    shutil.copytree(source_path, destination)
+                    mod = ModInfo(
+                        id=mod_id, name=metadata["name"], mod_type=mod_type,
+                        path=str(destination), enabled=True, game_id=metadata["game_id"],
+                        description=metadata["description"],
+                        files=[path.name for path in destination.glob("*.pnach")],
+                    )
+                    database.add(mod)
+                    return mod
+
+                panel.manager.install_from_folder = Mock(side_effect=install)
+
+                def set_enabled(states, _config):
+                    for mod_id, enabled in states.items():
+                        database.get(mod_id).enabled = enabled
+                    return len(states), []
+
+                panel.manager.set_enabled_many = Mock(side_effect=set_enabled)
+                panel.manager.deploy_mod = Mock(return_value=(1, []))
+                values = {
+                    "name": "Infinite Health",
+                    "category": "Gameplay",
+                    "description": "Health and armor.",
+                    "game_id": "SLUS-20062",
+                    "crc": "F0A235B4",
+                    "raw_text": (
+                        "// keep author note\ncustomdirective=keep\n"
+                        "patch=1,EE,00123456,word,00000001\n"
+                        "patch=1,EE,00123460,word,00000002\n"
+                    ),
+                }
+                panel._create_managed_cheat(values)
+                self.assertEqual(len(database.mods), 1)
+                cheat = next(iter(database.mods.values()))
+                self.assertFalse(cheat.enabled)
+                self.assertEqual(cheat.category, "Gameplay")
+                self.assertEqual(cheat.tags, ["ps2mm-structured-cheat-v1"])
+                source = next(Path(cheat.path).glob("*.pnach"))
+                source_text = source.read_text(encoding="utf-8")
+                self.assertIn("customdirective=keep", source_text)
+                self.assertEqual(source_text.count("patch=1,"), 2)
+
+                panel.refresh()
+                self.assertEqual(panel._table.rowCount(), 1)
+                panel._table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+                self.assertEqual(
+                    panel.manager.set_enabled_many.call_args.args[0],
+                    {cheat.id: True},
+                )
+                updated = dict(
+                    values, name="Infinite Health Plus",
+                    description="Updated description.",
+                )
+                panel._save_managed_cheat(cheat, source, updated)
+                self.assertEqual(cheat.name, "Infinite Health Plus")
+                self.assertEqual(cheat.description, "Updated description.")
+                self.assertIn("customdirective=keep", source.read_text(encoding="utf-8"))
+                panel.manager.deploy_mod.assert_called_once_with(cheat.id, config)
+
+                previous_content = source.read_bytes()
+                previous_name = cheat.name
+                panel.manager.deploy_mod.side_effect = [
+                    RuntimeError("injected deployment error"),
+                    (1, []),
+                ]
+                with patch("src.ui.cheats_panel.QMessageBox.critical"):
+                    panel._save_managed_cheat(
+                        cheat, source, dict(updated, name="Uncommitted edit"),
+                    )
+                self.assertEqual(source.read_bytes(), previous_content)
+                self.assertEqual(cheat.name, previous_name)
+
+                panel.refresh()
+                panel._table.selectRow(0)
+                self.assertTrue(panel._edit_cheat_button.isEnabled())
+                self.assertTrue(panel._duplicate_cheat_button.isEnabled())
+            finally:
+                panel.close()
+                panel.deleteLater()
+                self.app.processEvents()
+
+    def test_structured_editor_keeps_unknown_syntax_and_crc_revisions_explicit(self):
+        editor = PnachCheatEditor(
+            name="Wide Screen",
+            game_id="SLUS-20062",
+            crc="F0A235B4",
+            raw_text="// preserved\ncustom=not-lost\npatch=1,EE,00123456,word,00000001\n",
+        )
+        try:
+            values = editor.values()
+            from src.core.pnach import parse_pnach_text
+            parsed = parse_pnach_text(values["raw_text"], game_crc=values["crc"])
+            self.assertEqual(len(parsed.patches), 1)
+            self.assertEqual(parsed.unsupported_lines, [(2, "custom=not-lost")])
+            self.assertEqual(values["crc"], "F0A235B4")
+            self.assertIn("one managed PNACH mod", editor.warning_label.text())
+        finally:
+            editor.close()
+
+    def test_structured_collection_import_preserves_metadata_and_rejects_traversal(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            collection = root / "collection.zip"
+            record = {
+                "name": "Widescreen",
+                "category": "Display",
+                "description": "Aspect ratio adjustment.",
+                "game_id": "SLUS-20062",
+                "crc": "F0A235B4",
+                "code_file": "cheats/001_F0A235B4.pnach",
+                "raw_text": (
+                    "// source note\ncustomdirective=preserve\n"
+                    "patch=1,EE,00123456,word,00000001\n"
+                ),
+            }
+            with ZipFile(collection, "w", compression=ZIP_DEFLATED) as archive:
+                archive.writestr(record["code_file"], record["raw_text"])
+                archive.writestr(
+                    "manifest.json",
+                    json.dumps({
+                        "format": "ps2mm-cheat-collection",
+                        "version": 1,
+                        "cheats": [record],
+                    }),
+                )
+            config = AppConfig(mods_storage_path=str(root / "storage"))
+            Path(config.mods_storage_path).mkdir()
+            with patch("src.ui.cheats_panel.QTimer.singleShot"):
+                panel = CheatsPanel(_EmptyDB(), config)
+            try:
+                imported = panel._read_portable_cheats(collection)
+                self.assertEqual(len(imported), 1)
+                self.assertEqual(imported[0]["name"], "Widescreen")
+                self.assertEqual(imported[0]["category"], "Display")
+                self.assertEqual(imported[0]["crc"], "F0A235B4")
+                self.assertIn("customdirective=preserve", imported[0]["raw_text"])
+
+                unsafe = root / "unsafe.zip"
+                with ZipFile(unsafe, "w") as archive:
+                    archive.writestr("../manifest.json", "{}")
+                with self.assertRaisesRegex(ValueError, "unsafe archive path"):
+                    panel._read_portable_cheats(unsafe)
             finally:
                 panel.close()
                 panel.deleteLater()

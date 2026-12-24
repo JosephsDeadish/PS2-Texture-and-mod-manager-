@@ -178,6 +178,23 @@ def parse_pnach(path: str, *, strict: bool = False) -> PnachFile:
         raw_text = p.read_text(encoding="utf-8", errors="strict" if strict else "replace")
     except (OSError, UnicodeError) as exc:
         raise ValueError(f"Cannot read PNACH file: {exc}") from exc
+    return parse_pnach_text(raw_text, game_crc=game_crc, source=str(path), strict=strict)
+
+
+def parse_pnach_text(
+    raw_text: str, *, game_crc: str = "", source: str = "<memory>", strict: bool = False,
+) -> PnachFile:
+    """Parse PNACH text without creating a temporary file.
+
+    The parser keeps original lines and line origins so callers can edit known
+    patch statements while preserving comments, unknown directives, spacing,
+    section labels, and unrelated content.
+    """
+    if not isinstance(raw_text, str):
+        raise ValueError("PNACH content must be text")
+    if game_crc and not re.fullmatch(r"[0-9A-Fa-f]{8}", str(game_crc)):
+        raise ValueError("Game CRC must contain exactly eight hexadecimal digits")
+    game_crc = str(game_crc).upper()
     raw_lines = raw_text.splitlines()
     result = PnachFile(
         game_crc=game_crc,
@@ -212,7 +229,7 @@ def parse_pnach(path: str, *, strict: bool = False) -> PnachFile:
             result.patches.append(patch)
             result.patch_origins.append((patch, line_number))
         elif strict:
-            raise ValueError(f"Unsupported PNACH line {line_number} in {path}")
+            raise ValueError(f"Unsupported PNACH line {line_number} in {source}")
         else:
             result.unsupported_lines.append((line_number, raw_line))
 

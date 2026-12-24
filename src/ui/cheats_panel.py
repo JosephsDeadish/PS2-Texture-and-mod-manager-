@@ -1,13 +1,23 @@
 """Game-centric local PNACH and patch management workspace."""
 
 import logging
+import json
+import os
+import stat
+import tempfile
 from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
     QHeaderView,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -20,11 +30,117 @@ from PyQt6.QtWidgets import (
 )
 
 from src.core.mod_manager import ModManager
-from src.core.pnach import extract_game_crc, parse_pnach
+from src.core.pnach import extract_game_crc, parse_pnach, parse_pnach_text
 from src.models.mod import AppConfig, ModType
 from src.ui.base_panel import BasePanel
 
 logger = logging.getLogger(__name__)
+
+_STRUCTURED_CHEAT_TAG = "ps2mm-structured-cheat-v1"
+
+
+class PnachCheatEditor(QDialog):
+    """Edit one explicitly grouped cheat; raw PNACH lines remain authoritative."""
+
+    def __init__(self, *, name="", category="", description="", game_id="", crc="",
+                 raw_text="", game_title="", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Structured PNACH Cheat")
+        self.setMinimumSize(680, 520)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.name_edit = QLineEdit(name)
+        self.category_edit = QLineEdit(category)
+        self.description_edit = QLineEdit(description)
+        self.game_edit = QLineEdit(game_id)
+        self.crc_edit = QLineEdit(crc)
+        self.crc_edit.setMaxLength(8)
+        form.addRow("Cheat name:", self.name_edit)
+        form.addRow("Category:", self.category_edit)
+        form.addRow("Description:", self.description_edit)
+        form.addRow("Game serial:", self.game_edit)
+        form.addRow("Executable CRC:", self.crc_edit)
+        layout.addLayout(form)
+        layout.addWidget(QLabel("Raw PNACH code (one cheat may contain multiple patch lines):"))
+        self.code_edit = QTextEdit()
+        self.code_edit.setAcceptRichText(False)
+        self.code_edit.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
+        self.code_edit.setPlaceholderText(
+            "// Keep multi-line codes together. Unknown directives and comments are preserved."
+        )
+        self.code_edit.setPlainText(raw_text)
+        layout.addWidget(self.code_edit, 1)
+        self.warning_label = QLabel(
+            "This editor represents one user-defined cheat as one managed PNACH mod. "
+            "Existing files are not automatically split into logical cheats."
+        )
+        self.warning_label.setWordWrap(True)
+        layout.addWidget(self.warning_label)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._validate_and_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.game_title = game_title
+
+    def values(self):
+        return {
+            "name": self.name_edit.text().strip(),
+            "category": self.category_edit.text().strip(),
+            "description": self.description_edit.text().strip(),
+            "game_id": self.game_edit.text().strip().upper(),
+            "crc": self.crc_edit.text().strip().upper(),
+            "raw_text": self.code_edit.toPlainText(),
+        }
+
+    def _validate_and_accept(self):
+        values = self.values()
+        if not values["name"]:
+            QMessageBox.warning(self, "Cheat name required", "Enter a name for this cheat.")
+            return
+        if not len(values["crc"]) == 8 or any(
+            character not in "0123456789ABCDEF" for character in values["crc"]
+        ):
+            QMessageBox.warning(
+                self, "Executable CRC required",
+                "Enter the verified eight-digit executable CRC for this cheat.",
+            )
+            return
+        try:
+            parsed = parse_pnach_text(
+                values["raw_text"], game_crc=values["crc"], source="cheat editor",
+            )
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid PNACH", str(exc))
+            return
+        if not parsed.patches:
+            QMessageBox.warning(
+                self, "No patch lines", "A structured cheat must contain at least one valid patch= line."
+            )
+            return
+        warnings = []
+        if parsed.unsupported_lines:
+            warnings.append(
+                f"{len(parsed.unsupported_lines)} unrecognized line(s) will be preserved verbatim."
+            )
+        seen = {}
+        duplicates = 0
+        for patch in parsed.patches:
+            if patch.dedup_key in seen:
+                duplicates += 1
+            seen[patch.dedup_key] = patch
+        if duplicates:
+            warnings.append(
+                f"{duplicates} repeated processor/address write(s) detected; review for duplicate or conflicting codes."
+            )
+        if warnings and QMessageBox.question(
+            self, "PNACH review", "\n".join(warnings) + "\n\nSave this cheat anyway?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self.accept()
 
 
 class _PnachScanThread(QThread):
@@ -124,6 +240,28 @@ class CheatsPanel(BasePanel):
         self._count_label = QLabel("")
         actions.addWidget(self._count_label, 1)
         self._content_layout.addLayout(actions)
+
+        editor_actions = QHBoxLayout()
+        self._new_cheat_button = QPushButton("New cheat")
+        self._new_cheat_button.clicked.connect(self._create_cheat)
+        editor_actions.addWidget(self._new_cheat_button)
+        self._edit_cheat_button = QPushButton("Edit")
+        self._edit_cheat_button.clicked.connect(self._edit_selected_cheat)
+        editor_actions.addWidget(self._edit_cheat_button)
+        self._duplicate_cheat_button = QPushButton("Duplicate")
+        self._duplicate_cheat_button.clicked.connect(self._duplicate_selected_cheat)
+        editor_actions.addWidget(self._duplicate_cheat_button)
+        self._remove_cheat_button = QPushButton("Remove")
+        self._remove_cheat_button.clicked.connect(self._remove_selected_cheats)
+        editor_actions.addWidget(self._remove_cheat_button)
+        self._export_cheat_button = QPushButton("Export selected")
+        self._export_cheat_button.clicked.connect(self._export_selected_cheats)
+        editor_actions.addWidget(self._export_cheat_button)
+        self._import_structured_button = QPushButton("Import cheat(s)")
+        self._import_structured_button.clicked.connect(self._import_structured_cheats)
+        editor_actions.addWidget(self._import_structured_button)
+        editor_actions.addStretch(1)
+        self._content_layout.addLayout(editor_actions)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         self._table = QTableWidget(0, 7)
@@ -347,7 +485,8 @@ class CheatsPanel(BasePanel):
             if first and first.data(Qt.ItemDataRole.UserRole) in selected_items:
                 self._table.selectRow(row)
         self._count_label.setText(
-            f"{len(records)} managed · {len(external)} external"
+            f"{len(records)} installed · {sum(bool(mod.enabled) for mod in records)} enabled"
+            f" · {len(external)} external (read-only)"
         )
         self._set_action_state()
 
@@ -431,6 +570,72 @@ class CheatsPanel(BasePanel):
         has_selected = bool(self._selected_ids()) if hasattr(self, "_table") else False
         self._enable_button.setEnabled(has_selected)
         self._disable_button.setEnabled(has_selected)
+        selected_structured = self._selected_structured_mods()
+        self._edit_cheat_button.setEnabled(len(selected_structured) == 1)
+        self._duplicate_cheat_button.setEnabled(len(selected_structured) == 1)
+        self._remove_cheat_button.setEnabled(bool(selected_structured))
+        self._export_cheat_button.setEnabled(bool(selected_structured))
+
+    def _selected_structured_mods(self):
+        return [
+            self._managed_by_id[mod_id]
+            for mod_id in sorted(self._selected_ids())
+            if _STRUCTURED_CHEAT_TAG in getattr(self._managed_by_id[mod_id], "tags", [])
+        ]
+
+    def _structured_source(self, mod):
+        if (
+            mod.mod_type != ModType.CHEAT
+            or _STRUCTURED_CHEAT_TAG not in getattr(mod, "tags", [])
+            or mod.discovered
+        ):
+            raise ValueError("Only manager-created structured cheats can be edited here.")
+        storage = Path(getattr(self.config, "mods_storage_path", "") or "")
+        if not storage.is_absolute() or not storage.exists():
+            raise ValueError("Configure the managed Mod Storage folder first.")
+        root = Path(mod.path)
+        if root.is_symlink() or not root.is_dir():
+            raise ValueError("The structured cheat storage folder is missing or unsafe.")
+        resolved_root = root.resolve(strict=True)
+        if not resolved_root.is_relative_to(storage.resolve(strict=True)):
+            raise ValueError("The structured cheat is outside managed Mod Storage.")
+        pnach_files = [
+            path for path in resolved_root.rglob("*")
+            if path.suffix.lower() == ".pnach" and path.is_file() and not path.is_symlink()
+        ]
+        if len(pnach_files) != 1:
+            raise ValueError("Expected exactly one PNACH source for this structured cheat.")
+        source = pnach_files[0]
+        if source.stat().st_size > 1024 * 1024:
+            raise ValueError("PNACH editing is limited to files up to 1 MiB.")
+        return source
+
+    @staticmethod
+    def _atomic_source_write(path, content):
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("PNACH source is not a regular file.")
+        fd, temporary = tempfile.mkstemp(prefix=".ps2mm-cheat-", suffix=".tmp", dir=path.parent)
+        try:
+            with os.fdopen(fd, "wb") as target:
+                target.write(content)
+                target.flush()
+                os.fsync(target.fileno())
+            os.chmod(temporary, stat.S_IMODE(info.st_mode))
+            os.replace(temporary, path)
+            try:
+                dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+        finally:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
 
     def _toggle_item(self, item):
         if item.column() != 0:
@@ -461,6 +666,368 @@ class CheatsPanel(BasePanel):
         if warnings:
             QMessageBox.warning(self, "Code deployment notices", "\n".join(warnings))
         self.status_message.emit("Updated selected cheat and patch states.")
+
+    def _open_cheat_editor(self, *, mod=None, duplicate=False):
+        source = None
+        crc = ""
+        if mod is not None:
+            try:
+                source = self._structured_source(mod)
+                raw_text = source.read_text(encoding="utf-8", errors="strict")
+                crc = extract_game_crc(str(source))
+            except (OSError, UnicodeError, ValueError) as exc:
+                QMessageBox.warning(self, "Cheat cannot be edited", str(exc))
+                return
+            name = f"{mod.name} (copy)" if duplicate else mod.name
+            game_id = mod.game_id
+            category = mod.category
+            description = mod.description
+        else:
+            raw_text = "patch=1,EE,00123456,word,00000001\n"
+            name = ""
+            game_id = self._selected_game_serial
+            category = ""
+            description = ""
+            crc = self._selected_game_crcs[0] if len(self._selected_game_crcs) == 1 else ""
+        editor = PnachCheatEditor(
+            name=name,
+            category=category,
+            description=description,
+            game_id=game_id,
+            crc=crc,
+            raw_text=raw_text,
+            game_title=self._selected_game_title,
+            parent=self,
+        )
+        if mod is not None and not duplicate:
+            editor.crc_edit.setReadOnly(True)
+        if editor.exec() != QDialog.DialogCode.Accepted:
+            return
+        values = editor.values()
+        if mod is None or duplicate:
+            self._create_managed_cheat(values)
+        else:
+            self._save_managed_cheat(mod, source, values)
+
+    def _create_cheat(self):
+        self._open_cheat_editor()
+
+    def _edit_selected_cheat(self):
+        selected = self._selected_structured_mods()
+        if len(selected) == 1:
+            self._open_cheat_editor(mod=selected[0])
+
+    def _duplicate_selected_cheat(self):
+        selected = self._selected_structured_mods()
+        if len(selected) == 1:
+            self._open_cheat_editor(mod=selected[0], duplicate=True)
+
+    def _create_managed_cheat(self, values):
+        try:
+            mod = self._install_managed_cheat(values)
+        except Exception as exc:
+            logger.warning("Could not create structured cheat: %s", exc)
+            QMessageBox.critical(self, "Cheat creation failed", str(exc))
+            return None
+        self.refresh()
+        self.status_message.emit(f"Created '{mod.name}' as an inactive managed cheat.")
+        return mod
+
+    def _install_managed_cheat(self, values):
+        storage = getattr(self.config, "mods_storage_path", "")
+        if not storage:
+            raise ValueError("Configure a Mod Storage folder before creating managed cheats.")
+        if not Path(storage).is_absolute() or not Path(storage).is_dir():
+            raise ValueError("Managed Mod Storage must be an existing absolute folder.")
+        raw_text = values["raw_text"]
+        parsed = parse_pnach_text(raw_text, game_crc=values["crc"])
+        if not parsed.game_title and self._selected_game_title:
+            title = " ".join(self._selected_game_title.splitlines())
+            raw_text = f"gametitle={title}\n{raw_text}"
+        with tempfile.TemporaryDirectory(prefix="ps2mm-cheat-") as temporary:
+            root = Path(temporary)
+            source = root / f"{values['crc']}.pnach"
+            source.write_text(raw_text, encoding="utf-8", newline="")
+            mod = self.manager.install_from_folder(
+                source_path=str(root),
+                mod_type=ModType.CHEAT,
+                dest_base=storage,
+                name=values["name"],
+                author="User",
+                description=values["description"],
+                game_id=values["game_id"],
+            )
+        mod.category = values["category"]
+        mod.tags = list(dict.fromkeys([*mod.tags, _STRUCTURED_CHEAT_TAG]))
+        # Creation is staged as disabled; user must explicitly activate it.
+        mod.enabled = False
+        self.db_update(mod)
+        return mod
+
+    def db_update(self, mod):
+        self.db.update(mod)
+
+    def _save_managed_cheat(self, mod, source, values):
+        try:
+            parsed = parse_pnach_text(
+                values["raw_text"], game_crc=extract_game_crc(str(source)),
+                source=str(source),
+            )
+            if not parsed.patches:
+                raise ValueError("A cheat must contain at least one valid patch= line.")
+            if parsed.unsupported_lines:
+                logger.info(
+                    "Saving structured cheat %s with %d preserved unsupported lines",
+                    mod.id, len(parsed.unsupported_lines),
+                )
+            original_bytes = source.read_bytes()
+            if len(original_bytes) > 1024 * 1024:
+                raise ValueError("PNACH editing is limited to files up to 1 MiB.")
+            old_values = (mod.name, mod.category, mod.description, mod.game_id)
+            raw_text = values["raw_text"]
+            if not parsed.game_title and self._selected_game_title:
+                title = " ".join(self._selected_game_title.splitlines())
+                raw_text = f"gametitle={title}\n{raw_text}"
+            self._atomic_source_write(source, raw_text.encode("utf-8"))
+            mod.name = values["name"]
+            mod.category = values["category"]
+            mod.description = values["description"]
+            mod.game_id = values["game_id"]
+            try:
+                self.db_update(mod)
+                if mod.enabled and self.config.pnach_path:
+                    _count, warnings = self.manager.deploy_mod(mod.id, self.config)
+                    if warnings:
+                        raise RuntimeError("\n".join(warnings))
+            except Exception:
+                self._atomic_source_write(source, original_bytes)
+                mod.name, mod.category, mod.description, mod.game_id = old_values
+                self.db_update(mod)
+                if mod.enabled and self.config.pnach_path:
+                    self.manager.deploy_mod(mod.id, self.config)
+                raise
+        except Exception as exc:
+            logger.warning("Could not update structured cheat %s: %s", mod.id, exc)
+            QMessageBox.critical(
+                self, "Cheat update failed",
+                f"The edit was not accepted. The previous source was restored where possible.\n\n{exc}",
+            )
+            self.refresh()
+            return
+        self.refresh()
+        self.status_message.emit(f"Updated '{mod.name}'.")
+
+    def _remove_selected_cheats(self):
+        selected = self._selected_structured_mods()
+        if not selected:
+            return
+        names = "\n".join(f"• {mod.name}" for mod in selected)
+        if QMessageBox.question(
+            self, "Remove structured cheats",
+            f"Remove {len(selected)} managed cheat(s) and their deployed PNACH content?\n\n{names}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        failures = []
+        for mod in selected:
+            try:
+                self._structured_source(mod)
+                self.manager.remove_mod(mod.id, delete_files=True, config=self.config)
+            except Exception as exc:
+                failures.append(f"{mod.name}: {exc}")
+        self.refresh()
+        if failures:
+            QMessageBox.warning(self, "Some cheats were not removed", "\n".join(failures))
+        else:
+            self.status_message.emit(f"Removed {len(selected)} structured cheat(s).")
+
+    def _export_selected_cheats(self):
+        selected = self._selected_structured_mods()
+        if not selected:
+            return
+        if len(selected) == 1:
+            mod = selected[0]
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Export structured cheat", f"{mod.name}.ps2mm-cheat.json",
+                "Structured cheat (*.ps2mm-cheat.json)",
+            )
+            if not path:
+                return
+            try:
+                source = self._structured_source(mod)
+                raw_text = source.read_text(encoding="utf-8", errors="strict")
+                document = self._portable_cheat_record(
+                    mod, source.name, extract_game_crc(str(source)), raw_text,
+                )
+                Path(path).write_text(
+                    json.dumps({"format": "ps2mm-cheat", "version": 1, **document}, indent=2),
+                    encoding="utf-8",
+                )
+            except (OSError, UnicodeError, ValueError) as exc:
+                QMessageBox.warning(self, "Export failed", str(exc))
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export cheat collection", "cheats.zip", "ZIP archives (*.zip)",
+        )
+        if not path:
+            return
+        try:
+            records = []
+            with ZipFile(path, "w", compression=ZIP_DEFLATED) as archive:
+                for index, mod in enumerate(selected, 1):
+                    source = self._structured_source(mod)
+                    code_path = f"cheats/{index:03d}_{source.name}"
+                    raw_text = source.read_text(encoding="utf-8", errors="strict")
+                    archive.writestr(code_path, raw_text)
+                    records.append(self._portable_cheat_record(
+                        mod, code_path, extract_game_crc(str(source)), raw_text,
+                    ))
+                archive.writestr(
+                    "manifest.json",
+                    json.dumps({
+                        "format": "ps2mm-cheat-collection",
+                        "version": 1,
+                        "cheats": records,
+                    }, indent=2),
+                )
+        except (OSError, UnicodeError, ValueError) as exc:
+            Path(path).unlink(missing_ok=True)
+            QMessageBox.warning(self, "Export failed", str(exc))
+
+    @staticmethod
+    def _portable_cheat_record(mod, code_path, crc, raw_text):
+        return {
+            "name": mod.name,
+            "category": mod.category,
+            "description": mod.description,
+            "game_id": mod.game_id,
+            "crc": crc,
+            "code_file": code_path,
+            "raw_text": raw_text,
+        }
+
+    def _import_structured_cheats(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import structured cheat(s)", "",
+            "Cheat files (*.ps2mm-cheat.json *.ps2mm-cheats.zip *.pnach);;All files (*)",
+        )
+        if not path:
+            return
+        try:
+            records = self._read_portable_cheats(Path(path))
+            installed = []
+            try:
+                for values in records:
+                    installed.append(self._install_managed_cheat(values))
+            except Exception:
+                for mod in reversed(installed):
+                    try:
+                        self.manager.remove_mod(mod.id, delete_files=True)
+                    except Exception:
+                        logger.exception("Could not roll back imported cheat %s", mod.id)
+                raise
+        except Exception as exc:
+            logger.warning("Could not import structured cheats from %s: %s", path, exc)
+            QMessageBox.warning(self, "Cheat import failed", str(exc))
+            self.refresh()
+            return
+        self.refresh()
+        self.status_message.emit(f"Imported {len(installed)} inactive structured cheat(s).")
+
+    def _read_portable_cheats(self, path):
+        if not path.is_file() or path.is_symlink() or path.stat().st_size > 20 * 1024 * 1024:
+            raise ValueError("Choose a regular cheat file or collection smaller than 20 MiB.")
+        if path.suffix.lower() == ".pnach":
+            raw = path.read_text(encoding="utf-8", errors="strict")
+            crc = extract_game_crc(str(path))
+            if not crc and len(self._selected_game_crcs) == 1:
+                crc = self._selected_game_crcs[0]
+            return [self._validated_portable_record({
+                "name": path.stem,
+                "category": "",
+                "description": "",
+                "game_id": self._selected_game_serial,
+                "crc": crc,
+                "raw_text": raw,
+            })]
+        if path.name.lower().endswith(".json"):
+            document = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                not isinstance(document, dict)
+                or document.get("format") != "ps2mm-cheat"
+                or document.get("version") != 1
+            ):
+                raise ValueError("Unsupported structured cheat file format.")
+            return [self._validated_portable_record(document)]
+        if path.suffix.lower() != ".zip":
+            raise ValueError("Choose a structured JSON cheat, exported ZIP collection, or PNACH file.")
+        with ZipFile(path) as archive:
+            infos = archive.infolist()
+            if len(infos) > 101 or sum(info.file_size for info in infos) > 20 * 1024 * 1024:
+                raise ValueError("Cheat collection exceeds the entry or expanded-size limit.")
+            members = {}
+            for info in infos:
+                name = info.filename.replace("\\", "/")
+                parts = name.split("/")
+                mode = info.external_attr >> 16
+                if (
+                    name.startswith("/") or any(part in ("", ".", "..") for part in parts)
+                    or (mode and stat.S_ISLNK(mode))
+                ):
+                    raise ValueError("Cheat collection contains an unsafe archive path.")
+                if name in members:
+                    raise ValueError("Cheat collection contains duplicate archive paths.")
+                members[name] = info
+            manifest_info = members.get("manifest.json")
+            if not manifest_info or manifest_info.file_size > 1024 * 1024:
+                raise ValueError("Cheat collection has no valid manifest.")
+            manifest = json.loads(archive.read(manifest_info).decode("utf-8"))
+            if (
+                not isinstance(manifest, dict)
+                or manifest.get("format") != "ps2mm-cheat-collection"
+                or manifest.get("version") != 1
+                or not isinstance(manifest.get("cheats"), list)
+                or not 1 <= len(manifest["cheats"]) <= 100
+            ):
+                raise ValueError("Unsupported or empty cheat collection.")
+            records = []
+            for entry in manifest["cheats"]:
+                if not isinstance(entry, dict):
+                    raise ValueError("Cheat collection contains an invalid entry.")
+                code_path = entry.get("code_file")
+                info = members.get(code_path) if isinstance(code_path, str) else None
+                if info is None or info.file_size > 1024 * 1024:
+                    raise ValueError("Cheat collection references missing or oversized PNACH content.")
+                record = dict(entry)
+                record["raw_text"] = archive.read(info).decode("utf-8", errors="strict")
+                records.append(self._validated_portable_record(record))
+            return records
+
+    @staticmethod
+    def _validated_portable_record(record):
+        if not isinstance(record, dict):
+            raise ValueError("Invalid structured cheat record.")
+        name = record.get("name")
+        crc = str(record.get("crc", "")).upper()
+        raw_text = record.get("raw_text")
+        if not isinstance(name, str) or not name.strip() or len(name) > 160:
+            raise ValueError("Cheat name is missing or too long.")
+        if len(crc) != 8 or any(character not in "0123456789ABCDEF" for character in crc):
+            raise ValueError("Cheat record requires an explicit eight-digit CRC.")
+        if not isinstance(raw_text, str) or len(raw_text.encode("utf-8")) > 1024 * 1024:
+            raise ValueError("Cheat PNACH content is missing or exceeds 1 MiB.")
+        parsed = parse_pnach_text(raw_text, game_crc=crc, source="imported cheat")
+        if not parsed.patches:
+            raise ValueError("Cheat PNACH content has no supported patch lines.")
+        return {
+            "name": name.strip(),
+            "category": str(record.get("category", "") or "")[:64],
+            "description": str(record.get("description", "") or "")[:2000],
+            "game_id": str(record.get("game_id", "") or "").upper()[:16],
+            "crc": crc,
+            "raw_text": raw_text,
+        }
 
     def _show_details(self):
         rows = self._table.selectionModel().selectedRows()
