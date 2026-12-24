@@ -574,28 +574,23 @@ def lookup_game_title_online(serial: str, timeout: int = 5) -> str:
 # PCSX2 widescreen PNACH index + download (GitHub)
 # ---------------------------------------------------------------------------
 
-# GitHub API endpoint for the PCSX2 widescreen patches directory
+# GitHub API endpoint for the maintained PCSX2 patch collection.
 _PCSX2_WS_API = (
-    "https://api.github.com/repos/PCSX2/pcsx2/contents/bin/cheats_ws"
+    "https://api.github.com/repos/PCSX2/pcsx2_patches/contents/patches"
 )
 # GitHub API endpoint for the PCSX2 community cheat database
 _PCSX2_CHEATDB_API = (
     "https://api.github.com/repos/PCSX2/cheatdb/contents"
 )
-# Raw content base URL (bypasses the GitHub API rate limit for small files)
-_PCSX2_WS_RAW = (
-    "https://raw.githubusercontent.com/PCSX2/pcsx2/master/bin/cheats_ws/"
-)
-
 
 def list_pcsx2_widescreen_patches(timeout: int = 10, *, strict: bool = False) -> List[Dict]:
     """
     Fetch the list of available widescreen PNACH patches from the official
-    PCSX2 GitHub repository (``bin/cheats_ws/``).
+    PCSX2 patch repository (``PCSX2/pcsx2_patches/patches``).
 
     Returns a list of dicts, each with:
         ``crc``          — 8-char hex game CRC (upper-case)
-        ``filename``     — e.g. ``F0A235B4.pnach``
+        ``filename``     — CRC-only or serial-plus-CRC PNACH filename
         ``download_url`` — direct raw download URL
 
     Returns an empty list on any network error. Unexpected errors are logged
@@ -604,30 +599,16 @@ def list_pcsx2_widescreen_patches(timeout: int = 10, *, strict: bool = False) ->
     index from an empty one. Designed to be called from a background thread.
     """
     try:
-        resp = requests.get(
-            _PCSX2_WS_API,
-            timeout=timeout,
-            headers=_GITHUB_HEADERS,
-        )
-        if resp.status_code != 200:
-            raise DownloadError(f"GitHub returned HTTP {resp.status_code}")
-        entries = resp.json()
-        if not isinstance(entries, list):
-            raise DownloadError("GitHub returned an invalid patch index")
+        entries = _fetch_pcsx2_patch_entries(timeout)
         result = []
         for entry in entries:
-            if not isinstance(entry, dict):
-                raise DownloadError("GitHub returned an invalid patch entry")
-            name = entry.get("name", "")
-            if isinstance(name, str) and re.fullmatch(r"[0-9a-fA-F]{8}\.pnach", name, re.IGNORECASE):
-                crc = name[:-6].upper()
+            name = entry["name"]
+            crc = _pcsx2_patch_crc(name)
+            if crc:
                 result.append({
                     "crc": crc,
                     "filename": name,
-                    "download_url": entry.get(
-                        "download_url",
-                        f"{_PCSX2_WS_RAW}{name}",
-                    ),
+                    "download_url": entry["download_url"],
                 })
         return result
     except Exception as exc:
@@ -648,11 +629,12 @@ def download_pcsx2_widescreen_patch(crc: str, dest_dir: str, timeout: int = 15) 
     crc_upper = crc.upper().strip()
     if not re.fullmatch(r"[0-9A-F]{8}", crc_upper):
         raise DownloadError("A patch CRC must contain exactly 8 hexadecimal digits")
-    filename = f"{crc_upper}.pnach"
-    url = f"{_PCSX2_WS_RAW}{filename}"
-    dest = str(Path(dest_dir) / filename)
     try:
-        download_file(url, dest, timeout=timeout)
+        patch = search_pcsx2_patches_by_crc(crc_upper, timeout=timeout, strict=True)
+        if patch is None:
+            return None
+        dest = str(Path(dest_dir) / f"{crc_upper}.pnach")
+        download_file(patch["download_url"], dest, timeout=timeout)
         return dest
     except DownloadError as exc:
         logger.warning("Failed to download PCSX2 widescreen patch %s: %s", crc_upper, exc)
@@ -670,34 +652,85 @@ def search_pcsx2_patches_by_crc(
     for the given 8-digit CRC.
 
     Returns a dict ``{"crc": ..., "filename": ..., "download_url": ...}``
-    if found, or ``None`` if not found or on network error. Unexpected errors
-    are logged and suppressed. With *strict*, only a confirmed HTTP 404 returns
-    None; invalid input and network/API failures raise DownloadError.
+    if found, or ``None`` if the index confirms no matching CRC. Unexpected
+    errors are logged and suppressed unless *strict* is set.
     """
     crc_upper = crc.upper().strip()
     if not re.fullmatch(r"[0-9A-F]{8}", crc_upper):
         if strict:
             raise DownloadError("A patch CRC must contain exactly 8 hexadecimal digits")
         return None
-    filename = f"{crc_upper}.pnach"
-    url = f"{_PCSX2_WS_RAW}{filename}"
     try:
-        resp = requests.head(url, timeout=timeout, allow_redirects=True,
-                             headers={"User-Agent": _USER_AGENT})
-        if resp.status_code == 200:
-            return {
-                "crc": crc_upper,
-                "filename": filename,
-                "download_url": url,
-            }
-        if resp.status_code != 404:
-            raise DownloadError(f"GitHub returned HTTP {resp.status_code}")
-        return None
+        matches = [
+            item for item in list_pcsx2_widescreen_patches(timeout=timeout, strict=True)
+            if item["crc"] == crc_upper
+        ]
+        if not matches:
+            return None
+        return min(
+            matches,
+            key=lambda item: (
+                item["filename"].upper() != f"{crc_upper}.PNACH",
+                item["filename"].casefold(),
+            ),
+        )
     except Exception as exc:
         logger.warning("Failed to check PCSX2 patch for %s: %s", crc_upper, exc)
         if strict:
             raise DownloadError(f"Could not check CRC {crc_upper}: {exc}") from exc
         return None
+
+
+def _pcsx2_patch_crc(filename: str) -> str:
+    from src.core.pnach import extract_game_crc
+
+    return extract_game_crc(filename)
+
+
+def _fetch_pcsx2_patch_entries(timeout: int) -> List[Dict[str, str]]:
+    """Fetch and validate all PNACH entries, following GitHub directory pages."""
+    url = _PCSX2_WS_API
+    entries: List[Dict[str, str]] = []
+    seen_urls = set()
+    while url:
+        if url in seen_urls:
+            raise DownloadError("GitHub returned a repeated patch-index page")
+        seen_urls.add(url)
+        resp = requests.get(url, timeout=timeout, headers=_GITHUB_HEADERS)
+        if resp.status_code != 200:
+            raise DownloadError(f"GitHub returned HTTP {resp.status_code}")
+        page = resp.json()
+        if not isinstance(page, list):
+            raise DownloadError("GitHub returned an invalid patch index")
+        for entry in page:
+            if not isinstance(entry, dict):
+                raise DownloadError("GitHub returned an invalid patch entry")
+            name = entry.get("name")
+            if not isinstance(name, str) or not name.lower().endswith(".pnach"):
+                continue
+            crc = _pcsx2_patch_crc(name)
+            download_url = entry.get("download_url")
+            if not crc or not isinstance(download_url, str):
+                continue
+            parsed = urllib.parse.urlparse(download_url)
+            if (
+                parsed.scheme != "https"
+                or parsed.hostname != "raw.githubusercontent.com"
+                or not parsed.path.startswith("/PCSX2/pcsx2_patches/")
+            ):
+                raise DownloadError("GitHub returned an unexpected patch download URL")
+            entries.append({"name": name, "download_url": download_url})
+        headers = getattr(resp, "headers", {})
+        link_header = headers.get("Link", "") if isinstance(headers, dict) else ""
+        next_url = ""
+        for link in link_header.split(","):
+            if 'rel="next"' in link:
+                match = re.search(r"<([^>]+)>", link)
+                if match:
+                    next_url = match.group(1)
+                    break
+        url = next_url
+    return entries
 
 
 # ---------------------------------------------------------------------------

@@ -8592,34 +8592,39 @@ class TestOnlineGameTitleLookup(unittest.TestCase):
 class TestPcsx2PnachFetcher(unittest.TestCase):
     """Tests for list_pcsx2_widescreen_patches and download_pcsx2_widescreen_patch."""
 
+    @staticmethod
+    def _index_response(entries, status=200):
+        response = MagicMock()
+        response.status_code = status
+        response.headers = {}
+        response.json.return_value = entries
+        return response
+
     @patch("src.core.downloader.requests.get")
     def test_list_patches_returns_entries(self, mock_get):
         from src.core.downloader import list_pcsx2_widescreen_patches
 
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.raise_for_status = MagicMock()
-        mock_resp.json.return_value = [
+        mock_resp = self._index_response([
             {
                 "name": "F0A235B4.pnach",
-                "download_url": "https://raw.githubusercontent.com/PCSX2/pcsx2/master/bin/cheats_ws/F0A235B4.pnach",
+                "download_url": "https://raw.githubusercontent.com/PCSX2/pcsx2_patches/abc/patches/F0A235B4.pnach",
             },
             {
-                "name": "A94060E1.pnach",
-                "download_url": "https://raw.githubusercontent.com/PCSX2/pcsx2/master/bin/cheats_ws/A94060E1.pnach",
+                "name": "SLUS-20062_A94060E1.pnach",
+                "download_url": "https://raw.githubusercontent.com/PCSX2/pcsx2_patches/abc/patches/SLUS-20062_A94060E1.pnach",
             },
             {
                 "name": "README.md",  # should be filtered out (not a .pnach)
-                "download_url": "https://raw.githubusercontent.com/PCSX2/pcsx2/master/bin/cheats_ws/README.md",
             },
-        ]
+        ])
         mock_get.return_value = mock_resp
 
         patches = list_pcsx2_widescreen_patches()
         self.assertEqual(len(patches), 2)
-        crcs = [p["crc"] for p in patches]
-        self.assertIn("F0A235B4", crcs)
-        self.assertIn("A94060E1", crcs)
+        self.assertEqual(
+            {p["crc"] for p in patches},
+            {"F0A235B4", "A94060E1"},
+        )
 
     @patch("src.core.downloader.requests.get")
     def test_list_patches_network_error_returns_empty(self, mock_get):
@@ -8633,6 +8638,10 @@ class TestPcsx2PnachFetcher(unittest.TestCase):
         from src.core.downloader import download_pcsx2_widescreen_patch
         import tempfile
 
+        index_resp = self._index_response([{
+            "name": "SLUS-20062_F0A235B4.pnach",
+            "download_url": "https://raw.githubusercontent.com/PCSX2/pcsx2_patches/abc/patches/SLUS-20062_F0A235B4.pnach",
+        }])
         mock_resp = MagicMock()
         mock_resp.__enter__ = lambda s: s
         mock_resp.__exit__ = MagicMock(return_value=False)
@@ -8640,7 +8649,7 @@ class TestPcsx2PnachFetcher(unittest.TestCase):
         content = b"// PNACH content"
         mock_resp.headers = {"Content-Length": str(len(content))}
         mock_resp.iter_content.return_value = [content]
-        mock_get.return_value = mock_resp
+        mock_get.side_effect = [index_resp, mock_resp]
 
         with tempfile.TemporaryDirectory() as d:
             result = download_pcsx2_widescreen_patch("F0A235B4", d)
@@ -8653,49 +8662,44 @@ class TestPcsx2PnachFetcher(unittest.TestCase):
     def test_download_patch_not_found_returns_none(self, mock_get):
         from src.core.downloader import download_pcsx2_widescreen_patch
         import tempfile
-        from requests import HTTPError
 
-        mock_resp = MagicMock()
-        mock_resp.__enter__ = lambda s: s
-        mock_resp.__exit__ = MagicMock(return_value=False)
-        mock_resp.raise_for_status.side_effect = HTTPError("404")
-        mock_get.return_value = mock_resp
+        mock_get.return_value = self._index_response([])
 
         with tempfile.TemporaryDirectory() as d:
             result = download_pcsx2_widescreen_patch("00000000", d)
             self.assertIsNone(result)
 
-    @patch("src.core.downloader.requests.head")
-    def test_search_by_crc_found(self, mock_head):
+    @patch("src.core.downloader.requests.get")
+    def test_search_by_crc_found(self, mock_get):
         from src.core.downloader import search_pcsx2_patches_by_crc
 
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_head.return_value = mock_resp
+        mock_get.return_value = self._index_response([{
+            "name": "SLUS-20062_F0A235B4.pnach",
+            "download_url": "https://raw.githubusercontent.com/PCSX2/pcsx2_patches/abc/patches/SLUS-20062_F0A235B4.pnach",
+        }])
 
         result = search_pcsx2_patches_by_crc("F0A235B4")
         self.assertIsNotNone(result)
         self.assertEqual(result["crc"], "F0A235B4")
         self.assertTrue(result["filename"].endswith(".pnach"))
 
-    @patch("src.core.downloader.requests.head")
-    def test_search_by_crc_not_found(self, mock_head):
+    @patch("src.core.downloader.requests.get")
+    def test_search_by_crc_not_found(self, mock_get):
         from src.core.downloader import search_pcsx2_patches_by_crc
 
-        mock_resp = MagicMock()
-        mock_resp.status_code = 404
-        mock_head.return_value = mock_resp
+        mock_get.return_value = self._index_response([])
 
         result = search_pcsx2_patches_by_crc("00000000")
         self.assertIsNone(result)
 
-    @patch("src.core.downloader.requests.head")
-    def test_search_by_crc_normalises_case(self, mock_head):
+    @patch("src.core.downloader.requests.get")
+    def test_search_by_crc_normalises_case(self, mock_get):
         from src.core.downloader import search_pcsx2_patches_by_crc
 
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_head.return_value = mock_resp
+        mock_get.return_value = self._index_response([{
+            "name": "f0a235b4.pnach",
+            "download_url": "https://raw.githubusercontent.com/PCSX2/pcsx2_patches/abc/patches/f0a235b4.pnach",
+        }])
 
         result = search_pcsx2_patches_by_crc("f0a235b4")  # lower-case input
         self.assertEqual(result["crc"], "F0A235B4")
@@ -8707,8 +8711,13 @@ class TestPcsx2PnachFetcher(unittest.TestCase):
         mock_get.return_value.json.return_value = []
         self.assertEqual(list_pcsx2_widescreen_patches(strict=True), [])
         mock_get.return_value.json.return_value = [
-            {"name": "f0a235b4.pnach"}, {"name": "../outside.pnach"},
-            {"name": "not-a-crc.pnach"}, {"name": "README.md"},
+            {
+                "name": "f0a235b4.pnach",
+                "download_url": "https://raw.githubusercontent.com/PCSX2/pcsx2_patches/abc/patches/f0a235b4.pnach",
+            },
+            {"name": "../outside.pnach", "download_url": "https://raw.githubusercontent.com/PCSX2/pcsx2_patches/x/outside.pnach"},
+            {"name": "not-a-crc.pnach", "download_url": "https://raw.githubusercontent.com/PCSX2/pcsx2_patches/x/not-a-crc.pnach"},
+            {"name": "README.md"},
         ]
         patches = list_pcsx2_widescreen_patches(strict=True)
         self.assertEqual([entry["crc"] for entry in patches], ["F0A235B4"])
@@ -8727,17 +8736,17 @@ class TestPcsx2PnachFetcher(unittest.TestCase):
             list_pcsx2_widescreen_patches(strict=True)
         self.assertEqual(list_pcsx2_widescreen_patches(), [])
 
-    @patch("src.core.downloader.requests.head")
-    def test_strict_crc_distinguishes_not_found_from_failed_checks(self, mock_head):
+    @patch("src.core.downloader.requests.get")
+    def test_strict_crc_distinguishes_not_found_from_failed_checks(self, mock_get):
         from src.core.downloader import DownloadError, search_pcsx2_patches_by_crc
-        mock_head.return_value.status_code = 404
+        mock_get.return_value = self._index_response([])
         self.assertIsNone(search_pcsx2_patches_by_crc("F0A235B4", strict=True))
         for status in (403, 429, 500):
             with self.subTest(status=status):
-                mock_head.return_value.status_code = status
+                mock_get.return_value = self._index_response([], status=status)
                 with self.assertRaisesRegex(DownloadError, str(status)):
                     search_pcsx2_patches_by_crc("F0A235B4", strict=True)
-        mock_head.side_effect = OSError("offline")
+        mock_get.side_effect = OSError("offline")
         with self.assertRaisesRegex(DownloadError, "offline"):
             search_pcsx2_patches_by_crc("F0A235B4", strict=True)
         self.assertIsNone(search_pcsx2_patches_by_crc("F0A235B4"))
@@ -8746,7 +8755,7 @@ class TestPcsx2PnachFetcher(unittest.TestCase):
         from src.core.downloader import (
             DownloadError, download_pcsx2_widescreen_patch, search_pcsx2_patches_by_crc,
         )
-        with patch("src.core.downloader.requests.head") as head, patch(
+        with patch("src.core.downloader.requests.get") as get, patch(
             "src.core.downloader.download_file",
         ) as transfer:
             for crc in ("../other", "ZZZZZZZZ", "123", "/tmp/bad"):
@@ -8756,7 +8765,7 @@ class TestPcsx2PnachFetcher(unittest.TestCase):
                         search_pcsx2_patches_by_crc(crc, strict=True)
                     with self.assertRaises(DownloadError):
                         download_pcsx2_widescreen_patch(crc, "/unused")
-            head.assert_not_called()
+            get.assert_not_called()
             transfer.assert_not_called()
 
 
@@ -9025,7 +9034,10 @@ class TestPnachBrowserFlows(unittest.TestCase):
                         self.assertFalse(error)
                         self.assertEqual(bool(payload["warnings"]), failure in ("registration", "history"))
                         self.assertEqual(db.add.call_args.args[0].path, str(destination))
-                        self.assertIn("/PCSX2/pcsx2/blob/", db.add.call_args.args[0].source_url)
+                        self.assertEqual(
+                            db.add.call_args.args[0].source_url,
+                            "https://github.com/PCSX2/pcsx2_patches",
+                        )
                         self.assertEqual(record.call_args.kwargs["status"], "success")
                         relay.installed.emit.assert_called_once()
                     relay.deleteLater.assert_called_once()

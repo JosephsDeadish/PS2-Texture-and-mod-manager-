@@ -584,15 +584,9 @@ class _GameDetailPane(QWidget):
         dlg.exec()
 
     def _open_game_patches(self):
-        if not self._game or not self._game.crcs:
+        if not self._game:
             return
-        from src.ui.browse_panel import PnachGitHubDialog
-        dlg = PnachGitHubDialog(
-            self.config, self.db, parent=self,
-            initial_crcs=self._game.crcs,
-            game_title=self._game.title or self._game.display_name,
-        )
-        dlg.exec()
+        self.manage_game_patches.emit(self._game)
 
 
 # ---------------------------------------------------------------------------
@@ -1104,6 +1098,7 @@ class LibraryPanel(BasePanel):
 
     # Emitted when the user clicks "Browse Catalogue" for a specific serial
     browse_game = pyqtSignal(str)  # emits game serial
+    manage_game_patches = pyqtSignal(object)  # emits the selected GameEntry
 
     def __init__(self, db: ModDatabase, config: AppConfig, parent=None):
         super().__init__("🎮  My Library", "Enable and disable mods for each game", parent)

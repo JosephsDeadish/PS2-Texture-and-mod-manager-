@@ -262,26 +262,30 @@ def scan_pnach(
 
         crc = extract_game_crc(str(f))
         serial = extract_game_serial(str(f))
+        size_bytes = _file_size(f, _on_error)
         diagnostic_parts = []
         if not crc:
             diagnostic_parts.append(
                 "No supported CRC was found in the filename; game compatibility is unknown."
             )
-        try:
-            parsed = parse_pnach(str(f))
-            if parsed.unsupported_lines:
-                diagnostic_parts.append(
-                    f"{len(parsed.unsupported_lines)} unrecognized line(s) preserved for review."
-                )
-        except ValueError as exc:
-            diagnostic_parts.append(f"Could not parse file: {exc}")
+        if size_bytes > 1024 * 1024:
+            diagnostic_parts.append("File exceeds the 1 MiB scan-parse limit; raw content is retained.")
+        else:
+            try:
+                parsed = parse_pnach(str(f))
+                if parsed.unsupported_lines:
+                    diagnostic_parts.append(
+                        f"{len(parsed.unsupported_lines)} unrecognized line(s) preserved for review."
+                    )
+            except ValueError as exc:
+                diagnostic_parts.append(f"Could not parse file: {exc}")
         if serial and not _game_title(serial):
             diagnostic_parts.append("The filename serial is not in the local game registry.")
         results.append(UnmanagedItem(
             item_type=ModType.PNACH,
             name=f.name if crc else f"Unidentified PNACH · {f.name}",
             path=f,
-            size_bytes=_file_size(f, _on_error),
+            size_bytes=size_bytes,
             file_count=1,
             serial=serial,
             suggested_game=_game_title(serial) if serial else "",
@@ -344,26 +348,30 @@ def scan_cheats(
 
         crc = extract_game_crc(str(f))
         serial = extract_game_serial(str(f))
+        size_bytes = _file_size(f, _on_error)
         diagnostic_parts = []
         if not crc:
             diagnostic_parts.append(
                 "No supported CRC was found in the filename; game compatibility is unknown."
             )
-        try:
-            parsed = parse_pnach(str(f))
-            if parsed.unsupported_lines:
-                diagnostic_parts.append(
-                    f"{len(parsed.unsupported_lines)} unrecognized line(s) preserved for review."
-                )
-        except ValueError as exc:
-            diagnostic_parts.append(f"Could not parse file: {exc}")
+        if size_bytes > 1024 * 1024:
+            diagnostic_parts.append("File exceeds the 1 MiB scan-parse limit; raw content is retained.")
+        else:
+            try:
+                parsed = parse_pnach(str(f))
+                if parsed.unsupported_lines:
+                    diagnostic_parts.append(
+                        f"{len(parsed.unsupported_lines)} unrecognized line(s) preserved for review."
+                    )
+            except ValueError as exc:
+                diagnostic_parts.append(f"Could not parse file: {exc}")
         if serial and not _game_title(serial):
             diagnostic_parts.append("The filename serial is not in the local game registry.")
         results.append(UnmanagedItem(
             item_type=ModType.CHEAT,
             name=f.name if crc else f"Unidentified PNACH · {f.name}",
             path=f,
-            size_bytes=_file_size(f, _on_error),
+            size_bytes=size_bytes,
             file_count=1,
             serial=serial,
             suggested_game=_game_title(serial) if serial else "",

@@ -2119,7 +2119,7 @@ class _PnachInstallResult(_PnachBrowserResult):
     def _complete_install(self, payload, error):
         """Persist on the UI thread, even after the initiating dialog is deleted."""
         crc = self._crc
-        source_url = f"https://github.com/PCSX2/pcsx2/blob/master/bin/cheats_ws/{crc}.pnach"
+        source_url = "https://github.com/PCSX2/pcsx2_patches"
         name = f"Widescreen Patch ({crc})"
         try:
             if payload:
@@ -2264,9 +2264,9 @@ class PnachGitHubDialog(QDialog):
         layout.setContentsMargins(18, 18, 18, 18)
 
         info = QLabel(
-            "<b>Download official widescreen PNACH patches from the PCSX2 GitHub repository.</b><br>"
-            "These patches enable 16:9 widescreen mode for hundreds of PS2 games.<br>"
-            "All patches are from the open-source PCSX2 project (MIT licence)."
+            "<b>Browse PNACH patches from the official PCSX2 patch repository.</b><br>"
+            "Files are retrieved from the upstream repository when you select an install action. "
+            "No redistribution license is asserted here."
         )
         info.setTextFormat(Qt.TextFormat.RichText)
         info.setWordWrap(True)
@@ -2383,7 +2383,7 @@ class PnachGitHubDialog(QDialog):
                     result.installed.connect(installed_signal)
                     break
                 parent = parent.parent()
-            source_url = f"https://github.com/PCSX2/pcsx2/blob/master/bin/cheats_ws/{crc}.pnach"
+            source_url = "https://github.com/PCSX2/pcsx2_patches"
             ActiveDownloads.register(request_id, f"Widescreen Patch ({crc})", source_url=source_url)
             target = _run_pnach_install
             args = (result, request_id, crc, config)

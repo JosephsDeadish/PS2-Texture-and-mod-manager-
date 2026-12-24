@@ -24,6 +24,7 @@ from src.core.app_info import APP_NAME, PATREON_URL
 from src.core.mod_manager import ModDatabase, ModManager
 from src.models.mod import AppConfig, ModType
 from src.ui.browse_panel import BrowsePanel
+from src.ui.cheats_panel import CheatsPanel
 from src.ui.dashboard import DashboardPanel
 from src.ui.downloads_panel import DownloadsPanel
 from src.ui.library_panel import LibraryPanel
@@ -295,6 +296,7 @@ class MainWindow(QMainWindow):
 
         self._library_panel = LibraryPanel(self.db, self.config)
         self._library_panel.browse_game.connect(self._on_library_browse_game)
+        self._library_panel.manage_game_patches.connect(self._on_library_manage_patches)
         self._stack.addWidget(self._library_panel)      # index 2
 
         self._downloads_panel = DownloadsPanel(self.config, db=self.db)
@@ -304,8 +306,7 @@ class MainWindow(QMainWindow):
         self._texture_panel = ModPanel(ModType.TEXTURE_PACK, self.db, self.config)
         self._stack.addWidget(self._texture_panel)      # index 4
 
-        self._pnach_panel = ModPanel(ModType.PNACH, self.db, self.config,
-                                      extra_types=[ModType.CHEAT])
+        self._pnach_panel = CheatsPanel(self.db, self.config)
         self._stack.addWidget(self._pnach_panel)        # index 5
 
         self._cover_panel = ModPanel(ModType.COVER_ART, self.db, self.config)
@@ -485,6 +486,10 @@ class MainWindow(QMainWindow):
         if hasattr(self._browse_panel, "filter_by_serial"):
             self._browse_panel.filter_by_serial(serial)
         self._show_status(f"Browsing catalogue for {serial}")
+
+    def _on_library_manage_patches(self, game):
+        self._pnach_panel.set_game(game)
+        self._activate_nav(5)
 
     def _on_settings_saved(self, config: AppConfig):
         self.config = config
