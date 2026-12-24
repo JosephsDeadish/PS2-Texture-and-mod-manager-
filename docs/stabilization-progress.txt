@@ -1663,3 +1663,61 @@ zero Python and Actions alerts. Secret scans found no secrets. Hosted CI run
 51477856712 and Windows build 51477856640 for intermediate commit 2bdbf82
 were action_required with no jobs. Approval is still needed for a build of
 the latest commit; no new downloadable Windows artifact is available.
+
+Game titles, covers, and game-specific patches (f6bd08f)
+--------------------------------------------------------
+This stage supersedes the earlier statement above that title display, cover
+population, and cheats/patches were still wholly outstanding. The library now
+prefers a current PCSX2 cache title over the registry title, falling back to
+the registry when the cached title is empty. The shared cache-path helper is
+used by Library, Settings, Setup Wizard, and Browse's bulk cover scan; cache
+records are still accepted only for a matching supported path/mtime identity.
+The library detail view displays the selected game's title and known CRCs and
+offers a Cheats & Patches action. That action opens the existing official
+PCSX2 widescreen PNACH browser with the selected game's title and CRCs, loads
+the existing index in the background, and initially filters it to those CRCs.
+Users can type another CRC to search outside the selected game's list. Patch
+downloads still use the existing staged, exclusive-create install flow.
+
+GameTDB remains the first cover provider. When it cannot return a cover, the
+manager now tries the documented xlenore/ps2-covers default JPEG URL for the
+normalized serial. The response must parse and verify as JPEG before it is
+atomically published from staging; invalid or interrupted responses do not
+replace an existing cover. Single and bulk cover downloads, mod thumbnails,
+and the import thumbnail action share this fallback. No authentication or
+restricted provider access is bypassed.
+
+Validation: focused identity tests (10) and downloader/PNACH tests (34)
+passed. The first full regression run found three test fixtures that lacked
+the new optional cache-path context and one stale scan-call assertion; these
+were corrected. The rerun passed all 4,719 tests with 5 skipped in 177.704
+seconds. CodeQL for f6bd08f reported zero Python and Actions alerts. Secret
+scanning reported no secrets in the final code/test changes.
+
+The application was launched as a real Qt widget tree on Linux/offscreen with
+temporary synthetic game, PCSX2-cache, cover, mod, and patch data. The user
+configuration and repository database were isolated from the fixture. All
+nine main screens were captured and visually reviewed; a game card was
+selected, its Cheats & Patches action was clicked, and the dialog's initial
+CRC context and typed-CRC search were verified. The app rendered the cache
+title, detail CRCs, enabled mods, cover entry, and game-specific patch list.
+The screenshots are synthetic UI evidence, not proof of an actual PCSX2
+installation or live provider availability:
+
+All-screen contact sheet:
+https://github.com/user-attachments/assets/c10705b2-dfdb-48ff-b184-6d6bc661a847
+Library selected-game detail:
+https://github.com/user-attachments/assets/72fed866-9d97-48e8-9bc5-0e222c9088d4
+Game-scoped PNACH dialog:
+https://github.com/user-attachments/assets/bfe951f0-41e0-46a2-bd30-0e687cd4dacd
+
+Visual review confirms the Library game workspace is usable for the selected
+fixture, but also shows existing Discover cards and the mod panels become
+crowded at the captured 1360×820 size. The broader cohesive UI redesign is
+not complete. Remaining work includes real-PCSX2/Windows validation, title
+consistency in every surface, valid cover-art population for every known
+serial, provider-network verification, cache CRC/revision reconciliation,
+cheat database population beyond official widescreen PNACH, and the remaining
+download-manager, deployment, profile, and UI roadmap. The latest recorded
+hosted Windows workflow/build was approval-blocked (action_required with no
+jobs); no packaged Windows executable or Windows runtime is claimed here.
