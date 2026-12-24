@@ -1287,6 +1287,52 @@ class TestDownloader(unittest.TestCase):
                     self.assertIsNone(fetch_gametdb_art(serial, "/unused", region))
             transfer.assert_not_called()
 
+    def test_xlenore_cover_url_uses_normalized_ps2_serial(self):
+        from src.core.downloader import xlenore_ps2_cover_url
+        self.assertEqual(
+            xlenore_ps2_cover_url("slus_20062"),
+            "https://raw.githubusercontent.com/xlenore/ps2-covers/main/"
+            "covers/default/SLUS-20062.jpg",
+        )
+        self.assertEqual(xlenore_ps2_cover_url("../SLUS-20062"), "")
+
+    def test_xlenore_cover_fetch_validates_image_and_atomically_saves(self):
+        from PIL import Image
+        from src.core.downloader import fetch_xlenore_cover_art
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "SLUS-20062.jpg"
+            target.write_bytes(b"old cover")
+
+            def transfer(url, dest, timeout):
+                self.assertEqual(
+                    url,
+                    "https://raw.githubusercontent.com/xlenore/ps2-covers/main/"
+                    "covers/default/SLUS-20062.jpg",
+                )
+                self.assertEqual(target.read_bytes(), b"old cover")
+                Image.new("RGB", (2, 2), color="red").save(dest, format="JPEG")
+
+            with patch("src.core.downloader.download_file", side_effect=transfer):
+                self.assertEqual(fetch_xlenore_cover_art("SLUS20062", directory), str(target))
+            self.assertEqual(list(Path(directory).iterdir()), [target])
+            with Image.open(target) as image:
+                self.assertEqual(image.format, "JPEG")
+
+    def test_cover_art_falls_back_to_xlenore_only_after_gametdb_misses(self):
+        from src.core.downloader import fetch_cover_art
+        with patch("src.core.downloader.fetch_gametdb_art", return_value=None) as gametdb, \
+             patch("src.core.downloader.fetch_xlenore_cover_art", return_value="/covers/a.jpg") as xlenore:
+            self.assertEqual(fetch_cover_art("SLUS-20062", "/covers"), "/covers/a.jpg")
+        gametdb.assert_called_once_with("SLUS-20062", "/covers", "EN")
+        xlenore.assert_called_once_with("SLUS-20062", "/covers")
+
+    def test_cover_art_does_not_request_fallback_when_gametdb_succeeds(self):
+        from src.core.downloader import fetch_cover_art
+        with patch("src.core.downloader.fetch_gametdb_art", return_value="/covers/a.jpg"), \
+             patch("src.core.downloader.fetch_xlenore_cover_art") as xlenore:
+            self.assertEqual(fetch_cover_art("SLUS-20062", "/covers"), "/covers/a.jpg")
+        xlenore.assert_not_called()
+
     def test_download_rejects_non_http_scheme(self):
         from src.core.downloader import download_file, DownloadError
         with self.assertRaises(DownloadError):
@@ -2329,7 +2375,7 @@ class TestUpdateMetadata(unittest.TestCase):
         from src.core.mod_manager import ModManager
 
         with self.assertLogs("src.core.mod_manager", level="WARNING") as cm:
-            with patch("src.core.downloader.fetch_gametdb_art", side_effect=OSError("network down")):
+            with patch("src.core.downloader.fetch_cover_art", side_effect=OSError("network down")):
                 result = ModManager._fetch_thumbnail("SLUS-20062")
 
         self.assertIsNone(result)
@@ -3691,7 +3737,7 @@ class TestEditModDialogWorkflows(unittest.TestCase):
 
     def test_fetch_emits_result_instead_of_touching_widgets_from_worker(self):
         with patch("threading.Thread") as thread, patch(
-            "src.core.downloader.fetch_gametdb_art", return_value="/cache/new.png",
+            "src.core.downloader.fetch_cover_art", return_value="/cache/new.png",
         ):
             self.dialog._fetch_thumbnail()
             self.dialog._thumb_status_lbl.setText.reset_mock()
@@ -3703,7 +3749,7 @@ class TestEditModDialogWorkflows(unittest.TestCase):
 
     def test_fetch_exception_logs_and_emits_error_for_retry(self):
         with patch("threading.Thread") as thread, patch(
-            "src.core.downloader.fetch_gametdb_art", side_effect=OSError("offline"),
+            "src.core.downloader.fetch_cover_art", side_effect=OSError("offline"),
         ):
             self.dialog._fetch_thumbnail()
             with self.assertLogs("src.ui.import_dialog", level="WARNING"):
@@ -3752,7 +3798,7 @@ class TestEditModDialogWorkflows(unittest.TestCase):
 
     def test_worker_retains_independent_signal_relay_until_completion(self):
         with patch("threading.Thread") as thread, patch(
-            "src.core.downloader.fetch_gametdb_art", return_value="/cache/new.png",
+            "src.core.downloader.fetch_cover_art", return_value="/cache/new.png",
         ):
             self.dialog._fetch_thumbnail()
             self.relay.finished.connect.assert_called_once_with(self.dialog._on_thumbnail_finished)
@@ -4347,7 +4393,7 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
                     )
 
                     thread_factory.call_args.kwargs["target"]()
-                    scan.assert_called_once_with("/games", strict=True)
+                    scan.assert_called_once_with("/games", strict=True, pcsx2_cache_path="")
                     relay.finished.emit.assert_called_once_with(
                         fake._game_lib_scan_generation, "/games", games, ""
                     )
@@ -8685,6 +8731,9 @@ class TestPnachBrowserFlows(unittest.TestCase):
         dialog._operation = ""
         dialog._request_crc = ""
         dialog._display_limit = module._MAX_PATCH_DISPLAY
+        dialog._initial_crcs = set()
+        dialog._game_filter_active = False
+        dialog._game_title = ""
         for name in (
             "_load_btn", "_check_btn", "_crc_edit", "_progress", "_status",
             "_count_lbl", "_more_btn", "_filter_timer", "_populate_list",
@@ -8714,6 +8763,27 @@ class TestPnachBrowserFlows(unittest.TestCase):
             dialog._load_btn.setEnabled.assert_called_with(False)
             dialog._check_btn.setEnabled.assert_called_with(False)
             relay.return_value.finished.connect.assert_called_once_with(dialog._on_request_finished)
+
+    def test_initial_game_crc_context_filters_loaded_index(self):
+        module, dialog = self._fixture()
+        dialog._initial_crcs = {"F0A235B4", "1234ABCD"}
+        dialog._game_filter_active = True
+        dialog._patches = [
+            self._patch("F0A235B4"), self._patch("1234ABCD"), self._patch("DEADBEEF"),
+        ]
+        module.PnachGitHubDialog._refresh_list(dialog)
+        dialog._populate_list.assert_called_once_with([
+            self._patch("1234ABCD"), self._patch("F0A235B4"),
+        ])
+
+    def test_typed_crc_search_can_find_patches_outside_game_context(self):
+        module, dialog = self._fixture()
+        dialog._initial_crcs = {"F0A235B4"}
+        dialog._game_filter_active = True
+        dialog._patches = [self._patch("F0A235B4"), self._patch("DEADBEEF")]
+        dialog._crc_edit.text.return_value = "DEAD"
+        module.PnachGitHubDialog._refresh_list(dialog)
+        dialog._populate_list.assert_called_once_with([self._patch("DEADBEEF")])
 
     def test_lookup_workers_use_strict_helpers_and_always_release_relay(self):
         module, _dialog = self._fixture()
@@ -10406,7 +10476,7 @@ class TestBrowsePanelStatePersistence(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "SLUS-20062.jpg").write_bytes(b"existing")
             relay = MagicMock()
-            with patch.object(downloader, "fetch_gametdb_art",
+            with patch.object(downloader, "fetch_cover_art",
                        side_effect=[OSError("offline"), None, "/saved"]) as fetch:
                 with self.assertLogs("src.ui.browse_panel", level="WARNING"):
                     module._run_cover_job(relay, "r", "bulk", {
@@ -10435,7 +10505,7 @@ class TestBrowsePanelStatePersistence(unittest.TestCase):
 
         values = {"serials": tuple(dialog._bulk_serials), "destination": "/covers",
                   "region": "EN", "skip_existing": False}
-        with patch.object(downloader, "fetch_gametdb_art", side_effect=fetch) as transfer:
+        with patch.object(downloader, "fetch_cover_art", side_effect=fetch) as transfer:
             module._run_cover_job(relay, "r", "bulk", values, stop)
         transfer.assert_called_once()
         dialog._operation, dialog._request_id = "bulk", "r"

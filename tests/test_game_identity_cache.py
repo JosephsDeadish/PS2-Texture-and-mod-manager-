@@ -3,8 +3,11 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from src.core.game_library import _load_pcsx2_game_cache, scan_library
+from src.core.game_library import (
+    _load_pcsx2_game_cache, pcsx2_game_cache_path, scan_library,
+)
 
 
 def _record(path, serial, title, modified, crc=0, kind=0):
@@ -37,6 +40,31 @@ class GameIdentityCacheTests(unittest.TestCase):
         self.assertEqual(entries[0].serial, "SCUS-97213")
         self.assertEqual(entries[0].title, "Dark Cloud 2")
         self.assertEqual(entries[0].identity_source, "PCSX2 game cache")
+
+    def test_current_pcsx2_title_wins_over_registry_title(self):
+        self._write_cache([_record(self.image, "SCUS-97213", "PCSX2 Title", self.mtime)])
+        with patch(
+            "src.core.game_library.serial_to_display",
+            return_value="SCUS-97213 — Registry Title",
+        ):
+            entry = scan_library(str(self.games), pcsx2_cache_path=str(self.cache))[0]
+        self.assertEqual(entry.title, "PCSX2 Title")
+
+    def test_empty_pcsx2_title_falls_back_to_registry(self):
+        self._write_cache([_record(self.image, "SCUS-97213", "", self.mtime)])
+        with patch(
+            "src.core.game_library.serial_to_display",
+            return_value="SCUS-97213 — Registry Title",
+        ):
+            entry = scan_library(str(self.games), pcsx2_cache_path=str(self.cache))[0]
+        self.assertEqual(entry.title, "Registry Title")
+
+    def test_cache_path_helper_handles_empty_and_configured_roots(self):
+        self.assertEqual(pcsx2_game_cache_path(""), "")
+        self.assertEqual(
+            pcsx2_game_cache_path("/pcsx2"),
+            str(Path("/pcsx2") / "cache" / "gamelist.cache"),
+        )
 
     def test_stale_wrong_path_or_ambiguous_cache_never_matches_by_title(self):
         alternatives = (

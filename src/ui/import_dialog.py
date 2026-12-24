@@ -840,7 +840,7 @@ class EditModDialog(QDialog):
         )
 
         import threading
-        from src.core.downloader import fetch_gametdb_art
+        from src.core.downloader import fetch_cover_art
         import src.core.config_manager as _cfg
 
         # No dialog parent: the worker must keep this relay alive after close.
@@ -850,7 +850,7 @@ class EditModDialog(QDialog):
         def _run():
             error = ""
             try:
-                path = fetch_gametdb_art(game_id.replace("-", ""), str(_cfg.THUMBNAILS_DIR)) or ""
+                path = fetch_cover_art(game_id.replace("-", ""), str(_cfg.THUMBNAILS_DIR)) or ""
             except Exception as exc:
                 logger.warning("Could not fetch edit-dialog thumbnail for %s: %s", game_id, exc)
                 path, error = "", str(exc)

@@ -2219,10 +2219,20 @@ class PnachGitHubDialog(QDialog):
     - Download and install patches into the configured PNACH folder
     """
 
-    def __init__(self, config: AppConfig, db, parent=None):
+    def __init__(
+        self, config: AppConfig, db, parent=None, *,
+        initial_crcs=(), game_title: str = "",
+    ):
         super().__init__(parent)
         self.config = config
         self.db = db
+        self._game_title = str(game_title or "").strip()
+        self._initial_crcs = {
+            str(crc).strip().upper()
+            for crc in (initial_crcs or ())
+            if re.fullmatch(r"[0-9A-Fa-f]{8}", str(crc).strip())
+        }
+        self._game_filter_active = bool(self._initial_crcs)
         self.setWindowTitle("🔧 Fetch PNACH from PCSX2 GitHub")
         self.setMinimumSize(620, 500)
         self._patches: List[dict] = []
@@ -2240,6 +2250,8 @@ class PnachGitHubDialog(QDialog):
         self._filter_timer.timeout.connect(self._refresh_list)
         self._build()
         self._refresh_list()
+        if self._game_filter_active:
+            self._load_index()
 
     def _build(self):
         layout = QVBoxLayout(self)
@@ -2254,6 +2266,18 @@ class PnachGitHubDialog(QDialog):
         info.setTextFormat(Qt.TextFormat.RichText)
         info.setWordWrap(True)
         layout.addWidget(info)
+
+        if self._game_title or self._initial_crcs:
+            title = self._game_title or "Selected game"
+            crcs = ", ".join(sorted(self._initial_crcs)) or "No CRCs available"
+            game_context = QLabel(f"Game: {title}\nKnown CRCs: {crcs}")
+            game_context.setTextFormat(Qt.TextFormat.PlainText)
+            game_context.setWordWrap(True)
+            game_context.setStyleSheet(
+                "background:#202038; color:#c8c8e8; border-radius:4px; "
+                "padding:7px 9px; font-size:11px;"
+            )
+            layout.addWidget(game_context)
 
         # CRC search row
         search_row = QHBoxLayout()
@@ -2414,7 +2438,14 @@ class PnachGitHubDialog(QDialog):
         patches = {patch["crc"]: patch for patch in self._patches}
         patches.update(self._checked_patches)
         q = self._crc_edit.text().strip().upper()
-        filtered = [patches[crc] for crc in sorted(patches) if q in crc]
+        filtered = [
+            patches[crc] for crc in sorted(patches)
+            if q in crc and (
+                bool(q)
+                or not self._game_filter_active
+                or crc in self._initial_crcs
+            )
+        ]
         self._count_lbl.setText(
             f"Showing {min(len(filtered), self._display_limit)} of {len(filtered)} matches"
             f" • {len(patches)} known patches"

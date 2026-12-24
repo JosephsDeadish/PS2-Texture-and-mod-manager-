@@ -2095,9 +2095,9 @@ class ModManager:
         call this in a background thread.
         """
         try:
-            from src.core.downloader import fetch_gametdb_art
+            from src.core.downloader import fetch_cover_art
             thumb_dir = str(_cfg.THUMBNAILS_DIR)
-            return fetch_gametdb_art(game_id, thumb_dir, region)
+            return fetch_cover_art(game_id, thumb_dir, region)
         except Exception as exc:
             logger.warning("Thumbnail fetch failed for %s: %s", game_id, exc)
             return None
