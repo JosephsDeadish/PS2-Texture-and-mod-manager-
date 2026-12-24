@@ -1567,3 +1567,59 @@ No new recovery defect was identified in this focused verification.
 At 9e38443 both the Windows build run 51467859349 and CI run 51467859363
 were marked action_required with zero jobs. Workflow approval is needed;
 no Windows executable or hosted verification is claimed.
+
+Download integrity and mod groups (0f9e33c, db8d913, f8fe6b8)
+----------------------------------------------------------------
+The resumable queue now stores a SHA-256 checkpoint for the verified prefix
+of each partial file. Data is flushed before checkpoints are persisted;
+checkpoints advance at 1 MiB intervals and on normal pause/network failure.
+Resume verifies the saved prefix against the open partial file, including its
+contents rather than only device/inode, and validates the complete streamed
+content before publishing. Bytes beyond the last durable checkpoint are
+discarded and safely re-requested after an abrupt process interruption.
+An in-place edit to a previously checkpointed region is detected, retained
+for review, and blocked from publication.
+
+Queue order is persisted and can be changed with Move up/Move down. A
+refreshed source action explicitly warns that the partial will be discarded,
+then clears old validators and starts from byte zero; it supports expired or
+changed links without treating new-source bytes as a valid continuation.
+Only conservative, plain-looking HTTPS URLs are stored for restart recovery:
+URLs with query/fragment data, user information, encoded paths, suspicious
+credential-like path segments, or unusually long path segments remain
+memory-only. Such entries require the user to enter the source after restart.
+This is a conservative heuristic, not a general credential detector or secure
+secret vault. No authentication is synthesized or bypassed.
+
+The existing mod-priority panel now supports persistent named visual groups.
+Users can create, rename, reorder and remove groups, collapse/expand them,
+and assign multiple selected mods to a group or Ungrouped. Removing a group
+returns its members to Ungrouped. Group membership and display order are
+stored in the existing per-panel UI state, separate from mod records and
+deployment preferences. Reordering deployment priority is disabled when
+group assignments or collapsed groups could make the displayed order
+ambiguous; moving or reordering groups never changes mod priority values.
+The existing category, favorite, filter, conflict and inspector functions
+remain in place.
+
+Screenshot of the actual dark-themed Qt workspace with grouped mods, conflict
+indicators and adjacent inspector:
+https://github.com/user-attachments/assets/88924012-aa64-40ef-9c2f-ccb4694aa92f
+
+Validation: 25 focused queue/workspace tests passed, including live Qt group
+assignment/collapse/reorder and resumable download interactions. The download
+history regression class passed 51 tests independently. Full discovery passed
+4,701 tests with 9 skipped in 165.635 seconds. The initial full run had only
+two errors because Pillow, already declared in requirements.txt, was absent;
+after installing that existing dependency, both tests passed and the full
+suite passed. Secret scanning and CodeQL for these final commits are pending.
+
+Still outstanding: optional automatic installation through validated existing
+install paths; retry/backoff configuration; simultaneous download limits;
+multipart archive queue grouping; speed/ETA; retention/retry of completed
+queue archives after installation failures; and safer persistence/recovery
+for links that cannot pass the public-URL heuristic. The mod cards still do
+not offer configurable columns, column visibility/order/width, or remembered
+column widths. Broader batch deploy/uninstall workflows remain separate work.
+Hosted Windows verification remains approval-blocked; no packaged executable
+or Windows runtime was verified in this tranche.
