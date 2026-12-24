@@ -12453,8 +12453,21 @@ class TestBrowsePanelStatePersistence(unittest.TestCase):
 class TestDownloadsPanelHistoryHandling(unittest.TestCase):
     """Tests for DownloadsPanel history error handling."""
 
+    def _make_widget(self, widget_type, module):
+        widget = widget_type.__new__(widget_type)
+        qt_widget = next(
+            (base for base in widget_type.__mro__
+             if base.__name__ == "QWidget" and hasattr(base, "staticMetaObject")),
+            None,
+        )
+        if qt_widget is not None:
+            from PyQt6.QtWidgets import QApplication
+            type(self)._qt_app = QApplication.instance() or QApplication([])
+            qt_widget.__init__(widget)
+        return widget
+
     def _make_panel(self, module):
-        panel = module.DownloadsPanel.__new__(module.DownloadsPanel)
+        panel = self._make_widget(module.DownloadsPanel, module)
         panel.config = AppConfig()
         panel._all_history_entries = []
         panel._history_entries = []
@@ -12501,7 +12514,7 @@ class TestDownloadsPanelHistoryHandling(unittest.TestCase):
             return importlib.import_module("src.ui.downloads_panel")
 
     def _make_active_panel(self, module):
-        panel = module.DownloadsPanel.__new__(module.DownloadsPanel)
+        panel = self._make_widget(module.DownloadsPanel, module)
         panel._active_rows = {}
         panel._active_layout = MagicMock()
         panel._active_placeholder = MagicMock()
@@ -12680,7 +12693,7 @@ class TestDownloadsPanelHistoryHandling(unittest.TestCase):
         self.assertEqual(panel._notify_status.call_count, 2)
 
     def _make_active_row(self, module):
-        row = module._ActiveDownloadRow.__new__(module._ActiveDownloadRow)
+        row = self._make_widget(module._ActiveDownloadRow, module)
         for name in (
             "_name_lbl", "_status_lbl", "_bar", "_open_source_btn", "_copy_source_btn",
             "setAccessibleName", "status_message",
