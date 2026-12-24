@@ -6522,20 +6522,49 @@ class ModProfilesDialog(QDialog):
 
         manager = ModManager(self._db)
         warnings = []
+        previous_profile_manager = self._pm
+        structured_cheats = [
+            mod for mod_id, mod in mods.items()
+            if "ps2mm-structured-cheat-v1" in (getattr(mod, "tags", None) or [])
+            and (previous_enabled[mod_id] or mod_id in available)
+        ]
         try:
             from src.core.deployment_transaction import deployment_transaction_scope
             with deployment_transaction_scope(
                 manager, "profile_switch", (manager, self._config),
             ):
+                if structured_cheats:
+                    from src.core.pcsx2_layout import get_deploy_path
+                    if self._config is None or any(
+                        not get_deploy_path(self._config, mod.mod_type)
+                        for mod in structured_cheats
+                    ):
+                        raise RuntimeError(
+                            "A PCSX2 destination is required to apply structured cheats."
+                        )
                 _count, warnings = manager.set_enabled_many(
                     {mid: mid in available for mid in mods}, self._config,
                 )
+                if structured_cheats and warnings:
+                    raise RuntimeError(
+                        "Could not safely deploy the selected profile: "
+                        + "; ".join(warnings)
+                    )
                 priority_warnings = []
                 profile_priorities = getattr(profile, "priorities", {})
                 if profile_priorities:
                     _priority_count, priority_warnings = manager.set_priorities_many(
                         profile_priorities, self._config,
                     )
+                    deployment_warnings = [
+                        warning for warning in priority_warnings
+                        if not warning.startswith("Mod not found while applying profile priority: ")
+                    ]
+                    if structured_cheats and deployment_warnings:
+                        raise RuntimeError(
+                            "Could not safely restore profile priorities: "
+                            + "; ".join(deployment_warnings)
+                        )
                     warnings = list(dict.fromkeys(warnings + priority_warnings))
                 texture_result = manager.apply_texture_winner_snapshot(
                     desired_winners, self._config,
@@ -6545,6 +6574,11 @@ class ModProfilesDialog(QDialog):
                     if isinstance(texture_result, tuple) and len(texture_result) == 2
                     else []
                 )
+                if structured_cheats and texture_warnings:
+                    raise RuntimeError(
+                        "Could not safely restore profile texture choices: "
+                        + "; ".join(texture_warnings)
+                    )
                 warnings = list(dict.fromkeys(warnings + texture_warnings))
 
                 def activate_profile(pm):
@@ -6563,18 +6597,10 @@ class ModProfilesDialog(QDialog):
                 if not saved:
                     raise RuntimeError("The active profile could not be saved.")
         except Exception as exc:
+            self._pm = previous_profile_manager
             logger.warning("Could not apply profile %s: %s", name, exc)
             rollback_warnings = getattr(exc, "__notes__", [])
-            if "active profile could not be saved" in str(exc).casefold():
-                self._status_lbl.setText(
-                    "The last-used profile could not be saved; previous enabled states, "
-                    "priorities, texture choices and deployed files were restored."
-                )
-                message = (
-                    f"<p>{escape(str(exc))}</p>"
-                    "<p>The previous profile state was restored from the deployment transaction.</p>"
-                )
-            elif rollback_warnings:
+            if rollback_warnings:
                 self._status_lbl.setText(
                     "Profile application failed; rollback needs review. "
                     "Inspect Recovery Center and verify enabled states, priorities, texture "
@@ -6584,6 +6610,15 @@ class ModProfilesDialog(QDialog):
                     f"<p>{escape(str(exc))}</p><p>Rollback diagnostics:</p><ul>"
                     + "".join(f"<li>{escape(item)}</li>" for item in rollback_warnings)
                     + "</ul>"
+                )
+            elif "active profile could not be saved" in str(exc).casefold():
+                self._status_lbl.setText(
+                    "The last-used profile could not be saved; previous enabled states, "
+                    "priorities, texture choices and deployed files were restored."
+                )
+                message = (
+                    f"<p>{escape(str(exc))}</p>"
+                    "<p>The previous profile state was restored from the deployment transaction.</p>"
                 )
             else:
                 self._status_lbl.setText(

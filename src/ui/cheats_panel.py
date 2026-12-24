@@ -31,7 +31,7 @@ from PyQt6.QtWidgets import (
 
 from src.core.mod_manager import ModManager
 from src.core.pcsx2_layout import get_deploy_path
-from src.core.pnach import extract_game_crc, parse_pnach, parse_pnach_text
+from src.core.pnach import compare_pnach_files, extract_game_crc, parse_pnach, parse_pnach_text
 from src.models.mod import AppConfig, ModType
 from src.ui.base_panel import BasePanel
 
@@ -166,7 +166,7 @@ class _PnachScanThread(QThread):
             if not root or self._cancel_event.is_set():
                 continue
             try:
-                for item in scanner(root, cancel_event=self._cancel_event):
+                for item in scanner(root, cancel_event=self._cancel_event, _on_error=errors.append):
                     key = str(item.path.resolve())
                     if key not in seen:
                         seen.add(key)
@@ -196,10 +196,12 @@ class CheatsPanel(BasePanel):
         self._scan_thread = None
         self._cancel_scan = None
         self._external_items = []
+        self._scan_complete = False
         self._selected_game_serial = ""
         self._selected_game_title = ""
         self._selected_game_crcs = []
         self._game_crc_map = {}
+        self._game_title_map = {}
         self._managed_by_id = {}
         self._build()
         self.refresh()
@@ -238,6 +240,11 @@ class CheatsPanel(BasePanel):
         self._import_button = QPushButton("Import PNACH")
         self._import_button.clicked.connect(self._import_pnach)
         actions.addWidget(self._import_button)
+        self._revision_combo = QComboBox()
+        self._revision_combo.setAccessibleName("Executable revision CRC")
+        self._revision_combo.addItem("All revisions", "")
+        self._revision_combo.currentIndexChanged.connect(self._render_rows)
+        actions.addWidget(self._revision_combo)
         self._count_label = QLabel("")
         actions.addWidget(self._count_label, 1)
         self._content_layout.addLayout(actions)
@@ -261,6 +268,9 @@ class CheatsPanel(BasePanel):
         self._import_structured_button = QPushButton("Import cheat(s)")
         self._import_structured_button.clicked.connect(self._import_structured_cheats)
         editor_actions.addWidget(self._import_structured_button)
+        self._profiles_button = QPushButton("Profiles")
+        self._profiles_button.clicked.connect(self._open_profiles)
+        editor_actions.addWidget(self._profiles_button)
         editor_actions.addStretch(1)
         self._content_layout.addLayout(editor_actions)
 
@@ -306,6 +316,8 @@ class CheatsPanel(BasePanel):
         })
         if self._selected_game_serial:
             self._game_crc_map[self._selected_game_serial] = self._selected_game_crcs[:]
+            if self._selected_game_title:
+                self._game_title_map[self._selected_game_serial] = self._selected_game_title
         self._populate_game_selector()
         index = self._game_combo.findData(self._selected_game_serial)
         if index >= 0:
@@ -316,6 +328,7 @@ class CheatsPanel(BasePanel):
                 self._selected_game_serial,
             )
             self._game_combo.setCurrentIndex(self._game_combo.count() - 1)
+        self._populate_revision_selector()
         self._render_rows()
 
     def _on_game_filter_changed(self, *_):
@@ -328,7 +341,19 @@ class CheatsPanel(BasePanel):
             self._selected_game_serial = serial
             self._selected_game_title = self._game_combo.currentText().split("  ·  ", 1)[0]
             self._selected_game_crcs = list(self._game_crc_map.get(serial, []))
+        self._populate_revision_selector()
         self._render_rows()
+
+    def _populate_revision_selector(self):
+        current = self._revision_combo.currentData()
+        self._revision_combo.blockSignals(True)
+        self._revision_combo.clear()
+        self._revision_combo.addItem("All revisions", "")
+        for crc in self._selected_game_crcs:
+            self._revision_combo.addItem(crc, crc)
+        index = self._revision_combo.findData(current)
+        self._revision_combo.setCurrentIndex(max(index, 0))
+        self._revision_combo.blockSignals(False)
 
     def _populate_game_selector(self):
         current = self._game_combo.currentData()
@@ -350,7 +375,7 @@ class CheatsPanel(BasePanel):
         from src.core.game_registry import lookup_game_title
 
         for serial in sorted(serials):
-            title = lookup_game_title(serial) or serial
+            title = self._game_title_map.get(serial) or lookup_game_title(serial) or serial
             self._game_combo.addItem(f"{title}  ·  {serial}", serial)
         index = self._game_combo.findData(current)
         self._game_combo.setCurrentIndex(index if index >= 0 else 0)
@@ -373,6 +398,8 @@ class CheatsPanel(BasePanel):
             return
         import threading
 
+        self._scan_complete = False
+        self._render_rows()
         self._cancel_scan = threading.Event()
         self._refresh_button.setText("Cancel scan")
         self._refresh_button.setEnabled(True)
@@ -389,6 +416,14 @@ class CheatsPanel(BasePanel):
 
     def _on_scan_results(self, items, error):
         self._external_items = items
+        has_scanned_roots = bool(
+            items or getattr(self.config, "pnach_path", "")
+            or getattr(self.config, "cheats_path", "")
+        )
+        self._scan_complete = bool(
+            has_scanned_roots and not error
+            and not (self._cancel_scan and self._cancel_scan.is_set())
+        )
         self._populate_game_selector()
         self._render_rows()
         if error:
@@ -485,9 +520,10 @@ class CheatsPanel(BasePanel):
             first = self._table.item(row, 0)
             if first and first.data(Qt.ItemDataRole.UserRole) in selected_items:
                 self._table.selectRow(row)
+        external_count = str(len(external)) if self._scan_complete else "unknown"
         self._count_label.setText(
             f"{len(records)} installed · {sum(bool(mod.enabled) for mod in records)} enabled"
-            f" · {len(external)} external (read-only)"
+            f" · {external_count} external (read-only)"
         )
         self._set_action_state()
 
@@ -542,8 +578,10 @@ class CheatsPanel(BasePanel):
         })
 
     def _compatibility(self, crcs):
-        if self._selected_game_crcs:
-            if set(crcs).intersection(self._selected_game_crcs):
+        revision = self._revision_combo.currentData()
+        selected_crcs = [revision] if revision else self._selected_game_crcs
+        if selected_crcs:
+            if set(crcs).intersection(selected_crcs):
                 return "Compatible CRC"
             return "CRC mismatch" if crcs else "Unknown"
         return "CRC identified" if crcs else "Unknown"
@@ -657,6 +695,21 @@ class CheatsPanel(BasePanel):
     def _set_states(self, states):
         if not states:
             return
+        revision = self._revision_combo.currentData()
+        incompatible = [
+            self._managed_by_id[mod_id].name
+            for mod_id, enabled in states.items()
+            if enabled and mod_id in self._managed_by_id and revision
+            and revision not in self._mod_crcs(self._managed_by_id[mod_id])
+        ]
+        if incompatible:
+            QMessageBox.warning(
+                self, "Executable revision mismatch",
+                "The selected revision does not match these cheats, or their CRC is unknown:\n\n"
+                + "\n".join(incompatible),
+            )
+            self.refresh()
+            return
         try:
             _count, warnings = self.manager.set_enabled_many(states, self.config)
         except Exception as exc:
@@ -666,15 +719,21 @@ class CheatsPanel(BasePanel):
         self.refresh()
         if warnings:
             QMessageBox.warning(self, "Code deployment notices", "\n".join(warnings))
-        self.status_message.emit("Updated selected cheat and patch states.")
+            self.status_message.emit(
+                "Cheat state changes need review; deployment reported warnings."
+            )
+        else:
+            self.status_message.emit("Updated selected cheat and patch states.")
 
     def _open_cheat_editor(self, *, mod=None, duplicate=False):
         source = None
+        original_bytes = None
         crc = ""
         if mod is not None:
             try:
                 source = self._structured_source(mod)
-                raw_text = source.read_text(encoding="utf-8", errors="strict")
+                original_bytes = source.read_bytes()
+                raw_text = original_bytes.decode("utf-8", errors="strict")
                 crc = extract_game_crc(str(source))
             except (OSError, UnicodeError, ValueError) as exc:
                 QMessageBox.warning(self, "Cheat cannot be edited", str(exc))
@@ -689,7 +748,9 @@ class CheatsPanel(BasePanel):
             game_id = self._selected_game_serial
             category = ""
             description = ""
-            crc = self._selected_game_crcs[0] if len(self._selected_game_crcs) == 1 else ""
+            crc = self._revision_combo.currentData() or (
+                self._selected_game_crcs[0] if len(self._selected_game_crcs) == 1 else ""
+            )
         editor = PnachCheatEditor(
             name=name,
             category=category,
@@ -708,7 +769,7 @@ class CheatsPanel(BasePanel):
         if mod is None or duplicate:
             self._create_managed_cheat(values)
         else:
-            self._save_managed_cheat(mod, source, values)
+            self._save_managed_cheat(mod, source, values, expected_source=original_bytes)
 
     def _create_cheat(self):
         self._open_cheat_editor()
@@ -768,7 +829,7 @@ class CheatsPanel(BasePanel):
     def db_update(self, mod):
         self.db.update(mod)
 
-    def _save_managed_cheat(self, mod, source, values):
+    def _save_managed_cheat(self, mod, source, values, *, expected_source=None):
         try:
             parsed = parse_pnach_text(
                 values["raw_text"], game_crc=extract_game_crc(str(source)),
@@ -784,6 +845,13 @@ class CheatsPanel(BasePanel):
             original_bytes = source.read_bytes()
             if len(original_bytes) > 1024 * 1024:
                 raise ValueError("PNACH editing is limited to files up to 1 MiB.")
+            if expected_source is not None and original_bytes != expected_source:
+                raise ValueError(
+                    "The cheat source changed while the editor was open. "
+                    "Reopen it to review the external changes; nothing was saved."
+                )
+            if mod.enabled and not get_deploy_path(self.config, mod.mod_type):
+                raise ValueError("Configure the PCSX2 cheat folder before editing an enabled cheat.")
             old_values = (mod.name, mod.category, mod.description, mod.game_id)
             raw_text = values["raw_text"]
             if not parsed.game_title and self._selected_game_title:
@@ -811,7 +879,7 @@ class CheatsPanel(BasePanel):
             logger.warning("Could not update structured cheat %s: %s", mod.id, exc)
             QMessageBox.critical(
                 self, "Cheat update failed",
-                f"The edit was not accepted. The previous source was restored where possible.\n\n{exc}",
+                f"The edit was not accepted. Review the current source before retrying.\n\n{exc}",
             )
             self.refresh()
             return
@@ -1082,6 +1150,7 @@ class CheatsPanel(BasePanel):
                         )
                 except (OSError, ValueError) as exc:
                     details.append(f"Warning: PNACH parsing failed: {exc}")
+                details.extend(self._comparison_details(mod, preview_path))
             preview = self._read_preview(preview_path) if preview_path else ""
             if preview:
                 details.extend(["", "Raw PNACH preview:", preview])
@@ -1109,6 +1178,66 @@ class CheatsPanel(BasePanel):
         self._details.setPlainText("\n".join(details))
         self._set_action_state()
 
+    def _comparison_details(self, mod, source):
+        """Bound synchronous comparisons to small files for an interactive inspector."""
+        try:
+            if source.stat().st_size > 128 * 1024:
+                return ["Conflict comparison skipped: source exceeds 128 KiB."]
+            current = parse_pnach(str(source), strict=True)
+            if len(current.patches) > 200:
+                return ["Conflict comparison skipped: source exceeds 200 patch lines."]
+        except (OSError, ValueError) as exc:
+            return [f"Conflict comparison unavailable: {exc}"]
+        if not current.game_crc:
+            return ["Conflict comparison unavailable: source CRC is unknown."]
+        results = []
+        skipped = 0
+        candidates = [
+            other for other in self._managed_by_id.values()
+            if other.id != mod.id and mod.game_id
+            and (other.game_id or "").upper() == mod.game_id.upper()
+            and current.game_crc in self._mod_crcs(other)
+        ]
+        if len(candidates) > 10:
+            skipped += len(candidates) - 10
+        for other in candidates[:10]:
+            paths = [Path(other.path)] if Path(other.path).suffix.lower() == ".pnach" else self._mod_source_paths(other)
+            if len(paths) > 10:
+                skipped += len(paths) - 10
+            for path in paths[:10]:
+                if extract_game_crc(str(path)) != current.game_crc:
+                    continue
+                try:
+                    if path.stat().st_size > 128 * 1024:
+                        skipped += 1
+                        continue
+                    parsed = parse_pnach(str(path), strict=True)
+                    if len(parsed.patches) > 200:
+                        skipped += 1
+                        continue
+                    findings = compare_pnach_files(current, parsed)
+                    available = max(0, 20 - len(results))
+                    skipped += max(0, len(findings) - available)
+                    for finding in findings[:available]:
+                        location = (
+                            f" (lines {finding.line_a or '?'} / {finding.line_b or '?'})"
+                            if finding.line_a or finding.line_b else ""
+                        )
+                        results.append(
+                            f"• {other.name}: {finding.certainty} {finding.kind.replace('_', ' ')}"
+                            f"{location}. {finding.message}"
+                        )
+                except (OSError, ValueError):
+                    skipped += 1
+        details = ["", "Conflict review (structural comparisons):"]
+        details.extend(results or ["No supported conflicts or duplicate codes found."])
+        if skipped:
+            details.append(f"{skipped} comparison(s) or result(s) omitted or unavailable.")
+        details.append(
+            "Flag-0 writes, conditional and extended codes and runtime effects are not analyzed."
+        )
+        return details
+
     @staticmethod
     def _read_preview(path):
         if path is None:
@@ -1121,7 +1250,8 @@ class CheatsPanel(BasePanel):
             return f"Could not read PNACH preview: {exc}"
 
     def _browse_official(self):
-        crcs = self._selected_game_crcs[:]
+        revision = self._revision_combo.currentData()
+        crcs = [revision] if revision else self._selected_game_crcs[:]
         if not crcs:
             crcs = sorted({
                 extract_game_crc(mod.path)
@@ -1142,6 +1272,14 @@ class CheatsPanel(BasePanel):
             initial_crcs=crcs,
             game_title=self._selected_game_title,
         )
+        dialog.exec()
+        self.refresh()
+
+    def _open_profiles(self):
+        from src.ui.widgets import ModProfilesDialog
+
+        dialog = ModProfilesDialog(self.db, self.config, self)
+        dialog.profile_applied.connect(lambda _name: self.refresh())
         dialog.exec()
         self.refresh()
 

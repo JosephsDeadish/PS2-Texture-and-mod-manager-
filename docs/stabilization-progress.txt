@@ -2130,3 +2130,55 @@ Compact and large synthetic-fixture screenshots are linked above. CodeQL is
 the remaining automated verification for this commit; live source retrieval,
 profile switching in the full GUI, Windows packaging, and emulator acceptance
 remain unverified.
+
+2026-12-24 Follow-up: profile switching and conflict inspection
+-----------------------------------------------------------------
+The existing profile dialog is accessible directly from Cheats & Patches.
+Profile switching involving structured cheats now rejects deployment warnings
+or a missing destination within the existing deployment transaction; failure
+restores the previous active-profile manager as well as transaction-managed
+state. Profile references remain stable IDs, including unresolved missing IDs.
+Existing mod priorities and texture preferences remain part of the snapshot.
+
+The workspace now remembers the selected game's supplied title, offers a
+selector for known executable CRCs, marks other revisions incompatible, and
+refuses enabling a mismatched or unknown-CRC item when a specific revision is
+selected. It does not infer a game's executable CRC from its serial. An
+unscanned or incomplete external-file count is shown as unknown. Scan errors
+are surfaced. An edit is refused if the managed source changed while its
+editor was open; this is not a guarantee against a concurrent write after the
+check.
+
+The inspector compares bounded same-game, same-CRC PNACH sources and reports
+duplicate lines, identical parsed code sets, and differing or overlapping
+supported direct writes. Confirmed describes structural evidence, not proven
+emulator behavior. Flag-0 patch lines are excluded from write comparison.
+Extended/conditional codes, mirrored addresses, unsupported directives, and
+explicit mutually exclusive metadata are not comprehensively analyzed;
+comparison limits and unavailable files are disclosed in the UI.
+This does not automatically disable cheats or establish semantic equivalence.
+
+Real offscreen Qt screenshots, visually inspected using synthetic fixtures:
+Compact: https://github.com/user-attachments/assets/5d7556b4-3dcf-43f2-9fcf-fe7ad89e9392
+Large: https://github.com/user-attachments/assets/b3a7ebe9-acdc-4b6f-a553-545ddb372d89
+The final flag-0 comparison disclaimer was added after these captures.
+
+Verification:
+- Full discovery ran 4,753 tests successfully, with 9 skipped, before the
+  final profile texture-warning rollback fix. After that fix, 43 focused
+  profile, deployment, and workspace tests passed. Twelve focused and legacy
+  comparison tests also passed.
+- Qt profile-dialog tests switched structured-cheat IDs, inspected deployed
+  PNACH files, reopened the database and profile manager in-process, and
+  exercised external file changes and failure rollback. This is not a full
+  application restart or the complete requested acceptance sequence.
+- A focused workspace test confirmed revision mismatch refusal; another
+  preserved a same-inode source change made while editing.
+
+This phase is not complete. Remaining work includes the full requested
+end-to-end import/edit/profile/restart/recovery acceptance workflow, explicit
+mutually exclusive variants, richer category/source/state filters, persistent
+column/layout settings, and testing more failure cases. Live official patch
+retrieval, actual user-library population, bulk-cover downloads, Windows
+packaging/installation including Pillow, and PCSX2 emulator runtime remain
+unverified. Do not proceed to the next roadmap phase yet.

@@ -353,6 +353,132 @@ class PnachConflict:
     value_b: str
 
 
+@dataclass(frozen=True)
+class PnachComparisonFinding:
+    """A structural comparison, not a prediction of runtime behavior.
+
+    ``certainty`` describes the evidence, not whether a game will malfunction.
+    Line numbers are 1-based, or 0 when an origin is unavailable.  ``address``
+    is the first overlapping byte for write findings.
+    """
+    kind: str
+    certainty: str
+    message: str
+    line_a: int = 0
+    line_b: int = 0
+    processor: str = ""
+    address: str = ""
+
+
+def _comparison_key(patch: PatchLine) -> tuple:
+    """Normalize parsed patch fields without interpreting extended codes."""
+    return (
+        patch.enabled, patch.processor.upper(), patch.address.upper().zfill(8),
+        patch.size.lower(), patch.value.upper().lstrip("0") or "0",
+    )
+
+
+def _direct_write(patch: PatchLine) -> Optional[Tuple[str, int, bytes]]:
+    """Return a supported direct write as little-endian bytes, or None."""
+    widths = {"byte": 1, "short": 2, "word": 4, "double": 8}
+    processor = patch.processor.upper()
+    width = widths.get(patch.size.lower())
+    if patch.enabled != 1 or processor not in ("EE", "IOP") or width is None:
+        return None
+    try:
+        address = int(patch.address, 16)
+        value = int(patch.value, 16)
+    except ValueError:
+        return None
+    max_address = 0x1FFFFFFF if processor == "EE" else 0x001FFFFF
+    if address < 0 or address + width - 1 > max_address or not 0 <= value < 1 << (width * 8):
+        return None
+    return processor, address, value.to_bytes(width, "little")
+
+
+def compare_pnach_files(a: PnachFile, b: PnachFile) -> List[PnachComparisonFinding]:
+    """Compare two parsed files using only conservative structural evidence.
+
+    Duplicate lines and identical nonempty parsed code sets ignore comments and
+    formatting; code sets ignore order and repeated occurrences. Identical sets
+    are not reported if either file has unsupported lines. Different known CRCs
+    indicate incompatible targets; a missing CRC is unknown. Enabled supported
+    direct writes are compared byte by byte, within each processor's address
+    space. As in the existing conflict detector, flag 0 is excluded from write
+    comparisons. A differing byte is confirmed *structural* evidence; same-byte
+    overlaps are potential conflicts. Extended codes, conditional execution,
+    unknown directives, and actual runtime effects are not interpreted.
+    """
+    findings: List[PnachComparisonFinding] = []
+    if a.game_crc and b.game_crc and a.game_crc.upper() != b.game_crc.upper():
+        findings.append(PnachComparisonFinding(
+            "crc_mismatch", "confirmed",
+            f"Different target CRCs ({a.game_crc} and {b.game_crc}); "
+            "these files target different executable revisions.",
+        ))
+
+    keys_a = {_comparison_key(patch) for patch in a.patches}
+    keys_b = {_comparison_key(patch) for patch in b.patches}
+    if keys_a and keys_a == keys_b and not a.unsupported_lines and not b.unsupported_lines:
+        findings.append(PnachComparisonFinding(
+            "identical_code_set", "confirmed",
+            "The parsed patch code sets are identical, ignoring order, repetitions, "
+            "and comments; this does not establish equivalent runtime behavior.",
+        ))
+
+    lines_a = {id(patch): line for patch, line in a.patch_origins}
+    lines_b = {id(patch): line for patch, line in b.patch_origins}
+    keys_b_by_index = [_comparison_key(patch) for patch in b.patches]
+    writes_b = [_direct_write(patch) for patch in b.patches]
+    duplicate_indices: Dict[tuple, List[int]] = {}
+    write_indices: Dict[Tuple[str, int], List[int]] = {}
+    for index, (key, write) in enumerate(zip(keys_b_by_index, writes_b)):
+        duplicate_indices.setdefault(key, []).append(index)
+        if write is not None:
+            write_indices.setdefault((write[0], write[1]), []).append(index)
+
+    for patch_a in a.patches:
+        key_a = _comparison_key(patch_a)
+        write_a = _direct_write(patch_a)
+        candidates = set(duplicate_indices.get(key_a, ()))
+        if write_a is not None:
+            # A supported write is at most eight bytes wide.
+            for start in range(max(0, write_a[1] - 7), write_a[1] + len(write_a[2])):
+                candidates.update(write_indices.get((write_a[0], start), ()))
+        for index in sorted(candidates):
+            patch_b = b.patches[index]
+            line_a = lines_a.get(id(patch_a), 0)
+            line_b = lines_b.get(id(patch_b), 0)
+            if key_a == keys_b_by_index[index]:
+                findings.append(PnachComparisonFinding(
+                    "duplicate_line", "confirmed",
+                    "The parsed patch lines are identical, ignoring formatting and comments.",
+                    line_a, line_b, patch_a.processor.upper(), patch_a.address.upper().zfill(8),
+                ))
+                continue
+            write_b = writes_b[index]
+            if write_a is None or write_b is None or write_a[0] != write_b[0]:
+                continue
+            start = max(write_a[1], write_b[1])
+            end = min(write_a[1] + len(write_a[2]), write_b[1] + len(write_b[2]))
+            if start >= end:
+                continue
+            bytes_a = write_a[2][start - write_a[1]:end - write_a[1]]
+            bytes_b = write_b[2][start - write_b[1]:end - write_b[1]]
+            different = bytes_a != bytes_b
+            findings.append(PnachComparisonFinding(
+                "write_conflict" if different else "write_overlap",
+                "confirmed" if different else "potential",
+                ("Supported direct writes have different bytes in the overlap; "
+                 "a runtime conflict is possible, not established."
+                 if different else
+                 "Supported direct writes overlap with the same bytes; "
+                 "runtime effects are not established."),
+                line_a, line_b, write_a[0], f"{start:08X}",
+            ))
+    return findings
+
+
 def find_pnach_conflicts(pnach_paths: List[str]) -> List[PnachConflict]:
     """
     Find address-level conflicts between PNACH files.
