@@ -8659,6 +8659,20 @@ class TestPcsx2PnachFetcher(unittest.TestCase):
         self.assertEqual(result, [])
 
     @patch("src.core.downloader.requests.get")
+    def test_denied_patch_index_reports_offline_alternative_and_rate_limit(self, mock_get):
+        from src.core.downloader import DownloadError, list_pcsx2_widescreen_patches
+
+        for remaining, expected in (("0", "rate limit"), ("", "denied")):
+            response = self._index_response([], status=403)
+            response.headers = {"X-RateLimit-Remaining": remaining}
+            mock_get.return_value = response
+            with self.subTest(remaining=remaining):
+                with self.assertRaises(DownloadError) as error:
+                    list_pcsx2_widescreen_patches(strict=True)
+                self.assertIn(expected, str(error.exception))
+                self.assertIn("import a local PNACH collection", str(error.exception))
+
+    @patch("src.core.downloader.requests.get")
     def test_download_patch_success(self, mock_get):
         from src.core.downloader import download_pcsx2_widescreen_patch
         import tempfile

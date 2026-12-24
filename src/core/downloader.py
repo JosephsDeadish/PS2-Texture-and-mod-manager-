@@ -699,6 +699,19 @@ def _fetch_pcsx2_patch_entries(timeout: int) -> List[Dict[str, str]]:
         seen_urls.add(url)
         resp = requests.get(url, timeout=timeout, headers=_GITHUB_HEADERS)
         if resp.status_code != 200:
+            if resp.status_code in (403, 429):
+                headers = getattr(resp, "headers", {})
+                limited = isinstance(headers, Mapping) and str(
+                    headers.get("X-RateLimit-Remaining", "")
+                ) == "0"
+                reason = "The GitHub rate limit was reached." if limited else (
+                    "The request was denied by GitHub or the network."
+                )
+                raise DownloadError(
+                    f"GitHub returned HTTP {resp.status_code}. {reason} "
+                    "Try again later or import a local PNACH collection; "
+                    "existing local cheats remain available."
+                )
             raise DownloadError(f"GitHub returned HTTP {resp.status_code}")
         page = resp.json()
         if not isinstance(page, list):

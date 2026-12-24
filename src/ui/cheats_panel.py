@@ -201,6 +201,11 @@ class CheatsPanel(BasePanel):
             for mod in self.db.all()
             if mod.mod_type in (ModType.PNACH, ModType.CHEAT) and mod.game_id
         }
+        serials.update(
+            item.serial.upper()
+            for item in self._external_items
+            if item.serial
+        )
         if self._selected_game_serial:
             serials.add(self._selected_game_serial)
         from src.core.game_registry import lookup_game_title
@@ -258,8 +263,9 @@ class CheatsPanel(BasePanel):
     def _visible_managed(self, mod):
         selected_serial = self._game_combo.currentData() or ""
         mod_crcs = self._mod_crcs(mod)
-        if selected_serial and (mod.game_id or "").upper() != selected_serial:
-            if not set(mod_crcs).intersection(self._selected_game_crcs):
+        serial = (mod.game_id or "").upper()
+        if selected_serial and serial != selected_serial:
+            if serial or not set(mod_crcs).intersection(self._selected_game_crcs):
                 return False
         query = self._search.text().strip().casefold()
         return not query or query in " ".join(
@@ -289,8 +295,8 @@ class CheatsPanel(BasePanel):
         for item in self._external_items:
             if self._path_key(item.path) in managed_paths:
                 continue
-            if selected_serial and item.serial != selected_serial:
-                if not item.crc or item.crc not in self._selected_game_crcs:
+            if selected_serial and item.serial.upper() != selected_serial:
+                if item.serial or not item.crc or item.crc not in self._selected_game_crcs:
                     continue
             if query and query not in " ".join(
                 (item.name, item.crc, item.serial, item.diagnostic, item.suggested_game)

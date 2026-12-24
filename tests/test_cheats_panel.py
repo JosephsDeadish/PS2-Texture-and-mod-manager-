@@ -72,6 +72,44 @@ class TestCheatsPanel(unittest.TestCase):
             panel.close()
             self.app.processEvents()
 
+    def test_scanned_serials_populate_game_selector_without_cross_game_crc_matches(self):
+        from src.core.installed_scanner import scan_pnach
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            for name in (
+                "SLUS-20062_F0A235B4.pnach",
+                "SLUS-99999_F0A235B4.pnach",
+                "F0A235B4.pnach",
+                "unidentified.pnach",
+            ):
+                (root / name).write_text(
+                    "patch=1,EE,00123456,word,00000001\n", encoding="utf-8"
+                )
+            with patch("src.ui.cheats_panel.QTimer.singleShot"):
+                panel = CheatsPanel(_EmptyDB(), AppConfig())
+            try:
+                panel._on_scan_results(scan_pnach(str(root)), "")
+                self.assertGreater(panel._game_combo.findData("SLUS-20062"), 0)
+                self.assertGreater(panel._game_combo.findData("SLUS-99999"), 0)
+                self.assertEqual(panel._table.rowCount(), 4)
+                panel.set_game(SimpleNamespace(
+                    serial="SLUS-20062", title="Example",
+                    display_name="Example", crcs=["F0A235B4"],
+                ))
+                names = {
+                    panel._table.item(row, 1).text()
+                    for row in range(panel._table.rowCount())
+                }
+                self.assertEqual(names, {
+                    "SLUS-20062_F0A235B4.pnach", "F0A235B4.pnach",
+                })
+                self.assertIn("2 external", panel._count_label.text())
+            finally:
+                panel.close()
+                panel.deleteLater()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
