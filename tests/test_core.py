@@ -37236,7 +37236,7 @@ class TestWave90AliasSearchAndRegionalVariants(unittest.TestCase):
             "Could not determine downloaded size for",
             "Could not record PNACH download history for",
             "Could not record failed PNACH download history for",
-            "PNACH DB registration warning for",
+            "PNACH registration/deployment warning for",
         ):
             self.assertIn(snippet, src)
 

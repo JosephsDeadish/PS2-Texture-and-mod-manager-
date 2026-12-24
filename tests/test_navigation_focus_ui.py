@@ -185,6 +185,7 @@ class NavigationFocusUiTests(unittest.TestCase):
             action_requested = pyqtSignal(str)
             mod_installed = pyqtSignal()
             browse_game = pyqtSignal(str)
+            manage_game_patches = pyqtSignal(object)
             navigate_to_author_type = pyqtSignal(str, object)
             settings_saved = pyqtSignal()
             rerun_wizard = pyqtSignal()
