@@ -1813,8 +1813,12 @@ not a complete live application walkthrough or Windows-runtime evidence:
 Focused real-Qt tests passed: 8/8 in tests.test_mod_priority_workspace,
 including checkbox dispatch, 43-row rendering, provider conflict details,
 multi-selection, explicit drag reorder, informational-sort guard, group
-management and layout persistence. Full regression, CodeQL and secret scans
-for this table pass are pending. The table redesign is the current completed
-workspace scope; the Game Library redesign and remaining release roadmap are
-not claimed complete. Hosted Windows approval/package verification remains
-pending; no Windows executable is available from this pass.
+management and layout persistence. Full discovery passed 4,723 tests with 9
+skipped in 176.963 seconds after installing the already-declared Pillow test
+dependency; the first attempt had three import errors because Pillow was
+missing from the environment, and those tests passed on rerun.
+Secret scanning and CodeQL for this table pass remain pending. The table
+redesign is the current completed workspace scope; the Game Library redesign
+and remaining release roadmap are not claimed complete. Hosted Windows
+approval/package verification remains pending; no Windows executable is
+available from this pass.
