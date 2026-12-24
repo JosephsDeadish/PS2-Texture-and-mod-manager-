@@ -52,6 +52,27 @@ def _url(value: str) -> str:
     return value
 
 
+def _safe_to_persist_url(value: str) -> bool:
+    """Conservatively allow only plain-looking public HTTPS links on disk."""
+    try:
+        parsed = urlsplit(_url(value))
+    except DownloadError:
+        return False
+    if (
+        parsed.scheme != "https" or parsed.username or parsed.password
+        or parsed.query or parsed.fragment or "%" in parsed.path
+        or not re.fullmatch(r"[A-Za-z0-9._~/-]*", parsed.path)
+    ):
+        return False
+    sensitive = re.compile(r"(?:token|signature|auth|secret|credential|session|expires?|apikey|access)", re.I)
+    for segment in parsed.path.split("/"):
+        if sensitive.search(segment) or len(segment) > 48:
+            return False
+        if re.fullmatch(r"[A-Fa-f0-9]{32,}", segment):
+            return False
+    return True
+
+
 def _strong_etag(value: str) -> str:
     value = value.strip()
     return value if re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', value) else ""
@@ -76,6 +97,9 @@ class DownloadQueue:
                     self._validate_entry(entry)
                     entry.setdefault("checkpoint_received", 0)
                     entry.setdefault("part_hash", _digest(""))
+                    saved_url = entry.get("saved_url")
+                    if saved_url:
+                        self._urls[entry["id"]] = saved_url
                     if entry["id"] in self._entries:
                         raise ValueError()
                     if entry["status"] in ("downloading", "pausing"):
@@ -125,6 +149,12 @@ class DownloadQueue:
             raise ValueError()
         if "part_hash" in entry and not re.fullmatch(r"[0-9a-f]{64}", entry["part_hash"]):
             raise ValueError()
+        if "saved_url" in entry and (
+            not isinstance(entry["saved_url"], str)
+            or not _safe_to_persist_url(entry["saved_url"])
+            or _digest(entry["saved_url"]) != entry["url_hash"]
+        ):
+            raise ValueError()
 
     def _save(self):
         if self.load_error:
@@ -137,7 +167,14 @@ class DownloadQueue:
                 fields = ("id", "destination", "status", "url_hash", "etag_hash",
                           "dev", "ino", "received", "total", "checkpoint_received",
                           "part_hash")
-                json.dump([{key: e[key] for key in fields} for e in self._entries.values()], fh)
+                records = []
+                for entry in self._entries.values():
+                    record = {key: entry[key] for key in fields}
+                    saved_url = entry.get("saved_url")
+                    if saved_url and _safe_to_persist_url(saved_url) and _digest(saved_url) == entry["url_hash"]:
+                        record["saved_url"] = saved_url
+                    records.append(record)
+                json.dump(records, fh)
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(temp, self.path)
@@ -176,6 +213,8 @@ class DownloadQueue:
             entry = dict(id=uuid.uuid4().hex, destination=str(dest), status="paused",
                          url_hash=_digest(url), etag_hash="", dev=0, ino=0, received=0, total=0,
                          checkpoint_received=0, part_hash=_digest(""))
+            if _safe_to_persist_url(url):
+                entry["saved_url"] = url
             part = self._part(entry)
             fd = os.open(part, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             try:
@@ -203,6 +242,10 @@ class DownloadQueue:
             if _digest(url) != entry["url_hash"]:
                 raise DownloadError("The URL does not match the original download.")
             self._urls[entry_id] = url
+            if _safe_to_persist_url(url):
+                entry["saved_url"] = url
+            else:
+                entry.pop("saved_url", None)
             stop = threading.Event()
             self._stops[entry_id] = stop
             entry.pop("error", None)
@@ -241,6 +284,10 @@ class DownloadQueue:
                 checkpoint_received=0, part_hash=_digest(""), status="paused",
             )
             entry.pop("error", None)
+            if _safe_to_persist_url(url):
+                entry["saved_url"] = url
+            else:
+                entry.pop("saved_url", None)
             self._urls[entry_id] = url
             self._save()
 
@@ -291,6 +338,7 @@ class DownloadQueue:
                 pass
             entry["status"] = "cancelled"
             self._urls.pop(entry_id, None)
+            entry.pop("saved_url", None)
             self._save()
 
     def _run(self, entry_id, url, stop):
@@ -308,6 +356,7 @@ class DownloadQueue:
             with self._lock:
                 entry["status"] = "completed"
                 self._urls.pop(entry_id, None)
+                entry.pop("saved_url", None)
         except Exception as exc:
             with self._lock:
                 entry["status"] = "paused" if stop.is_set() else "failed"

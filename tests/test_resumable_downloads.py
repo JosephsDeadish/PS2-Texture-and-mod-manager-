@@ -209,6 +209,21 @@ class ResumableDownloadTests(unittest.TestCase):
             queue.add(self.url, str(self.dest))
         self.assertEqual(self.store.read_text(), "not json")
 
+    def test_only_conservative_public_https_source_is_persisted(self):
+        queue = DownloadQueue(self.store)
+        public = "https://downloads.example.org/packs/texture-pack.zip"
+        public_id = queue.add(public, str(self.root / "public.zip"))
+        signed_id = queue.add(
+            "https://downloads.example.org/file.zip?signature=private-value",
+            str(self.root / "signed.zip"),
+        )
+        stored = self.store.read_text()
+        self.assertIn(public, stored)
+        self.assertNotIn("private-value", stored)
+        recovered = DownloadQueue(self.store)
+        self.assertFalse(recovered.needs_url(public_id))
+        self.assertTrue(recovered.needs_url(signed_id))
+
     def test_nonresumable_response_restarts_from_zero(self):
         self.server.etag = 'W/"weak"'
         queue, entry_id = self.pause_partial()
