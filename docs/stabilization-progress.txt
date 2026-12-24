@@ -1776,3 +1776,45 @@ refresh across all surfaces, complete existing-cheat/PNACH population, the
 title-first Library gallery/list redesign, compact configurable mod table,
 responsive Discover list/grid and the other screen redesigns. No Windows
 package or runtime was verified; hosted workflow approval remains pending.
+
+Compact Mod Manager priority workspace (c4108c0, 81a51fa; current table pass)
+-----------------------------------------------------------------------------
+Supersedes the previous statement that a compact configurable mod table was
+outstanding. Replaced the production texture-pack card stack with a compact
+ten-column Qt table for enabled state, mod name, game title, priority,
+conflicts, deployment state, version, author, category and file count.
+Informational sorting remains separate from priority: only the explicit
+priority view enables reorder operations. Drag-and-drop carries selected mod
+IDs, multi-selection stays together on priority moves, and group/filter
+ambiguity disables priority reorder. Informational values have hover details
+where compact columns truncate them.
+
+The existing category/favorite/filter behavior and persisted group assignments
+remain in use. Group headings collapse without changing priorities; row context
+menus cover enable/disable, details, texture browsing, conflict review,
+favorites, group assignment, priority moves and single-mod uninstall. The
+adjacent resizable inspector shows the selected mod and links to details,
+textures and conflict review. Column visibility, order and widths, inspector
+collapse and splitter proportions persist in the existing per-panel UI state.
+The active profile label and conflict counts are visible; conflict hover
+details name competing providers and show whether this mod wins or is
+overridden; the summary marks manual wins separately from priority-based wins.
+Deployment is labelled Managed only when ownership records exist;
+enabled-but-unverified content is not called successfully deployed.
+
+Real offscreen Qt screenshots with 47 synthetic installed texture mods (44
+additional rows) were captured at 1160x720 and 1680x980, and visually inspected.
+The compact capture no longer has horizontal table scrolling. Long values
+remain available as cell tooltips. These are populated widget screenshots,
+not a complete live application walkthrough or Windows-runtime evidence:
+  Compact workspace: https://github.com/user-attachments/assets/21bb0904-3120-4c1c-a3f8-7f1dc004bba4
+  Large workspace:   https://github.com/user-attachments/assets/deb71e88-a089-4ada-932b-1b982448c692
+
+Focused real-Qt tests passed: 8/8 in tests.test_mod_priority_workspace,
+including checkbox dispatch, 43-row rendering, provider conflict details,
+multi-selection, explicit drag reorder, informational-sort guard, group
+management and layout persistence. Full regression, CodeQL and secret scans
+for this table pass are pending. The table redesign is the current completed
+workspace scope; the Game Library redesign and remaining release roadmap are
+not claimed complete. Hosted Windows approval/package verification remains
+pending; no Windows executable is available from this pass.

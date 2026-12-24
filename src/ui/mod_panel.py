@@ -556,16 +556,16 @@ class ModPanel(BasePanel):
                     event.ignore()
 
         columns = (
-            ("enabled", "On", 38),
-            ("name", "Mod", 140),
-            ("game", "Game", 102),
-            ("priority", "Priority ↓", 64),
-            ("conflict", "Conflicts", 86),
-            ("deployment", "Deploy", 102),
-            ("version", "Version", 58),
-            ("author", "Author", 88),
-            ("category", "Category", 82),
-            ("files", "Files", 42),
+            ("enabled", "On", 36),
+            ("name", "Mod", 125),
+            ("game", "Game", 90),
+            ("priority", "Priority ↓", 62),
+            ("conflict", "Conflicts", 82),
+            ("deployment", "Deploy", 96),
+            ("version", "Version", 55),
+            ("author", "Author", 80),
+            ("category", "Category", 76),
+            ("files", "Files", 40),
         )
         self._table_columns = columns
         table = _PriorityTable(0, len(columns))
@@ -1067,6 +1067,8 @@ class ModPanel(BasePanel):
                         )
                     elif column == 9:
                         item.setText(str(len(mod.files)))
+                    if not item.toolTip():
+                        item.setToolTip(value)
                     table.setItem(row, column, item)
                 table.setRowHeight(row, 29)
                 self._workspace_widgets[mod.id] = row

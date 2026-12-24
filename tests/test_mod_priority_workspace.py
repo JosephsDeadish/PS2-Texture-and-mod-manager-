@@ -218,7 +218,7 @@ class ModPriorityWorkspaceTests(unittest.TestCase):
         self.assertEqual(table.columnCount(), 10)
         self.assertLessEqual(
             sum(table.columnWidth(index) for index in range(table.columnCount())),
-            810,
+            750,
         )
         self.assertEqual(table.horizontalHeaderItem(2).text(), "Game")
         self.assertEqual(table.item(self._row("mod-0"), 2).text(), "Grand Theft Auto III")
