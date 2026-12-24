@@ -16,8 +16,7 @@ Where:
     SIZE    : word | short | byte | extended | double
     VALUE   : hex value
 
-The PNACH filename is the game CRC (8 hex digits) followed by ``.pnach``,
-e.g.  ``F0A235B4.pnach``.
+PNACH filenames may use an 8-digit CRC or an explicit ``SERIAL_CRC`` form.
 
 This module provides:
 - :func:`parse_pnach` — read a PNACH file into structured data
@@ -72,8 +71,28 @@ class PnachFile:
     comment: str = ""
     header_comments: List[str] = field(default_factory=list)  # // lines before patches
     patches: List[PatchLine] = field(default_factory=list)
+    raw_lines: List[str] = field(default_factory=list, repr=False)
+    patch_origins: List[Tuple[PatchLine, int]] = field(default_factory=list, repr=False)
+    unsupported_lines: List[Tuple[int, str]] = field(default_factory=list)
+    trailing_newline: bool = field(default=True, repr=False)
 
     def to_text(self) -> str:
+        if self.raw_lines:
+            lines = list(self.raw_lines)
+            line_numbers = {
+                id(patch): line_number
+                for patch, line_number in self.patch_origins
+            }
+            for patch in self.patches:
+                line_number = line_numbers.get(id(patch), 0)
+                if 1 <= line_number <= len(lines):
+                    original = lines[line_number - 1]
+                    indentation = original[:len(original) - len(original.lstrip())]
+                    lines[line_number - 1] = indentation + patch.to_line()
+                else:
+                    lines.append(patch.to_line())
+            text = "\n".join(lines)
+            return text + ("\n" if self.trailing_newline else "")
         lines: List[str] = []
         for c in self.header_comments:
             lines.append(c)
@@ -106,14 +125,31 @@ _PATCH_RE = re.compile(
 
 def extract_game_crc(pnach_path: str) -> str:
     """
-    Derive the game CRC from a PNACH filename.
+    Derive the game CRC from a PNACH     filename, or empty string if the filename does not match a supported form.
     Returns the 8-character CRC in upper-case, or empty string if the
     filename does not match the expected pattern.
     """
     name = Path(pnach_path).stem
     if re.fullmatch(r"[0-9A-Fa-f]{8}", name):
         return name.upper()
+    # Current PCSX2 patch collections use SERIAL_CRC.pnach; recognize the
+    # trailing CRC without collapsing distinct executable revisions.
+    match = re.fullmatch(
+        r"(?:[A-Za-z]{2,4}-\d{3,5}[_-])?([0-9A-Fa-f]{8})",
+        name,
+    )
+    if match:
+        return match.group(1).upper()
     return ""
+
+
+def extract_game_serial(pnach_path: str) -> str:
+    """Return a serial explicitly embedded in a PCSX2 SERIAL_CRC filename."""
+    match = re.fullmatch(
+        r"([A-Za-z]{2,4}-\d{3,5})[_-][0-9A-Fa-f]{8}",
+        Path(pnach_path).stem,
+    )
+    return match.group(1).upper() if match else ""
 
 
 # ---------------------------------------------------------------------------
@@ -130,14 +166,18 @@ def parse_pnach(path: str, *, strict: bool = False) -> PnachFile:
         raise ValueError(f"PNACH file not found: {path}")
 
     game_crc = extract_game_crc(str(p))
-    result = PnachFile(game_crc=game_crc)
-
     try:
-        text = p.read_text(encoding="utf-8", errors="strict" if strict else "replace")
+        raw_text = p.read_text(encoding="utf-8", errors="strict" if strict else "replace")
     except (OSError, UnicodeError) as exc:
         raise ValueError(f"Cannot read PNACH file: {exc}") from exc
+    raw_lines = raw_text.splitlines()
+    result = PnachFile(
+        game_crc=game_crc,
+        raw_lines=raw_lines,
+        trailing_newline=raw_text.endswith(("\n", "\r")),
+    )
 
-    for line_number, raw_line in enumerate(text.splitlines(), 1):
+    for line_number, raw_line in enumerate(raw_lines, 1):
         line = raw_line.strip()
         if not line:
             continue
@@ -153,16 +193,20 @@ def parse_pnach(path: str, *, strict: bool = False) -> PnachFile:
             continue
         m = _PATCH_RE.match(line)
         if m:
-            result.patches.append(PatchLine(
+            patch = PatchLine(
                 enabled=int(m.group(1)),
                 processor=m.group(2).upper(),
                 address=m.group(3).upper().zfill(8),
                 size=m.group(4).lower(),
                 value=m.group(5).upper(),
                 comment=m.group(6) or "",
-            ))
+            )
+            result.patches.append(patch)
+            result.patch_origins.append((patch, line_number))
         elif strict:
             raise ValueError(f"Unsupported PNACH line {line_number} in {path}")
+        else:
+            result.unsupported_lines.append((line_number, raw_line))
 
     return result
 
@@ -394,6 +438,17 @@ def validate_pnach_file(path: str) -> List[ValidationIssue]:
         ))
 
     pf = parse_pnach(path)  # raises ValueError if unreadable
+    for line_number, raw_line in pf.unsupported_lines:
+        if raw_line.strip() and not raw_line.lstrip().startswith("//"):
+            issues.append(ValidationIssue(
+                line_number=line_number,
+                severity="warning",
+                code="unsupported_syntax",
+                message=(
+                    f"Line {line_number} uses syntax this editor does not understand; "
+                    "it will be preserved unchanged."
+                ),
+            ))
 
     if not pf.game_title:
         issues.append(ValidationIssue(
