@@ -1541,7 +1541,10 @@ An earlier full run had two errors from missing Pillow; installation of the
 already-declared dependency allowed the final run to pass. HTTP tests cover
 pause/restart/resume, changed validators, invalid ranges, encoding, 416,
 existing destinations, replaced partials, weak validators and corrupt queue
-data. The queue screenshot uses a local synthetic transfer.
+data. The real Qt queue interaction passed in the full run; the screenshot
+uses a local synthetic transfer. Secret scanning found no secrets, and
+CodeQL on implementation commit 45d9c12 reported zero Python or Actions
+alerts.
 
 The existing Download & Install flow now retains a completed download when
 preparing its installation fails. The failure message identifies its temporary
