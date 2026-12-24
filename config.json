@@ -4,7 +4,7 @@
   "pnach_path": "",
   "cover_art_path": "",
   "memcards_path": "",
-  "cheats_path": "",
+  "cheats_path": "/tmp/tmpkzn01_pq",
   "partial_textures_path": "",
   "mods_storage_path": "",
   "game_library_path": "",
@@ -17,18 +17,26 @@
   "show_paid": false,
   "show_account_required": false,
   "show_incomplete": true,
-  "browse_query": "gta",
-  "browse_source_filter": "GBAtemp",
-  "browse_author_filter": "Curse_Arms",
-  "browse_favorites_only": true,
-  "browse_sort_mode": "game",
-  "browse_selected_tab": 2,
+  "browse_query": "",
+  "browse_source_filter": "",
+  "browse_author_filter": "",
+  "browse_favorites_only": false,
+  "browse_sort_mode": "featured",
+  "browse_selected_tab": 0,
   "download_history_status_filter": "All",
   "download_history_type_filter": "All",
   "download_history_serial_filter": "",
   "ui_state": {
-    "browse_panel": {
-      "in_app_only": true
+    "cheats_panel": {
+      "game_serial": "SLUS-20062",
+      "revision_crc": "11111111",
+      "search": "",
+      "state_filter": "Any state",
+      "finding_filter": "Any findings",
+      "splitter_sizes": [
+        0,
+        0
+      ]
     }
   },
   "tooltip_mode": "normal"

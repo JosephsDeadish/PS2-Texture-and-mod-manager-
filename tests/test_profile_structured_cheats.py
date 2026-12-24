@@ -3,6 +3,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from PyQt6.QtCore import Qt
@@ -12,6 +13,7 @@ from src.core.deployment_transaction import DeploymentTransaction
 from src.core.mod_manager import ModDatabase, ModManager
 from src.core.mod_profile import ModProfileManager
 from src.models.mod import AppConfig, ModInfo, ModType
+from src.ui.cheats_panel import CheatsPanel
 from src.ui.widgets import ModProfilesDialog
 
 
@@ -60,6 +62,7 @@ class ProfileStructuredCheatTests(unittest.TestCase):
             self.db.add(ModInfo(
                 mod_id, mod_id, ModType.CHEAT, str(source), enabled=enabled,
                 tags=["ps2mm-structured-cheat-v1"], priority=10,
+                game_id="SLUS-20062", files=["F0A235B4.pnach"],
             ))
         for mod_id, contents in (("pack-a", b"a"), ("pack-b", b"b")):
             source = root / mod_id
@@ -127,6 +130,66 @@ class ProfileStructuredCheatTests(unittest.TestCase):
             reopened_dialog.close()
         self.apply("Health")
         self.assert_health_state()
+
+    def test_workspace_activation_profile_restart_external_edit_and_bad_import_acceptance(self):
+        save_config = patch("src.ui.cheats_panel.save_config")
+        save_config.start()
+        self.addCleanup(save_config.stop)
+        with patch("src.ui.cheats_panel.QTimer.singleShot"):
+            panel = CheatsPanel(self.db, self.config)
+        self.addCleanup(panel.close)
+        panel.set_game(SimpleNamespace(
+            serial="SLUS-20062", title="Acceptance fixture",
+            crcs=["F0A235B4"],
+        ))
+        panel._revision_combo.setCurrentIndex(
+            panel._revision_combo.findData("F0A235B4")
+        )
+        self.assertEqual(panel._revision_combo.currentData(), "F0A235B4")
+
+        def set_checkbox(mod_id, checked):
+            row = next(
+                row for row in range(panel._table.rowCount())
+                if panel._table.item(row, 0).data(Qt.ItemDataRole.UserRole) == mod_id
+            )
+            panel._table.item(row, 0).setCheckState(
+                Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+            )
+
+        set_checkbox("health-id", False)
+        self.assertFalse(
+            self.cheat_file.exists()
+            and "00123456" in self.cheat_file.read_text(encoding="utf-8")
+        )
+        set_checkbox("health-id", True)
+        self.assertIn("00123456", self.cheat_file.read_text())
+        self.assertNotIn("00123460", self.cheat_file.read_text())
+
+        self.apply("Money")
+        self.assertNotIn("00123456", self.cheat_file.read_text())
+        self.assertIn("00123460", self.cheat_file.read_text())
+        self.assertEqual(self.dialog._pm.get_active_name(), "Money")
+
+        reopened_db = ModDatabase()
+        reopened_dialog = ModProfilesDialog(reopened_db, self.config)
+        try:
+            self.assertEqual(reopened_dialog._pm.get_active_name(), "Money")
+            self.assertFalse(reopened_db.get("health-id").enabled)
+            self.assertTrue(reopened_db.get("money-id").enabled)
+            self.assertIn("00123460", self.cheat_file.read_text())
+        finally:
+            reopened_dialog.close()
+
+        external = (
+            "// user-owned content\ncustomdirective=keep\n"
+            "patch=1,EE,00ABCDEF,word,00000001\n"
+        )
+        self.cheat_file.write_text(external, encoding="utf-8")
+        self.apply("Health")
+        self.assertEqual(self.cheat_file.read_text(encoding="utf-8"), external)
+        self.assertFalse(self.db.get("health-id").enabled)
+        self.assertTrue(self.db.get("money-id").enabled)
+        self.assertEqual(self.dialog._pm.get_active_name(), "Money")
 
     def test_refused_deployment_rolls_back_without_overwriting_external_file(self):
         self.cheat_file.write_text("external edit\n", encoding="utf-8")

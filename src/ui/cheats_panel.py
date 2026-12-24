@@ -32,6 +32,7 @@ from PyQt6.QtWidgets import (
 from src.core.mod_manager import ModManager
 from src.core.pcsx2_layout import get_deploy_path
 from src.core.pnach import compare_pnach_files, extract_game_crc, parse_pnach, parse_pnach_text
+from src.core.config_manager import save_config, ui_state_bucket
 from src.models.mod import AppConfig, ModType
 from src.ui.base_panel import BasePanel
 
@@ -203,6 +204,12 @@ class CheatsPanel(BasePanel):
         self._game_crc_map = {}
         self._game_title_map = {}
         self._managed_by_id = {}
+        self._workspace_state = ui_state_bucket(config, "cheats_panel")
+        self._saved_game_serial = str(self._workspace_state.get("game_serial", "") or "")
+        self._persist_timer = QTimer(self)
+        self._persist_timer.setSingleShot(True)
+        self._persist_timer.setInterval(350)
+        self._persist_timer.timeout.connect(self._persist_workspace_preferences)
         self._build()
         self.refresh()
         QTimer.singleShot(0, self._refresh_local)
@@ -218,7 +225,7 @@ class CheatsPanel(BasePanel):
         self._search = QLineEdit()
         self._search.setPlaceholderText("Search codes, categories, CRCs, or sources…")
         self._search.setClearButtonEnabled(True)
-        self._search.textChanged.connect(self._render_rows)
+        self._search.textChanged.connect(self._on_filter_changed)
         toolbar.addWidget(self._search, 1)
 
         self._refresh_button = QPushButton("Refresh local files")
@@ -230,6 +237,41 @@ class CheatsPanel(BasePanel):
         toolbar.addWidget(self._official_button)
         self._content_layout.addLayout(toolbar)
 
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(QLabel("Show:"))
+        self._state_filter = QComboBox()
+        self._state_filter.setAccessibleName("Cheat availability and compatibility filter")
+        self._state_filter.addItems([
+            "Any state", "Installed", "Available", "Enabled", "Disabled",
+            "Compatible", "Incompatible", "Unknown compatibility",
+        ])
+        self._state_filter.setToolTip(
+            "Installed includes manager records and detected PCSX2 files; Available means "
+            "a mod-database record marked not installed. Revision filters compare explicit CRCs."
+        )
+        self._state_filter.currentIndexChanged.connect(self._on_filter_changed)
+        filter_row.addWidget(self._state_filter)
+        self._finding_filter = QComboBox()
+        self._finding_filter.setAccessibleName("Cheat conflict and warning filter")
+        self._finding_filter.addItems([
+            "Any findings", "Conflicts", "Warnings", "Conflicts or warnings",
+            "No conflicts or warnings",
+        ])
+        self._finding_filter.setToolTip(
+            "Conflicts use supported PNACH write comparisons. Warnings include unreadable, "
+            "unsupported, or incomplete local sources; this does not prove emulator behavior."
+        )
+        self._finding_filter.currentIndexChanged.connect(self._on_filter_changed)
+        filter_row.addWidget(self._finding_filter)
+        self._revision_combo = QComboBox()
+        self._revision_combo.setAccessibleName("Executable revision CRC")
+        self._revision_combo.addItem("All revisions", "")
+        self._revision_combo.currentIndexChanged.connect(self._on_filter_changed)
+        filter_row.addWidget(self._revision_combo)
+        self._count_label = QLabel("")
+        filter_row.addWidget(self._count_label, 1)
+        self._content_layout.addLayout(filter_row)
+
         actions = QHBoxLayout()
         self._enable_button = QPushButton("Enable selected")
         self._enable_button.clicked.connect(lambda: self._set_selected_enabled(True))
@@ -240,13 +282,6 @@ class CheatsPanel(BasePanel):
         self._import_button = QPushButton("Import PNACH")
         self._import_button.clicked.connect(self._import_pnach)
         actions.addWidget(self._import_button)
-        self._revision_combo = QComboBox()
-        self._revision_combo.setAccessibleName("Executable revision CRC")
-        self._revision_combo.addItem("All revisions", "")
-        self._revision_combo.currentIndexChanged.connect(self._render_rows)
-        actions.addWidget(self._revision_combo)
-        self._count_label = QLabel("")
-        actions.addWidget(self._count_label, 1)
         self._content_layout.addLayout(actions)
 
         editor_actions = QHBoxLayout()
@@ -273,6 +308,19 @@ class CheatsPanel(BasePanel):
         editor_actions.addWidget(self._profiles_button)
         editor_actions.addStretch(1)
         self._content_layout.addLayout(editor_actions)
+
+        variant_actions = QHBoxLayout()
+        self._mark_exclusive_button = QPushButton("Mark selected as alternatives")
+        self._mark_exclusive_button.setToolTip(
+            "Create explicit mutual-exclusion relationships between the selected managed cheats."
+        )
+        self._mark_exclusive_button.clicked.connect(self._mark_selected_exclusive)
+        variant_actions.addWidget(self._mark_exclusive_button)
+        self._clear_exclusive_button = QPushButton("Clear selected alternative links")
+        self._clear_exclusive_button.clicked.connect(self._clear_selected_exclusive)
+        variant_actions.addWidget(self._clear_exclusive_button)
+        variant_actions.addStretch(1)
+        self._content_layout.addLayout(variant_actions)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         self._table = QTableWidget(0, 7)
@@ -301,7 +349,22 @@ class CheatsPanel(BasePanel):
         splitter.addWidget(self._details)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
+        splitter.splitterMoved.connect(self._queue_persist_workspace_preferences)
+        saved_sizes = self._workspace_state.get("splitter_sizes")
+        if (
+            isinstance(saved_sizes, list) and len(saved_sizes) == 2
+            and all(isinstance(size, int) and size >= 0 for size in saved_sizes)
+        ):
+            splitter.setSizes(saved_sizes)
         self._content_layout.addWidget(splitter, 1)
+        self._search.setText(str(self._workspace_state.get("search", "") or ""))
+        self._state_filter.setCurrentText(
+            self._workspace_state.get("state_filter", "Any state")
+        )
+        self._finding_filter.setCurrentText(
+            self._workspace_state.get("finding_filter", "Any findings")
+        )
+        self._restore_game_crc = str(self._workspace_state.get("revision_crc", "") or "")
         self._set_action_state()
 
     def set_game(self, game):
@@ -342,10 +405,10 @@ class CheatsPanel(BasePanel):
             self._selected_game_title = self._game_combo.currentText().split("  ·  ", 1)[0]
             self._selected_game_crcs = list(self._game_crc_map.get(serial, []))
         self._populate_revision_selector()
-        self._render_rows()
+        self._on_filter_changed()
 
     def _populate_revision_selector(self):
-        current = self._revision_combo.currentData()
+        current = self._revision_combo.currentData() or self._restore_game_crc
         self._revision_combo.blockSignals(True)
         self._revision_combo.clear()
         self._revision_combo.addItem("All revisions", "")
@@ -354,9 +417,13 @@ class CheatsPanel(BasePanel):
         index = self._revision_combo.findData(current)
         self._revision_combo.setCurrentIndex(max(index, 0))
         self._revision_combo.blockSignals(False)
+        if index >= 0:
+            self._restore_game_crc = ""
 
     def _populate_game_selector(self):
         current = self._game_combo.currentData()
+        if not current:
+            current = self._saved_game_serial
         self._game_combo.blockSignals(True)
         self._game_combo.clear()
         self._game_combo.addItem("All games", "")
@@ -365,11 +432,23 @@ class CheatsPanel(BasePanel):
             for mod in self.db.all()
             if mod.mod_type in (ModType.PNACH, ModType.CHEAT) and mod.game_id
         }
+        for mod in self.db.all():
+            serial = (mod.game_id or "").upper()
+            if serial:
+                self._game_crc_map[serial] = sorted(
+                    set(self._game_crc_map.get(serial, [])) | set(self._mod_crcs(mod))
+                )
         serials.update(
             item.serial.upper()
             for item in self._external_items
             if item.serial
         )
+        for item in self._external_items:
+            if item.serial and item.crc:
+                serial = item.serial.upper()
+                self._game_crc_map[serial] = sorted(
+                    set(self._game_crc_map.get(serial, [])) | {item.crc.upper()}
+                )
         if self._selected_game_serial:
             serials.add(self._selected_game_serial)
         from src.core.game_registry import lookup_game_title
@@ -380,9 +459,19 @@ class CheatsPanel(BasePanel):
         index = self._game_combo.findData(current)
         self._game_combo.setCurrentIndex(index if index >= 0 else 0)
         self._game_combo.blockSignals(False)
+        selected = self._game_combo.currentData() or ""
+        if selected:
+            self._saved_game_serial = selected
+            self._selected_game_serial = selected
+            self._selected_game_title = self._game_combo.currentText().split("  ·  ", 1)[0]
+            self._selected_game_crcs = list(self._game_crc_map.get(selected, []))
 
     def refresh(self):
         self._populate_game_selector()
+        self._selected_game_crcs = list(
+            self._game_crc_map.get(self._game_combo.currentData() or "", [])
+        )
+        self._populate_revision_selector()
         self._managed_by_id = {
             mod.id: mod
             for mod in self.db.all()
@@ -441,10 +530,136 @@ class CheatsPanel(BasePanel):
         if selected_serial and serial != selected_serial:
             if serial or not set(mod_crcs).intersection(self._selected_game_crcs):
                 return False
+        if not self._matches_search(
+            mod.name, mod.description, mod.category, mod.author, mod.source_url,
+            mod.game_id, self._mod_crcs(mod), mod.path,
+        ):
+            return False
+        if not self._matches_state(mod):
+            return False
+        return self._matches_findings(mod=mod)
+
+    def _matches_search(self, *values):
         query = self._search.text().strip().casefold()
-        return not query or query in " ".join(
-            (mod.name, mod.category, mod.author, mod.game_id, mod.path)
+        if not query:
+            return True
+        return query in " ".join(
+            str(value or "") for value in values
         ).casefold()
+
+    def _compatibility_state(self, crcs):
+        revision = self._revision_combo.currentData()
+        selected_crcs = [revision] if revision else self._selected_game_crcs
+        if not selected_crcs:
+            return "unknown"
+        if set(crcs).intersection(selected_crcs):
+            return "compatible"
+        return "incompatible" if crcs else "unknown"
+
+    def _matches_state(self, mod):
+        selected = self._state_filter.currentText()
+        installed = bool(getattr(mod, "installed", True))
+        managed = self._is_manager_managed(mod)
+        enabled = managed and bool(mod.enabled)
+        state = self._compatibility_state(self._mod_crcs(mod))
+        return {
+            "Any state": True,
+            "Installed": installed,
+            "Available": not installed,
+            "Enabled": enabled,
+            "Disabled": managed and not mod.enabled,
+            "Compatible": state == "compatible",
+            "Incompatible": state == "incompatible",
+            "Unknown compatibility": state == "unknown",
+        }.get(selected, True)
+
+    def _matches_external_state(self, item):
+        selected = self._state_filter.currentText()
+        compatibility = self._compatibility_state(
+            [item.crc.upper()] if item.crc else []
+        )
+        return {
+            "Any state": True,
+            "Installed": True,
+            "Available": False,
+            "Enabled": False,
+            "Disabled": False,
+            "Compatible": compatibility == "compatible",
+            "Incompatible": compatibility == "incompatible",
+            "Unknown compatibility": compatibility == "unknown",
+        }.get(selected, True)
+
+    def _finding_kinds(self, *, mod=None, external=None):
+        kinds = set()
+        if external is not None:
+            if external.diagnostic:
+                kinds.add("warning")
+            return kinds
+
+        source_paths = [
+            Path(mod.path) if Path(mod.path).suffix.lower() == ".pnach" else path
+            for path in [Path(mod.path), *self._mod_source_paths(mod)]
+            if Path(path).suffix.lower() == ".pnach"
+        ]
+        if not source_paths or not self._mod_crcs(mod):
+            kinds.add("warning")
+        for path in source_paths[:10]:
+            try:
+                if path.stat().st_size > 128 * 1024:
+                    kinds.add("warning")
+                    continue
+                parsed = parse_pnach(str(path), strict=True)
+                if parsed.unsupported_lines:
+                    kinds.add("warning")
+            except (OSError, ValueError):
+                kinds.add("warning")
+        for line in self._comparison_details(mod, source_paths[0]) if source_paths else []:
+            if line.startswith("• ") and ("conflict" in line.casefold() or "overlap" in line.casefold()):
+                kinds.add("conflict")
+            elif "unavailable" in line.casefold() or "omitted" in line.casefold():
+                kinds.add("warning")
+        return kinds
+
+    def _matches_findings(self, *, mod=None, external=None):
+        selected = self._finding_filter.currentText()
+        if selected == "Any findings":
+            return True
+        kinds = self._finding_kinds(mod=mod, external=external)
+        has_conflict = "conflict" in kinds
+        has_warning = "warning" in kinds
+        return {
+            "Conflicts": has_conflict,
+            "Warnings": has_warning,
+            "Conflicts or warnings": has_conflict or has_warning,
+            "No conflicts or warnings": not has_conflict and not has_warning,
+        }.get(selected, True)
+
+    def _on_filter_changed(self, *_):
+        self._render_rows()
+        self._queue_persist_workspace_preferences()
+
+    def _queue_persist_workspace_preferences(self, *_):
+        self._persist_timer.start()
+
+    def _persist_workspace_preferences(self):
+        self._workspace_state.update({
+            "game_serial": self._game_combo.currentData() or "",
+            "revision_crc": self._revision_combo.currentData() or "",
+            "search": self._search.text(),
+            "state_filter": self._state_filter.currentText(),
+            "finding_filter": self._finding_filter.currentText(),
+            "splitter_sizes": list(self.findChild(QSplitter).sizes())
+            if self.findChild(QSplitter) else [],
+        })
+        try:
+            save_config(self.config)
+        except Exception as exc:
+            logger.warning("Could not save Cheats & Patches workspace preferences: %s", exc)
+
+    def closeEvent(self, event):
+        self._persist_timer.stop()
+        self._persist_workspace_preferences()
+        super().closeEvent(event)
 
     def _render_rows(self, *_):
         selected_items = {
@@ -459,7 +674,6 @@ class CheatsPanel(BasePanel):
         }
         records = [mod for mod in self._managed_by_id.values() if self._visible_managed(mod)]
         selected_serial = self._game_combo.currentData() or ""
-        query = self._search.text().strip().casefold()
         external = []
         managed_paths = {
             self._path_key(path)
@@ -472,9 +686,14 @@ class CheatsPanel(BasePanel):
             if selected_serial and item.serial.upper() != selected_serial:
                 if item.serial or not item.crc or item.crc not in self._selected_game_crcs:
                     continue
-            if query and query not in " ".join(
-                (item.name, item.crc, item.serial, item.diagnostic, item.suggested_game)
-            ).casefold():
+            if not self._matches_search(
+                item.name, item.crc, item.serial, item.diagnostic,
+                item.suggested_game, "PCSX2 folder", item.path,
+            ):
+                continue
+            if not self._matches_external_state(item):
+                continue
+            if not self._matches_findings(external=item):
                 continue
             external.append(item)
 
@@ -614,6 +833,8 @@ class CheatsPanel(BasePanel):
         self._duplicate_cheat_button.setEnabled(len(selected_structured) == 1)
         self._remove_cheat_button.setEnabled(bool(selected_structured))
         self._export_cheat_button.setEnabled(bool(selected_structured))
+        self._mark_exclusive_button.setEnabled(len(selected_structured) >= 2)
+        self._clear_exclusive_button.setEnabled(len(selected_structured) >= 2)
 
     def _selected_structured_mods(self):
         return [
@@ -689,12 +910,122 @@ class CheatsPanel(BasePanel):
             mod_id: item.checkState() == Qt.CheckState.Checked
         })
 
+    def _are_mutually_exclusive(self, first_id, second_id):
+        first = self._managed_by_id.get(first_id)
+        second = self._managed_by_id.get(second_id)
+        return bool(
+            first and second and (
+                second_id in getattr(first, "mutually_exclusive_with", [])
+                or first_id in getattr(second, "mutually_exclusive_with", [])
+            )
+        )
+
+    def _mark_selected_exclusive(self):
+        selected = self._selected_structured_mods()
+        if len(selected) < 2:
+            return
+        previous = {
+            mod.id: list(getattr(mod, "mutually_exclusive_with", []))
+            for mod in selected
+        }
+        try:
+            for index, first in enumerate(selected):
+                links = set(getattr(first, "mutually_exclusive_with", []))
+                for second in selected[index + 1:]:
+                    links.add(second.id)
+                    second_links = set(getattr(second, "mutually_exclusive_with", []))
+                    second_links.add(first.id)
+                    second.mutually_exclusive_with = sorted(second_links)
+                first.mutually_exclusive_with = sorted(links)
+            for mod in selected:
+                self.db_update(mod)
+        except Exception as exc:
+            for mod in selected:
+                mod.mutually_exclusive_with = previous[mod.id]
+                try:
+                    self.db_update(mod)
+                except Exception:
+                    pass
+            QMessageBox.warning(self, "Could not save variant relationships", str(exc))
+            self.refresh()
+            return
+        self.refresh()
+        self.status_message.emit(
+            f"Marked {len(selected)} selected cheats as explicitly mutually exclusive."
+        )
+
+    def _clear_selected_exclusive(self):
+        selected = self._selected_structured_mods()
+        if len(selected) < 2:
+            return
+        selected_ids = {mod.id for mod in selected}
+        changed = []
+        for mod in self._managed_by_id.values():
+            links = list(getattr(mod, "mutually_exclusive_with", []))
+            filtered = [
+                other_id for other_id in links
+                if not (mod.id in selected_ids and other_id in selected_ids)
+            ]
+            if filtered != links:
+                mod.mutually_exclusive_with = filtered
+                changed.append(mod)
+        for mod in changed:
+            self.db_update(mod)
+        self.refresh()
+        self.status_message.emit("Cleared explicit relationships among the selected cheats.")
+
     def _set_selected_enabled(self, enabled):
         self._set_states({mod_id: enabled for mod_id in self._selected_ids()})
 
     def _set_states(self, states):
         if not states:
             return
+        requested = {
+            mod_id for mod_id, enabled in states.items()
+            if enabled and mod_id in self._managed_by_id
+        }
+        selected_conflicts = [
+            (first, second)
+            for index, first in enumerate(sorted(requested))
+            for second in sorted(requested)[index + 1:]
+            if self._are_mutually_exclusive(first, second)
+        ]
+        if selected_conflicts:
+            names = [
+                f"{self._managed_by_id[first].name} ↔ {self._managed_by_id[second].name}"
+                for first, second in selected_conflicts
+            ]
+            QMessageBox.warning(
+                self, "Choose one cheat variant",
+                "These selected cheats are explicitly marked as mutually exclusive. "
+                "Enable one alternative at a time:\n\n" + "\n".join(names),
+            )
+            self.refresh()
+            return
+        active_conflicts = {
+            other_id
+            for mod_id in requested
+            for other_id, other in self._managed_by_id.items()
+            if other.enabled and other_id not in states
+            and self._are_mutually_exclusive(mod_id, other_id)
+        }
+        if active_conflicts:
+            names = [
+                self._managed_by_id[other_id].name
+                for other_id in sorted(active_conflicts)
+            ]
+            answer = QMessageBox.question(
+                self, "Switch mutually exclusive variant",
+                "The active alternative(s) must be disabled before enabling this cheat:\n\n"
+                + "\n".join(names) + "\n\nSwitch to the selected variant?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                self.refresh()
+                return
+            states = dict(states)
+            states.update({mod_id: False for mod_id in active_conflicts})
         revision = self._revision_combo.currentData()
         incompatible = [
             self._managed_by_id[mod_id].name
@@ -1124,6 +1455,21 @@ class CheatsPanel(BasePanel):
                 f"Location: {mod.path}",
                 f"Description: {mod.description or 'No description provided.'}",
             ]
+            linked_variants = [
+                self._managed_by_id[linked_id].name
+                for linked_id in getattr(mod, "mutually_exclusive_with", [])
+                if linked_id in self._managed_by_id
+            ]
+            if linked_variants:
+                details.extend([
+                    "Mutual-exclusion warning: this cheat is explicitly marked as an "
+                    "alternative to " + ", ".join(linked_variants) + ".",
+                    "Only one linked variant may be enabled at a time.",
+                ])
+            elif getattr(mod, "mutually_exclusive_with", []):
+                details.append(
+                    "Warning: one or more linked alternative cheats are not installed."
+                )
             preview_path = path if path.suffix.lower() == ".pnach" else next(
                 (
                     path / relative for relative in mod.files

@@ -39,6 +39,7 @@ class ModInfo:
     priority: int = 0
     files: list = field(default_factory=list)
     tags: list = field(default_factory=list)
+    mutually_exclusive_with: list = field(default_factory=list)
     category: str = ""
     favorite: bool = False
     size_bytes: int = 0
@@ -66,6 +67,7 @@ class ModInfo:
             "priority": self.priority,
             "files": self.files,
             "tags": self.tags,
+            "mutually_exclusive_with": self.mutually_exclusive_with,
             "category": self.category,
             "favorite": self.favorite,
             "size_bytes": self.size_bytes,
@@ -87,6 +89,14 @@ class ModInfo:
         # ModDatabase._load() and silently wipes the entire mod database.
         known = {f.name for f in _dataclass_fields(cls)}
         filtered = {k: v for k, v in data.items() if k in known}
+        relationships = filtered.get("mutually_exclusive_with", [])
+        if not isinstance(relationships, list):
+            relationships = []
+        filtered["mutually_exclusive_with"] = list(dict.fromkeys(
+            item.strip()[:256]
+            for item in relationships
+            if isinstance(item, str) and item.strip()
+        ))
         return cls(**filtered)
 
     def to_json(self) -> str:

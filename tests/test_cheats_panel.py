@@ -11,7 +11,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from src.core.installed_scanner import UnmanagedItem
 from src.models.mod import AppConfig, ModInfo, ModType
@@ -330,6 +330,154 @@ class TestCheatsPanel(unittest.TestCase):
         finally:
             editor.close()
 
+    def test_search_filters_explicit_alternatives_and_workspace_preferences(self):
+        from PyQt6.QtCore import QItemSelectionModel
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            mods = []
+            for mod_id, name, installed, value, description, author, category in (
+                ("health", "Health Variant", True, "00000001", "Restore health", "Source Alpha", "Gameplay"),
+                ("money", "Money Variant", False, "00000002", "Add credits", "Source Beta", "Economy"),
+            ):
+                folder = root / mod_id
+                folder.mkdir()
+                (folder / "11111111.pnach").write_text(
+                    f"patch=1,EE,00123456,byte,{value[-2:]}\n",
+                    encoding="utf-8",
+                )
+                mods.append(ModInfo(
+                    id=mod_id, name=name, mod_type=ModType.CHEAT, path=str(folder),
+                    enabled=False, installed=installed, game_id="SLUS-20062",
+                    author=author, description=description, category=category,
+                    source_url=f"https://example.test/{mod_id}",
+                    files=["11111111.pnach"],
+                    tags=["ps2mm-structured-cheat-v1"],
+                ))
+            db = _MemoryDB()
+            for mod in mods:
+                db.add(mod)
+            config = AppConfig()
+            save_patcher = patch("src.ui.cheats_panel.save_config")
+            save_patcher.start()
+            try:
+                with patch("src.ui.cheats_panel.QTimer.singleShot"):
+                    panel = CheatsPanel(db, config)
+                try:
+                    panel.set_game(SimpleNamespace(
+                        serial="SLUS-20062", title="Example",
+                        crcs=["11111111"],
+                    ))
+                    for term in (
+                        "Restore health", "Gameplay", "Source Alpha",
+                        "https://example.test/health",
+                    ):
+                        panel._search.setText(term)
+                        self.assertEqual(panel._table.rowCount(), 1, term)
+                        self.assertEqual(panel._table.item(0, 0).data(Qt.ItemDataRole.UserRole), "health")
+                    panel._search.setText("11111111")
+                    self.assertEqual(panel._table.rowCount(), 2)
+                    panel._search.setText("SLUS-20062")
+                    self.assertEqual(panel._table.rowCount(), 2)
+                    panel._search.clear()
+
+                    panel._state_filter.setCurrentText("Available")
+                    self.assertEqual(panel._table.rowCount(), 1)
+                    self.assertEqual(panel._table.item(0, 0).data(Qt.ItemDataRole.UserRole), "money")
+                    panel._state_filter.setCurrentText("Installed")
+                    self.assertEqual(panel._table.rowCount(), 1)
+                    self.assertEqual(panel._table.item(0, 0).data(Qt.ItemDataRole.UserRole), "health")
+                    panel._state_filter.setCurrentText("Incompatible")
+                    self.assertEqual(panel._table.rowCount(), 0)
+                    panel._revision_combo.setCurrentIndex(
+                        panel._revision_combo.findData("11111111")
+                    )
+                    panel._state_filter.setCurrentText("Compatible")
+                    self.assertEqual(panel._table.rowCount(), 2)
+
+                    panel._finding_filter.setCurrentText("Conflicts")
+                    self.assertEqual(panel._table.rowCount(), 2)
+                    external_path = root / "external.pnach"
+                    external_path.write_text("invalid directive\n", encoding="utf-8")
+                    panel._on_scan_results([UnmanagedItem(
+                        item_type=ModType.PNACH, name="external.pnach",
+                        path=external_path, serial="SLUS-20062", crc="11111111",
+                        diagnostic="Unsupported external line.",
+                    )], "")
+                    panel._finding_filter.setCurrentText("Warnings")
+                    self.assertEqual(panel._table.rowCount(), 1)
+                    panel._finding_filter.setCurrentText("No conflicts or warnings")
+                    self.assertEqual(panel._table.rowCount(), 0)
+                    panel._finding_filter.setCurrentText("Any findings")
+
+                    selection = panel._table.selectionModel()
+                    for row in range(panel._table.rowCount()):
+                        selection.select(
+                            panel._table.model().index(row, 0),
+                            QItemSelectionModel.SelectionFlag.Select
+                            | QItemSelectionModel.SelectionFlag.Rows,
+                        )
+                    panel._mark_selected_exclusive()
+                    self.assertEqual(mods[0].mutually_exclusive_with, ["money"])
+                    self.assertEqual(mods[1].mutually_exclusive_with, ["health"])
+                    self.assertEqual(
+                        ModInfo.from_dict(mods[0].to_dict()).mutually_exclusive_with,
+                        ["money"],
+                    )
+                    health_row = next(
+                        row for row in range(panel._table.rowCount())
+                        if panel._table.item(row, 0).data(Qt.ItemDataRole.UserRole) == "health"
+                    )
+                    panel._table.selectRow(health_row)
+                    self.assertIn("Mutual-exclusion warning", panel._details.toPlainText())
+
+                    mods[0].enabled = True
+                    panel.manager.set_enabled_many = Mock(return_value=(2, []))
+                    with patch(
+                        "src.ui.cheats_panel.QMessageBox.question",
+                        return_value=QMessageBox.StandardButton.No,
+                    ):
+                        panel._set_states({"money": True})
+                    panel.manager.set_enabled_many.assert_not_called()
+                    with patch(
+                        "src.ui.cheats_panel.QMessageBox.question",
+                        return_value=QMessageBox.StandardButton.Yes,
+                    ):
+                        panel._set_states({"money": True})
+                    panel.manager.set_enabled_many.assert_called_once_with(
+                        {"money": True, "health": False}, config,
+                    )
+
+                    panel._state_filter.setCurrentText("Disabled")
+                    panel._finding_filter.setCurrentText("Any findings")
+                    panel._search.setText("persisted query")
+                    panel._persist_workspace_preferences()
+                    self.assertEqual(config.ui_state["cheats_panel"]["state_filter"], "Disabled")
+                    self.assertEqual(config.ui_state["cheats_panel"]["search"], "persisted query")
+                    panel.close()
+                    panel.deleteLater()
+                    self.app.processEvents()
+                    with patch("src.ui.cheats_panel.QTimer.singleShot"):
+                        restored = CheatsPanel(db, config)
+                    restore_patcher = patch("src.ui.cheats_panel.save_config")
+                    restore_patcher.start()
+                    try:
+                        self.assertEqual(restored._search.text(), "persisted query")
+                        self.assertEqual(restored._state_filter.currentText(), "Disabled")
+                        self.assertEqual(restored._game_combo.currentData(), "SLUS-20062")
+                        self.assertEqual(restored._revision_combo.currentData(), "11111111")
+                    finally:
+                        restored.close()
+                        restored.deleteLater()
+                        self.app.processEvents()
+                        restore_patcher.stop()
+                finally:
+                    panel.close()
+                    panel.deleteLater()
+                    self.app.processEvents()
+            finally:
+                save_patcher.stop()
+
     def test_structured_collection_import_preserves_metadata_and_rejects_traversal(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -373,6 +521,32 @@ class TestCheatsPanel(unittest.TestCase):
                     archive.writestr("../manifest.json", "{}")
                 with self.assertRaisesRegex(ValueError, "unsafe archive path"):
                     panel._read_portable_cheats(unsafe)
+
+                malformed = root / "malformed.ps2mm-cheats.zip"
+                with ZipFile(malformed, "w", compression=ZIP_DEFLATED) as archive:
+                    archive.writestr("first.pnach", record["raw_text"])
+                    archive.writestr("second.pnach", record["raw_text"])
+                    invalid_record = dict(record, code_file="second.pnach", crc="bad")
+                    archive.writestr(
+                        "manifest.json",
+                        json.dumps({
+                            "format": "ps2mm-cheat-collection",
+                            "version": 1,
+                            "cheats": [
+                                dict(record, code_file="first.pnach"),
+                                invalid_record,
+                            ],
+                        }),
+                    )
+                install = Mock()
+                panel._install_managed_cheat = install
+                with patch(
+                    "src.ui.cheats_panel.QFileDialog.getOpenFileName",
+                    return_value=(str(malformed), ""),
+                ), patch("src.ui.cheats_panel.QMessageBox.warning"):
+                    panel._import_structured_cheats()
+                install.assert_not_called()
+                self.assertEqual(panel.db.all(), [])
             finally:
                 panel.close()
                 panel.deleteLater()
