@@ -2115,3 +2115,18 @@ Implementation commits for this tranche: `0db2e43`, `0009138`.
 The Cheats & Patches phase remains incomplete. Dedicated workspace polish,
 full profile activation/preview, broader compatibility and conflict reporting,
 live retrieval, screenshots, and Windows acceptance remain outstanding.
+
+2026-12-24 Final regression update
+----------------------------------
+The full suite was rerun after installing the repository-declared Pillow
+dependency. All 4,737 tests passed; 9 were skipped. The three cover-art tests
+that previously errored from missing Pillow passed after installing Pillow
+13.0.0. An advisory query found multiple issues in Pillow 12.0.0 and none in
+13.0.0, so `requirements.txt` now requires `Pillow>=13.0.0`. This is a
+dependency-security correction; it does not change application behavior.
+
+Focused Cheats/PNACH/profile/deployment tests: 40 passed. `py_compile` passed.
+Compact and large synthetic-fixture screenshots are linked above. CodeQL is
+the remaining automated verification for this commit; live source retrieval,
+profile switching in the full GUI, Windows packaging, and emulator acceptance
+remain unverified.
