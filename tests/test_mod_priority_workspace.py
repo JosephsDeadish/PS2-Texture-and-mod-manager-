@@ -2,12 +2,12 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from PyQt6.QtCore import QMimeData, QPointF, Qt
 from PyQt6.QtGui import QDropEvent
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QPushButton
+from PyQt6.QtWidgets import QApplication, QPushButton, QTableWidgetItem
 
 from src.models.mod import AppConfig, ModInfo, ModType
 from src.core.mod_search import compile_mod_query
@@ -46,6 +46,8 @@ class ModPriorityWorkspaceTests(unittest.TestCase):
 
     def setUp(self):
         from src.ui.mod_panel import ModPanel
+        self._save_patch = patch("src.ui.mod_panel.save_config")
+        self._save_patch.start()
         self.db = _Database()
         self.panel = ModPanel(ModType.TEXTURE_PACK, self.db, AppConfig())
         self.panel.manager.set_priorities_many = Mock(
@@ -59,6 +61,10 @@ class ModPriorityWorkspaceTests(unittest.TestCase):
         self.panel.close()
         self.panel.deleteLater()
         self.app.processEvents()
+        self._save_patch.stop()
+
+    def _row(self, mod_id):
+        return self.panel._workspace_widgets[mod_id]
 
     def _apply_priorities(self, priorities, _config):
         for mod_id, priority in priorities.items():
@@ -66,13 +72,17 @@ class ModPriorityWorkspaceTests(unittest.TestCase):
         return len(priorities), []
 
     def test_priority_direction_filter_guard_and_multi_mod_move(self):
-        loser_handle = self.panel._workspace_widgets["loser"]._priority_handle
-        QTest.mouseClick(loser_handle, Qt.MouseButton.LeftButton)
+        table = self.panel._mod_table
+        table.selectionModel().select(
+            table.model().index(self._row("loser"), 0),
+            table.selectionModel().SelectionFlag.Select
+            | table.selectionModel().SelectionFlag.Rows,
+        )
         self.assertTrue(self.panel._move_top_btn.isEnabled())
-        other_handle = self.panel._workspace_widgets["other"]._priority_handle
-        QTest.mouseClick(
-            other_handle, Qt.MouseButton.LeftButton,
-            Qt.KeyboardModifier.ControlModifier,
+        table.selectionModel().select(
+            table.model().index(self._row("other"), 0),
+            table.selectionModel().SelectionFlag.Select
+            | table.selectionModel().SelectionFlag.Rows,
         )
         self.assertEqual(self.panel._selected_mod_ids, {"loser", "other"})
         self.panel._move_selected_priority("top")
@@ -82,9 +92,6 @@ class ModPriorityWorkspaceTests(unittest.TestCase):
 
         self.panel._sort_combo.setCurrentIndex(0)
         self.assertFalse(self.panel._move_top_btn.isEnabled())
-        self.assertFalse(
-            self.panel._workspace_widgets["winner"]._priority_handle._drag_enabled
-        )
         self.panel._on_priority_reorder("winner", "loser")
         self.panel.manager.set_priorities_many.assert_called_once()
 
@@ -110,22 +117,17 @@ class ModPriorityWorkspaceTests(unittest.TestCase):
         self.assertTrue(compile_mod_query("category:Graphics").matches(self.db.get("loser")))
 
         self.panel._favorites_only.setChecked(False)
-        favorite_button = self.panel._workspace_widgets["loser"].findChild(
-            QPushButton, "mod_favorite_button",
-        )
-        QTest.mouseClick(favorite_button, Qt.MouseButton.LeftButton)
+        self.panel._set_favorite("loser", True)
         self.assertTrue(self.db.get("loser").favorite)
 
     def test_conflict_selection_highlights_winning_and_overridden_pack(self):
         self.panel._on_workspace_selection("winner", 0)
         self.app.processEvents()
-        self.assertEqual(
-            self.panel._workspace_widgets["loser"].conflict_role,
-            "Overridden by selected",
-        )
-        self.assertTrue(self.panel._workspace_widgets["winner"].workspace_selected)
+        self.assertEqual(self.panel._mod_table.item(self._row("loser"), 4).text(), "overridden 1")
+        self.assertIn("wins 1", self.panel._mod_table.item(self._row("winner"), 4).text().lower())
         self.assertEqual(self.panel._inspector_name.text(), "High Priority Pack")
         self.assertIn("highest wins", self.panel._priority_hint.text())
+        self.assertIn("Profile:", self.panel._active_profile_lbl.text())
 
     def test_group_management_collapse_and_assignment_do_not_change_priority(self):
         original_priorities = {
@@ -158,7 +160,7 @@ class ModPriorityWorkspaceTests(unittest.TestCase):
             original_priorities,
         )
         self.assertEqual(
-            self.panel._workspace_widgets["winner"].mod.priority,
+            self.db.get("winner").priority,
             original_priorities["winner"],
         )
 
@@ -178,16 +180,70 @@ class ModPriorityWorkspaceTests(unittest.TestCase):
         self.assertEqual(state["mod_groups"], ["Environment"])
 
     def test_drag_drop_reorders_by_ids_not_informational_sort(self):
-        mime = QMimeData()
-        mime.setData("application/x-ps2-mod-id", b"loser")
+        table = self.panel._mod_table
+        table.selectionModel().select(
+            table.model().index(self._row("loser"), 0),
+            table.selectionModel().SelectionFlag.Select
+            | table.selectionModel().SelectionFlag.Rows,
+        )
+        mime = table.mimeData(table.selectedItems())
+        target_row = self._row("winner")
+        rect = table.visualRect(table.model().index(target_row, 0))
         drop = QDropEvent(
-            QPointF(0, 0), Qt.DropAction.MoveAction, mime,
+            QPointF(rect.center()), Qt.DropAction.MoveAction, mime,
             Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
         )
-        target_handle = self.panel._workspace_widgets["winner"]._priority_handle
-        target_handle.dropEvent(drop)
+        table.dropEvent(drop)
         priorities = self.panel.manager.set_priorities_many.call_args.args[0]
         self.assertGreater(priorities["loser"], priorities["winner"])
+
+    def test_table_columns_checks_and_large_row_count(self):
+        from src.models.mod import ModInfo
+        self.db.mods.extend(
+            ModInfo(
+                f"mod-{index}", f"Texture Pack {index:02d}", ModType.TEXTURE_PACK,
+                f"/tmp/mod-{index}", priority=100 - index, enabled=index % 2 == 0,
+                game_id="SLUS-20062", version="2.0", author="Creator",
+                category="Graphics", files=[f"textures/{index}.dds"] * (index % 5 + 1),
+            )
+            for index in range(40)
+        )
+        self.panel.refresh()
+        table = self.panel._mod_table
+        self.assertEqual(len(self.panel._workspace_widgets), 43)
+        self.assertEqual(table.columnCount(), 10)
+        self.assertEqual(table.horizontalHeaderItem(2).text(), "Game")
+        self.assertEqual(table.item(self._row("mod-0"), 2).text(), "Grand Theft Auto III")
+        self.assertEqual(table.item(self._row("mod-0"), 6).text(), "2.0")
+        self.assertEqual(table.item(self._row("mod-0"), 7).text(), "Creator")
+        self.assertEqual(table.item(self._row("mod-0"), 8).text(), "Graphics")
+        self.assertEqual(table.item(self._row("mod-0"), 9).text(), "1")
+        self.assertEqual(
+            table.item(self._row("mod-0"), 0).checkState(),
+            Qt.CheckState.Checked,
+        )
+        with patch.object(self.panel, "_on_toggle") as toggle:
+            table.item(self._row("mod-0"), 0).setCheckState(Qt.CheckState.Unchecked)
+        toggle.assert_called_once_with("mod-0", False)
+        self.assertGreaterEqual(table.rowHeight(self._row("mod-0")), 25)
+
+    def test_column_visibility_order_widths_and_inspector_state_persist(self):
+        table = self.panel._mod_table
+        self.panel._set_table_column_visible(7, "author", False)
+        table.setColumnWidth(1, 245)
+        table.horizontalHeader().moveSection(
+            table.horizontalHeader().visualIndex(2), 1,
+        )
+        self.panel._save_table_layout()
+        state = self.panel.config.ui_state["mod_panels"][ModType.TEXTURE_PACK.value]
+        self.assertNotIn("author", state["table_visible_columns"])
+        self.assertEqual(state["table_column_widths"]["name"], 245)
+        self.assertEqual(state["table_column_order"][1], "game")
+        self.panel._toggle_inspector(True)
+        self.assertTrue(state["inspector_collapsed"])
+        self.panel._toggle_inspector(False)
+        self.assertFalse(state["inspector_collapsed"])
+        self.assertTrue(all(size > 0 for size in state["workspace_splitter_sizes"]))
 
 
 if __name__ == "__main__":

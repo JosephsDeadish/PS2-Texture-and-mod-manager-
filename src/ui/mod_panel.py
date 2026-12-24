@@ -28,6 +28,7 @@ from src.core.mod_search import (
     MOD_SEARCH_HELP, MOD_SEARCH_HINT, compile_mod_query,
     mod_matches_query as _mod_matches_query,
 )
+from src.core.game_registry import lookup_game_title
 from src.models.mod import AppConfig, ModInfo, ModType
 from src.ui.base_panel import BasePanel
 from src.ui.import_dialog import EditModDialog, ImportModDialog
@@ -193,6 +194,9 @@ class ModPanel(BasePanel):
         self._issue_state_cache = None
         self._shown_mod_ids = ()
         self._workspace_widgets = {}
+        self._active_profile_cache = ""
+        self._mod_table = None
+        self._table_rendering = False
         self._selected_mod_ids = set()
         self._active_selected_mod_id = ""
         self._batch_busy = False
@@ -406,23 +410,17 @@ class ModPanel(BasePanel):
             self._guidance_banner = self._make_guidance_banner()
             content.addWidget(self._guidance_banner)
 
-        # ---- Scroll area for mod items ----
-        self._scroll = QScrollArea()
-        self._scroll.setWidgetResizable(True)
-        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self._list_container = QWidget()
-        self._list_layout = QVBoxLayout(self._list_container)
-        self._list_layout.setContentsMargins(0, 0, 0, 0)
-        self._list_layout.setSpacing(4)
-        self._list_layout.addStretch()
-        self._scroll.setWidget(self._list_container)
+        # ---- Compact table workspace ----
+        self._build_mod_table()
         self._workspace_splitter = QSplitter(Qt.Orientation.Horizontal)
         self._workspace_splitter.setObjectName("mod_workspace_splitter")
-        self._workspace_splitter.addWidget(self._scroll)
+        self._workspace_splitter.addWidget(self._mod_table)
         self._inspector = self._build_mod_inspector()
         self._workspace_splitter.addWidget(self._inspector)
         self._workspace_splitter.setStretchFactor(0, 4)
         self._workspace_splitter.setStretchFactor(1, 1)
+        self._workspace_splitter.setCollapsible(0, False)
+        self._workspace_splitter.setCollapsible(1, True)
         self._workspace_splitter.setSizes([760, 300])
         state = _mod_panel_state_bucket(self.config, self.mod_type)
         saved_sizes = state.get("workspace_splitter_sizes", [])
@@ -430,13 +428,17 @@ class ModPanel(BasePanel):
             type(size) is int and size > 0 for size in saved_sizes
         ):
             self._workspace_splitter.setSizes(saved_sizes)
+        if state.get("inspector_collapsed") is True:
+            self._saved_inspector_sizes = (
+                saved_sizes if isinstance(saved_sizes, list) and len(saved_sizes) == 2
+                and all(type(size) is int and size > 0 for size in saved_sizes)
+                else [760, 300]
+            )
+            self._workspace_splitter.setSizes([1, 0])
         self._workspace_splitter.splitterMoved.connect(self._save_workspace_layout)
         content.addWidget(self._workspace_splitter, 1)
 
-        self._priority_hint = QLabel(
-            "Priority order: highest wins and appears first. Drag the ⠿ grip to reorder; "
-            "name/size sorts are display-only."
-        )
+        self._priority_hint = QLabel("Priority order: highest wins and appears first. Drag rows to reorder.")
         self._priority_hint.setWordWrap(True)
         self._priority_hint.setStyleSheet("color:#8094b8; font-size:11px;")
         content.insertWidget(content.indexOf(self._workspace_splitter), self._priority_hint)
@@ -446,17 +448,29 @@ class ModPanel(BasePanel):
         priority_actions.addWidget(self._selection_count, 1)
         self._move_top_btn = QPushButton("Move selected to top")
         self._move_top_btn.clicked.connect(lambda: self._move_selected_priority("top"))
-        priority_actions.addWidget(self._move_top_btn)
         self._move_bottom_btn = QPushButton("Move selected to bottom")
         self._move_bottom_btn.clicked.connect(lambda: self._move_selected_priority("bottom"))
-        priority_actions.addWidget(self._move_bottom_btn)
         self._move_position_btn = QPushButton("Move to position…")
         self._move_position_btn.setToolTip("Place selected mods at a specific priority rank.")
         self._move_position_btn.clicked.connect(self._prompt_selected_priority)
-        priority_actions.addWidget(self._move_position_btn)
+        self._priority_menu_btn = QPushButton("Priority actions ▾")
+        self._priority_menu_btn.clicked.connect(self._show_priority_menu)
+        priority_actions.addWidget(self._priority_menu_btn)
+        self._inspector_toggle_btn = QPushButton("Hide inspector")
+        self._inspector_toggle_btn.setCheckable(True)
+        if state.get("inspector_collapsed") is True:
+            self._inspector_toggle_btn.setChecked(True)
+            self._inspector_toggle_btn.setText("Show inspector")
+        self._inspector_toggle_btn.clicked.connect(self._toggle_inspector)
+        priority_actions.addWidget(self._inspector_toggle_btn)
         content.insertLayout(content.indexOf(self._workspace_splitter), priority_actions)
 
         group_actions = QHBoxLayout()
+        self._active_profile_lbl = QLabel("Profile: loading…")
+        self._active_profile_lbl.setObjectName("active_profile_indicator")
+        self._active_profile_lbl.setToolTip("The active mod profile controls enabled states, priorities, and texture choices.")
+        group_actions.addWidget(self._active_profile_lbl)
+        group_actions.addStretch(1)
         group_actions.addWidget(QLabel("Groups:"))
         self._group_target_combo = QComboBox()
         self._group_target_combo.setAccessibleName("Target mod group")
@@ -468,24 +482,26 @@ class ModPanel(BasePanel):
         group_actions.addWidget(self._create_group_btn)
         self._rename_group_btn = QPushButton("Rename")
         self._rename_group_btn.clicked.connect(self._prompt_rename_group)
-        group_actions.addWidget(self._rename_group_btn)
         self._move_group_up_btn = QPushButton("Group ↑")
         self._move_group_up_btn.setToolTip("Move the selected visual group earlier; mod priorities are unchanged.")
         self._move_group_up_btn.clicked.connect(lambda: self._move_group(-1))
-        group_actions.addWidget(self._move_group_up_btn)
         self._move_group_down_btn = QPushButton("Group ↓")
         self._move_group_down_btn.setToolTip("Move the selected visual group later; mod priorities are unchanged.")
         self._move_group_down_btn.clicked.connect(lambda: self._move_group(1))
-        group_actions.addWidget(self._move_group_down_btn)
         self._remove_group_btn = QPushButton("Remove")
         self._remove_group_btn.clicked.connect(self._remove_selected_group)
-        group_actions.addWidget(self._remove_group_btn)
         self._assign_group_btn = QPushButton("Move selected")
         self._assign_group_btn.setToolTip(
             "Move selected mods into the chosen visual group; deployment priority is unchanged."
         )
         self._assign_group_btn.clicked.connect(self._assign_selected_group)
-        group_actions.addWidget(self._assign_group_btn)
+        self._group_menu_btn = QPushButton("Group actions ▾")
+        self._group_menu_btn.clicked.connect(self._show_group_menu)
+        group_actions.addWidget(self._group_menu_btn)
+        self._columns_btn = QPushButton("Columns")
+        self._columns_btn.setToolTip("Choose visible columns; drag headers to rearrange.")
+        self._columns_btn.clicked.connect(self._show_column_menu)
+        group_actions.addWidget(self._columns_btn)
         content.insertLayout(content.indexOf(self._workspace_splitter), group_actions)
 
         # Apply mode-aware tooltips to toolbar buttons (issue #31)
@@ -497,6 +513,555 @@ class ModPanel(BasePanel):
         self._restore_filter_state()
         self.refresh()
         self._state_persistence_enabled = True
+
+    def _build_mod_table(self):
+        from PyQt6.QtCore import QMimeData, pyqtSignal
+        from PyQt6.QtWidgets import QAbstractItemView, QHeaderView, QTableWidget, QTableWidgetItem
+
+        class _PriorityTable(QTableWidget):
+            reorder_requested = pyqtSignal(object, str)
+
+            def mimeData(self, items):
+                mime = QMimeData()
+                ids = []
+                for index in self.selectionModel().selectedRows():
+                    item = self.item(index.row(), 0)
+                    mod_id = item.data(Qt.ItemDataRole.UserRole) if item else None
+                    if mod_id and mod_id not in ids:
+                        ids.append(mod_id)
+                mime.setData("application/x-ps2-mod-ids", "\n".join(ids).encode("utf-8"))
+                return mime
+
+            def dropEvent(self, event):
+                if not event.mimeData().hasFormat("application/x-ps2-mod-ids"):
+                    event.ignore()
+                    return
+                target = self.itemAt(event.position().toPoint())
+                target_id = target.data(Qt.ItemDataRole.UserRole) if target else None
+                if not target_id:
+                    event.ignore()
+                    return
+                try:
+                    source_ids = bytes(
+                        event.mimeData().data("application/x-ps2-mod-ids")
+                    ).decode("utf-8").splitlines()
+                except UnicodeError:
+                    event.ignore()
+                    return
+                source_ids = [value for value in source_ids if value]
+                if source_ids:
+                    self.reorder_requested.emit(source_ids, target_id)
+                    event.acceptProposedAction()
+                else:
+                    event.ignore()
+
+        columns = (
+            ("enabled", "On", 42),
+            ("name", "Mod", 190),
+            ("game", "Game", 145),
+            ("priority", "Priority ↓", 64),
+            ("conflict", "Conflicts", 110),
+            ("deployment", "Deployment", 130),
+            ("version", "Version", 78),
+            ("author", "Author", 110),
+            ("category", "Category", 105),
+            ("files", "Files", 58),
+        )
+        self._table_columns = columns
+        table = _PriorityTable(0, len(columns))
+        table.setObjectName("mod_priority_table")
+        table.setAccessibleName("Installed mods and deployment priorities")
+        table.setHorizontalHeaderLabels([column[1] for column in columns])
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setAlternatingRowColors(True)
+        table.setShowGrid(False)
+        table.setWordWrap(False)
+        table.verticalHeader().setVisible(False)
+        header = table.horizontalHeader()
+        header.setSectionsMovable(True)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setStretchLastSection(False)
+        table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        table.customContextMenuRequested.connect(self._show_mod_context_menu)
+        table.itemChanged.connect(self._on_table_item_changed)
+        table.currentCellChanged.connect(self._on_table_current_changed)
+        table.cellClicked.connect(self._on_table_cell_clicked)
+        table.cellDoubleClicked.connect(self._on_table_double_clicked)
+        table.reorder_requested.connect(self._on_table_reorder)
+        table.horizontalHeader().sectionResized.connect(self._save_table_layout)
+        table.horizontalHeader().sectionMoved.connect(self._save_table_layout)
+        table.setDragEnabled(True)
+        table.setAcceptDrops(True)
+        table.setDropIndicatorShown(True)
+        table.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+        table.verticalHeader().setDefaultSectionSize(28)
+        self._apply_saved_table_layout(table, columns)
+        self._mod_table = table
+        table.selectionModel().selectionChanged.connect(self._on_table_selection_changed)
+
+    def _apply_saved_table_layout(self, table, columns):
+        from PyQt6.QtWidgets import QHeaderView
+
+        state = _mod_panel_state_bucket(self.config, self.mod_type)
+        raw_widths = state.get("table_column_widths", {})
+        if isinstance(raw_widths, dict):
+            for index, (key, _title, default_width) in enumerate(columns):
+                width = raw_widths.get(key, default_width)
+                if type(width) is int and 36 <= width <= 1200:
+                    table.setColumnWidth(index, width)
+                else:
+                    table.setColumnWidth(index, default_width)
+        raw_order = state.get("table_column_order", [])
+        keys = [column[0] for column in columns]
+        if (
+            isinstance(raw_order, list) and len(raw_order) == len(keys)
+            and set(raw_order) == set(keys)
+        ):
+            header = table.horizontalHeader()
+            for visual, key in enumerate(raw_order):
+                logical = keys.index(key)
+                current = header.visualIndex(logical)
+                if current != visual:
+                    header.moveSection(current, visual)
+        raw_visible = state.get("table_visible_columns")
+        if isinstance(raw_visible, list):
+            visible = {key for key in raw_visible if key in keys}
+            visible.add("name")
+            for index, (key, _title, _width) in enumerate(columns):
+                table.setColumnHidden(index, key not in visible)
+
+    def _table_layout_payload(self):
+        table = self.__dict__.get("_mod_table")
+        columns = self.__dict__.get("_table_columns")
+        if table is None or not columns:
+            return None
+        header = table.horizontalHeader()
+        return {
+            "table_column_widths": {
+                key: table.columnWidth(index)
+                for index, (key, _title, _width) in enumerate(columns)
+            },
+            "table_column_order": [
+                key for logical in sorted(
+                    range(len(columns)), key=header.visualIndex,
+                ) for key, _title, _width in [columns[logical]]
+            ],
+            "table_visible_columns": [
+                key for index, (key, _title, _width) in enumerate(columns)
+                if not table.isColumnHidden(index)
+            ],
+        }
+
+    def _save_table_layout(self, *_args):
+        if not self.__dict__.get("_state_persistence_enabled", False):
+            return
+        payload = self._table_layout_payload()
+        if payload is None:
+            return
+        _mod_panel_state_bucket(self.config, self.mod_type).update(payload)
+        _save_mod_panel_config(self.config, "saving mod table layout")
+
+    def _show_column_menu(self):
+        from PyQt6.QtWidgets import QMenu
+        menu = QMenu(self)
+        for index, (key, title, _width) in enumerate(self._table_columns):
+            action = menu.addAction(title)
+            action.setCheckable(True)
+            action.setChecked(not self._mod_table.isColumnHidden(index))
+            action.setEnabled(key != "name")
+            action.toggled.connect(
+                lambda visible, col=index, name=key: self._set_table_column_visible(col, name, visible)
+            )
+        menu.exec(self._columns_btn.mapToGlobal(self._columns_btn.rect().bottomLeft()))
+
+    def _show_priority_menu(self):
+        from PyQt6.QtWidgets import QMenu
+        menu = QMenu(self)
+        actions = [
+            menu.addAction("Move selected to top"),
+            menu.addAction("Move selected to bottom"),
+            menu.addAction("Move to specific position…"),
+        ]
+        for action, button in zip(actions, (
+            self._move_top_btn, self._move_bottom_btn, self._move_position_btn,
+        )):
+            action.setEnabled(button.isEnabled())
+        chosen = menu.exec(
+            self._priority_menu_btn.mapToGlobal(self._priority_menu_btn.rect().bottomLeft())
+        )
+        if chosen is actions[0]:
+            self._move_selected_priority("top")
+        elif chosen is actions[1]:
+            self._move_selected_priority("bottom")
+        elif chosen is actions[2]:
+            self._prompt_selected_priority()
+
+    def _show_group_menu(self):
+        from PyQt6.QtWidgets import QMenu
+        menu = QMenu(self)
+        rename = menu.addAction("Rename selected group")
+        rename.setEnabled(self._rename_group_btn.isEnabled())
+        move_group = menu.addMenu("Reorder selected group")
+        move_up = move_group.addAction("Move group earlier")
+        move_up.setEnabled(self._move_group_up_btn.isEnabled())
+        move_down = move_group.addAction("Move group later")
+        move_down.setEnabled(self._move_group_down_btn.isEnabled())
+        menu.addSeparator()
+        assign = menu.addAction("Move selected mods to chosen group")
+        assign.setEnabled(self._assign_group_btn.isEnabled())
+        remove = menu.addAction("Remove selected group")
+        remove.setEnabled(self._remove_group_btn.isEnabled())
+        chosen = menu.exec(
+            self._group_menu_btn.mapToGlobal(self._group_menu_btn.rect().bottomLeft())
+        )
+        if chosen is rename:
+            self._prompt_rename_group()
+        elif chosen is move_up:
+            self._move_group(-1)
+        elif chosen is move_down:
+            self._move_group(1)
+        elif chosen is assign:
+            self._assign_selected_group()
+        elif chosen is remove:
+            self._remove_selected_group()
+
+    def _set_table_column_visible(self, index, key, visible):
+        if key == "name":
+            visible = True
+        self._mod_table.setColumnHidden(index, not visible)
+        self._save_table_layout()
+
+    def _toggle_inspector(self, collapsed):
+        if collapsed:
+            self._saved_inspector_sizes = self._workspace_splitter.sizes()
+            if len(self._saved_inspector_sizes) == 2 and all(self._saved_inspector_sizes):
+                _mod_panel_state_bucket(self.config, self.mod_type)[
+                    "workspace_splitter_sizes"
+                ] = list(self._saved_inspector_sizes)
+            self._workspace_splitter.setSizes([1, 0])
+            self._inspector_toggle_btn.setText("Show inspector")
+        else:
+            sizes = getattr(self, "_saved_inspector_sizes", [760, 300])
+            self._workspace_splitter.setSizes(sizes)
+            self._inspector_toggle_btn.setText("Hide inspector")
+        state = _mod_panel_state_bucket(self.config, self.mod_type)
+        state["inspector_collapsed"] = bool(collapsed)
+        _save_mod_panel_config(self.config, "toggling the mod inspector")
+
+    def _active_profile_name(self):
+        if self._active_profile_cache:
+            return self._active_profile_cache
+        try:
+            from src.core.config_manager import PROFILES_FILE
+            from src.core.mod_profile import ModProfileManager
+            profile = ModProfileManager(str(PROFILES_FILE)).get_active()
+            self._active_profile_cache = profile.name if profile else "Default"
+        except Exception as exc:
+            logger.warning("Could not read the active mod profile: %s", exc)
+            self._active_profile_cache = "Profile unavailable"
+        return self._active_profile_cache
+
+    def _show_mod_context_menu(self, position):
+        from PyQt6.QtWidgets import QMenu
+        row = self._mod_table.rowAt(position.y())
+        if row >= 0:
+            item = self._mod_table.item(row, 0)
+            mod_id = item.data(Qt.ItemDataRole.UserRole) if item else None
+            if mod_id and row not in {idx.row() for idx in self._mod_table.selectionModel().selectedRows()}:
+                self._mod_table.selectRow(row)
+        ids = self._selected_table_mod_ids()
+        if not ids:
+            return
+        menu = QMenu(self)
+        enable = menu.addAction("Enable selected")
+        disable = menu.addAction("Disable selected")
+        menu.addSeparator()
+        details = menu.addAction("Open details")
+        browse = menu.addAction("Browse textures")
+        conflicts = menu.addAction("Review conflicts")
+        favorite = menu.addAction("Toggle favorite")
+        menu.addSeparator()
+        top = menu.addAction("Move selected to top")
+        bottom = menu.addAction("Move selected to bottom")
+        assign = menu.addMenu("Move selected to group")
+        group_action = assign.addAction("Ungrouped")
+        group_action.setData("")
+        _state, groups, _assignments, _collapsed = self._group_state()
+        for group in groups:
+            action = assign.addAction(group)
+            action.setData(group)
+        remove = menu.addAction("Uninstall selected…")
+        remove.setEnabled(len(ids) == 1)
+        selected = menu.exec(self._mod_table.viewport().mapToGlobal(position))
+        if selected == enable:
+            self._run_batch({mid: True for mid in ids}, "Enable selected table rows")
+        elif selected == disable:
+            self._run_batch({mid: False for mid in ids}, "Disable selected table rows")
+        elif selected == details and len(ids) == 1:
+            self._on_details(ids[0])
+        elif selected == browse and len(ids) == 1:
+            self._browse_textures(ids[0])
+        elif selected == conflicts:
+            self._show_conflicts()
+        elif selected == favorite:
+            for mod_id in ids:
+                mod = self.db.get(mod_id)
+                if mod:
+                    self._set_favorite(mod_id, not mod.favorite)
+        elif selected == top and self._can_reorder_visible():
+            self._selected_mod_ids = set(ids)
+            self._move_selected_priority("top")
+        elif selected == bottom and self._can_reorder_visible():
+            self._selected_mod_ids = set(ids)
+            self._move_selected_priority("bottom")
+        elif selected in assign.actions():
+            target = selected.data() or ""
+            combo = self._group_target_combo
+            index = combo.findData(target)
+            if index >= 0:
+                combo.setCurrentIndex(index)
+                self._selected_mod_ids = set(ids)
+                self._assign_selected_group()
+        elif selected == remove:
+            for mod_id in ids:
+                self._on_remove(mod_id)
+
+    def _selected_table_mod_ids(self):
+        ids = []
+        if self._mod_table is None:
+            return ids
+        for index in self._mod_table.selectionModel().selectedRows():
+            item = self._mod_table.item(index.row(), 0)
+            mod_id = item.data(Qt.ItemDataRole.UserRole) if item else None
+            if mod_id and mod_id not in ids:
+                ids.append(mod_id)
+        return ids
+
+    def _on_table_item_changed(self, item):
+        if self._table_rendering or item.column() != 0:
+            return
+        mod_id = item.data(Qt.ItemDataRole.UserRole)
+        if mod_id:
+            self._on_toggle(
+                mod_id,
+                item.checkState() == Qt.CheckState.Checked,
+            )
+
+    def _on_table_current_changed(self, row, _column, _previous_row, _previous_column):
+        if self._table_rendering or row < 0:
+            return
+        item = self._mod_table.item(row, 0)
+        mod_id = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if not mod_id:
+            return
+        self._active_selected_mod_id = mod_id
+        self._selected_mod_ids = set(self._selected_table_mod_ids())
+        if mod_id not in self._selected_mod_ids:
+            self._selected_mod_ids.add(mod_id)
+        self._update_mod_inspector()
+        self._update_priority_controls()
+
+    def _on_table_selection_changed(self, *_args):
+        if self._table_rendering or self._mod_table is None:
+            return
+        self._selected_mod_ids = set(self._selected_table_mod_ids())
+        current = self._mod_table.currentRow()
+        item = self._mod_table.item(current, 0) if current >= 0 else None
+        mod_id = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if mod_id:
+            self._active_selected_mod_id = mod_id
+            self._update_mod_inspector()
+        self._update_priority_controls()
+
+    def _on_table_cell_clicked(self, row, _column):
+        item = self._mod_table.item(row, 0)
+        if item and item.data(Qt.ItemDataRole.UserRole + 1) == "group":
+            group = item.data(Qt.ItemDataRole.UserRole + 2)
+            self._toggle_group_collapsed(group)
+
+    def _on_table_double_clicked(self, row, _column):
+        item = self._mod_table.item(row, 0)
+        mod_id = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if mod_id:
+            self._on_details(mod_id)
+
+    def _table_conflict_text(self, mod, conflicts, mods_by_id, stable_order):
+        wins = losses = manual = 0
+        for conflict in conflicts:
+            if mod.id not in (conflict.mod_a_id, conflict.mod_b_id):
+                continue
+            other_id = conflict.mod_b_id if conflict.mod_a_id == mod.id else conflict.mod_a_id
+            other = mods_by_id.get(other_id)
+            if other is None:
+                continue
+            for relative_path in conflict.conflicting_files:
+                preferred = None
+                if mod.mod_type == ModType.TEXTURE_PACK:
+                    try:
+                        candidate = self.manager.get_texture_winner(relative_path)
+                    except (TypeError, ValueError):
+                        candidate = None
+                    if candidate in (mod.id, other.id) and other.enabled and mod.enabled:
+                        preferred = candidate
+                        if candidate == mod.id:
+                            manual += 1
+                winner = preferred or max(
+                    (mod, other),
+                    key=lambda item: (item.priority, -stable_order.get(item.id, 0)),
+                ).id
+                if winner == mod.id:
+                    wins += 1
+                else:
+                    losses += 1
+        if not wins and not losses:
+            return "—"
+        parts = []
+        if wins:
+            parts.append(f"{'Manual ' if manual else ''}wins {wins}")
+        if losses:
+            parts.append(f"overridden {losses}")
+        return " · ".join(parts)
+
+    def _populate_mod_table(
+        self, mods, all_mods, conflicts, conflicting_ids, shadowed_ids,
+        pnach_validation, stable_order,
+    ):
+        from PyQt6.QtGui import QColor
+        from PyQt6.QtWidgets import QTableWidgetItem
+
+        table = self._mod_table
+        vertical_scroll = table.verticalScrollBar().value()
+        self._table_rendering = True
+        selected = set(self._selected_mod_ids)
+        current_id = self._active_selected_mod_id
+        table.blockSignals(True)
+        table.setSortingEnabled(False)
+        table.clearContents()
+        table.setRowCount(0)
+        self._workspace_widgets = {}
+        mods_by_id = {mod.id: mod for mod in all_mods}
+        _state, groups, assignments, collapsed = self._group_state()
+        group_specs = []
+        if groups:
+            grouped = {group: [] for group in groups}
+            grouped["Ungrouped"] = []
+            for mod in mods:
+                grouped.get(assignments.get(mod.id, "Ungrouped"), grouped["Ungrouped"]).append(mod)
+            group_specs = [
+                (group, grouped[group])
+                for group in groups + ["Ungrouped"]
+                if grouped[group] or group in groups
+            ]
+        else:
+            group_specs = [("", mods)]
+        for group, group_mods in group_specs:
+            if group:
+                row = table.rowCount()
+                table.insertRow(row)
+                item = QTableWidgetItem(
+                    f"{'▸' if group in collapsed else '▾'}  {group}  ·  {len(group_mods)}"
+                )
+                item.setData(Qt.ItemDataRole.UserRole + 1, "group")
+                item.setData(Qt.ItemDataRole.UserRole + 2, group)
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                item.setToolTip("Click to collapse or expand this visual group.")
+                table.setItem(row, 0, item)
+                table.setSpan(row, 0, 1, len(self._table_columns))
+                table.setRowHeight(row, 25)
+                if group in collapsed:
+                    continue
+            for mod in group_mods:
+                row = table.rowCount()
+                table.insertRow(row)
+                conflict_text = self._table_conflict_text(
+                    mod, conflicts, mods_by_id, stable_order,
+                )
+                if mod.discovered:
+                    deployment = "Detected"
+                elif not mod.enabled:
+                    deployment = "Disabled"
+                elif mod.deployed_files:
+                    deployment = f"Managed · {len(mod.deployed_files)}"
+                else:
+                    deployment = "Enabled · unverified"
+                game_title = lookup_game_title(mod.game_id) if mod.game_id else ""
+                values = [
+                    ("✓" if mod.enabled else "○"),
+                    f"{'★ ' if mod.favorite else ''}{mod.name}",
+                    game_title or mod.game_id or "Unassigned",
+                    str(mod.priority),
+                    conflict_text,
+                    deployment,
+                    mod.version or "—",
+                    mod.author or "Unknown",
+                    mod.category or "—",
+                    str(len(mod.files)),
+                ]
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    item.setData(Qt.ItemDataRole.UserRole, mod.id)
+                    item.setFlags(
+                        Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                    )
+                    if column == 0:
+                        item.setText("")
+                        item.setCheckState(
+                            Qt.CheckState.Checked if mod.enabled else Qt.CheckState.Unchecked
+                        )
+                        item.setFlags(
+                            item.flags() | Qt.ItemFlag.ItemIsUserCheckable
+                        )
+                        item.setToolTip("Enable or disable this mod through normal deployment.")
+                    elif column == 1:
+                        item.setToolTip(mod.description or mod.name)
+                    elif column == 2 and mod.game_id:
+                        item.setToolTip(f"{game_title or 'Unknown game'} · {mod.game_id}")
+                    elif column == 3:
+                        item.setText(f"{mod.priority} ↓")
+                        item.setToolTip("Higher priority wins; sorting other columns never changes load order.")
+                    elif column == 4 and conflict_text != "—":
+                        item.setForeground(QColor("#f0bd68" if "overridden" in conflict_text.lower() else "#7ad79c"))
+                        item.setToolTip("Conflict winner is selected by manual texture choice or mod priority.")
+                    elif column == 5:
+                        item.setToolTip(
+                            "Detected means not managed by the mod manager. Enabled without ownership records "
+                            "is not represented as a successful deployment."
+                        )
+                    elif column == 9:
+                        item.setText(str(len(mod.files)))
+                    table.setItem(row, column, item)
+                table.setRowHeight(row, 29)
+                self._workspace_widgets[mod.id] = row
+        for row in range(table.rowCount()):
+            item = table.item(row, 0)
+            if item and item.data(Qt.ItemDataRole.UserRole) in selected:
+                table.selectRow(row)
+            if item and item.data(Qt.ItemDataRole.UserRole) == current_id:
+                table.setCurrentCell(row, 1)
+        table.blockSignals(False)
+        self._table_rendering = False
+        table.verticalScrollBar().setValue(vertical_scroll)
+        if current_id in mods_by_id:
+            self._active_selected_mod_id = current_id
+        elif self._selected_mod_ids:
+            self._active_selected_mod_id = next(iter(self._selected_mod_ids))
+        self._selected_mod_ids = selected.intersection({mod.id for mod in all_mods})
+        self._update_mod_inspector()
+
+    def _on_table_reorder(self, source_ids, target_id):
+        if not self._can_reorder_visible():
+            self.emit_status("Clear filters and groups before changing deployment priority.")
+            return
+        self._selected_mod_ids = set(source_ids)
+        order = list(self._shown_mod_ids)
+        moving = [mod_id for mod_id in order if mod_id in self._selected_mod_ids]
+        remaining = [mod_id for mod_id in order if mod_id not in self._selected_mod_ids]
+        target_index = remaining.index(target_id) if target_id in remaining else len(remaining)
+        self._apply_priority_order(remaining[:target_index] + moving + remaining[target_index:])
 
     def _build_mod_inspector(self):
         panel = QFrame()
@@ -538,13 +1103,19 @@ class ModPanel(BasePanel):
         return panel
 
     def _save_workspace_layout(self, *_):
-        if getattr(self, "_state_persistence_enabled", False):
+        toggle = self.__dict__.get("_inspector_toggle_btn")
+        if getattr(self, "_state_persistence_enabled", False) and (
+            toggle is None or not toggle.isChecked()
+        ):
             state = _mod_panel_state_bucket(self.config, self.mod_type)
             state["workspace_splitter_sizes"] = list(self._workspace_splitter.sizes())
 
     def _persist_workspace_layout(self):
         state = _mod_panel_state_bucket(self.config, self.mod_type)
-        state["workspace_splitter_sizes"] = list(self._workspace_splitter.sizes())
+        toggle = self.__dict__.get("_inspector_toggle_btn")
+        sizes = list(self._workspace_splitter.sizes())
+        if toggle is None or not toggle.isChecked():
+            state["workspace_splitter_sizes"] = sizes
         _save_mod_panel_config(self.config, "saving mod workspace layout")
 
     def hideEvent(self, event):
@@ -603,7 +1174,10 @@ class ModPanel(BasePanel):
     def refresh(self):
         self._invalidate_library_serial_cache()
         self._invalidate_issue_state_cache()
+        self._active_profile_cache = ""
         self._refresh_author_filter()
+        self._refresh_category_filter()
+        self._refresh_group_controls()
         self._apply_filter()
 
     def _invalidate_library_serial_cache(self) -> None:
@@ -1138,102 +1712,21 @@ class ModPanel(BasePanel):
         self._shown_mod_ids = tuple(mod.id for mod in mods)
         self._update_batch_actions(all_mods)
 
-        # Clear existing items (leave the trailing stretch)
-        while self._list_layout.count() > 1:
-            item = self._list_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        self._workspace_widgets = {}
         mods_by_id = {mod.id: mod for mod in all_mods}
         stable_order = {mod.id: index for index, mod in enumerate(all_mods)}
-
-        if not mods:
-            empty = EmptyStateWidget(
-                _TYPE_META[self.mod_type]["icon"],
-                _mod_panel_empty_message(
-                    _TYPE_META[self.mod_type]["label"],
-                    query,
-                    author_filter,
-                    library_only,
-                    status_filter,
-                    has_mods=bool(all_mods),
-                ),
+        if self.__dict__.get("_mod_table") is not None:
+            self._populate_mod_table(
+                mods, all_mods, issue_state["conflicts"], conflicting_ids,
+                shadowed_ids, pnach_validation, stable_order,
             )
-            action = QPushButton("✖ Clear Filters" if all_mods else "➕ Import")
-            action.setObjectName("primary_btn")
-            action.clicked.connect(self._clear_filters if all_mods else self._import_mod)
-            empty.layout().addWidget(action)
-            self._list_layout.insertWidget(0, empty)
+            if "_active_profile_lbl" in self.__dict__:
+                self._active_profile_lbl.setText(f"Profile: {self._active_profile_name()}")
         else:
-            group_state = {}
-            group_specs = []
-            if "_group_target_combo" in self.__dict__:
-                group_state, groups, assignments, collapsed = self._group_state()
-                if groups:
-                    grouped_mods = {group: [] for group in groups}
-                    grouped_mods["Ungrouped"] = []
-                    for mod in mods:
-                        grouped_mods.get(assignments.get(mod.id, "Ungrouped"), grouped_mods["Ungrouped"]).append(mod)
-                    group_specs = [
-                        (group, grouped_mods[group])
-                        for group in groups + ["Ungrouped"]
-                        if grouped_mods[group] or group in groups
-                    ]
-            if not group_specs:
-                group_specs = [("", mods)]
-
-            widget_index = 0
-            for group, group_mods in group_specs:
-                is_collapsed = bool(group and group in group_state.get("collapsed_mod_groups", []))
-                if group:
-                    heading = QPushButton(
-                        f"{'▸' if is_collapsed else '▾'}  {group}  ·  {len(group_mods)}"
-                    )
-                    heading.setObjectName("mod_group_heading")
-                    heading.setFlat(True)
-                    heading.setAccessibleName(
-                        f"{'Expand' if is_collapsed else 'Collapse'} {group} group"
-                    )
-                    heading.setStyleSheet(
-                        "text-align:left; font-weight:600; color:#95a9c8; "
-                        "padding:5px 8px; border-bottom:1px solid #30364a;"
-                    )
-                    heading.clicked.connect(
-                        lambda _checked=False, group_name=group: self._toggle_group_collapsed(group_name)
-                    )
-                    self._list_layout.insertWidget(widget_index, heading)
-                    widget_index += 1
-                if is_collapsed:
-                    continue
-                for mod in group_mods:
-                    v = pnach_validation.get(mod.id, {})
-                    tip_mode = getattr(self.config, "tooltip_mode", "normal") if self.config else "normal"
-                    widget = ModItemWidget(
-                        mod,
-                        has_conflict=(mod.id in conflicting_ids),
-                        is_shadowed=(mod.id in shadowed_ids),
-                        validation_errors=v.get("errors", 0),
-                        validation_warnings=v.get("warnings", 0),
-                        workspace_selected=(mod.id in self.__dict__.get("_selected_mod_ids", set())),
-                        conflict_role=self._workspace_conflict_role(
-                            mod, issue_state["conflicts"], mods_by_id, stable_order,
-                        ),
-                        tooltip_mode=tip_mode,
-                    )
-                    widget.toggled.connect(self._on_toggle)
-                    widget.remove_requested.connect(self._on_remove)
-                    widget.priority_up.connect(self._on_priority_up)
-                    widget.priority_down.connect(self._on_priority_down)
-                    widget.details_requested.connect(self._on_details)
-                    widget.edit_requested.connect(self._on_edit)
-                    widget.filter_by_author.connect(self._filter_by_author)
-                    widget.conflicts_requested.connect(self._show_conflicts)
-                    widget.selection_requested.connect(self._on_workspace_selection)
-                    widget.priority_reorder_requested.connect(self._on_priority_reorder)
-                    widget.favorite_requested.connect(self._set_favorite)
-                    self._list_layout.insertWidget(widget_index, widget)
-                    widget_index += 1
-                    self._workspace_widgets[mod.id] = widget
+            self._populate_legacy_mod_list(
+                mods, all_mods, query, author_filter, library_only,
+                status_filter, conflicting_ids, shadowed_ids, pnach_validation,
+                issue_state["conflicts"], stable_order,
+            )
 
         if "_priority_hint" in self.__dict__:
             self._update_priority_controls()
@@ -1282,6 +1775,86 @@ class ModPanel(BasePanel):
         )
         if "_inspector_name" in self.__dict__:
             self._update_mod_inspector()
+
+    def _populate_legacy_mod_list(
+        self, mods, all_mods, query, author_filter, library_only, status_filter,
+        conflicting_ids, shadowed_ids, pnach_validation, conflicts, stable_order,
+    ):
+        while self._list_layout.count() > 1:
+            item = self._list_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self._workspace_widgets = {}
+        if not mods:
+            empty = EmptyStateWidget(
+                _TYPE_META[self.mod_type]["icon"],
+                _mod_panel_empty_message(
+                    _TYPE_META[self.mod_type]["label"], query, author_filter,
+                    library_only, status_filter, has_mods=bool(all_mods),
+                ),
+            )
+            action = QPushButton("✖ Clear Filters" if all_mods else "➕ Import")
+            action.setObjectName("primary_btn")
+            action.clicked.connect(self._clear_filters if all_mods else self._import_mod)
+            empty.layout().addWidget(action)
+            self._list_layout.insertWidget(0, empty)
+            return
+        group_state = {}
+        groups, assignments = [], {}
+        if "_group_target_combo" in self.__dict__:
+            group_state, groups, assignments, _collapsed = self._group_state()
+        grouped_mods = {group: [] for group in groups}
+        grouped_mods["Ungrouped"] = []
+        for mod in mods:
+            grouped_mods.get(assignments.get(mod.id, "Ungrouped"), grouped_mods["Ungrouped"]).append(mod)
+        group_specs = [
+            (group, grouped_mods[group])
+            for group in groups + ["Ungrouped"]
+            if grouped_mods[group] or group in groups
+        ] if groups else [("", mods)]
+        widget_index = 0
+        for group, group_mods in group_specs:
+            is_collapsed = bool(group and group in group_state.get("collapsed_mod_groups", []))
+            if group:
+                heading = QPushButton(
+                    f"{'▸' if is_collapsed else '▾'}  {group}  ·  {len(group_mods)}"
+                )
+                heading.setObjectName("mod_group_heading")
+                heading.setFlat(True)
+                heading.clicked.connect(
+                    lambda _checked=False, group_name=group: self._toggle_group_collapsed(group_name)
+                )
+                self._list_layout.insertWidget(widget_index, heading)
+                widget_index += 1
+            if is_collapsed:
+                continue
+            for mod in group_mods:
+                validation = pnach_validation.get(mod.id, {})
+                widget = ModItemWidget(
+                    mod, has_conflict=(mod.id in conflicting_ids),
+                    is_shadowed=(mod.id in shadowed_ids),
+                    validation_errors=validation.get("errors", 0),
+                    validation_warnings=validation.get("warnings", 0),
+                    workspace_selected=(mod.id in self.__dict__.get("_selected_mod_ids", set())),
+                    conflict_role=self._workspace_conflict_role(
+                        mod, conflicts, {item.id: item for item in all_mods}, stable_order,
+                    ),
+                    tooltip_mode=getattr(self.config, "tooltip_mode", "normal") if self.config else "normal",
+                )
+                widget.toggled.connect(self._on_toggle)
+                widget.remove_requested.connect(self._on_remove)
+                widget.priority_up.connect(self._on_priority_up)
+                widget.priority_down.connect(self._on_priority_down)
+                widget.details_requested.connect(self._on_details)
+                widget.edit_requested.connect(self._on_edit)
+                widget.filter_by_author.connect(self._filter_by_author)
+                widget.conflicts_requested.connect(self._show_conflicts)
+                widget.selection_requested.connect(self._on_workspace_selection)
+                widget.priority_reorder_requested.connect(self._on_priority_reorder)
+                widget.favorite_requested.connect(self._set_favorite)
+                self._list_layout.insertWidget(widget_index, widget)
+                widget_index += 1
+                self._workspace_widgets[mod.id] = widget
 
     def _workspace_conflict_role(self, mod, conflicts, mods_by_id, stable_order):
         selected_id = self.__dict__.get("_active_selected_mod_id", "")
@@ -1371,8 +1944,9 @@ class ModPanel(BasePanel):
 
     def _update_priority_controls(self):
         enabled = self._can_reorder_visible()
-        for widget in self._workspace_widgets.values():
-            widget._priority_handle.set_drag_enabled(enabled)
+        if self.__dict__.get("_mod_table") is None:
+            for widget in self._workspace_widgets.values():
+                widget._priority_handle.set_drag_enabled(enabled)
         selection_count = len(self._selected_mod_ids)
         self._priority_hint.setText(
             "Priority order: highest wins and appears first. Drag ⠿ handles to reorder; "
@@ -1387,6 +1961,10 @@ class ModPanel(BasePanel):
             move_position.setEnabled(enabled and selection_count > 0)
         if "_group_target_combo" in self.__dict__:
             self._update_group_action_state()
+        if "_inspector_toggle_btn" in self.__dict__:
+            self._inspector_toggle_btn.setText(
+                "Show inspector" if self._inspector_toggle_btn.isChecked() else "Hide inspector"
+            )
         self._selection_count.setText(
             f"{selection_count} selected · higher priority overrides lower priority"
             if selection_count else "Select with ⠿; Ctrl-click adds/removes"
