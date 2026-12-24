@@ -2546,6 +2546,14 @@ THEMES = {
     name: (
         stylesheet
         + f"""
+QLabel {{
+    background-color: transparent;
+}}
+
+QPushButton[compactIcon="true"] {{
+    padding: 0px;
+}}
+
 QPushButton:focus {{
     border: 2px solid {_FOCUS_COLORS[name]};
 }}

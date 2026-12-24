@@ -16645,6 +16645,33 @@ class TestLibraryPanelStatePersistence(unittest.TestCase):
         self.assertEqual([card.mod_count for card in panel._cards], [1, 0, 1])
         self.assertIn("1 unidentified", panel._count_lbl.setText.call_args.args[0])
 
+    def test_scanned_identity_reconciles_serial_formats_without_mutation(self):
+        module = self._import_library_panel()
+        panel = self._new_scan_panel(module=module)
+        game = module.GameEntry(
+            "/games/Dark Cloud 2.chd", "Dark Cloud 2.chd", "SCUS-97213",
+            "Dark Cloud 2", identity_source="PCSX2 game cache",
+        )
+        panel._scan_requested_path = panel._library_scan_cache_path = "/games"
+        panel._library_scan_cache = [game]
+        mods = [
+            MagicMock(id="one", game_id="scus97213", enabled=False),
+            MagicMock(id="two", game_id="SCUS_97213", enabled=False),
+            MagicMock(id="other", game_id="SCES-50003", enabled=False),
+        ]
+        panel.db.all.return_value = mods
+        with patch.object(module, "_GameCard", side_effect=lambda game, count, **kwargs: MagicMock(game=game, mod_count=count)):
+            panel._populate()
+        self.assertEqual([card.game.serial for card in panel._cards], ["SCUS-97213", "SCES-50003"])
+        self.assertEqual([card.mod_count for card in panel._cards], [2, 1])
+        self.assertEqual([mod.game_id for mod in mods], ["scus97213", "SCUS_97213", "SCES-50003"])
+        detail = SimpleNamespace(_game=game, db=panel.db, enabled_requested=MagicMock())
+        module._GameDetailPane._request_game_enabled(detail, True)
+        detail.enabled_requested.emit.assert_called_once_with(
+            {"one": True, "two": True}, "Game SCUS-97213 — all installed content types", True,
+        )
+        self.assertNotEqual(module._serial_key("prefix SCUS-97213"), "SCUS-97213")
+
     def test_all_mods_filter_state_round_trip(self):
         library_panel = self._import_library_panel()
         AllModsPane = library_panel._AllModsPane

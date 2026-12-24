@@ -457,6 +457,7 @@ class _PriorityHandle(QPushButton):
         self._press_pos = None
         self._drag_enabled = True
         self.setText("⠿")
+        self.setProperty("compactIcon", True)
         self.setFixedSize(26, 38)
         self.setToolTip("Click to select; Ctrl-click to select multiple. Drag onto another row to move.")
         self.setAccessibleName("Select or drag mod priority")
@@ -702,6 +703,7 @@ class ModItemWidget(QFrame):
         favorite = bool(getattr(self.mod, "favorite", False))
         favorite_btn = QPushButton("★" if favorite else "☆")
         favorite_btn.setObjectName("mod_favorite_button")
+        favorite_btn.setProperty("compactIcon", True)
         favorite_btn.setFlat(True)
         favorite_btn.setFixedSize(26, 26)
         favorite_btn.setAccessibleName(
@@ -765,9 +767,11 @@ class ModItemWidget(QFrame):
             self._priority_handle = QPushButton("⠿")
         prio_col.addWidget(self._priority_handle)
         up_btn = QPushButton("▲")
+        up_btn.setProperty("compactIcon", True)
         up_btn.setFixedSize(24, 24)
         up_btn.clicked.connect(lambda: self.priority_up.emit(self.mod.id))
         dn_btn = QPushButton("▼")
+        dn_btn.setProperty("compactIcon", True)
         dn_btn.setFixedSize(24, 24)
         dn_btn.clicked.connect(lambda: self.priority_down.emit(self.mod.id))
         prio_lbl = QLabel(f"#{self.mod.priority}")
@@ -783,11 +787,13 @@ class ModItemWidget(QFrame):
         btn_col.setSpacing(4)
 
         info_btn = QPushButton("ℹ")
+        info_btn.setProperty("compactIcon", True)
         info_btn.setFixedSize(28, 28)
         info_btn.clicked.connect(lambda: self.details_requested.emit(self.mod.id))
         btn_col.addWidget(info_btn)
 
         edit_btn = QPushButton("✏")
+        edit_btn.setProperty("compactIcon", True)
         edit_btn.setFixedSize(28, 28)
         edit_btn.clicked.connect(lambda: self.edit_requested.emit(self.mod.id))
         btn_col.addWidget(edit_btn)
@@ -795,11 +801,13 @@ class ModItemWidget(QFrame):
         author_btn = None
         if self.mod.author and self.mod.author != "Unknown":
             author_btn = QPushButton("👤")
+            author_btn.setProperty("compactIcon", True)
             author_btn.setFixedSize(28, 28)
             author_btn.clicked.connect(lambda: self.filter_by_author.emit(self.mod.author))
             btn_col.addWidget(author_btn)
 
         del_btn = QPushButton("🗑")
+        del_btn.setProperty("compactIcon", True)
         del_btn.setFixedSize(28, 28)
         del_btn.setObjectName("danger_btn")
         del_btn.clicked.connect(lambda: self.remove_requested.emit(self.mod.id))

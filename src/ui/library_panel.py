@@ -8,6 +8,7 @@ the user enable / disable individual mods that target that game.
 from __future__ import annotations
 
 import logging
+import re
 from copy import deepcopy
 from pathlib import Path
 from threading import Event
@@ -35,7 +36,7 @@ from PyQt6.QtWidgets import (
 
 from src.core.config_manager import save_config
 from src.core.game_library import GameEntry, pcsx2_game_cache_path, scan_library
-from src.core.game_registry import lookup_game_title
+from src.core.game_registry import lookup_game_title, normalise_serial
 from src.core.mod_manager import ModDatabase, ModManager
 from src.core.mod_search import (
     MOD_SEARCH_HELP, MOD_SEARCH_HINT, compile_mod_query,
@@ -45,6 +46,14 @@ from src.models.mod import AppConfig, ModInfo, ModType
 from src.ui.base_panel import BasePanel
 
 logger = logging.getLogger(__name__)
+
+
+def _serial_key(value: str) -> str:
+    """Canonicalize complete PS2 serials without matching embedded text."""
+    serial = value.strip().upper() if isinstance(value, str) else ""
+    if re.fullmatch(r"[A-Z]{4}[-_]?\d{5}", serial):
+        return normalise_serial(serial)
+    return serial
 
 
 # ---------------------------------------------------------------------------
@@ -382,11 +391,11 @@ class _GameDetailPane(QWidget):
         layout.addWidget(sep)
 
         # ── Find mods for this game ──────────────────────────────────────────
-        serial = (self._game.serial or "").upper()
+        serial = _serial_key(self._game.serial)
         all_mods = self.db.all()
         game_mods = [
             m for m in all_mods
-            if m.game_id and m.game_id.upper() == serial
+            if serial and m.game_id and _serial_key(m.game_id) == serial
         ]
 
         # Detect conflicts among these mods
@@ -486,10 +495,10 @@ class _GameDetailPane(QWidget):
     def _request_game_enabled(self, enabled):
         if self._game is None or not self._game.serial:
             return
-        serial = self._game.serial.upper()
+        serial = _serial_key(self._game.serial)
         states = {
             mod.id: enabled for mod in self.db.all()
-            if mod.game_id and mod.game_id.upper() == serial and mod.enabled != enabled
+            if mod.game_id and _serial_key(mod.game_id) == serial and mod.enabled != enabled
         }
         if states:
             self.enabled_requested.emit(states, f"Game {serial} — all installed content types", True)
@@ -1366,7 +1375,7 @@ class LibraryPanel(BasePanel):
             return {}
         return {
             "path": path,
-            "serial": serial.upper(),
+            "serial": _serial_key(serial),
             "title": title,
         }
 
@@ -1382,7 +1391,7 @@ class LibraryPanel(BasePanel):
             return
 
         target_path = str(selected.get("path", "") or "")
-        target_serial = str(selected.get("serial", "") or "").upper()
+        target_serial = _serial_key(selected.get("serial", ""))
         if not target_path and not target_serial:
             return
 
@@ -1398,7 +1407,7 @@ class LibraryPanel(BasePanel):
             if game is None:
                 continue
             game_path = str(getattr(game, "path", "") or "")
-            game_serial = str(getattr(game, "serial", "") or "").upper()
+            game_serial = _serial_key(getattr(game, "serial", ""))
             if target_path and game_path == target_path:
                 if card not in self._shown_cards:
                     return
@@ -1547,13 +1556,13 @@ class LibraryPanel(BasePanel):
         mods_by_serial: dict[str, int] = {}
         for m in all_mods:
             if m.game_id:
-                key = m.game_id.upper()
+                key = _serial_key(m.game_id)
                 mods_by_serial[key] = mods_by_serial.get(key, 0) + 1
 
         # Track which serials are covered by library files
         library_serials: set[str] = set()
         for game in games:
-            serial_key = (game.serial or "").upper()
+            serial_key = _serial_key(game.serial)
             mod_count = mods_by_serial.get(serial_key, 0)
             card = _GameCard(game, mod_count, config=self.config)
             card.clicked.connect(self._on_game_clicked)
@@ -1574,7 +1583,7 @@ class LibraryPanel(BasePanel):
         self._list_layout.addStretch()
 
         total = len(games) + len(db_only_games)
-        games_with_mods = sum(1 for g in games if mods_by_serial.get((g.serial or "").upper(), 0) > 0)
+        games_with_mods = sum(1 for g in games if mods_by_serial.get(_serial_key(g.serial), 0) > 0)
         games_with_mods += len(db_only_games)
         self._count_lbl.setText(
             f"Library games: {total} total  •  {games_with_mods} with installed mods"
@@ -1727,7 +1736,7 @@ class LibraryPanel(BasePanel):
             serial_counts = {}
             for m in all_mods:
                 if m.game_id:
-                    key = m.game_id.upper()
+                    key = _serial_key(m.game_id)
                     serial_counts[key] = serial_counts.get(key, 0) + 1
 
         result: list[tuple[GameEntry, int]] = []
