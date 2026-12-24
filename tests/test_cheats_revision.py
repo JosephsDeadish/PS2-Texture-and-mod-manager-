@@ -19,6 +19,11 @@ class TestCheatRevisionSelection(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def setUp(self):
+        save_config = patch("src.ui.cheats_panel.save_config")
+        save_config.start()
+        self.addCleanup(save_config.stop)
+
     def test_scan_reports_inaccessible_directory(self):
         with tempfile.TemporaryDirectory() as temporary:
             missing = str(Path(temporary) / "missing")

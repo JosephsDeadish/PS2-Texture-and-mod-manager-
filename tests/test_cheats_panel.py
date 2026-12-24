@@ -54,6 +54,11 @@ class TestCheatsPanel(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def setUp(self):
+        save_config = patch("src.ui.cheats_panel.save_config")
+        save_config.start()
+        self.addCleanup(save_config.stop)
+
     def test_external_pnach_is_inspectable_and_layout_compacts(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "SLUS-20062_F0A235B4.pnach"
@@ -447,6 +452,21 @@ class TestCheatsPanel(unittest.TestCase):
                     panel.manager.set_enabled_many.assert_called_once_with(
                         {"money": True, "health": False}, config,
                     )
+
+                    panel._search.clear()
+                    selection = panel._table.selectionModel()
+                    selection.clearSelection()
+                    for row in range(panel._table.rowCount()):
+                        identity = panel._table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+                        if identity in {"health", "money"}:
+                            selection.select(
+                                panel._table.model().index(row, 0),
+                                QItemSelectionModel.SelectionFlag.Select
+                                | QItemSelectionModel.SelectionFlag.Rows,
+                            )
+                    panel._clear_selected_exclusive()
+                    self.assertEqual(mods[0].mutually_exclusive_with, [])
+                    self.assertEqual(mods[1].mutually_exclusive_with, [])
 
                     panel._state_filter.setCurrentText("Disabled")
                     panel._finding_filter.setCurrentText("Any findings")

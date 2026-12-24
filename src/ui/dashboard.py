@@ -4,6 +4,7 @@ import logging
 import time
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
+    QBoxLayout,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -29,26 +30,28 @@ class StatCard(QFrame):
     def __init__(self, icon: str, label: str, value: str, color: str = "#e94560"):
         super().__init__()
         self.setObjectName("card")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(4)
-        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(10)
 
         icon_lbl = QLabel(icon)
-        icon_lbl.setStyleSheet(f"font-size: 32px;")
+        icon_lbl.setStyleSheet("font-size: 22px;")
         icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_lbl.setFixedWidth(30)
         layout.addWidget(icon_lbl)
 
+        labels = QVBoxLayout()
+        labels.setSpacing(2)
         val_lbl = QLabel(value)
         val_lbl.setObjectName("val_lbl")
-        val_lbl.setStyleSheet(f"font-size: 28px; font-weight: bold; color: {color};")
-        val_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(val_lbl)
+        val_lbl.setStyleSheet(f"font-size: 23px; font-weight: bold; color: {color};")
+        labels.addWidget(val_lbl)
 
         lbl = QLabel(label)
-        lbl.setStyleSheet("color: #7070a0; font-size: 12px;")
-        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(lbl)
+        lbl.setStyleSheet("color: #9090b0; font-size: 11px;")
+        lbl.setWordWrap(True)
+        labels.addWidget(lbl)
+        layout.addLayout(labels, 1)
 
         self._val_lbl = val_lbl
 
@@ -86,6 +89,7 @@ class DashboardPanel(BasePanel):
         content.addWidget(sub)
 
         actions = QGridLayout()
+        actions.setSpacing(8)
         for i, (label, action, tip) in enumerate((
             ("🌐 Discover Mods", "discover", "Browse the community catalogue"),
             ("➕ Import Textures", "import_textures", "Choose a texture pack to import"),
@@ -93,7 +97,9 @@ class DashboardPanel(BasePanel):
             ("📥 Downloads / History", "downloads", "View running downloads and previous installs"),
         )):
             button = QPushButton(label)
+            button.setAccessibleName(label)
             button.setToolTip(tip)
+            button.setMinimumHeight(38)
             button.clicked.connect(lambda _checked=False, action=action: self.action_requested.emit(action))
             actions.addWidget(button, i // 2, i % 2)
         content.addLayout(actions)
@@ -101,7 +107,7 @@ class DashboardPanel(BasePanel):
         # ---- Stats row ----
         stats_row = QGridLayout()
         stats_row.setContentsMargins(0, 0, 0, 0)
-        stats_row.setSpacing(12)
+        stats_row.setSpacing(8)
 
         all_mods = self.db.all()
         enabled_mods = [m for m in all_mods if m.enabled]
@@ -136,7 +142,7 @@ class DashboardPanel(BasePanel):
             self._card_texture, self._card_pnach,
             self._card_saves, self._card_conflicts,
         )):
-            card.setMinimumWidth(130)
+            card.setMinimumWidth(0)
             stats_row.addWidget(card, i // 3, i % 3)
 
         content.addLayout(stats_row)
@@ -169,6 +175,8 @@ class DashboardPanel(BasePanel):
             content.addWidget(warn_frame)
 
         # ---- PCSX2 config status ----
+        self._summary_row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._summary_row.setSpacing(12)
         cfg_frame = QFrame()
         cfg_frame.setObjectName("card")
         cfg_layout = QVBoxLayout(cfg_frame)
@@ -176,7 +184,7 @@ class DashboardPanel(BasePanel):
         cfg_layout.setSpacing(6)
 
         cfg_header = QHBoxLayout()
-        cfg_title = QLabel("⚙  PCSX2 Configuration")
+        cfg_title = QLabel("⚙  Setup status")
         cfg_title.setStyleSheet("font-weight: bold; color: #b0b0d0; font-size: 14px;")
         cfg_header.addWidget(cfg_title, 1)
         settings_btn = QPushButton("⚙ Open Settings")
@@ -194,7 +202,9 @@ class DashboardPanel(BasePanel):
 
         for key, val in paths.items():
             row = QHBoxLayout()
-            row.addWidget(QLabel(f"{key}:"))
+            path_label = QLabel(f"{key}:")
+            path_label.setMinimumWidth(92)
+            row.addWidget(path_label)
             status = "✅" if val else "❌ Not configured"
             disp = QLabel(f"{status}  {val}" if val else status)
             disp.setStyleSheet(
@@ -204,77 +214,80 @@ class DashboardPanel(BasePanel):
             row.addWidget(disp, 1)
             cfg_layout.addLayout(row)
 
-        content.addWidget(cfg_frame)
+        self._summary_row.addWidget(cfg_frame, 1)
 
         # ---- Recently Added ----
         recent_all = sorted(self.db.all(), key=lambda m: getattr(m, "installed_at", 0), reverse=True)
         recent = recent_all[:6]
-        if recent:
-            recent_frame = QFrame()
-            recent_frame.setObjectName("card")
-            recent_layout = QVBoxLayout(recent_frame)
-            recent_layout.setContentsMargins(16, 12, 16, 12)
-            recent_layout.setSpacing(6)
+        recent_frame = QFrame()
+        recent_frame.setObjectName("card")
+        recent_layout = QVBoxLayout(recent_frame)
+        recent_layout.setContentsMargins(16, 12, 16, 12)
+        recent_layout.setSpacing(6)
 
-            recent_title = QLabel("🕐  Recently Added")
-            recent_title.setStyleSheet("font-weight: bold; color: #b0b0d0; font-size: 14px;")
-            recent_layout.addWidget(recent_title)
+        recent_title = QLabel("🕐  Recently Added")
+        recent_title.setStyleSheet("font-weight: bold; color: #b0b0d0; font-size: 14px;")
+        recent_layout.addWidget(recent_title)
 
-            _type_icons = {
-                "texture_pack": "🎨",
-                "pnach": "🔧",
-                "cover_art": "🖼️",
-                "save_file": "💾",
-                "cheat": "⚡",
-            }
+        _type_icons = {
+            "texture_pack": "🎨",
+            "pnach": "🔧",
+            "cover_art": "🖼️",
+            "save_file": "💾",
+            "cheat": "⚡",
+        }
 
-            for mod in recent:
-                row = QHBoxLayout()
-                type_icon = _type_icons.get(mod.mod_type.value, "📦")
-                icon_lbl = QLabel(type_icon)
-                icon_lbl.setFixedWidth(24)
-                icon_lbl.setStyleSheet("font-size: 14px;")
-                row.addWidget(icon_lbl)
+        for mod in recent:
+            row = QHBoxLayout()
+            type_icon = _type_icons.get(mod.mod_type.value, "📦")
+            icon_lbl = QLabel(type_icon)
+            icon_lbl.setFixedWidth(24)
+            icon_lbl.setStyleSheet("font-size: 14px;")
+            row.addWidget(icon_lbl)
 
-                name_lbl = QLabel(mod.name)
-                name_lbl.setStyleSheet("color: #d0d0e8; font-size: 12px;")
-                name_lbl.setWordWrap(True)
-                row.addWidget(name_lbl, 1)
+            name_lbl = QLabel(mod.name)
+            name_lbl.setStyleSheet("color: #d0d0e8; font-size: 12px;")
+            name_lbl.setWordWrap(True)
+            row.addWidget(name_lbl, 1)
 
-                if mod.author and mod.author != "Unknown":
-                    auth_lbl = QLabel(f"by {mod.author}")
-                    auth_lbl.setStyleSheet("color: #7070a0; font-size: 11px;")
-                    row.addWidget(auth_lbl)
+            if mod.author and mod.author != "Unknown":
+                auth_lbl = QLabel(f"by {mod.author}")
+                auth_lbl.setStyleSheet("color: #7070a0; font-size: 11px;")
+                row.addWidget(auth_lbl)
 
-                ts = getattr(mod, "installed_at", 0)
-                if ts:
-                    from datetime import datetime
-                    try:
-                        dt = datetime.fromtimestamp(ts)
-                        time_str = dt.strftime("%b %d, %H:%M")
-                    except Exception as exc:
-                        logger.warning("Failed to format recent activity timestamp for %s: %s", mod.id, exc)
-                        time_str = ""
-                    if time_str:
-                        time_lbl = QLabel(time_str)
-                        time_lbl.setStyleSheet("color: #50507a; font-size: 10px;")
-                        row.addWidget(time_lbl)
+            ts = getattr(mod, "installed_at", 0)
+            if ts:
+                from datetime import datetime
+                try:
+                    dt = datetime.fromtimestamp(ts)
+                    time_str = dt.strftime("%b %d, %H:%M")
+                except Exception as exc:
+                    logger.warning("Failed to format recent activity timestamp for %s: %s", mod.id, exc)
+                    time_str = ""
+                if time_str:
+                    time_lbl = QLabel(time_str)
+                    time_lbl.setStyleSheet("color: #50507a; font-size: 10px;")
+                    row.addWidget(time_lbl)
 
-                enabled_dot = QLabel("●" if mod.enabled else "○")
-                enabled_dot.setStyleSheet(
-                    "color: #22c870; font-size: 10px;" if mod.enabled else "color: #555570; font-size: 10px;"
-                )
-                enabled_dot.setToolTip("Enabled" if mod.enabled else "Disabled")
-                row.addWidget(enabled_dot)
+            enabled_dot = QLabel("●" if mod.enabled else "○")
+            enabled_dot.setStyleSheet(
+                "color: #22c870; font-size: 10px;" if mod.enabled else "color: #555570; font-size: 10px;"
+            )
+            enabled_dot.setToolTip("Enabled" if mod.enabled else "Disabled")
+            row.addWidget(enabled_dot)
 
-                recent_layout.addLayout(row)
+            recent_layout.addLayout(row)
 
-            content.addWidget(recent_frame)
-        else:
-            empty = QLabel("No mods installed yet. Discover a pack or use Import Textures to get started.")
+        if not recent:
+            empty = QLabel(
+                "No mods installed yet. Discover a pack or use Import Textures to get started."
+            )
             empty.setWordWrap(True)
             empty.setStyleSheet("color: #9090b0; font-size: 12px; padding: 8px;")
-            content.addWidget(empty)
+            recent_layout.addWidget(empty)
+
+        self._summary_row.addWidget(recent_frame, 1)
+        content.addLayout(self._summary_row)
 
         # ---- Patreon / About banner ----
         about_frame = QFrame()
@@ -315,6 +328,19 @@ class DashboardPanel(BasePanel):
         content.addStretch()
         scroll.setWidget(container)
         self._content_layout.addWidget(scroll)
+        self._update_summary_layout()
+
+    def _update_summary_layout(self):
+        if hasattr(self, "_summary_row"):
+            direction = (
+                QBoxLayout.Direction.TopToBottom
+                if self.width() < 960 else QBoxLayout.Direction.LeftToRight
+            )
+            self._summary_row.setDirection(direction)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_summary_layout()
 
     def refresh(self):
         """Rebuild the dashboard with fresh data."""

@@ -14090,11 +14090,13 @@ class TestDashboardWorkflows(unittest.TestCase):
         stat = MagicMock()
         with patch.multiple(
             dashboard, QScrollArea=MagicMock(), QWidget=MagicMock(), QFrame=MagicMock(),
-            QVBoxLayout=MagicMock(), QHBoxLayout=MagicMock(), QGridLayout=grid,
+            QVBoxLayout=MagicMock(), QHBoxLayout=MagicMock(), QBoxLayout=MagicMock(),
+            QGridLayout=grid,
             QLabel=MagicMock(), QPushButton=MagicMock(side_effect=make_button),
             StatCard=stat, ModManager=MagicMock(),
         ):
             dashboard.ModManager.return_value.detect_conflicts.return_value = []
+            panel.width.return_value = 1280
             dashboard.DashboardPanel._build(panel)
         routes = {
             "🌐 Discover Mods": "discover", "➕ Import Textures": "import_textures",

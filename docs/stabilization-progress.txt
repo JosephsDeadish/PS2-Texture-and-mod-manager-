@@ -2185,3 +2185,59 @@ column/layout settings, and testing more failure cases. Live official patch
 retrieval, actual user-library population, bulk-cover downloads, Windows
 packaging/installation including Pillow, and PCSX2 emulator runtime remain
 unverified. Do not proceed to the next roadmap phase yet.
+
+2026-12-24 Cheats completion and Dashboard redesign tranche
+------------------------------------------------------------
+Completed the locally implementable Cheats & Patches workspace requirements.
+Search now covers managed and external cheat name, description, category,
+source/author, serial, CRC, location, and diagnostics. Added installed,
+available, enabled, disabled, compatible, incompatible, and unknown
+compatibility filters, plus supported conflict/warning filters. Installed
+means a database record marked installed or a detected external PCSX2 file;
+available means a record marked not installed. Compatibility filters require
+an explicit selected game/revision CRC and never infer identity from names.
+
+Added persisted, reciprocal user-defined mutual-exclusion relationships to
+ModInfo and explicit controls for marking or clearing selected structured
+cheats as alternatives. Enabling an already-active alternative requires
+confirmation to switch; selecting multiple mutually exclusive variants for
+activation is rejected. No relationship is inferred from names or code
+similarity. Search, filters, selected game/revision, and splitter sizes persist
+through the existing config UI-state bucket.
+
+Focused Qt acceptance tests exercise executable revision selection, individual
+checkbox activation and actual deployed PNACH lines, distinct Health/Money
+profile selections and switching, reloading the database/profile manager,
+failed switching after an external edit while retaining all external text,
+and malformed collection rejection before installation. This used temporary
+fixtures and in-process object recreation; it is not acceptance against a real
+user library or a separate full application launch. Focused Cheats/profile,
+Dashboard, and navigation tests: 25 passed.
+
+Final Cheats workspace screenshots were captured with synthetic data, a
+selected record, and the dark theme; compact mode hides lower-priority columns
+and keeps selection/details accessible:
+Large: https://github.com/user-attachments/assets/850e3d9f-fabd-455f-8574-ac598e0601ca
+Compact: https://github.com/user-attachments/assets/3cd82a56-6d57-4a9c-aaff-34a7e191b1c2
+
+The Dashboard is the first remaining UI-redesign step: statistic cards are
+more compact, setup status and recent activity share an adaptive two-column
+workspace that stacks at narrower widths, and existing navigation actions and
+the Support Creator Patreon link remain available. Synthetic screenshots:
+Large: https://github.com/user-attachments/assets/ba498701-4030-4647-87a5-3ccf563c659f
+Compact: https://github.com/user-attachments/assets/76c7a7ba-a260-4b77-a120-fda34ebf2d17
+
+Remaining roadmap: Discover/Browse, Downloads, Memory Cards & Saves, and
+Settings/Recovery Center redesigns are still pending. Automatic download
+installation/retries/concurrency/queues/speed and ETA, texture database
+interoperability/metadata-aware conflict management, and comprehensive Windows
+acceptance are not implemented in this tranche. Live official patch retrieval,
+real user-library population/restart verification, live bulk-cover downloads,
+Windows packaging/Pillow compatibility, and PCSX2 runtime remain environmental
+acceptance blockers. Full regression, CodeQL for the Dashboard follow-up, and
+the final changed-file secret scan were initially pending. After the final code
+changes, full discovery ran 4,758 tests in 169.509 seconds: all passed, 5
+skipped. A preceding focused run passed 27 Cheats/profile/Dashboard/navigation
+tests; `py_compile` and `git diff --check` passed. Full-suite output includes
+expected injected failure/permission diagnostics. The final secret scan and
+CodeQL run for the Dashboard follow-up are recorded after commit.

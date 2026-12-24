@@ -960,6 +960,7 @@ class CheatsPanel(BasePanel):
             return
         selected_ids = {mod.id for mod in selected}
         changed = []
+        previous = {}
         for mod in self._managed_by_id.values():
             links = list(getattr(mod, "mutually_exclusive_with", []))
             filtered = [
@@ -967,10 +968,24 @@ class CheatsPanel(BasePanel):
                 if not (mod.id in selected_ids and other_id in selected_ids)
             ]
             if filtered != links:
+                previous[mod.id] = links
                 mod.mutually_exclusive_with = filtered
                 changed.append(mod)
-        for mod in changed:
-            self.db_update(mod)
+        try:
+            for mod in changed:
+                self.db_update(mod)
+        except Exception as exc:
+            for mod in changed:
+                mod.mutually_exclusive_with = previous[mod.id]
+                try:
+                    self.db_update(mod)
+                except Exception:
+                    logger.exception(
+                        "Could not restore alternative relationships for %s", mod.id,
+                    )
+            QMessageBox.warning(self, "Could not clear variant relationships", str(exc))
+            self.refresh()
+            return
         self.refresh()
         self.status_message.emit("Cleared explicit relationships among the selected cheats.")
 
