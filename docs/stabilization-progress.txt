@@ -2098,9 +2098,18 @@ Verification:
   Compact: https://github.com/user-attachments/assets/fcb7d74a-3cc6-4bd9-a2d9-b92223950635
   Large: https://github.com/user-attachments/assets/d30e5dfe-5c35-4efd-b524-51dbe186e5dc
 - Profile-switch interaction, external edit detection workflow,
-  malformed-collection rollback, full test suite, Windows package, and emulator
-  runtime verification were not performed in this tranche. CodeQL and final
-  secret scanning are pending.
+  malformed-collection rollback, Windows package, and emulator runtime
+  verification were not performed in this tranche.
+
+Final verification update:
+- Full suite: `QT_QPA_PLATFORM=offscreen LD_LIBRARY_PATH=/tmp/qt-runtime/root/usr/lib/x86_64-linux-gnu python -m unittest discover -s tests -q`
+  ran 4,737 tests; 9 skipped and 3 errored because the environment lacks the
+  repository-declared Pillow dependency. All three errors are
+  `ModuleNotFoundError: No module named 'PIL'` in cover-art tests; the focused
+  PNACH, profile, and deployment tests passed.
+- Secret scan: no secrets detected in the changed parser, workspace, tests,
+  or stabilization notes.
+- CodeQL remains to be run after committing this status update.
 
 Implementation commits for this tranche: `0db2e43`, `0009138`.
 The Cheats & Patches phase remains incomplete. Dedicated workspace polish,
