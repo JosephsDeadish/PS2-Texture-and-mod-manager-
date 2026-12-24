@@ -1975,5 +1975,38 @@ Not complete:
 - The official index has no new persistent offline cache in this tranche.
   Live application retrieval is unverified due HTTP 403; licensing remains
   unverified. No Windows GUI, packaged executable, restart persistence,
-  external-modification, deployment-recovery, full regression, secret-scan or
-  post-change CodeQL result is claimed here.
+  external-modification, or emulator runtime verification is claimed here.
+
+2026-12-24 Follow-up: managed official patch installation
+----------------------------------------------------------
+Updated the official PCSX2 patch install flow to prepare the downloaded PNACH
+under configured Mod Storage, register it in the mod database, and deploy it
+through `ModManager.deploy_mod` from the application-owned UI-thread result
+relay. This keeps live-file writes inside the existing ownership and
+transaction/recovery path instead of writing directly to the configured
+cheats directory. A failed stage leaves any existing live PNACH untouched;
+registration or deployment failures retain the prepared copy and are reported
+as needing attention, with failed history status rather than a false success.
+The browser distinguishes deployed patches from retained-but-not-deployed
+patches for the current dialog session.
+
+Verification:
+- Focused parser/scanner/fetcher/browser, real-Qt workspace, navigation, and
+  Pillow-dependent regression tests: 76 passed.
+- `compileall` for changed Python modules and `git diff --check` passed.
+- Full suite: `QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests
+  -q` ran 4,730 tests; 9 skipped, 12 errors and 1 failure remain, all in
+  `TestDownloadsPanelHistoryHandling`. The errors are Qt test doubles created
+  without `DownloadsPanel` initialization; the remaining assertion expects a
+  history retry button enabled after the same test’s failed review flow. These
+  are outside this Cheats & Patches tranche; no PNACH/workspace tests failed.
+- Secret scan of the final test-fixture changes found no secrets. CodeQL is
+  pending after this documentation update.
+- Official-source structure was verified through GitHub MCP, but application
+  HTTP retrieval still returned 403. Existing screenshots use synthetic files;
+  no Windows package or emulator runtime verification was performed.
+
+Commits for this tranche: `383986a` (PNACH discovery), `760bf88` (syntax
+preservation), `a86330f` (Cheats workspace), `84a05c2` (managed patch
+deployment), `05e9f30` (deployment status), and `HEAD` (verification fixture
+updates).
