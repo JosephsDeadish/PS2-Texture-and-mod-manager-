@@ -1655,3 +1655,11 @@ screenshots could not be opened from this environment; they have not been
 visually inspected. Title-first display across the application, cover
 population, cheats/patches, shared styling and the requested workspace
 redesign remain outstanding. No packaged Windows build was verified.
+
+Verification on Linux: 91 focused scanner and library tests passed; full
+unittest discovery passed 4,710 tests with 5 skipped; and the eight existing
+CI widget suites passed in separate offscreen Qt processes. CodeQL reported
+zero Python and Actions alerts. Secret scans found no secrets. Hosted CI run
+51477856712 and Windows build 51477856640 for intermediate commit 2bdbf82
+were action_required with no jobs. Approval is still needed for a build of
+the latest commit; no new downloadable Windows artifact is available.
