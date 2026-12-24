@@ -16142,6 +16142,7 @@ class TestLibraryPanelStatePersistence(unittest.TestCase):
         panel._library_scan_error = ""
         panel._scan_generation = 0
         panel._scan_requested_path = None
+        panel._scan_requested_cache_path = ""
         panel._scan_active = None
         panel._scan_pending = None
         panel._rendered_library_path = None
@@ -16552,6 +16553,24 @@ class TestLibraryPanelStatePersistence(unittest.TestCase):
             panel._populate()
         self.assertEqual([card.game for card in panel._shown_cards], [originals[0].game])
         self.assertEqual([card.mod_count for card in panel._cards], [1, 0])
+
+    def test_scanned_identity_reconciles_tracked_serial_but_keeps_unknown(self):
+        module = self._import_library_panel()
+        panel = self._new_scan_panel(module=module)
+        verified = module.GameEntry(
+            "/games/Dark Cloud 2.chd", "Dark Cloud 2.chd", "SCUS-97213",
+            "Dark Cloud 2", identity_source="PCSX2 game cache",
+        )
+        unknown = module.GameEntry("/games/Unknown.chd", "Unknown.chd", "", "")
+        panel._scan_requested_path = "/games"
+        panel._library_scan_cache_path = "/games"
+        panel._library_scan_cache = [verified, unknown]
+        panel.db.all.return_value = [MagicMock(game_id="SCUS-97213")]
+        with patch.object(module, "_GameCard", side_effect=lambda game, count, **kwargs: MagicMock(game=game, mod_count=count)):
+            panel._populate()
+        self.assertEqual([card.game for card in panel._cards], [verified, unknown])
+        self.assertEqual([card.mod_count for card in panel._cards], [1, 0])
+        self.assertIn("1 unidentified", panel._count_lbl.setText.call_args.args[0])
 
     def test_all_mods_filter_state_round_trip(self):
         library_panel = self._import_library_panel()
@@ -17078,7 +17097,7 @@ class TestLibraryPanelStatePersistence(unittest.TestCase):
                 worker = thread.call_args.kwargs["target"]
                 with self.assertLogs("src.ui.library_panel", level="WARNING") as logs:
                     worker()
-            scan.assert_called_once_with("/games", strict=True)
+            scan.assert_called_once_with("/games", recursive=True, strict=True, pcsx2_cache_path="")
             args = relay.return_value.finished.emit.call_args.args
             self.assertEqual(args[1:], ("/games", [], "boom"))
             panel._on_library_scan_finished(*args)
@@ -17302,10 +17321,10 @@ class TestLibraryPanelStatePersistence(unittest.TestCase):
                 panel._scan_library("/games")
                 worker = thread.call_args.kwargs["target"]
                 closure = inspect.getclosurevars(worker).nonlocals
-                self.assertEqual(set(closure), {"result", "generation", "path"})
+                self.assertEqual(set(closure), {"result", "generation", "path", "cache_path"})
                 self.assertNotIn(panel, closure.values())
                 worker()
-        scan.assert_called_once_with("/games", strict=True)
+        scan.assert_called_once_with("/games", recursive=True, strict=True, pcsx2_cache_path="")
         relay.return_value.finished.connect.assert_called_once_with(panel._on_library_scan_finished)
         relay.return_value.finished.emit.assert_called_once_with(panel._scan_generation, "/games", ["disc"], "")
         relay.return_value.deleteLater.assert_called_once()

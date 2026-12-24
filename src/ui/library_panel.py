@@ -103,6 +103,11 @@ def _save_library_config(config: AppConfig, context: str) -> None:
         logger.warning("Could not save library panel config after %s: %s", context, exc)
 
 
+def _pcsx2_game_cache_path(config: AppConfig) -> str:
+    root = getattr(config, "pcsx2_path", "") or ""
+    return str(Path(root) / "cache" / "gamelist.cache") if root else ""
+
+
 def _game_matches_search(game: GameEntry, terms: list[tuple[str, str]]) -> bool:
     if not terms:
         return True
@@ -574,7 +579,11 @@ class _GameCard(QFrame):
 
         name_lbl = QLabel(game.title or game.filename)
         name_lbl.setTextFormat(Qt.TextFormat.PlainText)
-        name_lbl.setToolTip(game.path or "Tracked game with installed mods; no disc image found")
+        tooltip = game.path or "Tracked game with installed mods; no disc image found"
+        identity_source = getattr(game, "identity_source", "")
+        if identity_source:
+            tooltip += "\n" + identity_source
+        name_lbl.setToolTip(tooltip)
         name_lbl.setStyleSheet("font-weight: bold; color: #d0d0f0; font-size: 13px;")
         name_lbl.setWordWrap(True)  # issue #32: wrap long game names instead of horizontal scroll
         name_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -582,6 +591,8 @@ class _GameCard(QFrame):
         sub_parts = []
         if game.serial:
             sub_parts.append(game.serial)
+        elif game.path:
+            sub_parts.append("Unidentified disc")
         if game.region:
             sub_parts.append(game.region)
         sub_parts.append(game.disc_type if game.path else "No disc image")
@@ -927,6 +938,7 @@ class LibraryPanel(BasePanel):
         self._library_scan_error_path: Optional[str] = None
         self._scan_generation = 0
         self._scan_requested_path: Optional[str] = None
+        self._scan_requested_cache_path: Optional[str] = None
         self._scan_active = None
         self._scan_pending = None
         self._rendered_library_path: Optional[str] = None
@@ -1314,10 +1326,14 @@ class LibraryPanel(BasePanel):
                 prefix = "Scan failed"
             disc_count = sum(bool(card.game.path) for card in self._shown_cards)
             with_mods = sum(card.mod_count > 0 for card in self._shown_cards)
+            unidentified = sum(
+                bool(card.game.path) and not card.game.serial for card in self._shown_cards
+            )
             self._count_lbl.setText(
                 f"{prefix}: {len(self._shown_cards)}/{len(self._cards)} shown"
                 f" • {with_mods} with installed mods\n"
                 f"{disc_count} disc images • {len(self._shown_cards) - disc_count} tracked only"
+                + (f" • {unidentified} unidentified" if unidentified else "")
             )
 
     def _selected_game_state(self) -> dict:
@@ -1550,6 +1566,7 @@ class LibraryPanel(BasePanel):
     def _invalidate_library_scan_cache(self) -> None:
         self._scan_generation += 1
         self._scan_requested_path = None
+        self._scan_requested_cache_path = None
         self._scan_pending = None
         self._library_scan_cache_path = None
         self._library_scan_cache = []
@@ -1557,6 +1574,10 @@ class LibraryPanel(BasePanel):
         self._library_scan_error = ""
 
     def _scan_library(self, library_path: str) -> Optional[list[GameEntry]]:
+        cache_path = _pcsx2_game_cache_path(self.config)
+        if self.__dict__.get("_scan_requested_cache_path") != cache_path:
+            self._invalidate_library_scan_cache()
+            self._scan_requested_cache_path = cache_path
         if self._library_scan_cache_path == library_path:
             return list(self._library_scan_cache)
         if self._library_scan_error_path == library_path:
@@ -1575,6 +1596,7 @@ class LibraryPanel(BasePanel):
             return
         import threading
         generation, path = self._scan_pending
+        cache_path = self._scan_requested_cache_path
         self._scan_pending = None
         self._scan_active = (generation, path)
         # A worker owns the relay independently of panel lifetime.
@@ -1584,7 +1606,7 @@ class LibraryPanel(BasePanel):
         def run():
             games, error = [], ""
             try:
-                games = scan_library(path, strict=True)
+                games = scan_library(path, recursive=True, strict=True, pcsx2_cache_path=cache_path)
             except Exception as exc:
                 logger.warning("Could not scan game library folder %s: %s", path, exc)
                 error = str(exc) or type(exc).__name__
@@ -1607,7 +1629,10 @@ class LibraryPanel(BasePanel):
             return
         self._scan_active = None
         current_path = getattr(self.config, "game_library_path", "") or ""
-        if current_path != self._scan_requested_path:
+        if (
+            current_path != self._scan_requested_path
+            or _pcsx2_game_cache_path(self.config) != self._scan_requested_cache_path
+        ):
             self._invalidate_library_scan_cache()
             if current_path:
                 self._scan_library(current_path)

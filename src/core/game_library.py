@@ -32,6 +32,8 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -39,6 +41,71 @@ from typing import Dict, List, Optional
 from src.core.game_registry import detect_game_serial, serial_to_display
 
 log = logging.getLogger(__name__)
+
+# PCSX2 GameList.cpp gamelist.cache format, version 34.
+_PCSX2_CACHE_HEADER = (0x45434C47, 34)
+_CACHE_LIMIT = 64 * 1024 * 1024
+_CACHE_STRING_LIMIT = 64 * 1024
+_CACHE_SERIAL = re.compile(r"[A-Z]{4}-\d{5}\Z")
+
+
+def _cache_path_key(path: str) -> str:
+    return os.path.normcase(os.path.abspath(os.path.normpath(path)))
+
+
+def _load_pcsx2_game_cache(path: str) -> dict:
+    """Read supported PCSX2 cache records without modifying the emulator's cache."""
+    if not path:
+        return {}
+    try:
+        with open(path, "rb") as stream:
+            data = stream.read(_CACHE_LIMIT + 1)
+        if len(data) > _CACHE_LIMIT or len(data) < 8:
+            raise ValueError("invalid or oversized cache")
+        if struct.unpack_from("<II", data) != _PCSX2_CACHE_HEADER:
+            raise ValueError("unsupported PCSX2 game cache version")
+        position = 8
+        records = {}
+        ambiguous = set()
+
+        def read_string():
+            nonlocal position
+            if position + 4 > len(data):
+                raise ValueError("truncated string length")
+            length = struct.unpack_from("<I", data, position)[0]
+            position += 4
+            if length > _CACHE_STRING_LIMIT or position + length > len(data):
+                raise ValueError("invalid string length")
+            value = data[position:position + length].decode("utf-8")
+            position += length
+            return value
+
+        while position < len(data):
+            image_path, serial, title, _sort_title, english_title = (
+                read_string() for _ in range(5)
+            )
+            if position + 23 > len(data):
+                raise ValueError("truncated game record")
+            _kind, _region, _size, modified, crc, _rating = struct.unpack_from(
+                "<BBQQIB", data, position
+            )
+            position += 23
+            if not image_path or not os.path.isabs(image_path) or not _CACHE_SERIAL.fullmatch(serial):
+                continue
+            key = _cache_path_key(image_path)
+            value = (serial, title or english_title, modified, crc)
+            if key in records and records[key] != value:
+                ambiguous.add(key)
+            else:
+                records[key] = value
+        for key in ambiguous:
+            records.pop(key, None)
+        return records
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeError, ValueError, struct.error) as exc:
+        log.warning("Could not use PCSX2 game cache %s: %s", path, exc)
+        return {}
 
 # Lazy-loaded serial database singleton used to resolve CRCs for each
 # detected game serial.  Imported here to avoid a circular import at module
@@ -97,6 +164,9 @@ class GameEntry:
     #: An empty list means the serial was not found in the DB or no CRCs
     #: are recorded for this game.
     crcs: List[str] = field(default_factory=list)
+
+    #: Source of the serial, or an explanation when identity is unavailable.
+    identity_source: str = ""
 
     @property
     def display_name(self) -> str:
@@ -158,6 +228,7 @@ def scan_library(
     *,
     recursive: bool = False,
     strict: bool = False,
+    pcsx2_cache_path: str = "",
 ) -> List[GameEntry]:
     """Scan *directory* for PS2 disc image files and return a list of
     :class:`GameEntry` objects sorted by display name.
@@ -188,6 +259,7 @@ def scan_library(
 
     entries: List[GameEntry] = []
     seen_paths: set = set()
+    cached_games = _load_pcsx2_game_cache(pcsx2_cache_path)
 
     def _walk_with_errors(root_dir: str):
         def _onerror(exc: OSError) -> None:
@@ -210,15 +282,31 @@ def scan_library(
             seen_paths.add(full)
 
             try:
-                serial = detect_game_serial(fname)
+                image_stat = Path(full).stat()
+                size = image_stat.st_size
+            except OSError as exc:
+                log.warning("Could not determine file size for %s: %s", full, exc)
+                image_stat = None
+                size = 0
+
+            cache_entry = cached_games.get(_cache_path_key(full))
+            cached = cache_entry if (
+                cache_entry and image_stat and cache_entry[2] == int(image_stat.st_mtime)
+            ) else None
+            try:
+                serial = cached[0] if cached else detect_game_serial(fname)
                 if not serial:
-                    # Try detecting from the full path (e.g. if folder name contains serial)
                     serial = detect_game_serial(full)
             except Exception as exc:
                 log.warning("Failed to detect game serial for %s: %s", full, exc)
                 serial = ""
 
-            title = ""
+            identity_source = (
+                "PCSX2 game cache" if cached else
+                "Filename or directory" if serial else
+                "Unidentified: PCSX2 cache has no current identity for this image."
+            )
+            title = cached[1] if cached else ""
             crcs: List[str] = []
             if serial:
                 try:
@@ -235,12 +323,6 @@ def scan_library(
                     log.warning("Failed to resolve CRCs for %s (%s): %s", serial, full, exc)
                     crcs = []
 
-            try:
-                size = Path(full).stat().st_size
-            except OSError as exc:
-                log.warning("Could not determine file size for %s: %s", full, exc)
-                size = 0
-
             entries.append(GameEntry(
                 path=full,
                 filename=fname,
@@ -248,6 +330,7 @@ def scan_library(
                 title=title,
                 size_bytes=size,
                 crcs=crcs,
+                identity_source=identity_source,
             ))
 
     entries.sort(key=lambda e: e.display_name.lower())
