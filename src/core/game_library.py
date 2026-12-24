@@ -53,6 +53,12 @@ def _cache_path_key(path: str) -> str:
     return os.path.normcase(os.path.abspath(os.path.normpath(path)))
 
 
+def pcsx2_game_cache_path(pcsx2_root: str) -> str:
+    """Return the supported PCSX2 game-list cache path for a configured root."""
+    root = str(pcsx2_root or "").strip()
+    return str(Path(root) / "cache" / "gamelist.cache") if root else ""
+
+
 def _load_pcsx2_game_cache(path: str) -> dict:
     """Read supported PCSX2 cache records without modifying the emulator's cache."""
     if not path:
@@ -306,7 +312,7 @@ def scan_library(
                 "Filename or directory" if serial else
                 "Unidentified: PCSX2 cache has no current identity for this image."
             )
-            title = cached[1] if cached else ""
+            title = cached[1].strip() if cached and isinstance(cached[1], str) else ""
             crcs: List[str] = []
             if serial:
                 try:
@@ -315,7 +321,7 @@ def scan_library(
                     log.warning("Failed to resolve game title for %s: %s", serial, exc)
                     display = serial
                 # serial_to_display returns "SERIAL — Title" or just "SERIAL"
-                if " — " in display:
+                if not title and " — " in display:
                     title = display.split(" — ", 1)[1]
                 try:
                     crcs = _get_sdb().crcs_for_serial(serial)

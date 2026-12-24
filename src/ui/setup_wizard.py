@@ -381,9 +381,10 @@ class SetupWizard(QDialog):
         if self._game_lib_scan_active is not None or self._game_lib_scan_pending is None:
             return
         import threading
-        from src.core.game_library import scan_library
+        from src.core.game_library import pcsx2_game_cache_path, scan_library
 
         generation, path = self._game_lib_scan_pending
+        cache_path = pcsx2_game_cache_path(self._pcsx2_chooser.get_path())
         self._game_lib_scan_pending = None
         self._game_lib_scan_active = (generation, path)
         self._game_lib_scan_btn.setEnabled(False)
@@ -394,7 +395,7 @@ class SetupWizard(QDialog):
         def run():
             games, error = [], ""
             try:
-                games = scan_library(path, strict=True)
+                games = scan_library(path, strict=True, pcsx2_cache_path=cache_path)
             except Exception as exc:
                 logger.warning("Could not scan game library during setup: %s", exc)
                 error = "missing_folder" if isinstance(exc, FileNotFoundError) else (

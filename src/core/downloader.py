@@ -438,6 +438,50 @@ def fetch_gametdb_art(game_id: str, dest_dir: str, region: str = "EN") -> Option
         return None
 
 
+def xlenore_ps2_cover_url(game_id: str) -> str:
+    """Return xlenore/ps2-covers' documented default cover URL for a PS2 serial."""
+    serial = normalize_cover_serial(game_id)
+    if not serial:
+        return ""
+    return (
+        "https://raw.githubusercontent.com/xlenore/ps2-covers/main/"
+        f"covers/default/{serial}.jpg"
+    )
+
+
+def fetch_xlenore_cover_art(game_id: str, dest_dir: str) -> Optional[str]:
+    """Fetch a default PS2 cover from the documented xlenore collection URL."""
+    serial = normalize_cover_serial(game_id)
+    url = xlenore_ps2_cover_url(serial)
+    if not serial or not url:
+        return None
+    try:
+        directory = Path(dest_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        destination = directory / f"{serial}.jpg"
+        with tempfile.TemporaryDirectory(prefix=".ps2mm_cover_", dir=directory) as staging:
+            staged = Path(staging) / f"{serial}.jpg"
+            download_file(url, str(staged), timeout=15)
+            from PIL import Image
+            with Image.open(staged) as image:
+                if image.format != "JPEG":
+                    raise DownloadError("The xlenore cover response was not a JPEG image.")
+                image.verify()
+            os.replace(staged, destination)
+        return str(destination)
+    except Exception as exc:
+        logger.warning("Failed to fetch xlenore cover art for %s: %s", serial, exc)
+        return None
+
+
+def fetch_cover_art(game_id: str, dest_dir: str, region: str = "EN") -> Optional[str]:
+    """Try GameTDB first, then xlenore's documented default-cover collection."""
+    result = fetch_gametdb_art(game_id, dest_dir, region)
+    if result:
+        return result
+    return fetch_xlenore_cover_art(game_id, dest_dir)
+
+
 def gametdb_cover_url(serial: str) -> str:
     """Return the GameTDB PS2 cover-art URL for *serial*.
 

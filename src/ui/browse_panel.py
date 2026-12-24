@@ -910,7 +910,7 @@ class _CoverDownloadResult(QObject):
 
 def _run_cover_job(result, request_id, operation, values, stop):
     """Perform cover I/O without retaining any dialog or widget."""
-    from src.core.downloader import fetch_gametdb_art, normalize_cover_serial
+    from src.core.downloader import fetch_cover_art, normalize_cover_serial
 
     payload = None
     error = ""
@@ -920,14 +920,17 @@ def _run_cover_job(result, request_id, operation, values, stop):
             from src.core.game_registry import lookup_game_title
             seen = set()
             payload = []
-            for game in scan_library(values["library"], strict=True):
+            for game in scan_library(
+                values["library"], strict=True,
+                pcsx2_cache_path=values.get("pcsx2_cache_path", ""),
+            ):
                 serial = normalize_cover_serial(game.serial or "")
                 if serial and serial not in seen:
                     seen.add(serial)
                     payload.append((serial, game.title or lookup_game_title(serial) or serial))
             payload.sort(key=lambda item: (item[1].casefold(), item[0]))
         elif operation == "single":
-            payload = fetch_gametdb_art(values["serial"], values["destination"], values["region"])
+            payload = fetch_cover_art(values["serial"], values["destination"], values["region"])
         else:
             ok = skipped = failed = 0
             remaining = []
@@ -941,7 +944,7 @@ def _run_cover_job(result, request_id, operation, values, stop):
                     if values["skip_existing"] and (Path(values["destination"]) / f"{serial}.jpg").is_file():
                         skipped += 1
                         outcome = "skipped, exists"
-                    elif fetch_gametdb_art(serial, values["destination"], values["region"]):
+                    elif fetch_cover_art(serial, values["destination"], values["region"]):
                         ok += 1
                         outcome = "downloaded"
                     else:
@@ -1366,7 +1369,13 @@ class CoverDownloadDialog(QDialog):
         self._retry_serials = []
         self._bulk_library = lib_path
         self._lib_lbl.setText(lib_path)
-        self._start_cover_job("scan", {"library": lib_path})
+        from src.core.game_library import pcsx2_game_cache_path
+        self._start_cover_job("scan", {
+            "library": lib_path,
+            "pcsx2_cache_path": pcsx2_game_cache_path(
+                getattr(self.config, "pcsx2_path", "")
+            ),
+        })
 
     def _bulk_download(self):
         """Download covers for all serials found by the last scan."""

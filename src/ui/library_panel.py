@@ -34,7 +34,7 @@ from PyQt6.QtWidgets import (
 )
 
 from src.core.config_manager import save_config
-from src.core.game_library import GameEntry, scan_library
+from src.core.game_library import GameEntry, pcsx2_game_cache_path, scan_library
 from src.core.game_registry import lookup_game_title
 from src.core.mod_manager import ModDatabase, ModManager
 from src.core.mod_search import (
@@ -104,8 +104,7 @@ def _save_library_config(config: AppConfig, context: str) -> None:
 
 
 def _pcsx2_game_cache_path(config: AppConfig) -> str:
-    root = getattr(config, "pcsx2_path", "") or ""
-    return str(Path(root) / "cache" / "gamelist.cache") if root else ""
+    return pcsx2_game_cache_path(getattr(config, "pcsx2_path", "") or "")
 
 
 def _game_matches_search(game: GameEntry, terms: list[tuple[str, str]]) -> bool:
@@ -318,6 +317,13 @@ class _GameDetailPane(QWidget):
             )
             load_order_btn.clicked.connect(lambda: self._open_load_order(_serial))
             game_actions.addWidget(load_order_btn)
+            patches_btn = QPushButton("🔧 Cheats & Patches")
+            patches_btn.setToolTip(
+                "Find official widescreen PNACH patches using this game's known CRCs."
+            )
+            patches_btn.setEnabled(bool(self._game.crcs))
+            patches_btn.clicked.connect(self._open_game_patches)
+            game_actions.addWidget(patches_btn)
             game_actions.addStretch()
 
         layout.addLayout(header_row)
@@ -491,6 +497,17 @@ class _GameDetailPane(QWidget):
         """Open the Load Order dialog for *serial*."""
         from src.ui.widgets import LoadOrderDialog
         dlg = LoadOrderDialog(serial, self.db, parent=self)
+        dlg.exec()
+
+    def _open_game_patches(self):
+        if not self._game or not self._game.crcs:
+            return
+        from src.ui.browse_panel import PnachGitHubDialog
+        dlg = PnachGitHubDialog(
+            self.config, self.db, parent=self,
+            initial_crcs=self._game.crcs,
+            game_title=self._game.title or self._game.display_name,
+        )
         dlg.exec()
 
 

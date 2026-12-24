@@ -521,7 +521,8 @@ class SettingsPanel(BasePanel):
         self._game_lib_count_lbl.setText("  Scanning disc images…")
 
         import threading
-        from src.core.game_library import scan_library
+        from src.core.game_library import pcsx2_game_cache_path, scan_library
+        cache_path = pcsx2_game_cache_path(getattr(self.config, "pcsx2_path", ""))
 
         result = _GameLibraryScanResult()
         result.finished.connect(self._on_game_lib_scan_finished)
@@ -529,7 +530,7 @@ class SettingsPanel(BasePanel):
         def run():
             games, error = [], ""
             try:
-                games = scan_library(path, strict=True)
+                games = scan_library(path, strict=True, pcsx2_cache_path=cache_path)
             except Exception as exc:
                 logger.warning("Could not scan game library %s: %s", path, exc)
                 error = (
