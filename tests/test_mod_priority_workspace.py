@@ -125,6 +125,10 @@ class ModPriorityWorkspaceTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(self.panel._mod_table.item(self._row("loser"), 4).text(), "overridden 1")
         self.assertIn("wins 1", self.panel._mod_table.item(self._row("winner"), 4).text().lower())
+        self.assertIn(
+            "wins against Base Texture Pack",
+            self.panel._mod_table.item(self._row("winner"), 4).toolTip(),
+        )
         self.assertEqual(self.panel._inspector_name.text(), "High Priority Pack")
         self.assertIn("highest wins", self.panel._priority_hint.text())
         self.assertIn("Profile:", self.panel._active_profile_lbl.text())
@@ -212,6 +216,10 @@ class ModPriorityWorkspaceTests(unittest.TestCase):
         table = self.panel._mod_table
         self.assertEqual(len(self.panel._workspace_widgets), 43)
         self.assertEqual(table.columnCount(), 10)
+        self.assertLessEqual(
+            sum(table.columnWidth(index) for index in range(table.columnCount())),
+            810,
+        )
         self.assertEqual(table.horizontalHeaderItem(2).text(), "Game")
         self.assertEqual(table.item(self._row("mod-0"), 2).text(), "Grand Theft Auto III")
         self.assertEqual(table.item(self._row("mod-0"), 6).text(), "2.0")

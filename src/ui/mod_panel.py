@@ -556,16 +556,16 @@ class ModPanel(BasePanel):
                     event.ignore()
 
         columns = (
-            ("enabled", "On", 42),
-            ("name", "Mod", 190),
-            ("game", "Game", 145),
+            ("enabled", "On", 38),
+            ("name", "Mod", 140),
+            ("game", "Game", 102),
             ("priority", "Priority ↓", 64),
-            ("conflict", "Conflicts", 110),
-            ("deployment", "Deployment", 130),
-            ("version", "Version", 78),
-            ("author", "Author", 110),
-            ("category", "Category", 105),
-            ("files", "Files", 58),
+            ("conflict", "Conflicts", 86),
+            ("deployment", "Deploy", 102),
+            ("version", "Version", 58),
+            ("author", "Author", 88),
+            ("category", "Category", 82),
+            ("files", "Files", 42),
         )
         self._table_columns = columns
         table = _PriorityTable(0, len(columns))
@@ -926,6 +926,38 @@ class ModPanel(BasePanel):
             parts.append(f"overridden {losses}")
         return " · ".join(parts)
 
+    def _table_conflict_tooltip(self, mod, conflicts, mods_by_id, stable_order):
+        counts = {}
+        for conflict in conflicts:
+            if mod.id not in (conflict.mod_a_id, conflict.mod_b_id):
+                continue
+            other_id = conflict.mod_b_id if conflict.mod_a_id == mod.id else conflict.mod_a_id
+            other = mods_by_id.get(other_id)
+            if other is None or not mod.enabled or not other.enabled:
+                continue
+            for relative_path in conflict.conflicting_files:
+                preferred = None
+                if mod.mod_type == ModType.TEXTURE_PACK:
+                    try:
+                        candidate = self.manager.get_texture_winner(relative_path)
+                    except (TypeError, ValueError):
+                        candidate = None
+                    if candidate in (mod.id, other.id):
+                        preferred = candidate
+                winner = preferred or max(
+                    (mod, other),
+                    key=lambda item: (item.priority, -stable_order.get(item.id, 0)),
+                ).id
+                role = "wins against" if winner == mod.id else "overridden by"
+                key = (role, other.name, other.priority)
+                counts[key] = counts.get(key, 0) + 1
+        if not counts:
+            return "Conflicts are resolved by manual texture choices or mod priority."
+        return "Conflict providers (files):\n" + "\n".join(
+            f"{role} {name} (priority {priority}): {count}"
+            for (role, name, priority), count in sorted(counts.items())
+        )
+
     def _populate_mod_table(
         self, mods, all_mods, conflicts, conflicting_ids, shadowed_ids,
         pnach_validation, stable_order,
@@ -1025,7 +1057,9 @@ class ModPanel(BasePanel):
                         item.setToolTip("Higher priority wins; sorting other columns never changes load order.")
                     elif column == 4 and conflict_text != "—":
                         item.setForeground(QColor("#f0bd68" if "overridden" in conflict_text.lower() else "#7ad79c"))
-                        item.setToolTip("Conflict winner is selected by manual texture choice or mod priority.")
+                        item.setToolTip(self._table_conflict_tooltip(
+                            mod, conflicts, mods_by_id, stable_order,
+                        ))
                     elif column == 5:
                         item.setToolTip(
                             "Detected means not managed by the mod manager. Enabled without ownership records "
