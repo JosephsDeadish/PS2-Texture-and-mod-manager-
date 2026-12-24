@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import (
 )
 
 from src.core.mod_manager import ModManager
+from src.core.pcsx2_layout import get_deploy_path
 from src.core.pnach import extract_game_crc, parse_pnach, parse_pnach_text
 from src.models.mod import AppConfig, ModType
 from src.ui.base_panel import BasePanel
@@ -795,7 +796,7 @@ class CheatsPanel(BasePanel):
             mod.game_id = values["game_id"]
             try:
                 self.db_update(mod)
-                if mod.enabled and self.config.pnach_path:
+                if mod.enabled and get_deploy_path(self.config, mod.mod_type):
                     _count, warnings = self.manager.deploy_mod(mod.id, self.config)
                     if warnings:
                         raise RuntimeError("\n".join(warnings))
@@ -803,7 +804,7 @@ class CheatsPanel(BasePanel):
                 self._atomic_source_write(source, original_bytes)
                 mod.name, mod.category, mod.description, mod.game_id = old_values
                 self.db_update(mod)
-                if mod.enabled and self.config.pnach_path:
+                if mod.enabled and get_deploy_path(self.config, mod.mod_type):
                     self.manager.deploy_mod(mod.id, self.config)
                 raise
         except Exception as exc:

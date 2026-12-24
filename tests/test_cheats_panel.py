@@ -45,6 +45,9 @@ class _MemoryDB(_EmptyDB):
     def add(self, mod):
         self.mods[mod.id] = mod
 
+    def save(self):
+        pass
+
 
 class TestCheatsPanel(unittest.TestCase):
     @classmethod
@@ -141,7 +144,7 @@ class TestCheatsPanel(unittest.TestCase):
             storage.mkdir()
             live = root / "live"
             live.mkdir()
-            config = AppConfig(mods_storage_path=str(storage), pnach_path=str(live))
+            config = AppConfig(mods_storage_path=str(storage), cheats_path=str(live))
             database = _MemoryDB()
             with patch("src.ui.cheats_panel.QTimer.singleShot"):
                 panel = CheatsPanel(database, config)
@@ -225,6 +228,85 @@ class TestCheatsPanel(unittest.TestCase):
                 panel._table.selectRow(0)
                 self.assertTrue(panel._edit_cheat_button.isEnabled())
                 self.assertTrue(panel._duplicate_cheat_button.isEnabled())
+            finally:
+                panel.close()
+                panel.deleteLater()
+                self.app.processEvents()
+
+    def test_individual_structured_cheats_deploy_and_profile_by_stable_id(self):
+        from src.core.mod_profile import ModProfileManager
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            storage = root / "storage"
+            storage.mkdir()
+            live = root / "live"
+            config = AppConfig(mods_storage_path=str(storage), cheats_path=str(live))
+            database = _MemoryDB()
+            with patch("src.ui.cheats_panel.QTimer.singleShot"):
+                panel = CheatsPanel(database, config)
+            try:
+                common = {
+                    "category": "Gameplay",
+                    "game_id": "SLUS-20062",
+                    "crc": "F0A235B4",
+                }
+                health = panel._install_managed_cheat(dict(
+                    common,
+                    name="Infinite Health",
+                    description="Health",
+                    raw_text="patch=1,EE,00123456,word,00000001\n",
+                ))
+                money = panel._install_managed_cheat(dict(
+                    common,
+                    name="Infinite Money",
+                    description="Money",
+                    raw_text="patch=1,EE,00123460,word,00000002\n",
+                ))
+                for mod in (health, money):
+                    mod.category = "Gameplay"
+                    mod.tags.append("ps2mm-structured-cheat-v1")
+                    database.update(mod)
+
+                count, warnings = panel.manager.set_enabled_many(
+                    {health.id: True}, config,
+                )
+                self.assertEqual(warnings, [])
+                self.assertGreaterEqual(count, 1)
+                deployed = (live / "F0A235B4.pnach").read_text(encoding="utf-8")
+                self.assertIn("00123456", deployed)
+                self.assertNotIn("00123460", deployed)
+
+                count, warnings = panel.manager.set_enabled_many(
+                    {money.id: True}, config,
+                )
+                self.assertEqual(warnings, [])
+                self.assertGreaterEqual(count, 1)
+                deployed = (live / "F0A235B4.pnach").read_text(encoding="utf-8")
+                self.assertIn("00123456", deployed)
+                self.assertIn("00123460", deployed)
+
+                profiles_path = root / "profiles.json"
+                profiles = ModProfileManager(str(profiles_path))
+                profiles.create_profile("Health", enabled_mods=[health.id])
+                profiles.create_profile("Money", enabled_mods=[money.id])
+                profiles.save()
+                loaded = ModProfileManager(str(profiles_path))
+                self.assertEqual(
+                    set(loaded.get_profile("Health").enabled_mods), {health.id},
+                )
+                self.assertEqual(
+                    set(loaded.get_profile("Money").enabled_mods), {money.id},
+                )
+
+                count, warnings = panel.manager.set_enabled_many(
+                    {health.id: False}, config,
+                )
+                self.assertEqual(warnings, [])
+                self.assertGreaterEqual(count, 1)
+                deployed = (live / "F0A235B4.pnach").read_text(encoding="utf-8")
+                self.assertNotIn("00123456", deployed)
+                self.assertIn("00123460", deployed)
             finally:
                 panel.close()
                 panel.deleteLater()
