@@ -2010,3 +2010,54 @@ Commits for this tranche: `383986a` (PNACH discovery), `760bf88` (syntax
 preservation), `a86330f` (Cheats workspace), `84a05c2` (managed patch
 deployment), `05e9f30` (deployment status), and `HEAD` (verification fixture
 updates).
+
+2026-12-24 Follow-up: history regression and discovered games
+------------------------------------------------------------
+The 12 DownloadsPanel errors and retry-button assertion failure were reproduced
+by running history tests after real Qt modules had loaded. The old fixture
+allocated Qt widgets using `__new__` without initializing their actual QWidget
+base. Missing-attribute access then raised RuntimeError; the retry assertion
+failed because the same exception interrupted the button-reset path. The
+fixture now initializes the real QWidget base where present, retains the
+existing assertions, and changes no production download behavior. A separate
+real-Qt interaction selected a history entry, clicked Review Download, forced
+dialog construction to fail, and verified the review button was re-enabled;
+clearing selection disabled it again.
+
+The Cheats & Patches game selector now includes serials present only in scanned
+local PNACH files. Filtering a selected game no longer associates a PNACH with
+an explicitly different serial merely because its CRC matches; CRC-only files
+can still match the selected executable's CRC. A real-Qt test exercised the
+scanner and selector with two distinct serials sharing a synthetic CRC, a
+CRC-only file, and an unidentified file. Unidentified files remain accessible
+in the All games view. This does not establish emulator compatibility.
+
+Official patch lookup investigation: the application's GET request to
+`https://api.github.com/repos/PCSX2/pcsx2_patches/contents/patches?per_page=100`
+returned HTTP 403 with `text/plain` body `Blocked by DNS monitoring proxy`.
+There were no GitHub request ID, rate-limit, reset, or Retry-After headers, so
+this response cannot be attributed to an upstream GitHub rate limit. No access
+restriction was bypassed. For HTTP 403/429 the UI-facing error now distinguishes
+an explicitly exhausted rate-limit header from an otherwise denied request
+and points users to local PNACH imports; existing local cheats remain usable.
+Live application retrieval remains unverified in this environment.
+
+Real offscreen Qt screenshot with ten synthetic serial+CRC PNACH files and
+one unidentified file; it shows the selected game's compatibility and local
+file inspection, not an actual user's collection or a PCSX2 runtime:
+https://github.com/user-attachments/assets/01aa4024-f0be-4946-8afe-0b7d8e632250
+
+Validation: 107 focused tests passed for local discovery, patch retrieval/error
+handling, history fixtures, and real Qt interactions. Full discovery ran 4,733
+tests in 175.452 seconds: OK, 9 skipped. Hosted CI run 51523690018 was
+action_required with zero jobs; Windows build run 51523690001 was also
+action_required. Approval is required before either can provide verification.
+Implementation commits: ff5b21e and 1362f94.
+
+This phase is NOT complete. A structured/raw cheat editor, individual
+logical-cheat activation, profile-specific cheat selections, broader official
+offline archive/cache support, remaining compatibility/conflict handling, and
+their end-to-end deployment/recovery workflows remain outstanding. Portable
+installations and application-managed storage were not comprehensively
+reverified in this follow-up. No Windows package or emulator-runtime validation
+was performed. CodeQL for these changes is pending.
