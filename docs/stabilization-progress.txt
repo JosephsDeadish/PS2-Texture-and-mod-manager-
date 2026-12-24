@@ -2060,4 +2060,5 @@ offline archive/cache support, remaining compatibility/conflict handling, and
 their end-to-end deployment/recovery workflows remain outstanding. Portable
 installations and application-managed storage were not comprehensively
 reverified in this follow-up. No Windows package or emulator-runtime validation
-was performed. CodeQL for these changes is pending.
+was performed. CodeQL reported zero Python or Actions alerts on the committed
+changes.
