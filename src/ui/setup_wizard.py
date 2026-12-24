@@ -384,7 +384,12 @@ class SetupWizard(QDialog):
         from src.core.game_library import pcsx2_game_cache_path, scan_library
 
         generation, path = self._game_lib_scan_pending
-        cache_path = pcsx2_game_cache_path(self._pcsx2_chooser.get_path())
+        pcsx2_chooser = getattr(self, "_pcsx2_chooser", None)
+        pcsx2_root = (
+            pcsx2_chooser.get_path() if pcsx2_chooser is not None else
+            getattr(getattr(self, "config", None), "pcsx2_path", "")
+        )
+        cache_path = pcsx2_game_cache_path(pcsx2_root)
         self._game_lib_scan_pending = None
         self._game_lib_scan_active = (generation, path)
         self._game_lib_scan_btn.setEnabled(False)

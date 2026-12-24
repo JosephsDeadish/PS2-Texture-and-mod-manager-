@@ -522,7 +522,9 @@ class SettingsPanel(BasePanel):
 
         import threading
         from src.core.game_library import pcsx2_game_cache_path, scan_library
-        cache_path = pcsx2_game_cache_path(getattr(self.config, "pcsx2_path", ""))
+        cache_path = pcsx2_game_cache_path(
+            getattr(getattr(self, "config", None), "pcsx2_path", "")
+        )
 
         result = _GameLibraryScanResult()
         result.finished.connect(self._on_game_lib_scan_finished)

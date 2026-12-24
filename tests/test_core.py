@@ -10430,7 +10430,7 @@ class TestBrowsePanelStatePersistence(unittest.TestCase):
         relay = MagicMock()
         with patch("src.core.game_library.scan_library", return_value=games) as scan:
             module._run_cover_job(relay, "r", "scan", {"library": "/games"}, threading.Event())
-        scan.assert_called_once_with("/games", strict=True)
+        scan.assert_called_once_with("/games", strict=True, pcsx2_cache_path="")
         relay.finished.emit.assert_called_once_with(
             "r", [("SLUS-20063", "Alpha"), ("SLUS-20062", "Zebra")], "")
         relay.deleteLater.assert_called_once()
