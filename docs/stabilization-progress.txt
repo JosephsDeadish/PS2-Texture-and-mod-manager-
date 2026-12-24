@@ -1909,5 +1909,6 @@ test-only QTimer stub that did not accept a parent; timer construction was
 moved into the panel builder, the 17 installed-discovery tests passed, and the
 subsequent full run passed. No project dependency declarations changed.
 The GUI smoke test and isolated screenshot run used synthetic test data only.
-Secret scan and CodeQL remain pending after code commit; hosted Windows
-verification remains outstanding.
+Secret scan reported no secrets. Post-commit CodeQL analyzed Python and
+Actions and found zero alerts. Hosted Windows verification remains outstanding.
+Published implementation commit: d5268f88945ead3ea610a0b177573f4bcebb47bc.
