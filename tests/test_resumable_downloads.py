@@ -132,11 +132,58 @@ class ResumableDownloadTests(unittest.TestCase):
         self.assertEqual(part.read_bytes(), before)
         self.assertFalse(self.dest.exists())
         self.server.encoding = ""
-        part.write_bytes(DATA)
+        with part.open("r+b") as output:
+            output.seek(0)
+            output.write(b"changed")
+            output.flush()
+            os.fsync(output.fileno())
         queue.start(entry_id)
         wait_for(lambda: queue.entries()[0]["status"] == "failed")
-        self.assertIn("416", queue.entries()[0]["error"])
+        self.assertIn("modified", queue.entries()[0]["error"])
         self.assertFalse(self.dest.exists())
+
+    def test_same_inode_partial_edit_is_rejected_after_restart(self):
+        queue, entry_id = self.pause_partial()
+        part = queue._part(queue.entries()[0])
+        original_inode = part.stat().st_ino
+        with part.open("r+b") as output:
+            output.seek(8)
+            output.write(b"corrupted")
+            output.flush()
+            os.fsync(output.fileno())
+        self.assertEqual(part.stat().st_ino, original_inode)
+
+        recovered = DownloadQueue(self.store)
+        entry = recovered.entries()[0]
+        self.assertEqual(entry["status"], "failed")
+        self.assertIn("modified", entry["error"])
+        self.assertTrue(recovered.needs_url(entry_id))
+        recovered.start(entry_id, self.url)
+        wait_for(lambda: recovered.entries()[0]["status"] == "failed")
+        self.assertIn("modified", recovered.entries()[0]["error"])
+        self.assertFalse(self.dest.exists())
+        self.assertTrue(part.exists())
+
+    def test_refreshed_source_restarts_and_queue_order_persists(self):
+        queue = DownloadQueue(self.store)
+        first = queue.add(self.url, str(self.dest))
+        second_dest = self.root / "second.bin"
+        second = queue.add(self.url, str(second_dest))
+        queue.move(second, -1)
+        self.assertEqual([entry["id"] for entry in queue.entries()], [second, first])
+        self.assertEqual(
+            [entry["id"] for entry in DownloadQueue(self.store).entries()],
+            [second, first],
+        )
+
+        queue.pause(first)
+        queue.replace_source(first, self.url + "&refreshed=1")
+        queue.start(first)
+        wait_for(lambda: next(e for e in queue.entries() if e["id"] == first)["status"] in
+                 ("completed", "failed"))
+        self.assertEqual(next(e for e in queue.entries() if e["id"] == first)["status"], "completed")
+        self.assertIsNone(self.server.ranges[-1])
+        self.assertEqual(self.dest.read_bytes(), DATA)
 
     def test_existing_destination_and_replaced_partial_are_preserved(self):
         queue, entry_id = self.pause_partial()

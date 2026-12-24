@@ -556,6 +556,9 @@ class DownloadsPanel(BasePanel):
             ("New download", self._queue_add),
             ("Pause", self._queue_pause),
             ("Resume / Retry", self._queue_resume),
+            ("Refresh source", self._queue_refresh_source),
+            ("Move up", lambda: self._queue_move(-1)),
+            ("Move down", lambda: self._queue_move(1)),
             ("Cancel", self._queue_cancel),
         ):
             button = QPushButton(label)
@@ -563,8 +566,8 @@ class DownloadsPanel(BasePanel):
             queue_controls.addWidget(button)
         content.addLayout(queue_controls)
         self._queue_message = QLabel(
-            "URLs are not saved. After restart, resume requires the original URL; "
-            "without a strong validator the download starts over. Existing files are never replaced."
+            "Source URLs are not saved. Resume requires the original URL; Refresh source safely "
+            "restarts with a new link. Partial data is checked before resuming; existing files are never replaced."
         )
         self._queue_message.setWordWrap(True)
         content.addWidget(self._queue_message)
@@ -1002,6 +1005,41 @@ class DownloadsPanel(BasePanel):
                 return
         self._queue_dispatch(lambda: self._download_queue.start(entry_id, url),
                              "Download resumed.", "Could not resume. Check the URL and download state.")
+
+    def _queue_refresh_source(self):
+        from PyQt6.QtWidgets import QInputDialog
+        entry_id = self._queue_selected()
+        if not entry_id:
+            return
+        answer = QMessageBox.question(
+            self, "Refresh download source",
+            "The existing partial file will be discarded and downloaded again from the refreshed URL. Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        url, ok = QInputDialog.getText(self, "Refresh download source", "New direct HTTP(S) URL:")
+        if not ok or not url.strip():
+            return
+
+        def refresh_and_start():
+            self._download_queue.replace_source(entry_id, url)
+            self._download_queue.start(entry_id)
+
+        self._queue_dispatch(
+            refresh_and_start, "Source refreshed; download restarted.",
+            "Could not refresh the source. Check the URL and queue state.",
+        )
+
+    def _queue_move(self, offset: int):
+        entry_id = self._queue_selected()
+        if not entry_id:
+            return
+        self._queue_dispatch(
+            lambda: self._download_queue.move(entry_id, offset),
+            "Download queue order updated.", "Could not change the download queue order.",
+        )
 
     def _queue_cancel(self):
         entry_id = self._queue_selected()

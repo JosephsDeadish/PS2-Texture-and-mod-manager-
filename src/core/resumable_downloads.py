@@ -25,6 +25,19 @@ def _digest(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _file_digest(file_obj, size: int) -> str:
+    file_obj.seek(0)
+    remaining = size
+    digest = hashlib.sha256()
+    while remaining:
+        chunk = file_obj.read(min(1024 * 1024, remaining))
+        if not chunk:
+            raise DownloadError("The partial file changed or was truncated.")
+        digest.update(chunk)
+        remaining -= len(chunk)
+    return digest.hexdigest()
+
+
 def _url(value: str) -> str:
     if not isinstance(value, str):
         raise DownloadError("Enter a valid HTTP(S) URL.")
@@ -61,6 +74,8 @@ class DownloadQueue:
                     raise ValueError()
                 for entry in raw:
                     self._validate_entry(entry)
+                    entry.setdefault("checkpoint_received", 0)
+                    entry.setdefault("part_hash", _digest(""))
                     if entry["id"] in self._entries:
                         raise ValueError()
                     if entry["status"] in ("downloading", "pausing"):
@@ -69,12 +84,20 @@ class DownloadQueue:
                         part = self._part(entry)
                         dest = Path(entry["destination"])
                         try:
-                            dest_st = dest.lstat()
-                            self._check_part(entry, dest_st)
-                            if not os.path.lexists(part):
+                            part_exists = os.path.lexists(part)
+                            dest_exists = os.path.lexists(dest)
+                            if part_exists:
+                                self._verify_checkpoint(entry, part)
+                            if dest_exists:
+                                self._check_part(entry, dest.lstat())
+                                if part_exists:
+                                    raise DownloadError("The destination appeared before this download resumed.")
                                 entry["status"] = "completed"
-                        except (OSError, DownloadError):
-                            pass
+                            elif not part_exists:
+                                raise DownloadError("The partial file is missing.")
+                        except (OSError, DownloadError) as exc:
+                            entry["status"] = "failed"
+                            entry["error"] = str(exc)
                     self._entries[entry["id"]] = entry
         except (OSError, ValueError, TypeError, KeyError):
             self._entries.clear()
@@ -96,6 +119,12 @@ class DownloadQueue:
             raise ValueError()
         if any(type(entry[k]) is not int or entry[k] < 0 for k in ("dev", "ino", "received", "total")):
             raise ValueError()
+        if "checkpoint_received" in entry and (
+            type(entry["checkpoint_received"]) is not int or entry["checkpoint_received"] < 0
+        ):
+            raise ValueError()
+        if "part_hash" in entry and not re.fullmatch(r"[0-9a-f]{64}", entry["part_hash"]):
+            raise ValueError()
 
     def _save(self):
         if self.load_error:
@@ -106,7 +135,8 @@ class DownloadQueue:
             with open(temp, "x", encoding="utf-8") as fh:
                 # Whitelist fields so URLs and request errors cannot leak to disk.
                 fields = ("id", "destination", "status", "url_hash", "etag_hash",
-                          "dev", "ino", "received", "total")
+                          "dev", "ino", "received", "total", "checkpoint_received",
+                          "part_hash")
                 json.dump([{key: e[key] for key in fields} for e in self._entries.values()], fh)
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -144,7 +174,8 @@ class DownloadQueue:
                    and e["status"] not in ("completed", "cancelled") for e in self._entries.values()):
                 raise DownloadError("A queued download already uses that destination.")
             entry = dict(id=uuid.uuid4().hex, destination=str(dest), status="paused",
-                         url_hash=_digest(url), etag_hash="", dev=0, ino=0, received=0, total=0)
+                         url_hash=_digest(url), etag_hash="", dev=0, ino=0, received=0, total=0,
+                         checkpoint_received=0, part_hash=_digest(""))
             part = self._part(entry)
             fd = os.open(part, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             try:
@@ -188,6 +219,57 @@ class DownloadQueue:
         with self._lock:
             return entry_id not in self._urls
 
+    def replace_source(self, entry_id: str, url: str) -> None:
+        """Set a refreshed URL and safely restart the partial from byte zero."""
+        url = _url(url)
+        with self._lock:
+            entry = self._entries[entry_id]
+            if entry["status"] not in ("paused", "failed"):
+                raise DownloadError("Pause the download and wait before changing its source.")
+            part = self._part(entry)
+            flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(part, flags)
+            try:
+                st = os.fstat(fd)
+                self._check_part(entry, st)
+                os.ftruncate(fd, 0)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            entry.update(
+                url_hash=_digest(url), etag_hash="", received=0, total=0,
+                checkpoint_received=0, part_hash=_digest(""), status="paused",
+            )
+            entry.pop("error", None)
+            self._urls[entry_id] = url
+            self._save()
+
+    def move(self, entry_id: str, offset: int) -> None:
+        """Persistently move an entry by a relative queue position."""
+        with self._lock:
+            entries = list(self._entries.items())
+            index = next((i for i, (key, _entry) in enumerate(entries) if key == entry_id), None)
+            if index is None:
+                raise DownloadError("Download is no longer in the queue.")
+            target = max(0, min(len(entries) - 1, index + int(offset)))
+            if target == index:
+                return
+            item = entries.pop(index)
+            entries.insert(target, item)
+            self._entries = dict(entries)
+            self._save()
+
+    @classmethod
+    def _verify_checkpoint(cls, entry, part: Path) -> None:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(part, flags)
+        with os.fdopen(fd, "rb") as source:
+            st = os.fstat(source.fileno())
+            cls._check_part(entry, st)
+            size = entry.get("checkpoint_received", 0)
+            if st.st_size < size or _file_digest(source, size) != entry.get("part_hash", _digest("")):
+                raise DownloadError("The partial file was modified. Refresh its source to restart safely.")
+
     def pause(self, entry_id):
         with self._lock:
             if entry_id in self._stops:
@@ -229,6 +311,7 @@ class DownloadQueue:
         except Exception as exc:
             with self._lock:
                 entry["status"] = "paused" if stop.is_set() else "failed"
+                entry["received"] = entry.get("checkpoint_received", 0)
                 if isinstance(exc, DownloadError):
                     entry["error"] = str(exc)
                 elif isinstance(exc, requests.HTTPError):
@@ -263,7 +346,25 @@ class DownloadQueue:
         fd = os.open(part, flags)
         with os.fdopen(fd, "r+b") as output:
             self._check_part(entry, os.fstat(output.fileno()))
-            offset = os.fstat(output.fileno()).st_size if entry["etag_hash"] else 0
+            checkpoint = entry.get("checkpoint_received", 0)
+            if _file_digest(output, checkpoint) != entry.get("part_hash", _digest("")):
+                raise DownloadError("The partial file was modified. Refresh its source to restart safely.")
+            if os.fstat(output.fileno()).st_size < checkpoint:
+                raise DownloadError("The partial file was truncated. Refresh its source to restart safely.")
+            if os.fstat(output.fileno()).st_size > checkpoint:
+                output.truncate(checkpoint)
+                output.flush()
+                os.fsync(output.fileno())
+            offset = checkpoint if entry["etag_hash"] else 0
+            if not entry["etag_hash"]:
+                output.truncate(0)
+            output.seek(offset)
+            digest = hashlib.sha256()
+            if offset:
+                output.seek(0)
+                for chunk in iter(lambda: output.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                output.seek(offset)
             headers = {"User-Agent": _USER_AGENT, "Accept-Encoding": "identity"}
             if offset:
                 headers["Range"] = f"bytes={offset}-"
@@ -302,8 +403,12 @@ class DownloadQueue:
                     os.fsync(output.fileno())
                     offset = 0
                     total = length or 0
+                    digest = hashlib.sha256()
                     with self._lock:
-                        entry.update(etag_hash=_digest(etag) if etag else "", total=total, received=0)
+                        entry.update(
+                            etag_hash=_digest(etag) if etag else "", total=total, received=0,
+                            checkpoint_received=0, part_hash=_digest(""),
+                        )
                         self._save()
                 else:
                     raise DownloadError("Unexpected download response.")
@@ -317,26 +422,51 @@ class DownloadQueue:
                             raise DownloadError("Not enough disk space.")
                 received = offset
                 first = not offset
-                for chunk in response.iter_content(chunk_size=65536):
-                    if stop.is_set():
-                        raise DownloadError("Paused.")
-                    if not chunk:
-                        continue
-                    if first and "attachment" not in h.get("Content-Disposition", "").lower() and _looks_like_html(chunk):
-                        raise DownloadError("Server returned HTML instead of a file.")
-                    first = False
-                    received += len(chunk)
-                    if total and received > total:
-                        raise DownloadError("Response exceeds the advertised length.")
-                    output.write(chunk)
-                    with self._lock:
-                        entry["received"], entry["total"] = received, total
+                try:
+                    for chunk in response.iter_content(chunk_size=65536):
+                        if stop.is_set():
+                            raise DownloadError("Paused.")
+                        if not chunk:
+                            continue
+                        if first and "attachment" not in h.get("Content-Disposition", "").lower() and _looks_like_html(chunk):
+                            raise DownloadError("Server returned HTML instead of a file.")
+                        first = False
+                        received += len(chunk)
+                        if total and received > total:
+                            raise DownloadError("Response exceeds the advertised length.")
+                        output.write(chunk)
+                        digest.update(chunk)
+                        with self._lock:
+                            entry["received"], entry["total"] = received, total
+                        if received - entry.get("checkpoint_received", 0) >= 1024 * 1024:
+                            output.flush()
+                            os.fsync(output.fileno())
+                            with self._lock:
+                                entry["checkpoint_received"] = received
+                                entry["part_hash"] = digest.hexdigest()
+                                self._save()
+                except Exception:
+                    output.flush()
+                    os.fsync(output.fileno())
+                    if _file_digest(output, received) == digest.hexdigest():
+                        with self._lock:
+                            entry["checkpoint_received"] = received
+                            entry["part_hash"] = digest.hexdigest()
+                            self._save()
+                    raise
                 output.flush()
                 os.fsync(output.fileno())
                 if stop.is_set():
                     raise DownloadError("Paused.")
                 if not received or (total and received != total):
                     raise DownloadError("Incomplete download.")
+                if _file_digest(output, received) != digest.hexdigest():
+                    raise DownloadError("The partial file changed during download; it was not published.")
+                with self._lock:
+                    entry["checkpoint_received"] = received
+                    entry["part_hash"] = digest.hexdigest()
+                    self._save()
+                output.seek(received)
                 self._check_part(entry, part.lstat())
                 # Hard-link publication is atomic and refuses to replace existing paths.
                 os.link(part, entry["destination"], follow_symlinks=False)
