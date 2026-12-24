@@ -6765,6 +6765,12 @@ class TestPnachParser(unittest.TestCase):
         self.assertEqual(extract_game_crc("MyMod.pnach"), "")
         self.assertEqual(extract_game_crc("SLUS-20062.pnach"), "")
 
+    def test_extract_crc_from_serial_crc_filename(self):
+        from src.core.pnach import extract_game_crc, extract_game_serial
+        path = "SLUS-20062_f0a235b4.pnach"
+        self.assertEqual(extract_game_crc(path), "F0A235B4")
+        self.assertEqual(extract_game_serial(path), "SLUS-20062")
+
     # ------------------------------------------------------------------
     # parse_pnach
     # ------------------------------------------------------------------
@@ -6802,6 +6808,45 @@ class TestPnachParser(unittest.TestCase):
         pf = parse_pnach(path)
         self.assertEqual(pf.game_crc, "")
         self.assertEqual(len(pf.patches), 1)
+
+    def test_round_trip_preserves_unknown_lines_and_comments(self):
+        from src.core.pnach import parse_pnach
+        path = Path(self.tmpdir) / "11223344.pnach"
+        source = (
+            "// source note\n"
+            "gametitle=Round Trip\n"
+            "author=Unknown directive\n"
+            "patch=1,EE,00112233,word,00000001\n"
+            "customdirective=keep-me\n"
+        )
+        path.write_text(source, encoding="utf-8")
+        parsed = parse_pnach(str(path))
+        self.assertEqual(parsed.to_text(), source)
+        self.assertEqual(len(parsed.unsupported_lines), 2)
+
+    def test_round_trip_edit_and_remove_patch_without_losing_metadata(self):
+        from src.core.pnach import parse_pnach
+        path = Path(self.tmpdir) / "11223344.pnach"
+        path.write_text(
+            "// preserve\npatch=1,EE,00112233,word,00000001\n"
+            "unknown=keep\n",
+            encoding="utf-8",
+        )
+        parsed = parse_pnach(str(path))
+        parsed.patches[0].enabled = 0
+        parsed.patches.append(
+            type(parsed.patches[0])(1, "EE", "00112244", "word", "00000002")
+        )
+        self.assertEqual(
+            parsed.to_text(),
+            "// preserve\npatch=0,EE,00112233,word,00000001\n"
+            "unknown=keep\npatch=1,EE,00112244,word,00000002\n",
+        )
+        parsed.patches.pop(0)
+        self.assertEqual(
+            parsed.to_text(),
+            "// preserve\nunknown=keep\npatch=1,EE,00112244,word,00000002\n",
+        )
 
     # ------------------------------------------------------------------
     # write_pnach / round-trip
@@ -21700,12 +21745,26 @@ class TestInstalledScanner(unittest.TestCase):
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0].crc, "AABBCCDD")
 
-    def test_scan_pnach_ignores_non_crc_names(self):
+    def test_scan_pnach_retains_unidentified_names(self):
         from src.core.installed_scanner import scan_pnach
         p = Path(self.tmpdir) / "somegame.pnach"
         p.write_bytes(b"patch=...")
         result = scan_pnach(self.tmpdir)
-        self.assertEqual(result, [])
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].crc, "")
+        self.assertIn("Unidentified", result[0].name)
+        self.assertIn("compatibility is unknown", result[0].diagnostic)
+
+    def test_scan_pnach_recognizes_serial_crc_names_recursively(self):
+        from src.core.installed_scanner import scan_pnach
+        folder = Path(self.tmpdir) / "imported" / "revisions"
+        folder.mkdir(parents=True)
+        path = folder / "SLUS-20062_F0A235B4.pnach"
+        path.write_text("patch=1,EE,00123456,word,00000001\n", encoding="utf-8")
+        result = scan_pnach(self.tmpdir)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].crc, "F0A235B4")
+        self.assertEqual(result[0].serial, "SLUS-20062")
 
     def test_scan_pnach_respects_managed(self):
         from src.core.installed_scanner import scan_pnach

@@ -78,20 +78,28 @@ class PnachFile:
 
     def to_text(self) -> str:
         if self.raw_lines:
-            lines = list(self.raw_lines)
-            line_numbers = {
-                id(patch): line_number
+            lines: List[Optional[str]] = list(self.raw_lines)
+            origins = {
+                id(patch): (patch, line_number)
                 for patch, line_number in self.patch_origins
             }
+            current_ids = {id(patch) for patch in self.patches}
+            for patch, line_number in self.patch_origins:
+                if 1 <= line_number <= len(lines) and id(patch) not in current_ids:
+                    lines[line_number - 1] = None
             for patch in self.patches:
-                line_number = line_numbers.get(id(patch), 0)
+                origin = origins.get(id(patch))
+                line_number = origin[1] if origin else 0
                 if 1 <= line_number <= len(lines):
                     original = lines[line_number - 1]
-                    indentation = original[:len(original) - len(original.lstrip())]
+                    indentation = (
+                        original[:len(original) - len(original.lstrip())]
+                        if original is not None else ""
+                    )
                     lines[line_number - 1] = indentation + patch.to_line()
                 else:
                     lines.append(patch.to_line())
-            text = "\n".join(lines)
+            text = "\n".join(line for line in lines if line is not None)
             return text + ("\n" if self.trailing_newline else "")
         lines: List[str] = []
         for c in self.header_comments:
