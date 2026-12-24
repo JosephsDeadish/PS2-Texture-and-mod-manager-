@@ -127,6 +127,56 @@ class ModPriorityWorkspaceTests(unittest.TestCase):
         self.assertEqual(self.panel._inspector_name.text(), "High Priority Pack")
         self.assertIn("highest wins", self.panel._priority_hint.text())
 
+    def test_group_management_collapse_and_assignment_do_not_change_priority(self):
+        original_priorities = {
+            mod.id: mod.priority for mod in self.db.mods
+        }
+        self.assertTrue(self.panel._create_group("Character textures"))
+        self.assertTrue(self.panel._create_group("Environment"))
+        self.panel._group_target_combo.setCurrentIndex(
+            self.panel._group_target_combo.findData("Environment")
+        )
+        self.panel._move_group(-1)
+        state = self.panel.config.ui_state["mod_panels"][ModType.TEXTURE_PACK.value]
+        self.assertEqual(state["mod_groups"], ["Environment", "Character textures"])
+        self.panel._on_workspace_selection("winner", 0)
+        self.panel._on_workspace_selection(
+            "loser", Qt.KeyboardModifier.ControlModifier.value,
+        )
+        self.panel._group_target_combo.setCurrentIndex(
+            self.panel._group_target_combo.findData("Character textures")
+        )
+        self.panel._assign_selected_group()
+
+        self.assertEqual(
+            state["mod_group_assignments"],
+            {"winner": "Character textures", "loser": "Character textures"},
+        )
+        self.assertFalse(self.panel._move_top_btn.isEnabled())
+        self.assertEqual(
+            {mod.id: mod.priority for mod in self.db.mods},
+            original_priorities,
+        )
+        self.assertEqual(
+            self.panel._workspace_widgets["winner"].mod.priority,
+            original_priorities["winner"],
+        )
+
+        self.panel._toggle_group_collapsed("Character textures")
+        self.assertNotIn("winner", self.panel._workspace_widgets)
+        self.assertIn("Character textures", state["collapsed_mod_groups"])
+        self.panel._toggle_group_collapsed("Character textures")
+        self.assertIn("winner", self.panel._workspace_widgets)
+
+        self.assertTrue(self.panel._rename_group("Character textures", "Spyro"))
+        self.assertEqual(state["mod_group_assignments"]["winner"], "Spyro")
+        self.panel._group_target_combo.setCurrentIndex(
+            self.panel._group_target_combo.findData("Spyro")
+        )
+        self.panel._remove_selected_group()
+        self.assertNotIn("winner", state["mod_group_assignments"])
+        self.assertEqual(state["mod_groups"], ["Environment"])
+
     def test_drag_drop_reorders_by_ids_not_informational_sort(self):
         mime = QMimeData()
         mime.setData("application/x-ps2-mod-id", b"loser")

@@ -456,11 +456,44 @@ class ModPanel(BasePanel):
         priority_actions.addWidget(self._move_position_btn)
         content.insertLayout(content.indexOf(self._workspace_splitter), priority_actions)
 
+        group_actions = QHBoxLayout()
+        group_actions.addWidget(QLabel("Groups:"))
+        self._group_target_combo = QComboBox()
+        self._group_target_combo.setAccessibleName("Target mod group")
+        self._group_target_combo.setMinimumWidth(120)
+        self._group_target_combo.currentIndexChanged.connect(self._update_group_action_state)
+        group_actions.addWidget(self._group_target_combo)
+        self._create_group_btn = QPushButton("New group")
+        self._create_group_btn.clicked.connect(self._prompt_create_group)
+        group_actions.addWidget(self._create_group_btn)
+        self._rename_group_btn = QPushButton("Rename")
+        self._rename_group_btn.clicked.connect(self._prompt_rename_group)
+        group_actions.addWidget(self._rename_group_btn)
+        self._move_group_up_btn = QPushButton("Group ↑")
+        self._move_group_up_btn.setToolTip("Move the selected visual group earlier; mod priorities are unchanged.")
+        self._move_group_up_btn.clicked.connect(lambda: self._move_group(-1))
+        group_actions.addWidget(self._move_group_up_btn)
+        self._move_group_down_btn = QPushButton("Group ↓")
+        self._move_group_down_btn.setToolTip("Move the selected visual group later; mod priorities are unchanged.")
+        self._move_group_down_btn.clicked.connect(lambda: self._move_group(1))
+        group_actions.addWidget(self._move_group_down_btn)
+        self._remove_group_btn = QPushButton("Remove")
+        self._remove_group_btn.clicked.connect(self._remove_selected_group)
+        group_actions.addWidget(self._remove_group_btn)
+        self._assign_group_btn = QPushButton("Move selected")
+        self._assign_group_btn.setToolTip(
+            "Move selected mods into the chosen visual group; deployment priority is unchanged."
+        )
+        self._assign_group_btn.clicked.connect(self._assign_selected_group)
+        group_actions.addWidget(self._assign_group_btn)
+        content.insertLayout(content.indexOf(self._workspace_splitter), group_actions)
+
         # Apply mode-aware tooltips to toolbar buttons (issue #31)
         self._apply_panel_tooltips(import_btn, conflict_btn, enable_all, disable_all)
 
         self._refresh_author_filter()
         self._refresh_category_filter()
+        self._refresh_group_controls()
         self._restore_filter_state()
         self.refresh()
         self._state_persistence_enabled = True
@@ -745,6 +778,191 @@ class ModPanel(BasePanel):
         category_filter.setCurrentIndex(max(0, index))
         _block_signals(category_filter, False)
 
+    def _group_state(self):
+        state = _mod_panel_state_bucket(self.config, self.mod_type)
+        raw_groups = state.get("mod_groups", [])
+        groups = []
+        seen = set()
+        if isinstance(raw_groups, list):
+            for value in raw_groups:
+                if not isinstance(value, str):
+                    continue
+                name = value.strip()[:64]
+                key = name.casefold()
+                if name and key != "ungrouped" and key not in seen:
+                    groups.append(name)
+                    seen.add(key)
+        raw_assignments = state.get("mod_group_assignments", {})
+        assignments = {}
+        if isinstance(raw_assignments, dict):
+            for mod_id, group in raw_assignments.items():
+                if isinstance(mod_id, str) and group in groups:
+                    assignments[mod_id] = group
+        raw_collapsed = state.get("collapsed_mod_groups", [])
+        if not isinstance(raw_collapsed, list):
+            raw_collapsed = []
+        collapsed = {
+            value for value in raw_collapsed
+            if isinstance(value, str) and value in groups + ["Ungrouped"]
+        }
+        state["mod_groups"] = groups
+        state["mod_group_assignments"] = assignments
+        state["collapsed_mod_groups"] = sorted(collapsed)
+        return state, groups, assignments, collapsed
+
+    def _refresh_group_controls(self):
+        combo = self.__dict__.get("_group_target_combo")
+        if combo is None:
+            return
+        _state, groups, _assignments, _collapsed = self._group_state()
+        selected = combo.currentData()
+        _block_signals(combo, True)
+        combo.clear()
+        combo.addItem("Ungrouped", "")
+        for group in groups:
+            combo.addItem(group, group)
+        index = combo.findData(selected)
+        combo.setCurrentIndex(max(0, index))
+        _block_signals(combo, False)
+        self._update_group_action_state()
+
+    def _update_group_action_state(self, *_args):
+        combo = self.__dict__.get("_group_target_combo")
+        if combo is None:
+            return
+        selected = bool(combo.currentData())
+        self._rename_group_btn.setEnabled(selected)
+        self._remove_group_btn.setEnabled(selected)
+        self._assign_group_btn.setEnabled(bool(self._selected_mod_ids))
+        _state, groups, _assignments, _collapsed = self._group_state()
+        index = groups.index(combo.currentData()) if combo.currentData() in groups else -1
+        self._move_group_up_btn.setEnabled(index > 0)
+        self._move_group_down_btn.setEnabled(index >= 0 and index < len(groups) - 1)
+
+    def _save_group_state(self, context):
+        _state, groups, assignments, collapsed = self._group_state()
+        state = _mod_panel_state_bucket(self.config, self.mod_type)
+        state["mod_groups"] = groups
+        state["mod_group_assignments"] = assignments
+        state["collapsed_mod_groups"] = sorted(collapsed)
+        _save_mod_panel_config(self.config, context)
+
+    def _create_group(self, name):
+        name = str(name or "").strip()[:64]
+        if not name or name.casefold() == "ungrouped":
+            return False
+        _state, groups, _assignments, _collapsed = self._group_state()
+        if any(group.casefold() == name.casefold() for group in groups):
+            return False
+        groups.append(name)
+        state = _mod_panel_state_bucket(self.config, self.mod_type)
+        state["mod_groups"] = groups
+        self._refresh_group_controls()
+        self._apply_filter()
+        self._save_group_state("creating a mod group")
+        return True
+
+    def _prompt_create_group(self):
+        from PyQt6.QtWidgets import QInputDialog
+        name, accepted = QInputDialog.getText(self, "New mod group", "Group name:")
+        if accepted and not self._create_group(name):
+            QMessageBox.information(self, "Mod group", "Enter a unique group name.")
+
+    def _rename_group(self, old_name, new_name):
+        new_name = str(new_name or "").strip()[:64]
+        _state, groups, assignments, collapsed = self._group_state()
+        if old_name not in groups or not new_name or new_name.casefold() == "ungrouped":
+            return False
+        if any(group != old_name and group.casefold() == new_name.casefold() for group in groups):
+            return False
+        groups[groups.index(old_name)] = new_name
+        assignments = {
+            mod_id: new_name if group == old_name else group
+            for mod_id, group in assignments.items()
+        }
+        collapsed = {new_name if group == old_name else group for group in collapsed}
+        state = _mod_panel_state_bucket(self.config, self.mod_type)
+        state["mod_groups"] = groups
+        state["mod_group_assignments"] = assignments
+        state["collapsed_mod_groups"] = sorted(collapsed)
+        self._refresh_group_controls()
+        self._apply_filter()
+        self._save_group_state("renaming a mod group")
+        return True
+
+    def _prompt_rename_group(self):
+        from PyQt6.QtWidgets import QInputDialog
+        group = self._group_target_combo.currentData()
+        if not group:
+            return
+        name, accepted = QInputDialog.getText(self, "Rename mod group", "Group name:", text=group)
+        if accepted and not self._rename_group(group, name):
+            QMessageBox.information(self, "Mod group", "Enter a unique group name.")
+
+    def _move_group(self, offset):
+        group = self._group_target_combo.currentData()
+        state, groups, _assignments, _collapsed = self._group_state()
+        if group not in groups:
+            return
+        index = groups.index(group)
+        target = index + int(offset)
+        if not 0 <= target < len(groups):
+            return
+        groups[index], groups[target] = groups[target], groups[index]
+        state["mod_groups"] = groups
+        self._refresh_group_controls()
+        self._group_target_combo.setCurrentIndex(self._group_target_combo.findData(group))
+        self._apply_filter()
+        self._save_group_state("moving a mod group")
+
+    def _remove_selected_group(self):
+        group = self._group_target_combo.currentData()
+        if not group:
+            return
+        state, groups, assignments, collapsed = self._group_state()
+        if group not in groups:
+            return
+        groups.remove(group)
+        assignments = {mod_id: value for mod_id, value in assignments.items() if value != group}
+        collapsed.discard(group)
+        state["mod_groups"] = groups
+        state["mod_group_assignments"] = assignments
+        state["collapsed_mod_groups"] = sorted(collapsed)
+        self._refresh_group_controls()
+        self._apply_filter()
+        self._save_group_state("removing a mod group")
+
+    def _assign_selected_group(self):
+        selected = set(self._selected_mod_ids) & set(self._shown_mod_ids)
+        if not selected:
+            self.emit_status("Select one or more visible mods to move into a group.")
+            return
+        group = self._group_target_combo.currentData()
+        _state, groups, assignments, _collapsed = self._group_state()
+        if group and group not in groups:
+            self.emit_status("That mod group is no longer available.")
+            return
+        for mod_id in selected:
+            if group:
+                assignments[mod_id] = group
+            else:
+                assignments.pop(mod_id, None)
+        state = _mod_panel_state_bucket(self.config, self.mod_type)
+        state["mod_group_assignments"] = assignments
+        self._apply_filter()
+        self._save_group_state("moving selected mods between groups")
+        self.emit_status(f"Moved {len(selected)} mod(s) to {group or 'Ungrouped'}; priorities are unchanged.")
+
+    def _toggle_group_collapsed(self, group):
+        state, _groups, _assignments, collapsed = self._group_state()
+        if group in collapsed:
+            collapsed.remove(group)
+        else:
+            collapsed.add(group)
+        state["collapsed_mod_groups"] = sorted(collapsed)
+        self._apply_filter()
+        self._save_group_state("collapsing or expanding a mod group")
+
     def _restore_filter_state(self):
         """Restore the saved search/sort/author/library filter state."""
         state = _mod_panel_state_bucket(self.config, self.mod_type)
@@ -947,34 +1165,75 @@ class ModPanel(BasePanel):
             empty.layout().addWidget(action)
             self._list_layout.insertWidget(0, empty)
         else:
-            for i, mod in enumerate(mods):
-                v = pnach_validation.get(mod.id, {})
-                tip_mode = getattr(self.config, "tooltip_mode", "normal") if self.config else "normal"
-                widget = ModItemWidget(
-                    mod,
-                    has_conflict=(mod.id in conflicting_ids),
-                    is_shadowed=(mod.id in shadowed_ids),
-                    validation_errors=v.get("errors", 0),
-                    validation_warnings=v.get("warnings", 0),
-                    workspace_selected=(mod.id in self.__dict__.get("_selected_mod_ids", set())),
-                    conflict_role=self._workspace_conflict_role(
-                        mod, issue_state["conflicts"], mods_by_id, stable_order,
-                    ),
-                    tooltip_mode=tip_mode,
-                )
-                widget.toggled.connect(self._on_toggle)
-                widget.remove_requested.connect(self._on_remove)
-                widget.priority_up.connect(self._on_priority_up)
-                widget.priority_down.connect(self._on_priority_down)
-                widget.details_requested.connect(self._on_details)
-                widget.edit_requested.connect(self._on_edit)
-                widget.filter_by_author.connect(self._filter_by_author)
-                widget.conflicts_requested.connect(self._show_conflicts)
-                widget.selection_requested.connect(self._on_workspace_selection)
-                widget.priority_reorder_requested.connect(self._on_priority_reorder)
-                widget.favorite_requested.connect(self._set_favorite)
-                self._list_layout.insertWidget(i, widget)
-                self._workspace_widgets[mod.id] = widget
+            group_state = {}
+            group_specs = []
+            if "_group_target_combo" in self.__dict__:
+                group_state, groups, assignments, collapsed = self._group_state()
+                if groups:
+                    grouped_mods = {group: [] for group in groups}
+                    grouped_mods["Ungrouped"] = []
+                    for mod in mods:
+                        grouped_mods.get(assignments.get(mod.id, "Ungrouped"), grouped_mods["Ungrouped"]).append(mod)
+                    group_specs = [
+                        (group, grouped_mods[group])
+                        for group in groups + ["Ungrouped"]
+                        if grouped_mods[group] or group in groups
+                    ]
+            if not group_specs:
+                group_specs = [("", mods)]
+
+            widget_index = 0
+            for group, group_mods in group_specs:
+                is_collapsed = bool(group and group in group_state.get("collapsed_mod_groups", []))
+                if group:
+                    heading = QPushButton(
+                        f"{'▸' if is_collapsed else '▾'}  {group}  ·  {len(group_mods)}"
+                    )
+                    heading.setObjectName("mod_group_heading")
+                    heading.setFlat(True)
+                    heading.setAccessibleName(
+                        f"{'Expand' if is_collapsed else 'Collapse'} {group} group"
+                    )
+                    heading.setStyleSheet(
+                        "text-align:left; font-weight:600; color:#95a9c8; "
+                        "padding:5px 8px; border-bottom:1px solid #30364a;"
+                    )
+                    heading.clicked.connect(
+                        lambda _checked=False, group_name=group: self._toggle_group_collapsed(group_name)
+                    )
+                    self._list_layout.insertWidget(widget_index, heading)
+                    widget_index += 1
+                if is_collapsed:
+                    continue
+                for mod in group_mods:
+                    v = pnach_validation.get(mod.id, {})
+                    tip_mode = getattr(self.config, "tooltip_mode", "normal") if self.config else "normal"
+                    widget = ModItemWidget(
+                        mod,
+                        has_conflict=(mod.id in conflicting_ids),
+                        is_shadowed=(mod.id in shadowed_ids),
+                        validation_errors=v.get("errors", 0),
+                        validation_warnings=v.get("warnings", 0),
+                        workspace_selected=(mod.id in self.__dict__.get("_selected_mod_ids", set())),
+                        conflict_role=self._workspace_conflict_role(
+                            mod, issue_state["conflicts"], mods_by_id, stable_order,
+                        ),
+                        tooltip_mode=tip_mode,
+                    )
+                    widget.toggled.connect(self._on_toggle)
+                    widget.remove_requested.connect(self._on_remove)
+                    widget.priority_up.connect(self._on_priority_up)
+                    widget.priority_down.connect(self._on_priority_down)
+                    widget.details_requested.connect(self._on_details)
+                    widget.edit_requested.connect(self._on_edit)
+                    widget.filter_by_author.connect(self._filter_by_author)
+                    widget.conflicts_requested.connect(self._show_conflicts)
+                    widget.selection_requested.connect(self._on_workspace_selection)
+                    widget.priority_reorder_requested.connect(self._on_priority_reorder)
+                    widget.favorite_requested.connect(self._set_favorite)
+                    self._list_layout.insertWidget(widget_index, widget)
+                    widget_index += 1
+                    self._workspace_widgets[mod.id] = widget
 
         if "_priority_hint" in self.__dict__:
             self._update_priority_controls()
@@ -1092,6 +1351,11 @@ class ModPanel(BasePanel):
     def _can_reorder_visible(self):
         category_filter = self.__dict__.get("_category_filter")
         favorites_only = self.__dict__.get("_favorites_only")
+        grouped = collapsed = False
+        if "_group_target_combo" in self.__dict__:
+            _state, _groups, assignments, collapsed_groups = self._group_state()
+            grouped = bool(assignments)
+            collapsed = bool(collapsed_groups)
         return (
             self._sort_combo.currentIndex() == 3
             and not self._search.text().strip()
@@ -1101,6 +1365,8 @@ class ModPanel(BasePanel):
             and not self._library_filter_check.isChecked()
             and (self._status_filter.currentData() or "all") == "all"
             and len(self._shown_mod_ids) == len(self._all_mods())
+            and not grouped
+            and not collapsed
         )
 
     def _update_priority_controls(self):
@@ -1119,6 +1385,8 @@ class ModPanel(BasePanel):
         move_position = self.__dict__.get("_move_position_btn")
         if move_position is not None:
             move_position.setEnabled(enabled and selection_count > 0)
+        if "_group_target_combo" in self.__dict__:
+            self._update_group_action_state()
         self._selection_count.setText(
             f"{selection_count} selected · higher priority overrides lower priority"
             if selection_count else "Select with ⠿; Ctrl-click adds/removes"
