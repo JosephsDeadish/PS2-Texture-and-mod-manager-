@@ -235,7 +235,7 @@ class MainWindow(QMainWindow):
             ("🎮", "My Library"),
             ("📥", "Downloads"),
             ("🎨", "Texture Packs"),
-            ("🔧", "PNACH Codes & Cheats"),
+            ("🔧", "PNACH Codes && Cheats"),
             ("🖼️", "Cover Art"),
             ("💾", "Memory Cards"),
         ]

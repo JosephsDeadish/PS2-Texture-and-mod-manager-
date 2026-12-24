@@ -317,7 +317,7 @@ class _GameDetailPane(QWidget):
             )
             load_order_btn.clicked.connect(lambda: self._open_load_order(_serial))
             game_actions.addWidget(load_order_btn)
-            patches_btn = QPushButton("🔧 Cheats & Patches")
+            patches_btn = QPushButton("🔧 Cheats && Patches")
             patches_btn.setToolTip(
                 "Find official widescreen PNACH patches using this game's known CRCs."
             )

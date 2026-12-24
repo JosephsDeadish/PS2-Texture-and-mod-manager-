@@ -1775,7 +1775,7 @@ class DownloadInstallDialog(QDialog):
         layout.addWidget(self._progress)
 
         btns = QHBoxLayout()
-        self._dl_btn = QPushButton("⬇ Download & Install")
+        self._dl_btn = QPushButton("⬇ Download && Install")
         self._dl_btn.setObjectName("primary_btn")
         self._dl_btn.clicked.connect(self._download)
         btns.addWidget(self._dl_btn)
@@ -2227,6 +2227,7 @@ class PnachGitHubDialog(QDialog):
         self.config = config
         self.db = db
         self._game_title = str(game_title or "").strip()
+        initial_crcs = (initial_crcs,) if isinstance(initial_crcs, str) else (initial_crcs or ())
         self._initial_crcs = {
             str(crc).strip().upper()
             for crc in (initial_crcs or ())
