@@ -2139,7 +2139,7 @@ class _PnachInstallResult(_PnachBrowserResult):
                         deployed_count, deploy_warnings = ModManager(self._db).deploy_mod(
                             payload["mod"].id, self._config,
                         )
-                        payload["deployed"] = True
+                        payload["deployed"] = not deploy_warnings
                         payload["deployed_count"] = deployed_count
                         warnings.extend(deploy_warnings)
                     except Exception as exc:
@@ -2448,11 +2448,15 @@ class PnachGitHubDialog(QDialog):
                 text = f"No patch found for {crc} (GitHub returned 404). Previous results are kept."
         else:
             if payload.get("registered"):
-                self._installed_paths[crc] = payload["path"]
+                deployed = bool(payload.get("deployed"))
+                self._installed_paths[crc] = {
+                    "path": payload["path"],
+                    "deployed": deployed,
+                }
                 text = (
                     f"✅  Added to Mod Storage and deployed {payload.get('deployed_count', 0)} "
                     "file(s) through the manager."
-                    if payload.get("deployed") else
+                    if deployed else
                     f"⚠  Download retained in Mod Storage: {payload['path']}. "
                     "Registration or deployment needs attention."
                 )
@@ -2545,8 +2549,8 @@ class PnachGitHubDialog(QDialog):
         dl_btn.setFixedWidth(80)
         dl_btn.setObjectName("primary_btn")
         installed = self._installed_paths.get(patch["crc"])
-        if installed == str(Path(self.config.pnach_path) / f"{patch['crc']}.pnach"):
-            dl_btn.setText("Installed")
+        if installed:
+            dl_btn.setText("Installed" if installed["deployed"] else "Needs Attention")
             dl_btn.setEnabled(False)
         else:
             dl_btn.setEnabled(not self._operation)

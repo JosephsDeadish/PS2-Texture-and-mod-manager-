@@ -9004,7 +9004,7 @@ class TestPnachBrowserFlows(unittest.TestCase):
 
     def test_install_worker_stages_tracks_history_and_cleans_up(self):
         module, _dialog = self._fixture()
-        for failure in ("", "transfer", "registration", "history"):
+        for failure in ("", "transfer", "registration", "deployment", "history"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as root:
                 config = AppConfig(
                     pnach_path=str(Path(root) / "cheats"),
@@ -9044,7 +9044,14 @@ class TestPnachBrowserFlows(unittest.TestCase):
                     record.assert_not_called()
                     self.assertEqual(module.ActiveDownloads.count(), 1)
                     relay.finished.emit.assert_not_called()
-                    with patch("src.core.mod_manager.ModManager.deploy_mod", return_value=(1, [])):
+                    deployment_warnings = (
+                        ["No target path configured for pnach."]
+                        if failure == "deployment" else []
+                    )
+                    with patch(
+                        "src.core.mod_manager.ModManager.deploy_mod",
+                        return_value=(0 if deployment_warnings else 1, deployment_warnings),
+                    ):
                         relay._complete_install(*relay.transferred.emit.call_args.args)
                     self.assertEqual(module.ActiveDownloads.all(), [])
                     self.assertFalse(staged[0].exists())
@@ -9058,7 +9065,10 @@ class TestPnachBrowserFlows(unittest.TestCase):
                         self.assertEqual(record.call_args.kwargs["status"], "failed")
                     else:
                         self.assertFalse(error)
-                        self.assertEqual(bool(payload["warnings"]), failure in ("registration", "history"))
+                        self.assertEqual(
+                            bool(payload["warnings"]),
+                            failure in ("registration", "deployment", "history"),
+                        )
                         mod = db.add.call_args.args[0]
                         self.assertEqual(mod.path, payload["path"])
                         self.assertTrue(Path(mod.path).is_relative_to(Path(config.mods_storage_path)))
@@ -9072,7 +9082,7 @@ class TestPnachBrowserFlows(unittest.TestCase):
                         )
                         self.assertEqual(
                             record.call_args.kwargs["status"],
-                            "failed" if failure == "registration" else "success",
+                            "failed" if failure in ("registration", "deployment") else "success",
                         )
                         if failure == "registration":
                             relay.installed.emit.assert_not_called()
