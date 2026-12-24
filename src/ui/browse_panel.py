@@ -692,6 +692,7 @@ class CatalogueCard(QFrame):
         # Tags
         if self.entry.get("tags"):
             tags_widget = QWidget()
+            tags_widget.setStyleSheet("background: transparent;")
             tags_row = QHBoxLayout(tags_widget)
             tags_row.setContentsMargins(0, 0, 0, 0)
             tags_row.setSpacing(4)

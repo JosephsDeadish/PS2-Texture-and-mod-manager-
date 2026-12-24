@@ -143,6 +143,35 @@ class NavigationFocusUiTests(unittest.TestCase):
             finally:
                 container.close()
 
+    def test_compact_mod_buttons_have_room_for_labels_in_each_theme(self):
+        from PyQt6.QtWidgets import QStyle, QStyleOptionButton
+        from src.models.mod import ModInfo, ModType
+        from src.ui.theme import THEMES
+        from src.ui.widgets import ModItemWidget
+
+        old_stylesheet = self.app.styleSheet()
+        self.addCleanup(self.app.setStyleSheet, old_stylesheet)
+        for theme_name, stylesheet in THEMES.items():
+            self.app.setStyleSheet(stylesheet)
+            row = ModItemWidget(ModInfo("test", "Example", ModType.TEXTURE_PACK, "/tmp/example"))
+            row.resize(700, 160)
+            row.show()
+            self.app.processEvents()
+            try:
+                button = row._priority_handle
+                option = QStyleOptionButton()
+                option.initFrom(button)
+                option.text = button.text()
+                rect = button.style().subElementRect(
+                    QStyle.SubElement.SE_PushButtonContents, option, button,
+                )
+                with self.subTest(theme=theme_name):
+                    self.assertGreaterEqual(
+                        rect.width(), button.fontMetrics().horizontalAdvance(button.text())
+                    )
+            finally:
+                row.close()
+
     def test_short_main_window_can_scroll_and_focus_every_navigation_button(self):
         from PyQt6.QtCore import QPoint, Qt, pyqtSignal
         from PyQt6.QtTest import QTest
