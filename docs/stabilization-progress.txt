@@ -1512,3 +1512,55 @@ queue recovery, user-created separators/groups, configurable columns, and
 remaining workspace improvements are still outstanding. The final CodeQL
 check for the previous profile work timed out; a new post-commit scan is
 required and has not yet returned.
+
+Download and recovery follow-up
+------------------------------
+The Downloads workspace includes a separate resumable direct-download list;
+it saves files but does not install them. Users choose a destination, pause,
+resume, retry or cancel individual downloads, and see the destination and
+transfer status. Queue records survive restart without storing the URL; users
+must re-enter the exact URL to resume. Transfers run off the UI thread.
+Resumption requires a matching strong ETag and validated byte range; a server
+that returns a full response restarts from zero. The queue checks advertised
+size, rejects encoded and unverifiable range responses, retains incomplete
+partials and publishes without overwriting an existing destination.
+
+The queue is not yet a full download manager: it does not integrate with the
+existing automatic installation flow, automatically retry with backoff, limit
+concurrency, reorder entries, offer batch controls, show speed or ETA, or
+handle multipart archives as a group. HTTP 416 requires cancellation and a
+new download, and edits to a partial file that preserve its file identity are
+not detected. Servers without an advertised content length are rejected.
+Expired or changed URLs cannot be substituted for an existing entry.
+
+A synthetic, offscreen Qt screenshot of a paused transfer is available at:
+https://github.com/user-attachments/assets/c7e88cfa-303c-4ca1-8dd2-716450251fe9
+
+Full test discovery ran 4,694 tests in 141.012 seconds, OK with 9 skipped.
+An earlier full run had two errors from missing Pillow; installation of the
+already-declared dependency allowed the final run to pass. HTTP tests cover
+pause/restart/resume, changed validators, invalid ranges, encoding, 416,
+existing destinations, replaced partials, weak validators and corrupt queue
+data. The queue screenshot uses a local synthetic transfer.
+
+The existing Download & Install flow now retains a completed download when
+preparing its installation fails. The failure message identifies its temporary
+location and explains how to retry via Import without another transfer. Users
+should move the file to permanent storage if it must survive temporary-file
+cleanup. Failed transfers still discard their temporary staging directory.
+The existing prepared-folder retry continues to handle library-save failures.
+The browse-dialog regression suite passed 55 tests, including a failure
+followed by a real archive import. Existing download safety tests ran 16
+tests successfully, with one skipped.
+
+Focused journal verification confirmed that batch enablement, priority,
+texture-winner changes and mod removal enter deployment transactions. Profile
+switching groups those changes and profile metadata persistence in one
+transaction. The existing journal tests passed all 8 cases, including actual
+child-process termination during a multi-file deployment, recovery, external
+modification protection and retention of unfinished records during pruning.
+No new recovery defect was identified in this focused verification.
+
+At 9e38443 both the Windows build run 51467859349 and CI run 51467859363
+were marked action_required with zero jobs. Workflow approval is needed;
+no Windows executable or hosted verification is claimed.

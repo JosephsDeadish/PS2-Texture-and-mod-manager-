@@ -290,6 +290,8 @@ class DownloadsPanel(BasePanel):
     """Full-page panel for active downloads and download history."""
 
     mod_installed = pyqtSignal()
+    _queue_ready = pyqtSignal(object)
+    _queue_feedback = pyqtSignal(str)
 
     def __init__(self, config: AppConfig, parent=None, *, db=None):
         super().__init__("📥  Downloads", "Active downloads and installation history", parent)
@@ -301,11 +303,24 @@ class DownloadsPanel(BasePanel):
         self._history_stamp = None
         self._selected_source_url: str = ""
         self._active_rows: dict[str, _ActiveDownloadRow] = {}
+        self._download_queue = None
+        self._queue_ready.connect(self._on_queue_ready)
+        self._queue_feedback.connect(self._on_queue_feedback)
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
         self._filter_timer.setInterval(200)
         self._filter_timer.timeout.connect(self._on_history_filter_changed)
         self._build()
+        from src.core.config_manager import get_exe_dir
+        queue_path = Path(get_exe_dir()) / "download_queue.json"
+        def load_queue():
+            from src.core.resumable_downloads import DownloadQueue
+            queue = DownloadQueue(queue_path)
+            try:
+                self._queue_ready.emit(queue)
+            except RuntimeError:
+                pass
+        _threading.Thread(target=load_queue, daemon=True).start()
         # Poll active downloads when the panel is visible
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(1000)
@@ -523,6 +538,36 @@ class DownloadsPanel(BasePanel):
         self._active_scroll.setMaximumHeight(240)
         self._active_scroll.setWidget(self._active_container)
         content.addWidget(self._active_scroll)
+
+        queue_header = QLabel("Resumable direct downloads (files are not installed)")
+        queue_header.setWordWrap(True)
+        content.addWidget(queue_header)
+        self._queue_list = QListWidget()
+        self._queue_list.setAccessibleName("Resumable download queue")
+        self._queue_list.setMaximumHeight(120)
+        self._queue_list.currentItemChanged.connect(self._queue_selection_changed)
+        content.addWidget(self._queue_list)
+        self._queue_location = QLabel("Select a download to see its destination.")
+        self._queue_location.setWordWrap(True)
+        self._queue_location.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        content.addWidget(self._queue_location)
+        queue_controls = QHBoxLayout()
+        for label, callback in (
+            ("New download", self._queue_add),
+            ("Pause", self._queue_pause),
+            ("Resume / Retry", self._queue_resume),
+            ("Cancel", self._queue_cancel),
+        ):
+            button = QPushButton(label)
+            button.clicked.connect(callback)
+            queue_controls.addWidget(button)
+        content.addLayout(queue_controls)
+        self._queue_message = QLabel(
+            "URLs are not saved. After restart, resume requires the original URL; "
+            "without a strong validator the download starts over. Existing files are never replaced."
+        )
+        self._queue_message.setWordWrap(True)
+        content.addWidget(self._queue_message)
 
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
@@ -866,6 +911,105 @@ class DownloadsPanel(BasePanel):
     # Active downloads
     # ------------------------------------------------------------------
 
+    def _on_queue_ready(self, queue):
+        self._download_queue = queue
+        self._refresh_queue()
+
+    def _on_queue_feedback(self, message):
+        self._notify_status(message)
+        self._refresh_queue()
+
+    def _queue_dispatch(self, operation, success, failure):
+        def run():
+            try:
+                operation()
+                message = success
+            except Exception:
+                message = failure
+            try:
+                self._queue_feedback.emit(message)
+            except RuntimeError:
+                pass
+        _threading.Thread(target=run, daemon=True).start()
+
+    def _refresh_queue(self):
+        if self._download_queue is None:
+            return
+        current = self._queue_list.currentItem()
+        selected = current.data(Qt.ItemDataRole.UserRole) if current else None
+        self._queue_list.clear()
+        for entry in self._download_queue.entries():
+            path = Path(entry["destination"])
+            progress = _download_size(entry["received"])
+            if entry["total"]:
+                progress += " / " + _download_size(entry["total"])
+            error = entry.get("error", "")
+            self._queue_list.addItem(
+                f"{path.name} — {entry['status']} — {progress}" + (f" — {error}" if error else "")
+            )
+            item = self._queue_list.item(self._queue_list.count() - 1)
+            item.setData(Qt.ItemDataRole.UserRole, entry["id"])
+            item.setToolTip(str(path))
+            if selected == entry["id"]:
+                self._queue_list.setCurrentItem(item)
+        if self._download_queue.load_error:
+            self._queue_message.setText(self._download_queue.load_error)
+
+    def _queue_selection_changed(self, current, _previous):
+        self._queue_location.setText(
+            "Destination: " + current.toolTip() if current else "Select a download to see its destination."
+        )
+
+    def _queue_selected(self):
+        item = self._queue_list.currentItem()
+        if item is None:
+            self._notify_status("Select a resumable download first.")
+            return None
+        return item.data(Qt.ItemDataRole.UserRole)
+
+    def _queue_add(self):
+        from PyQt6.QtWidgets import QFileDialog, QInputDialog
+        if self._download_queue is None:
+            self._notify_status("Download queue is still loading.")
+            return
+        url, ok = QInputDialog.getText(self, "New direct download", "Direct HTTP(S) URL:")
+        if not ok or not url.strip():
+            return
+        destination, _ = QFileDialog.getSaveFileName(self, "Save download as")
+        if not destination:
+            return
+        def add_and_start():
+            entry_id = self._download_queue.add(url, destination)
+            self._download_queue.start(entry_id)
+        self._queue_dispatch(add_and_start, "Download started.",
+                             "Could not start download. Check the URL and destination.")
+
+    def _queue_pause(self):
+        entry_id = self._queue_selected()
+        if entry_id:
+            self._download_queue.pause(entry_id)
+            self._refresh_queue()
+
+    def _queue_resume(self):
+        from PyQt6.QtWidgets import QInputDialog
+        entry_id = self._queue_selected()
+        if not entry_id:
+            return
+        url = None
+        if self._download_queue.needs_url(entry_id):
+            url, ok = QInputDialog.getText(self, "Resume download", "Re-enter the original URL:")
+            if not ok:
+                return
+        self._queue_dispatch(lambda: self._download_queue.start(entry_id, url),
+                             "Download resumed.", "Could not resume. Check the URL and download state.")
+
+    def _queue_cancel(self):
+        entry_id = self._queue_selected()
+        if not entry_id:
+            return
+        self._queue_dispatch(lambda: self._download_queue.cancel(entry_id),
+                             "Download cancelled.", "Could not cancel. Pause the download and wait first.")
+
     def _refresh_active(self):
         active = ActiveDownloads.all()
         active_ids = {entry["id"] for entry in active}
@@ -927,6 +1071,8 @@ class DownloadsPanel(BasePanel):
 
     def _poll_downloads(self):
         self._refresh_active()
+        if getattr(self, "_download_queue", None) is not None:
+            self._refresh_queue()
         if self._history_file_stamp() != self._history_stamp:
             self._refresh_history()
 

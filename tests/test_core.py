@@ -10947,6 +10947,7 @@ class TestBrowsePanelStatePersistence(unittest.TestCase):
 
                 def transfer(url, dest, progress):
                     destinations.append(dest)
+                    self.addCleanup(shutil.rmtree, str(Path(dest).parent), ignore_errors=True)
                     entry = registry.all()[0]
                     self.assertEqual(entry["name"], "Texture pack")
                     self.assertEqual(entry["source_url"], "https://example.com/original")
@@ -11001,7 +11002,11 @@ class TestBrowsePanelStatePersistence(unittest.TestCase):
                     result._complete_install(*result.prepared.emit.call_args.args)
                     self.assertEqual(registry.all(), [])
                     self.assertEqual(registry.count(), 0)
-                    self.assertFalse(Path(destinations[0]).parent.exists())
+                    if outcome == "install_error":
+                        self.assertEqual(Path(destinations[0]).read_bytes(), b"abc")
+                        self.assertIn(destinations[0], result.finished.emit.call_args.args[2])
+                    else:
+                        self.assertFalse(Path(destinations[0]).parent.exists())
                     self.assertEqual(record.call_args.kwargs["status"],
                                      "success" if outcome == "success" else "failed")
                     if outcome == "download_error":
@@ -11316,6 +11321,40 @@ class TestBrowsePanelStatePersistence(unittest.TestCase):
                 self.assertIn("Resolving failed", result.finished.emit.call_args.args[2])
                 result.installed.emit.assert_not_called()
                 result.deleteLater.assert_called_once()
+
+    def test_install_failure_keeps_download_for_manual_import(self):
+        import zipfile
+        from src.core.mod_manager import ModManager
+
+        module = self._import_browse_panel()
+        result = MagicMock()
+        state = {"url": "https://example.com/file.zip", "name": "Pack", "game": "",
+                 "source_url": "", "author": "", "description": ""}
+        with tempfile.TemporaryDirectory() as directory:
+            staging = Path(directory) / "download"
+            staging.mkdir()
+
+            def transfer(url, dest, progress):
+                with zipfile.ZipFile(dest, "w") as archive:
+                    archive.writestr("patch.pnach", "test content")
+
+            with patch.object(module.tempfile, "mkdtemp", return_value=str(staging)):
+                with patch.object(module, "download_file", side_effect=transfer):
+                    with patch.object(ModManager, "prepare_install", side_effect=OSError("disk full")):
+                        module._run_direct_download(
+                            result, "id", state, ModType.CHEAT, AppConfig(), state["url"],
+                        )
+
+            payload, error = result.prepared.emit.call_args.args
+            archive_path = staging / "file.zip"
+            self.assertIsNone(payload)
+            self.assertTrue(archive_path.is_file())
+            self.assertIn(str(archive_path), error)
+            self.assertIn("without downloading again", error)
+            mod = ModManager.prepare_install(
+                str(archive_path), ModType.CHEAT, str(Path(directory) / "mods"),
+            )
+            self.assertIn("patch.pnach", mod.files)
 
     def test_download_worker_throttles_progress_without_losing_registry_bytes(self):
         from unittest.mock import call

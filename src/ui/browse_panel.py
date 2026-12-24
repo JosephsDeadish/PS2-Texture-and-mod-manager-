@@ -1579,6 +1579,7 @@ def _is_download_url(url: str) -> bool:
 def _run_direct_download(result, request_id, state, mod_type, config, url=None):
     """Run from immutable request values, never retaining a dialog or its widgets."""
     tmpdir = None
+    downloaded_archive = None
     phase = "resolving"
     source_url = state["source_url"] or state["url"]
     payload = None
@@ -1612,6 +1613,7 @@ def _run_direct_download(result, request_id, state, mod_type, config, url=None):
                 last_progress = now
 
         download_file(url, dest, progress)
+        downloaded_archive = dest
         phase = "installing"
         ActiveDownloads.set_installing(request_id)
         result.phase.emit(request_id, phase)
@@ -1630,10 +1632,19 @@ def _run_direct_download(result, request_id, state, mod_type, config, url=None):
     except Exception as exc:
         error = str(exc) or type(exc).__name__
         logger.warning("Direct download %s failed: %s", phase, error)
-        error = (
-            f"❌  {phase.capitalize()} failed: {error}\n"
-            "Your entries are preserved. Retry starts a new download; it does not resume a partial file."
-        )
+        if downloaded_archive is not None:
+            error = (
+                f"❌  {phase.capitalize()} failed: {error}\n"
+                f"The downloaded file was kept at: {downloaded_archive}\n"
+                "Use Import to retry installation from that file without downloading again. "
+                "Move it to a permanent location if it must survive temporary-file cleanup."
+            )
+            tmpdir = None
+        else:
+            error = (
+                f"❌  {phase.capitalize()} failed: {error}\n"
+                "Your entries are preserved. Retry starts a new download; it does not resume a partial file."
+            )
     finally:
         if tmpdir:
             shutil.rmtree(tmpdir, ignore_errors=True)

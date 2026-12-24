@@ -1,0 +1,229 @@
+import os
+import importlib.util
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+from src.core.downloader import DownloadError
+from src.core.resumable_downloads import DownloadQueue
+
+
+DATA = b"abc12345" * 32768
+
+
+def wait_for(predicate, timeout=8):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError("Timed out waiting for download")
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def do_GET(self):
+        requested = self.headers.get("Range")
+        self.server.ranges.append(requested)
+        start = int(requested[6:-1]) if requested else 0
+        if start >= len(DATA):
+            self.send_response(416)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(206 if requested else 200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("ETag", self.server.etag)
+        if self.server.encoding:
+            self.send_header("Content-Encoding", self.server.encoding)
+        self.send_header("Content-Length", str(len(DATA) - start))
+        if requested:
+            actual_start = start + 1 if self.server.bad_range else start
+            self.send_header("Content-Range", f"bytes {actual_start}-{len(DATA)-1}/{len(DATA)}")
+        self.end_headers()
+        try:
+            if not requested and self.server.hold:
+                self.wfile.write(DATA[:65536])
+                self.wfile.flush()
+                self.server.first_chunk.set()
+                self.server.release.wait(5)
+                self.wfile.write(DATA[65536:])
+            else:
+                self.wfile.write(DATA[start:])
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+class ResumableDownloadTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(dir=".")
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name).absolute()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.ranges = []
+        self.server.etag = '"version-one"'
+        self.server.bad_range = False
+        self.server.encoding = ""
+        self.server.hold = True
+        self.server.first_chunk = threading.Event()
+        self.server.release = threading.Event()
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.server.release.set)
+        self.url = f"http://127.0.0.1:{self.server.server_port}/file?signature=secret"
+        self.store = self.root / "queue.json"
+        self.dest = self.root / "result.bin"
+
+    def pause_partial(self):
+        queue = DownloadQueue(self.store)
+        entry_id = queue.add(self.url, str(self.dest))
+        queue.start(entry_id)
+        self.assertTrue(self.server.first_chunk.wait(5))
+        wait_for(lambda: queue.entries()[0]["received"] >= 65536)
+        queue.pause(entry_id)
+        self.server.release.set()
+        wait_for(lambda: queue.entries()[0]["status"] == "paused")
+        return queue, entry_id
+
+    def test_real_http_pause_restart_and_resume_without_persisting_url(self):
+        _, entry_id = self.pause_partial()
+        stored = self.store.read_text()
+        self.assertNotIn("signature", stored)
+        self.assertNotIn("secret", stored)
+        queue = DownloadQueue(self.store)
+        self.assertTrue(queue.needs_url(entry_id))
+        with self.assertRaises(DownloadError):
+            queue.start(entry_id, self.url + "different")
+        queue.start(entry_id, self.url)
+        wait_for(lambda: queue.entries()[0]["status"] in ("completed", "failed"))
+        self.assertEqual(queue.entries()[0]["status"], "completed")
+        self.assertTrue(self.server.ranges[-1].startswith("bytes=65536-"))
+        self.assertEqual(self.dest.read_bytes(), DATA)
+
+    def test_changed_validator_and_bad_range_do_not_publish_or_append(self):
+        queue, entry_id = self.pause_partial()
+        part = queue._part(queue.entries()[0])
+        before = part.read_bytes()
+        for etag, bad_range in (('"changed"', False), ('"version-one"', True)):
+            self.server.etag = etag
+            self.server.bad_range = bad_range
+            queue.start(entry_id)
+            wait_for(lambda: queue.entries()[0]["status"] == "failed")
+            self.assertEqual(part.read_bytes(), before)
+            self.assertFalse(self.dest.exists())
+            self.assertIn("Cancel and start a new download", queue.entries()[0]["error"])
+
+    def test_encoded_response_and_416_never_publish(self):
+        queue, entry_id = self.pause_partial()
+        part = queue._part(queue.entries()[0])
+        before = part.read_bytes()
+        self.server.encoding = "gzip"
+        queue.start(entry_id)
+        wait_for(lambda: queue.entries()[0]["status"] == "failed")
+        self.assertIn("Encoded", queue.entries()[0]["error"])
+        self.assertEqual(part.read_bytes(), before)
+        self.assertFalse(self.dest.exists())
+        self.server.encoding = ""
+        part.write_bytes(DATA)
+        queue.start(entry_id)
+        wait_for(lambda: queue.entries()[0]["status"] == "failed")
+        self.assertIn("416", queue.entries()[0]["error"])
+        self.assertFalse(self.dest.exists())
+
+    def test_existing_destination_and_replaced_partial_are_preserved(self):
+        queue, entry_id = self.pause_partial()
+        self.dest.write_bytes(b"existing")
+        queue.start(entry_id)
+        wait_for(lambda: queue.entries()[0]["status"] == "failed")
+        self.assertEqual(self.dest.read_bytes(), b"existing")
+        part = queue._part(queue.entries()[0])
+        part.unlink()
+        part.symlink_to(self.dest)
+        queue.start(entry_id)
+        wait_for(lambda: queue.entries()[0]["status"] == "failed")
+        self.assertEqual(self.dest.read_bytes(), b"existing")
+        with self.assertRaises(DownloadError):
+            queue.cancel(entry_id)
+        self.assertTrue(part.is_symlink())
+
+    def test_corrupt_store_is_not_overwritten(self):
+        self.store.write_text("not json")
+        queue = DownloadQueue(self.store)
+        self.assertTrue(queue.load_error)
+        with self.assertRaises(DownloadError):
+            queue.add(self.url, str(self.dest))
+        self.assertEqual(self.store.read_text(), "not json")
+
+    def test_nonresumable_response_restarts_from_zero(self):
+        self.server.etag = 'W/"weak"'
+        queue, entry_id = self.pause_partial()
+        queue.start(entry_id)
+        wait_for(lambda: queue.entries()[0]["status"] in ("completed", "failed"))
+        self.assertEqual(queue.entries()[0]["status"], "completed")
+        self.assertIsNone(self.server.ranges[-1])
+        self.assertEqual(self.dest.read_bytes(), DATA)
+
+
+@unittest.skipUnless(importlib.util.find_spec("PyQt6"), "PyQt6 is not installed")
+class ResumableDownloadUiTests(ResumableDownloadTests):
+    def test_real_qt_new_pause_and_restart_resume(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QApplication, QFileDialog, QInputDialog, QPushButton
+        from src.models.mod import AppConfig
+        from src.ui.downloads_panel import DownloadsPanel
+
+        app = QApplication.instance() or QApplication([])
+        with patch("src.core.config_manager.get_exe_dir", return_value=self.root), \
+             patch("src.ui.downloads_panel.save_config"), \
+             patch.object(QInputDialog, "getText", return_value=(self.url, True)), \
+             patch.object(QFileDialog, "getSaveFileName", return_value=(str(self.dest), "")):
+            panel = DownloadsPanel(AppConfig())
+            panel.resize(900, 850)
+            panel.show()
+            app.processEvents()
+            wait_for(lambda: (app.processEvents() or True) and panel._download_queue is not None)
+            buttons = {button.text(): button for button in panel.findChildren(QPushButton)}
+            QTest.mouseClick(buttons["New download"], Qt.MouseButton.LeftButton)
+            self.assertTrue(self.server.first_chunk.wait(5))
+            wait_for(lambda: panel._download_queue.entries()[0]["received"] >= 65536)
+            panel._refresh_queue()
+            panel._queue_list.setCurrentRow(0)
+            QTest.mouseClick(buttons["Pause"], Qt.MouseButton.LeftButton)
+            self.server.release.set()
+            wait_for(lambda: panel._download_queue.entries()[0]["status"] == "paused")
+            panel._refresh_queue()
+            app.processEvents()
+            screenshot = os.environ.get("DOWNLOAD_UI_SCREENSHOT")
+            if screenshot:
+                self.assertTrue(panel.grab().save(screenshot))
+            panel.close()
+            panel.deleteLater()
+            app.processEvents()
+
+            recovered = DownloadsPanel(AppConfig())
+            recovered.show()
+            app.processEvents()
+            wait_for(lambda: (app.processEvents() or True) and recovered._download_queue is not None)
+            recovered._queue_list.setCurrentRow(0)
+            buttons = {button.text(): button for button in recovered.findChildren(QPushButton)}
+            QTest.mouseClick(buttons["Resume / Retry"], Qt.MouseButton.LeftButton)
+            wait_for(lambda: recovered._download_queue.entries()[0]["status"] in ("completed", "failed"))
+            self.assertEqual(recovered._download_queue.entries()[0]["status"], "completed")
+            self.assertEqual(self.dest.read_bytes(), DATA)
+            recovered.close()
+            recovered.deleteLater()
+            app.processEvents()
+
+
+if __name__ == "__main__":
+    unittest.main()
