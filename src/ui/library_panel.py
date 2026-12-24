@@ -234,9 +234,10 @@ class _GameDetailPane(QWidget):
     enabled_requested = pyqtSignal(object, str, bool)
     browse_requested = pyqtSignal(str)  # emits game serial
 
-    def __init__(self, db: ModDatabase, parent=None):
+    def __init__(self, db: ModDatabase, config: AppConfig, parent=None):
         super().__init__(parent)
         self.db = db
+        self.config = config
         self._game: Optional[GameEntry] = None
         self._root = QVBoxLayout(self)
         self._root.setContentsMargins(0, 0, 0, 0)
@@ -1156,7 +1157,7 @@ class LibraryPanel(BasePanel):
         left_widget.setMaximumWidth(440)  # issue #32: wider so long game titles wrap nicely
 
         # Right: detail pane
-        self._detail = _GameDetailPane(self.db)
+        self._detail = _GameDetailPane(self.db, self.config)
         self._detail.enabled_requested.connect(self._run_mod_action)
         self._detail.browse_requested.connect(self.browse_game)
 
