@@ -16565,11 +16565,14 @@ class TestLibraryPanelStatePersistence(unittest.TestCase):
         panel._scan_requested_path = "/games"
         panel._library_scan_cache_path = "/games"
         panel._library_scan_cache = [verified, unknown]
-        panel.db.all.return_value = [MagicMock(game_id="SCUS-97213")]
+        panel.db.all.return_value = [
+            MagicMock(game_id="SCUS-97213"), MagicMock(game_id="SCES-50003")
+        ]
         with patch.object(module, "_GameCard", side_effect=lambda game, count, **kwargs: MagicMock(game=game, mod_count=count)):
             panel._populate()
-        self.assertEqual([card.game for card in panel._cards], [verified, unknown])
-        self.assertEqual([card.mod_count for card in panel._cards], [1, 0])
+        self.assertEqual([card.game for card in panel._cards[:2]], [verified, unknown])
+        self.assertEqual([card.game.serial for card in panel._cards], ["SCUS-97213", "", "SCES-50003"])
+        self.assertEqual([card.mod_count for card in panel._cards], [1, 0, 1])
         self.assertIn("1 unidentified", panel._count_lbl.setText.call_args.args[0])
 
     def test_all_mods_filter_state_round_trip(self):
@@ -17240,6 +17243,22 @@ class TestLibraryPanelStatePersistence(unittest.TestCase):
             self.assertEqual(panel._library_scan_cache, [])
             self.assertEqual(panel._library_scan_error, "")
         panel.emit_status.assert_not_called()
+
+    def test_completion_discards_result_after_pcsx2_path_changes(self):
+        module = self._import_library_panel()
+        panel = self._new_scan_panel(module=module)
+        panel._populate = MagicMock()
+        panel.config.pcsx2_path = "/old-pcsx2"
+        with patch("threading.Thread") as thread, patch.object(module, "_LibraryScanResult"):
+            panel._scan_library("/games")
+            first = panel._scan_active
+            panel.config.pcsx2_path = "/new-pcsx2"
+            panel._on_library_scan_finished(*first, ["old"], "")
+            self.assertEqual(thread.call_count, 2)
+            self.assertEqual(panel._scan_active[1], "/games")
+            self.assertEqual(panel._library_scan_cache, [])
+            panel._on_library_scan_finished(*panel._scan_active, ["current"], "")
+            self.assertEqual(panel._scan_library("/games"), ["current"])
 
     def test_cleared_folder_discards_result_and_queued_request(self):
         module = self._import_library_panel()

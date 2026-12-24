@@ -7,12 +7,12 @@ from pathlib import Path
 from src.core.game_library import _load_pcsx2_game_cache, scan_library
 
 
-def _record(path, serial, title, modified, crc=0):
+def _record(path, serial, title, modified, crc=0, kind=0):
     strings = (str(path), serial, title, title, title)
     return b"".join(
         struct.pack("<I", len(value.encode("utf-8"))) + value.encode("utf-8")
         for value in strings
-    ) + struct.pack("<BBQQIB", 1, 0, 0, modified, crc, 0)
+    ) + struct.pack("<BBQQIB", kind, 0, 0, modified, crc, 0)
 
 
 class GameIdentityCacheTests(unittest.TestCase):
@@ -62,6 +62,19 @@ class GameIdentityCacheTests(unittest.TestCase):
                 with self.assertLogs("src.core.game_library", level="WARNING"):
                     self.assertEqual(_load_pcsx2_game_cache(str(self.cache)), {})
                 self.assertEqual(self.cache.read_bytes(), payload)
+
+    def test_old_cache_record_does_not_obscure_current_record(self):
+        self._write_cache([
+            _record(self.image, "SCUS-00000", "Old image", self.mtime - 1),
+            _record(self.image, "SCUS-97213", "Dark Cloud 2", self.mtime),
+        ])
+        entry = scan_library(str(self.games), pcsx2_cache_path=str(self.cache))[0]
+        self.assertEqual(entry.serial, "SCUS-97213")
+        self.assertEqual(entry.identity_source, "PCSX2 game cache")
+
+    def test_non_ps2_cache_record_is_not_used(self):
+        self._write_cache([_record(self.image, "SCUS-97213", "Other", self.mtime, kind=1)])
+        self.assertEqual(scan_library(str(self.games), pcsx2_cache_path=str(self.cache))[0].serial, "")
 
     def test_recursive_scan_preserves_unidentified_images(self):
         nested = self.games / "nested"

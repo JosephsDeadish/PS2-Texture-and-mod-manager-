@@ -1,7 +1,7 @@
 """Game library scanner — discovers PS2 ROM/ISO/CHD files on disk.
 
 Scans a user-configured folder for PS2 disc image files and attempts to
-detect the game serial embedded in each filename.  The result is used
+identify them from a current PCSX2 game-list cache or their filenames. The result is used
 throughout the application to:
 
 * Filter the mod browser to show only mods compatible with owned games.
@@ -86,13 +86,13 @@ def _load_pcsx2_game_cache(path: str) -> dict:
             )
             if position + 23 > len(data):
                 raise ValueError("truncated game record")
-            _kind, _region, _size, modified, crc, _rating = struct.unpack_from(
+            kind, _region, _size, modified, crc, _rating = struct.unpack_from(
                 "<BBQQIB", data, position
             )
             position += 23
-            if not image_path or not os.path.isabs(image_path) or not _CACHE_SERIAL.fullmatch(serial):
+            if kind != 0 or not image_path or not os.path.isabs(image_path) or not _CACHE_SERIAL.fullmatch(serial):
                 continue
-            key = _cache_path_key(image_path)
+            key = (_cache_path_key(image_path), modified)
             value = (serial, title or english_title, modified, crc)
             if key in records and records[key] != value:
                 ambiguous.add(key)
@@ -243,6 +243,9 @@ def scan_library(
     strict:
         Raise folder traversal errors instead of treating unreadable or missing
         folders as empty. Metadata lookup failures remain recoverable.
+    pcsx2_cache_path:
+        Optional path to PCSX2's version-34 gamelist.cache. Only exact image
+        paths with matching modification times are used.
 
     Returns
     -------
@@ -289,10 +292,7 @@ def scan_library(
                 image_stat = None
                 size = 0
 
-            cache_entry = cached_games.get(_cache_path_key(full))
-            cached = cache_entry if (
-                cache_entry and image_stat and cache_entry[2] == int(image_stat.st_mtime)
-            ) else None
+            cached = cached_games.get((_cache_path_key(full), int(image_stat.st_mtime))) if image_stat else None
             try:
                 serial = cached[0] if cached else detect_game_serial(fname)
                 if not serial:

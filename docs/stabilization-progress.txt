@@ -1623,3 +1623,35 @@ not offer configurable columns, column visibility/order/width, or remembered
 column widths. Broader batch deploy/uninstall workflows remain separate work.
 Hosted Windows verification remains approval-blocked; no packaged executable
 or Windows runtime was verified in this tranche.
+
+Game discovery: PCSX2 cache reconciliation (current tranche)
+-----------------------------------------------------------
+The library previously detected image serials from the filename and path
+only. A serial-less CHD therefore remained separate from an installed-content
+entry even when PCSX2 had already identified the image. Library scans now
+include subdirectories and read the configured PCSX2 root's
+cache/gamelist.cache (version 34) without modifying it. A PS2 disc record is
+used only when its absolute normalized path and modification time match the
+image; conflicting records for the same path and time are rejected. Older
+records do not hide a distinct current record. Existing exact-serial matching
+then associates the image with tracked mods. Unidentified files remain
+visible, with an unidentified count and a card diagnostic.
+
+PCSX2 2.0.0, 2.2.0 and 2.4.0 sources use version 34 and the record layout
+implemented here. This is not a disc parser: PCSX2 must have scanned the
+exact image, its cache must be at the configured location, and the cache
+must be current and supported. Modification times have one-second precision
+and are not proof of file content. Existing filename/path serial detection
+remains a fallback and is not independent identity verification. Cache CRCs
+are not yet used to distinguish revisions or determine code compatibility.
+Multiple game roots, PCSX2 settings discovery, multi-track handling, richer
+identity diagnostics and owned-game deduplication remain outstanding.
+
+Focused tests include synthetic cache records, stale and ambiguous matches,
+recursive scanning, tracked-content association, distinct serials, unknown
+images, and a PCSX2 path change during a background scan. They do not prove
+correct behavior against a real Windows PCSX2 installation. The supplied
+screenshots could not be opened from this environment; they have not been
+visually inspected. Title-first display across the application, cover
+population, cheats/patches, shared styling and the requested workspace
+redesign remain outstanding. No packaged Windows build was verified.
