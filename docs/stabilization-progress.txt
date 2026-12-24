@@ -1721,3 +1721,58 @@ cheat database population beyond official widescreen PNACH, and the remaining
 download-manager, deployment, profile, and UI roadmap. The latest recorded
 hosted Windows workflow/build was approval-blocked (action_required with no
 jobs); no packaged Windows executable or Windows runtime is claimed here.
+
+Library serial reconciliation and shared UI repairs (23e2dd9, 82391aa)
+-------------------------------------------------------------------------
+Library disc cards, tracked-only entries, mod counts, selected-game matching,
+game detail rows and game-wide enable/disable actions now compare complete PS2
+serials using the existing canonical format. Dashed, underscore and compact
+forms of the same recognized serial are associated without rewriting stored
+mod records. A partial serial embedded in other text is not treated as an
+exact serial. Existing unidentified discs and distinct serials remain
+separate. Regression coverage checks the card count, duplicate avoidance and
+the game-wide action for legacy serial formats.
+
+The shared themes now give ordinary labels a transparent background while
+retaining explicit badge backgrounds. Fixed-size mod row icon buttons use a
+zero-padding theme property so their glyphs no longer disappear behind the
+standard button padding. Discover cards retain their existing source, copy
+and download actions but put source/copy on one row and the download action
+on its own row, preventing the previously crowded three-button layout. The
+tag container background artifact is also removed. This is an incremental
+repair, not the requested complete compact mod-table or screen redesign.
+
+Inspected real offscreen Qt captures using synthetic mod/catalogue records.
+The Discover cards use an actual downloaded God of War cover:
+  Discover, 360 pixels:
+  https://github.com/user-attachments/assets/0f045fc6-ee96-4c0d-980c-a9ac63ebf94a
+  Discover, 420 pixels:
+  https://github.com/user-attachments/assets/b016e1d9-a70d-41df-9bdc-3a77dd4334c0
+  Mod workspace, 900-pixel request:
+  https://github.com/user-attachments/assets/c9e4af1d-9fc9-4437-9ef2-afaa78a154fa
+  Mod workspace, 1360 pixels:
+  https://github.com/user-attachments/assets/446e3e96-55aa-475e-9926-2542ce89c1ec
+The offscreen Qt platform enforced a taller minimum than the requested 700
+pixels for the smaller mod capture; the control density and oversized cards
+are still visibly problematic. The screenshots are widget-level, not a
+complete live application walkthrough.
+
+Live provider check: a public xlenore SCUS-97399 cover returned a valid
+512x736 JPEG. The existing fetch_cover_art flow downloaded it to a temporary
+serial-named file, and a real Library game card loaded the resulting pixmap.
+The GameTDB attempt failed with a connection error in this environment.
+This confirms one real single-cover path, not bulk downloading, caching or
+all artwork surfaces and serials.
+
+Focused regression: 132 legacy identity/Discover/theme tests and 11 real-Qt
+workspace/theme tests passed in separate processes. One deliberately reversed
+combined test order hit existing Qt-stub module contamination; the normal
+full discovery passed 4,721 tests with 9 skipped in 139.253 seconds. The
+configured icon-glyph content rectangle was checked in all six themes.
+
+Still outstanding: comprehensive identity and title reconciliation beyond
+the Library serial-format case, actual bulk cover verification and cache
+refresh across all surfaces, complete existing-cheat/PNACH population, the
+title-first Library gallery/list redesign, compact configurable mod table,
+responsive Discover list/grid and the other screen redesigns. No Windows
+package or runtime was verified; hosted workflow approval remains pending.
