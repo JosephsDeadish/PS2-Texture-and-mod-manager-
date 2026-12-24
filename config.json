@@ -29,24 +29,19 @@
   "ui_state": {
     "mod_panels": {
       "texture_pack": {
-        "mod_groups": [
-          "Character textures"
-        ],
-        "mod_group_assignments": {
-          "winner": "Character textures",
-          "loser": "Character textures"
-        },
+        "mod_groups": [],
+        "mod_group_assignments": {},
         "collapsed_mod_groups": [],
         "query": "",
-        "sort_index": 0,
+        "sort_index": 3,
         "author": "",
         "category": "",
         "favorites_only": false,
         "library_only": false,
         "status": "all",
         "workspace_splitter_sizes": [
-          1048,
-          413
+          568,
+          224
         ]
       }
     }
