@@ -8,6 +8,14 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      test_scope:
+        description: Select the complete suite or the focused folder-card validation
+        type: choice
+        options:
+          - full
+          - folder-card-focused
+        default: full
 
 permissions:
   contents: read
@@ -79,6 +87,7 @@ jobs:
           python -c "from PyQt6.QtWidgets import QApplication; app = QApplication([]); assert app.platformName() == 'offscreen', app.platformName(); print('Qt platform:', app.platformName())"
 
       - name: Verify configuration isolation in both discovery modes
+        if: inputs.test_scope != 'folder-card-focused'
         run: |
           python -m unittest discover -v -p test_00_config_isolation.py
           python -m unittest discover -s tests -q -p test_00_config_isolation.py
@@ -92,6 +101,7 @@ jobs:
       # Some other tests install Qt stubs in sys.modules. Keep real-widget
       # suites in fresh interpreters and fail if any of them are skipped.
       - name: Run real Qt widget tests in isolated processes
+        if: inputs.test_scope != 'folder-card-focused'
         shell: bash
         run: |
           python - <<'PY'
@@ -116,6 +126,7 @@ jobs:
           PY
 
       - name: Run other UI tests in isolated processes
+        if: inputs.test_scope != 'folder-card-focused'
         shell: bash
         run: |
           python -m unittest -v tests.test_main_navigation_ui
@@ -125,4 +136,5 @@ jobs:
           python -m unittest -v tests.test_mod_notes_ui
 
       - name: Run full test suite
+        if: inputs.test_scope != 'folder-card-focused'
         run: python -m unittest discover -v

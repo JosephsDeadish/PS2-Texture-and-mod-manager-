@@ -802,7 +802,8 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         self._saves_list.setAccessibleName("Memory card saves")
         self._saves_list.setToolTip(
             "Use Ctrl/Shift to select saves, then right-click for batch folder backups "
-            "or experimental image-card deletion/copy. Single-save buttons require exactly one save."
+            "or experimental image-card deletion/copy and supported folder-card deletion. "
+            "Single-save buttons require exactly one save."
         )
         self._saves_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._saves_list.customContextMenuRequested.connect(self._show_batch_save_menu)
