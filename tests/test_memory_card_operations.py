@@ -257,6 +257,96 @@ class SingleSaveMoveTests(unittest.TestCase):
         self.assertEqual(record["status"], "partial-or-recovery-required")
         self.assertTrue(Path(record["source_backup"]).is_file())
 
+    def test_destination_change_during_source_backup_stops_before_deletion(self):
+        from mymc_py.ps2mc import ps2mc
+
+        from src.core.memory_card_operations import backup_memcard
+
+        preview = self._preview()
+        original_source = self.source.read_bytes()
+
+        def backup_then_change_destination(*args, **kwargs):
+            backup = backup_memcard(*args, **kwargs)
+            with self.destination.open("r+b") as stream:
+                mc = ps2mc(stream, ignore_ecc=False)
+                output = mc.open(b"/BESLES-MOVE0001/DATA.BIN", "wb")
+                output.write(b"Move contents" * 100)
+                output.close()
+                mc.close()
+            return backup
+
+        with patch("src.core.memory_card_operations.backup_memcard",
+                   side_effect=backup_then_change_destination):
+            with self.assertRaisesRegex(MemoryCardError, "Destination .* before source deletion"):
+                move_single_save(preview, confirm=True)
+        self.assertEqual(self.source.read_bytes(), original_source)
+        recovery, = self.root.glob(".ps2mm-save-move-*.json")
+        import json
+        record = json.loads(recovery.read_text())
+        self.assertEqual(record["status"], "partial-or-recovery-required")
+        self.assertTrue(Path(record["source_backup"]).is_file())
+
+    def test_move_journal_exists_before_copy_can_modify_destination(self):
+        preview = self._preview()
+        original_source = self.source.read_bytes()
+        with patch("src.core.memory_card_copy.copy_single_save",
+                   side_effect=OSError("interrupted copy")):
+            with self.assertRaisesRegex(MemoryCardError, "Recovery record"):
+                move_single_save(preview, confirm=True)
+        self.assertEqual(self.source.read_bytes(), original_source)
+        recovery, = self.root.glob(".ps2mm-save-move-*.json")
+        import json
+        record = json.loads(recovery.read_text())
+        self.assertEqual(record["status"], "partial-or-recovery-required")
+        self.assertEqual(record["source_identity"][0:2],
+                         list(preview.source_identity[0:2]))
+        self.assertEqual(record["destination_identity"][0:2],
+                         list(preview.destination_identity[0:2]))
+
+    def test_changed_destination_save_contents_prevent_source_deletion(self):
+        from src.core.memory_card_copy import copy_single_save
+
+        preview = self._preview()
+        original_source = self.source.read_bytes()
+
+        def copy_then_change_contents(*args, **kwargs):
+            backup = copy_single_save(*args, **kwargs)
+            with self.destination.open("r+b") as stream:
+                mc = ps2mc(stream, ignore_ecc=False)
+                output = mc.open(b"/BESLES-MOVE0001/DATA.BIN", "wb")
+                output.write(b"Move contents" * 100)
+                output.close()
+                mc.close()
+            return backup
+
+        with patch("src.core.memory_card_copy.copy_single_save",
+                   side_effect=copy_then_change_contents):
+            with self.assertRaisesRegex(MemoryCardError, "contents or metadata"):
+                move_single_save(preview, confirm=True)
+        self.assertEqual(self.source.read_bytes(), original_source)
+        self.assertIn("BESLES-MOVE0001", {
+            save.dir_name for save in inspect_memory_card(self.destination).saves
+        })
+
+    def test_destination_lock_is_held_until_source_deletion_finishes(self):
+        from src.core.memory_card import _open_exclusive_card_access
+        from src.core.memory_card_operations import delete_single_save as delete
+
+        preview = self._preview()
+        observed_lock = []
+
+        def verify_lock_then_delete(*args, **kwargs):
+            with self.assertRaises(MemoryCardError):
+                _open_exclusive_card_access(self.destination)
+            observed_lock.append(True)
+            return delete(*args, **kwargs)
+
+        with patch("src.core.memory_card_operations.delete_single_save",
+                   side_effect=verify_lock_then_delete):
+            result = move_single_save(preview, confirm=True)
+        self.assertEqual(observed_lock, [True])
+        self.assertTrue(Path(result.recovery_record).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

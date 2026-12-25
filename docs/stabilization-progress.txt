@@ -3015,3 +3015,78 @@ Individual-save backup and restore update
   import conflict: https://github.com/user-attachments/assets/2f00b6b8-8235-4de5-b437-f27772ce0bb5
   CBS export confirmation: https://github.com/user-attachments/assets/389306b6-5d7f-4442-ab61-6fc274ac24ec
 * This checkpoint was committed as `714e6dd988e0253084d1937bd2e86d1ad33a6e0d`.
+
+Folder cards and batch services: development checkpoint
+-------------------------------------------------------
+
+The following supersedes earlier statements that folder-card inspection and
+all batch work are absent. Backend support, workspace support, independent
+interoperability and release readiness are distinct:
+
+Format / operation | Detection and inspection | Import, export, modification and conversion | Independent interoperability / runtime
+--- | --- | --- | ---
+PCSX2 folder card | Content-validated superblock, geometry, host tree and recognized metadata; read-only save enumeration in the workspace | Experimental extracted-save export without overwriting; card writes and image/folder conversion are not implemented | Synthetic fixtures based on PCSX2 source commit a06903e805d0e83612fc38d035aeb565ff3cd3e3, not PCSX2-created fixtures. No emulator or Windows runtime verification
+PS2 image cards | Existing filesystem inspection and experimental staged writes remain | Individual move now journals before copying and rechecks destination contents before source deletion; backend batch import, copy, move, delete and restore use individual staged operations and report partial results | Prior independent ps2mcd payload recovery remains limited to the cases above; allocation, ECC, metadata and changes are not independently validated
+Save packages and extracted saves | Existing PSU, XPS/SPS, MAX and CBS detection and inspection remain | Backend batch conversion uses the shared representation, previews conflicts and metadata loss, and does not overwrite outputs. MAX export remains unsupported | Previous package evidence only; no new device-produced fixture or runtime verification
+
+Folder inspection follows PCSX2's MemoryCardFolder.h and
+MemoryCardFolder.cpp at the pinned commit. PCSX2 reconstructs guest filesystem
+structures from the host tree; this inspector does not independently validate
+a guest FAT. It does not interpret _pcsx2_index ordering, and some timestamps
+are unavailable. Read-only inspection and export are not proof that folder
+writes are safe or interoperable. Close PCSX2 when working with cards.
+
+Batch operations are non-atomic and cancellation occurs between saves.
+Per-item verified backups and recovery records do not eliminate races with
+uncooperative external writers. Failed or uncertain items require inspection
+before retrying. Backends alone are not complete workspace functionality.
+The workspace provides contextual multi-selection actions for extracted-save
+backup/export, image-card copying and deletion. Copy conflicts are skipped;
+the interface does not silently authorize replacements. Folder cards are
+identified as read-only and unsafe image write actions are disabled. Batch
+import, move, restore and conversion are backend-only, not workspace features.
+Each individual operation runs synchronously; progress and cancellation are
+available between items rather than within a save.
+
+Focused synthetic-fixture runs reported 7 folder-backend tests, 77 workspace
+and discovery tests, 32 subsequent workspace tests, 16 conversion tests, 6
+batch-import tests, 16 batch-copy tests, 12 batch-delete tests, 10 batch-restore
+tests and 18 individual-operation tests passing. Batch-move testing had five
+passes and one failure; the failing test passed separately after correction,
+but the complete batch-move suite had not yet been rerun. These overlapping
+focused runs are not a full combined regression or independent emulator test.
+Offscreen Qt screenshots below show a synthetic folder card and three selected
+saves; they do not demonstrate PCSX2 compatibility. The compact view clips
+lower actions, and the large view also requires scrolling for the lowest
+controls. The screenshots show the workspace panel without the application
+sidebar; layout polish remains outstanding.
+* Compact, 1280x900: https://github.com/user-attachments/assets/d398956c-29e3-4750-8fbf-fe3659054961
+* Large, 1920x1080: https://github.com/user-attachments/assets/c2aa0451-388f-47a2-9d1f-30d64261326b
+* Folder-card batch context menu: https://github.com/user-attachments/assets/fda760e0-365f-4ff7-bdd7-7e208edf1a55
+* Synthetic image-card batch menu: https://github.com/user-attachments/assets/de797bba-538f-4d12-a3fd-d734b202b14d
+
+The image-card menu screenshot was reached using actual Qt multi-selection;
+the menu actions were not executed as part of that screenshot. A later
+targeted review found that manually browsed folder selections could disappear
+on refresh. The selection is now registered and revalidated on restoration;
+61 focused workspace and persistence tests passed after that correction.
+
+The combined regression completed on the corrected tree: 5,006 tests in
+876.201 seconds, OK with 6 skipped (process exit 0). An earlier run was
+intentionally stopped before completion for the selection fix and is not
+counted as a pass. The completed run kept config.json SHA-256 unchanged at
+53f61b5d85442426608d0355ad22d1a05f11fce815d4cf573cab36c59c8f7c62.
+While running, the process showed 98.7% CPU at 12:58 elapsed and progressed
+through different disposable card fixtures; it finished before thread or
+current-test diagnostics could be collected. No stall was established.
+Secret scanning reported no secrets in changed files. PCSX2 and Wine were not
+available on this runner. CodeQL attempts for isolated work timed out or were
+unavailable; no new CodeQL pass is claimed.
+
+Folder-card writes, complete batch workspace integration, PS1 cards and save
+formats, MAX export, PSV/PWS, additional verified formats, card resizing and
+merging, archives, PCSX2 assignments, Game Library integration, remaining
+Settings and Recovery Center work, PS2 Texture Database interoperability,
+entity-based texture conflict management, large-scale grouping and bulk
+preferences, automatic LOD relationships, final UI polish, Windows packaging
+and PCSX2 runtime acceptance remain mandatory.

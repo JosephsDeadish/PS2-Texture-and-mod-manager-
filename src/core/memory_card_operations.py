@@ -129,6 +129,14 @@ def _save_snapshots(path, saves):
     return snapshots
 
 
+def _snapshot_contents(snapshot):
+    """Keep every entry path and file digest, excluding allocation metadata."""
+    _, children = snapshot
+    if isinstance(children, bytes):
+        return children
+    return tuple((name, _snapshot_contents(child)) for name, child in children)
+
+
 def _new_staged_file(card):
     for _ in range(100):
         path = card.parent / f".{card.name}.save-delete-{secrets.token_hex(16)}.tmp"
@@ -322,12 +330,22 @@ def _write_move_recovery_record(path, payload, expected_identity=None):
             pass
 
 
+def _identity_for_recovery(identity):
+    if isinstance(identity, bytes):
+        return identity.hex()
+    if isinstance(identity, (tuple, list)):
+        return [_identity_for_recovery(value) for value in identity]
+    return identity
+
+
 def move_single_save(copy_preview, *, confirm: bool) -> SingleSaveMoveResult:
     """Copy, independently verify, then delete a save with durable recovery state.
 
     The operation is deliberately non-atomic across cards. Any failure after
     destination installation leaves a clearly journaled duplicate rather than
-    removing the only verified copy.
+    removing the only verified copy. The cooperative destination lock remains
+    held through source deletion and the destination is rechecked immediately
+    beforehand; uncooperative writers are not excluded and can still race it.
     """
     from src.core.memory_card_copy import SingleSaveCopyPreview, copy_single_save
 
@@ -343,38 +361,70 @@ def move_single_save(copy_preview, *, confirm: bool) -> SingleSaveMoveResult:
         raise MemoryCardError("Source card changed after the move preview.")
     initial_source = inspect_memory_card(source)
     selected = _selected_save(initial_source, copy_preview.save_name)
+    selected_snapshot = _snapshot_contents(
+        _save_snapshots(source, (selected,))[selected.dir_name]
+    )
+    if card_file_identity(str(source)) != copy_preview.source_identity:
+        raise MemoryCardError("Source card changed while validating the move preview.")
     destination_backup = ""
     source_backup = ""
     deletion_backup = ""
     journal_path = None
     journal_inode = None
+    destination_descriptor = None
     state = {
         "operation": "single-save-move",
         "version": 1,
-        "status": "starting",
+        "status": "copy-in-progress",
         "save_directory": copy_preview.save_name,
         "source_card": str(source),
         "destination_card": str(destination),
+        "source_identity": _identity_for_recovery(copy_preview.source_identity),
+        "destination_identity": _identity_for_recovery(copy_preview.destination_identity),
+        "export_identity": _identity_for_recovery(copy_preview.export_identity),
         "destination_backup": "",
         "source_backup": "",
         "deletion_backup": "",
     }
     try:
+        # A durable record must predate the first operation that can replace the
+        # destination. An interruption during copy is therefore recoverable too.
+        journal_path = source.parent / f".ps2mm-save-move-{secrets.token_hex(16)}.json"
+        journal_inode = _write_move_recovery_record(journal_path, state)
         destination_backup = copy_single_save(
             copy_preview,
             replace_existing=copy_preview.import_preview.replaces_existing,
         )
+        state.update({
+            "status": "destination-copy-created",
+            "destination_backup": destination_backup,
+        })
+        journal_inode = _write_move_recovery_record(journal_path, state, journal_inode)
+        destination_descriptor = _open_exclusive_card_access(destination)
+        destination_fd_identity = os.fstat(destination_descriptor)
+        destination_path_identity = destination.lstat()
+        if ((destination_fd_identity.st_dev, destination_fd_identity.st_ino)
+                != (destination_path_identity.st_dev, destination_path_identity.st_ino)):
+            raise MemoryCardError("Destination path changed while acquiring its lock.")
+        locked_destination_identity = card_file_identity(str(destination))
         destination_state = inspect_memory_card(destination)
         matches = [save for save in destination_state.saves
                    if save.dir_name == copy_preview.save_name]
-        if len(matches) != 1 or matches[0] != selected:
+        if (len(matches) != 1 or matches[0] != selected
+                or _snapshot_contents(
+                    _save_snapshots(destination, matches)[copy_preview.save_name]
+                ) != selected_snapshot):
             raise MemoryCardError(
-                f"Destination copy was not identical; source remains. "
+                f"Destination copy contents or metadata were not identical; source remains. "
                 f"Destination backup: {destination_backup}"
             )
-        if card_file_identity(str(source)) != copy_preview.source_identity:
+        if (card_file_identity(str(destination)) != locked_destination_identity
+                or card_file_identity(str(source)) != copy_preview.source_identity
+                or _snapshot_contents(
+                    _save_snapshots(source, (selected,))[selected.dir_name]
+                ) != selected_snapshot):
             raise MemoryCardError(
-                f"Source changed after destination copy; source was not removed. "
+                f"Source or destination changed after destination copy; source was not removed. "
                 f"Destination backup: {destination_backup}"
             )
 
@@ -382,8 +432,7 @@ def move_single_save(copy_preview, *, confirm: bool) -> SingleSaveMoveResult:
             "status": "destination-verified",
             "destination_backup": destination_backup,
         })
-        journal_path = source.parent / f".ps2mm-save-move-{secrets.token_hex(16)}.json"
-        journal_inode = _write_move_recovery_record(journal_path, state)
+        journal_inode = _write_move_recovery_record(journal_path, state, journal_inode)
         source_backup = backup_memcard(str(source), str(source.parent / "backups"))
         backup_identity = card_file_identity(source_backup)
         if (not _card_copies_match(source, Path(source_backup))
@@ -401,6 +450,29 @@ def move_single_save(copy_preview, *, confirm: bool) -> SingleSaveMoveResult:
         if (delete_preview.card_identity != copy_preview.source_identity
                 or delete_preview.save != selected):
             raise MemoryCardError("Source changed before move deletion; source remains.")
+        state.update({
+            "status": "source-deletion-in-progress",
+            "source_backup": source_backup,
+        })
+        journal_inode = _write_move_recovery_record(journal_path, state, journal_inode)
+        destination_descriptor_info = os.fstat(destination_descriptor)
+        destination_path_info = destination.lstat()
+        if ((destination_descriptor_info.st_dev, destination_descriptor_info.st_ino)
+                != (destination_path_info.st_dev, destination_path_info.st_ino)
+                or card_file_identity(str(destination)) != locked_destination_identity):
+            raise MemoryCardError(
+                "Destination changed before source deletion; source remains."
+            )
+        destination_state = inspect_memory_card(destination)
+        matches = [save for save in destination_state.saves
+                   if save.dir_name == copy_preview.save_name]
+        if (len(matches) != 1 or matches[0] != selected
+                or _snapshot_contents(
+                    _save_snapshots(destination, matches)[copy_preview.save_name]
+                ) != selected_snapshot):
+            raise MemoryCardError(
+                "Destination save changed before source deletion; source remains."
+            )
         deletion_backup = delete_single_save(delete_preview, confirm=True)
         state.update({
             "status": "complete",
@@ -425,3 +497,6 @@ def move_single_save(copy_preview, *, confirm: bool) -> SingleSaveMoveResult:
             *( [f"Recovery record: {journal_path}"] if journal_path else [] ),
         ]
         raise MemoryCardError("\n".join(details)) from exc
+    finally:
+        if destination_descriptor is not None:
+            _close_exclusive_card_access(destination_descriptor)

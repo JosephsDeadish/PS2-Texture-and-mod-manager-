@@ -144,6 +144,7 @@ class MemoryCardError(Exception):
 def discover_memcards(config, custom_directories=()) -> MemoryCardDiscovery:
     """Find card images in configured, standard, portable, and custom locations.
 
+    Discovery includes content-validated PCSX2 folder cards, regardless of name.
     Discovery is non-recursive and read-only. It reports missing or inaccessible
     search roots rather than treating them as empty, and includes recognized
     image extensions even when their card header is invalid so callers can show
@@ -211,20 +212,40 @@ def discover_memcards(config, custom_directories=()) -> MemoryCardDiscovery:
     result = MemoryCardDiscovery()
     seen_cards = set()
     extensions = {".ps2", ".mcd", ".mc2", ".bin"}
+    from .memory_card_folder import FolderMemoryCardError, inspect_folder_memory_card
+
+    def add_folder_card(folder, source):
+        try:
+            inspect_folder_memory_card(folder)
+        except (FolderMemoryCardError, OSError) as exc:
+            result.directories.append(MemoryCardDirectory(
+                str(folder), source, "unsupported", f"Folder-based card inspection failed: {exc}",
+            ))
+            return
+        card = os.path.abspath(folder)
+        identity = os.path.normcase(card)
+        if identity not in seen_cards:
+            seen_cards.add(identity)
+            result.cards.append(card)
+
     for path, sources in candidates:
         source = ", ".join(dict.fromkeys(sources))
         try:
+            if os.path.lexists(Path(path) / "_pcsx2_superblock"):
+                add_folder_card(path, source)
+                result.directories.append(MemoryCardDirectory(path, source, "available"))
+                continue
             with os.scandir(path) as entries:
                 for entry in entries:
-                    if Path(entry.name).suffix.casefold() not in extensions:
-                        continue
                     try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if (os.path.lexists(Path(entry.path) / "_pcsx2_superblock")
+                                    or Path(entry.name).suffix.casefold() in extensions):
+                                add_folder_card(entry.path, source)
+                            continue
+                        if Path(entry.name).suffix.casefold() not in extensions:
+                            continue
                         if not entry.is_file():
-                            if entry.is_dir(follow_symlinks=False):
-                                result.directories.append(MemoryCardDirectory(
-                                    entry.path, source, "unsupported",
-                                    "Folder-based memory-card candidates are not supported.",
-                                ))
                             continue
                     except OSError as exc:
                         result.directories.append(MemoryCardDirectory(

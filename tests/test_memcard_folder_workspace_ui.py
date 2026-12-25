@@ -1,0 +1,284 @@
+"""Content-based folder discovery and read-only Qt workspace integration."""
+
+import os
+from copy import deepcopy
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
+
+from src.core.memory_card import create_formatted_memcard, discover_memcards
+from src.models.mod import AppConfig
+from tests.test_memcard_psu_ui import _load_real_memcard_panel
+from tests.test_memory_card_folder import _superblock
+
+
+def _folder_card(root, name="folder-card", save_name="SAVE"):
+    card = root / name
+    save = card / save_name
+    save.mkdir(parents=True)
+    (card / "_pcsx2_superblock").write_bytes(_superblock())
+    (save / "DATA").write_bytes(b"folder save data")
+    return card
+
+
+class FolderDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory(dir=os.getcwd())
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        standard = patch("src.core.pcsx2_layout.find_pcsx2_config_dirs", return_value=[])
+        standard.start()
+        self.addCleanup(standard.stop)
+
+    def test_discovery_uses_contents_and_preserves_image_candidates(self):
+        folder = _folder_card(self.root, "no-image-extension")
+        ordinary = self.root / "ordinary"
+        ordinary.mkdir()
+        fake = self.root / "fake.ps2"
+        fake.mkdir()
+        malformed = self.root / "broken"
+        malformed.mkdir()
+        (malformed / "_pcsx2_superblock").write_bytes(b"bad")
+        image = self.root / "image.PS2"
+        image.write_bytes(b"malformed image retained for diagnostics")
+        result = discover_memcards(AppConfig(memcards_path=str(self.root)))
+        self.assertEqual(set(result.cards), {str(folder), str(image)})
+        unsupported = {entry.path: entry.diagnostic for entry in result.directories
+                       if entry.status == "unsupported"}
+        self.assertIn(str(fake), unsupported)
+        self.assertIn(str(malformed), unsupported)
+        self.assertNotIn(str(ordinary), unsupported)
+        self.assertIn("8192", unsupported[str(malformed)])
+        self.assertEqual((malformed / "_pcsx2_superblock").read_bytes(), b"bad")
+
+    def test_direct_folder_root_and_overlapping_searches_are_deduplicated(self):
+        card = _folder_card(self.root)
+        result = discover_memcards(
+            AppConfig(memcards_path=str(self.root)), [str(card), str(self.root)],
+        )
+        self.assertEqual(result.cards, [str(card)])
+
+    def test_linked_or_malformed_save_tree_is_not_discovered(self):
+        card = _folder_card(self.root)
+        (card / "SAVE" / "LINK").symlink_to(card / "SAVE" / "DATA")
+        result = discover_memcards(AppConfig(memcards_path=str(self.root)))
+        self.assertEqual(result.cards, [])
+        self.assertTrue(any(entry.path == str(card) and entry.status == "unsupported"
+                            for entry in result.directories))
+
+
+class FolderWorkspaceUiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.module = _load_real_memcard_panel(cls)
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory(dir=os.getcwd())
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        for patcher in (
+            patch.object(self.module, "save_config"),
+            patch("src.core.pcsx2_layout.find_pcsx2_config_dirs", return_value=[]),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.panel = self.module.MemoryCardPanel(AppConfig(memcards_path=str(self.root)))
+        self.addCleanup(self.panel.deleteLater)
+        self.addCleanup(self.panel.close)
+        self.card = _folder_card(self.root)
+        self.destination = self.root / "exports"
+        self.destination.mkdir()
+        self.select(self.card)
+
+    def select(self, card):
+        self.panel._current_card = str(card)
+        self.panel._load_saves()
+        if self.panel._saves_list.count():
+            self.panel._saves_list.setCurrentRow(0)
+
+    def test_browsing_disables_image_operations_with_explanations(self):
+        self.assertTrue(self.panel._card_valid)
+        self.assertTrue(self.panel._folder_card)
+        self.assertEqual(self.panel._selected_save().dir_name, "SAVE")
+        self.assertTrue(self.panel._export_folder_btn.isEnabled())
+        self.assertTrue(self.panel._label_btn.isEnabled())
+        self.assertIn("Experimental", self.panel._info_lbl.text())
+        self.assertIn("No independent guest filesystem validation", self.panel._info_lbl.text())
+        for name in ("_import_btn", "_delete_save_btn", "_copy_filesystem_btn",
+                     "_move_filesystem_btn", "_backup_btn", "_restore_card_btn",
+                     "_export_psu_btn", "_export_btn", "_restore_save_btn"):
+            button = getattr(self.panel, name)
+            self.assertFalse(button.isEnabled(), name)
+            self.assertIn("read-only folder cards", button.toolTip())
+        with patch.object(QFileDialog, "getExistingDirectory") as chooser, \
+                patch.object(QFileDialog, "getOpenFileName") as file_chooser:
+            self.panel._import_save_folder()
+            self.panel._delete_selected_save()
+            self.panel._backup_card()
+            self.panel._export_psu()
+        chooser.assert_not_called()
+        file_chooser.assert_not_called()
+
+    def test_real_single_and_batch_folder_exports_no_overwrite(self):
+        original = (self.card / "SAVE" / "DATA").read_bytes()
+        with patch.object(QFileDialog, "getExistingDirectory", return_value=str(self.destination)), \
+                patch.object(QMessageBox, "information"):
+            self.panel._export_save_folder()
+        output = self.destination / "SAVE"
+        self.assertEqual((output / "DATA").read_bytes(), original)
+        self.assertTrue((output / ".ps2mm-save-metadata.json").is_file())
+        second_save = self.card / "SECOND"
+        second_save.mkdir()
+        (second_save / "DATA").write_bytes(b"second")
+        self.select(self.card)
+        for index in range(self.panel._saves_list.count()):
+            self.panel._saves_list.item(index).setSelected(True)
+        results = []
+        self.panel._show_batch_export_result = lambda card, dest, items: results.extend(items)
+        with patch.object(QFileDialog, "getExistingDirectory", return_value=str(self.destination)):
+            self.panel._export_selected_save_folders()
+        self.assertEqual([status for _, status, _ in results], ["Failed", "Exported"])
+        self.assertEqual((output / "DATA").read_bytes(), original)
+        self.assertEqual((self.destination / "SECOND" / "DATA").read_bytes(), b"second")
+        self.assertEqual((self.card / "SAVE" / "DATA").read_bytes(), original)
+        self.assertFalse(self.panel._export_busy)
+
+    def test_changed_file_in_chooser_is_rejected_even_with_same_size(self):
+        def choose(*args):
+            (self.card / "SAVE" / "DATA").write_bytes(b"changed contents")
+            return str(self.destination)
+
+        with patch.object(QFileDialog, "getExistingDirectory", side_effect=choose), \
+                patch.object(self.module, "export_folder_save_directory") as exporter, \
+                patch.object(QMessageBox, "warning") as warning:
+            self.panel._export_save_folder()
+        exporter.assert_not_called()
+        warning.assert_called_once()
+        self.assertEqual(list(self.destination.iterdir()), [])
+
+    def test_destination_inside_source_card_is_rejected(self):
+        with patch.object(QFileDialog, "getExistingDirectory", return_value=str(self.card)), \
+                patch.object(QMessageBox, "warning") as warning:
+            self.panel._export_save_folder()
+        warning.assert_called_once()
+        self.assertIn("inside the source", warning.call_args.args[2])
+        self.assertFalse((self.card / "SAVE" / "SAVE").exists())
+
+    def test_malformed_and_empty_folder_cards_are_safe(self):
+        (self.card / "_pcsx2_superblock").write_bytes(b"bad")
+        self.select(self.card)
+        self.assertFalse(self.panel._card_valid)
+        self.assertEqual(self.panel._saves_list.count(), 0)
+        self.assertFalse(self.panel._backup_btn.isEnabled())
+        self.assertIn("Inspection failed", self.panel._info_lbl.text())
+        (self.card / "_pcsx2_superblock").write_bytes(_superblock())
+        (self.card / "SAVE" / "DATA").unlink()
+        (self.card / "SAVE").rmdir()
+        self.select(self.card)
+        self.assertTrue(self.panel._card_valid)
+        self.assertEqual(self.panel._empty_action, "refresh")
+        self.assertFalse(self.panel._import_btn.isEnabled())
+
+    def test_long_names_and_labels_remain_card_scoped(self):
+        name = "S" * 31
+        long_card = _folder_card(self.root, "C" * 180, name)
+        self.select(long_card)
+        with patch.object(QInputDialog, "getText", return_value=("<My local label>", True)):
+            self.panel._edit_save_label()
+        self.assertEqual(self.panel._save_labels(), {name: "<My local label>"})
+        self.assertIn(name, self.panel._saves_list.item(0).text())
+        self.assertEqual(self.panel._selected_save_info.textFormat(), Qt.TextFormat.PlainText)
+        other = _folder_card(self.root, "other-card", name)
+        self.select(other)
+        self.assertEqual(self.panel._save_labels(), {})
+        self.select(long_card)
+        self.assertEqual(self.panel._save_labels(), {name: "<My local label>"})
+        self.panel.refresh()
+        index = self.panel._card_combo.findData(str(long_card))
+        self.assertGreaterEqual(index, 0)
+        self.assertIn("read-only experimental", self.panel._card_combo.itemText(index))
+        self.assertEqual(self.panel._card_combo.itemData(index, Qt.ItemDataRole.ToolTipRole),
+                         str(long_card))
+
+    def test_switch_back_to_image_restores_operations_and_tooltips(self):
+        card = self.root / "image.ps2"
+        create_formatted_memcard(str(card), 8)
+        self.select(card)
+        self.assertFalse(self.panel._folder_card)
+        self.assertTrue(self.panel._import_folder_btn.isEnabled())
+        self.assertTrue(self.panel._backup_btn.isEnabled())
+        self.assertNotIn("read-only folder cards", self.panel._import_folder_btn.toolTip())
+
+    def test_browse_folder_card_selects_and_inspects(self):
+        with patch.object(QFileDialog, "getExistingDirectory", return_value=str(self.card)):
+            self.panel._browse_folder_card()
+        self.assertEqual(self.panel._current_card, str(self.card))
+        self.assertTrue(self.panel._folder_card)
+        self.assertTrue(self.panel._card_valid)
+
+    def test_browsed_external_folder_survives_refresh_and_restart(self):
+        outside_search = self.root / "external"
+        outside_search.mkdir()
+        card = _folder_card(outside_search, "external-card")
+        with patch.object(QFileDialog, "getExistingDirectory", return_value=str(card)):
+            self.panel._browse_folder_card()
+        self.assertIn(str(card), self.panel._panel_state_bucket()["discovery_directories"])
+        self.panel.refresh()
+        self.assertEqual(self.panel._current_card, str(card))
+        self.assertTrue(self.panel._card_valid)
+        self.assertTrue(self.panel._folder_card)
+        restarted = self.module.MemoryCardPanel(deepcopy(self.panel.config))
+        self.addCleanup(restarted.deleteLater)
+        self.addCleanup(restarted.close)
+        restarted.refresh()
+        self.assertEqual(restarted._current_card, str(card))
+        self.assertTrue(restarted._card_valid)
+        self.assertTrue(restarted._folder_card)
+        self.assertFalse(restarted._import_folder_btn.isEnabled())
+        self.assertEqual(restarted._saves_list.count(), 1)
+        with patch.object(QFileDialog, "getExistingDirectory", return_value=str(card)):
+            self.panel._browse_folder_card()
+        self.assertEqual(self.panel._panel_state_bucket()["discovery_directories"].count(str(card)), 1)
+
+    def test_saved_unregistered_folder_is_validated_on_restore(self):
+        outside_search = self.root / "external"
+        outside_search.mkdir()
+        card = _folder_card(outside_search)
+        self.panel._panel_state_bucket()["selected_card"] = str(card)
+        self.panel._current_card = ""
+        self.panel.refresh()
+        self.assertEqual(self.panel._current_card, str(card))
+        self.assertTrue(self.panel._card_valid)
+        self.assertIn("read-only experimental", self.panel._card_combo.currentText())
+        (card / "_pcsx2_superblock").write_bytes(b"malformed")
+        self.panel._current_card = ""
+        self.panel.refresh()
+        self.assertEqual(self.panel._current_card, "")
+        self.assertEqual(self.panel._saves_list.count(), 0)
+        self.assertFalse(self.panel._card_valid)
+        self.assertEqual((card / "_pcsx2_superblock").read_bytes(), b"malformed")
+
+    def test_invalid_browsed_folder_does_not_persist_or_change_selection(self):
+        invalid = self.root / "invalid"
+        invalid.mkdir()
+        (invalid / "_pcsx2_superblock").write_bytes(b"malformed")
+        original = self.panel._current_card
+        directories = list(self.panel._panel_state_bucket().get("discovery_directories", []))
+        with patch.object(QFileDialog, "getExistingDirectory", return_value=str(invalid)), \
+                patch.object(QMessageBox, "warning") as warning:
+            self.panel._browse_folder_card()
+        warning.assert_called_once()
+        self.assertEqual(self.panel._current_card, original)
+        self.assertEqual(self.panel._panel_state_bucket().get("discovery_directories", []), directories)
+        self.assertNotEqual(self.panel._panel_state_bucket().get("selected_card"), str(invalid))
+
+
+if __name__ == "__main__":
+    unittest.main()

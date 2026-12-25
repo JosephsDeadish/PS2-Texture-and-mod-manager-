@@ -2,9 +2,11 @@
 
 import logging
 import os
+import stat
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
@@ -62,11 +64,18 @@ from src.core.memory_card_backend import (
     MemoryCardBackendError,
     inspect_memory_card,
 )
+from src.core.memory_card_folder import (
+    FolderMemoryCardError,
+    export_folder_save_directory,
+    inspect_folder_memory_card,
+)
 from src.core.memory_card_copy import (
     MemoryCardCopyError,
     copy_single_save,
     prepare_single_save_copy,
 )
+from src.core.memory_card_batch_delete import delete_batch, prepare_batch_delete
+from src.core.memory_card_batch_copy import copy_batch, prepare_batch_copy
 from src.core.memory_card_operations import (
     delete_single_save,
     move_single_save,
@@ -118,6 +127,7 @@ class MemoryCardPanel(BasePanel):
         self._write_busy = False
         self._card_exists = False
         self._card_valid = False
+        self._folder_card = False
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
         self._filter_timer.setInterval(200)
@@ -309,7 +319,13 @@ class MemoryCardPanel(BasePanel):
                 if Path(selected).is_file():
                     self._card_combo.addItem(Path(selected).name, selected)
                     idx = self._card_combo.findData(selected)
-            except OSError as exc:
+                elif Path(selected).is_dir():
+                    inspect_folder_memory_card(selected)
+                    self._card_combo.addItem(
+                        Path(selected).name + " [Folder · read-only experimental]", selected,
+                    )
+                    idx = self._card_combo.findData(selected)
+            except (OSError, FolderMemoryCardError) as exc:
                 logger.warning("Could not inspect saved memory card %s: %s", selected, exc)
         if idx >= 0:
             self._card_combo.setCurrentIndex(idx)
@@ -419,6 +435,28 @@ class MemoryCardPanel(BasePanel):
         self._backup_btn.setEnabled(self._card_exists and not busy)
         if hasattr(self, "_restore_card_btn"):
             self._restore_card_btn.setEnabled(self._card_valid and not busy)
+        image_only = (
+            "_export_btn", "_export_psu_btn", "_export_xps_btn", "_export_cbs_btn",
+            "_copy_btn", "_copy_filesystem_btn", "_move_filesystem_btn", "_delete_save_btn",
+            "_restore_save_btn", "_import_btn", "_import_folder_btn", "_import_psu_btn",
+            "_import_xps_btn", "_export_all_btn", "_export_shown_btn", "_backup_btn",
+            "_restore_card_btn",
+        )
+        for name in image_only:
+            button = getattr(self, name, None)
+            if button is None:
+                continue
+            if getattr(self, "_folder_card", False):
+                if not hasattr(button, "_image_tooltip"):
+                    button._image_tooltip = button.toolTip()
+                button.setEnabled(False)
+                button.setToolTip(
+                    "Unavailable for experimental read-only folder cards. "
+                    "Only browsing, local display labels and complete save-folder export are supported."
+                )
+            elif hasattr(button, "_image_tooltip"):
+                button.setToolTip(button._image_tooltip)
+                del button._image_tooltip
         save = self._selected_save()
         label = self._save_labels().get(save.dir_name, "") if save else ""
         self._selected_save_info.setText(
@@ -589,10 +627,15 @@ class MemoryCardPanel(BasePanel):
 
         browse_btn = QPushButton("📁 Browse")
         browse_btn.clicked.connect(self._browse_card)
+        browse_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        browse_btn.customContextMenuRequested.connect(
+            lambda _position: self._browse_folder_card()
+        )
+        browse_btn.setToolTip("Browse for an image; right-click to open an experimental folder card.")
         card_row.addWidget(browse_btn)
 
         add_folder_btn = QPushButton("Add Folder")
-        add_folder_btn.setToolTip("Search another folder for memory-card images")
+        add_folder_btn.setToolTip("Search another folder for card images and content-validated folder cards")
         add_folder_btn.clicked.connect(self._add_card_directory)
         card_row.addWidget(add_folder_btn)
 
@@ -708,9 +751,11 @@ class MemoryCardPanel(BasePanel):
         )
         self._saves_list.setAccessibleName("Memory card saves")
         self._saves_list.setToolTip(
-            "Multi-selection is available for browsing; current save actions require exactly "
-            "one selected save. Batch save operations are not available yet."
+            "Use Ctrl/Shift to select saves, then right-click for batch folder backups "
+            "or experimental image-card deletion/copy. Single-save buttons require exactly one save."
         )
+        self._saves_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._saves_list.customContextMenuRequested.connect(self._show_batch_save_menu)
         self._saves_list.setStyleSheet(
             "QListWidget { background: #0f1830; border-radius: 6px; }"
             "QListWidget::item { padding: 8px; color: #e0e0e0; }"
@@ -958,17 +1003,22 @@ class MemoryCardPanel(BasePanel):
         for path in discovery.cards:
             card_path = Path(path)
             label = card_path.name
-            if name_counts[label.casefold()] > 1:
+            if card_path.is_dir():
+                label += " [Folder · read-only experimental]"
+            if name_counts[card_path.name.casefold()] > 1:
                 label = f"{label} — {card_path.parent.name}"
             self._card_combo.addItem(label, path)
+            set_item_data = getattr(self._card_combo, "setItemData", None)
+            if callable(set_item_data):
+                set_item_data(self._card_combo.count() - 1, path, Qt.ItemDataRole.ToolTipRole)
 
         status = getattr(self, "_discovery_status", None)
         if status is not None:
             warnings = [item for item in discovery.directories if item.status != "available"]
             if discovery.cards:
-                message = f"{len(discovery.cards)} card image(s) found."
+                message = f"{len(discovery.cards)} memory card(s) found (images and validated folders)."
             else:
-                message = "No card images found. Browse for an image or add a search folder."
+                message = "No cards found. Browse for an image, right-click Browse for a folder card, or add a search folder."
             if warnings:
                 message += f" {len(warnings)} search location(s) need attention:"
                 message += "\n" + "\n".join(
@@ -1033,12 +1083,38 @@ class MemoryCardPanel(BasePanel):
             idx = self._card_combo.count() - 1
         self._card_combo.setCurrentIndex(idx)
 
+    def _browse_folder_card(self):
+        path = QFileDialog.getExistingDirectory(
+            self, "Open PCSX2 Folder Card (Read-only Experimental)",
+            self._last_paths_bucket().get("memcard_card_dir", self.config.memcards_path or ""),
+        )
+        if path:
+            try:
+                inspect_folder_memory_card(path)
+            except (FolderMemoryCardError, OSError) as exc:
+                QMessageBox.warning(self, "Folder Card Not Opened", str(exc))
+                return
+            state = self._panel_state_bucket()
+            current = state.get("discovery_directories", [])
+            directories = list(current) if isinstance(current, list) else []
+            identity = os.path.normcase(os.path.abspath(path))
+            if not any(
+                os.path.normcase(os.path.abspath(item)) == identity
+                for item in directories if isinstance(item, str)
+            ):
+                directories.append(path)
+            state["discovery_directories"] = directories
+            self._remember_last_path("memcard_card_dir", str(Path(path).parent))
+            self._select_card_path(path)
+            self.refresh()
+
     def _load_saves(self):
         self._saves_loading = True
         self._all_saves = []
         self._shown_saves = []
         self._card_exists = False
         self._card_valid = False
+        self._folder_card = False
         self._saves_summary.setText("")
         try:
             self._saves_list.clear()
@@ -1052,6 +1128,10 @@ class MemoryCardPanel(BasePanel):
                 return
 
             card_path = Path(self._current_card)
+            if not card_path.is_file() and card_path.is_dir():
+                self._folder_card = True
+                self._load_folder_saves(card_path)
+                return
             if not card_path.is_file():
                 self._info_lbl.setText(
                     "File not found\n"
@@ -1124,6 +1204,65 @@ class MemoryCardPanel(BasePanel):
         finally:
             self._saves_loading = False
             self._update_save_actions()
+
+    def _load_folder_saves(self, card_path):
+        self._card_exists = True
+        try:
+            inspection = inspect_folder_memory_card(card_path)
+        except FolderMemoryCardError as exc:
+            self._info_lbl.setText(
+                f"Folder: {card_path.name}\nExperimental read-only folder card\n"
+                f"Inspection failed: {exc}\nNo save or card modifications are available."
+            )
+            self._show_saves_empty(f"Folder-card inspection failed: {exc}", "refresh", "Retry")
+            return
+        self._all_saves = [
+            SimpleNamespace(**vars(save), dir_name=save.name) for save in inspection.saves
+        ]
+        self._card_valid = True
+        self._info_lbl.setText(
+            f"Folder: {card_path.name}\n{inspection.format_name}\n"
+            f"Experimental · read-only · {len(inspection.saves)} save directory(ies)\n"
+            f"Declared virtual capacity: {inspection.physical_capacity_bytes:,} bytes\n"
+            f"Stored save files: {inspection.stored_file_bytes:,} bytes\n"
+            "Only browsing, local labels and complete save-folder exports are supported. "
+            "No folder writes, imports, deletion, raw-page operations or whole-card backup/restore.\n"
+            "No independent guest filesystem validation. Index ordering is not preserved; "
+            "index-controlled timestamps may be unknown. Compatibility is not emulator-verified.\n"
+            + "\n".join(inspection.diagnostics)
+        )
+        self._apply_save_filters()
+        if not inspection.saves:
+            self._show_saves_empty(
+                "No saves found. This experimental folder card is read-only.", "refresh", "Refresh",
+            )
+
+    def _save_export_identity(self, card):
+        if not getattr(self, "_folder_card", False):
+            return card_file_identity(card)
+        inspection = inspect_folder_memory_card(card)
+        root = Path(card)
+        paths = [root, *sorted(root.rglob("*"))]
+        identities = []
+        for path in paths:
+            info = path.lstat()
+            if (path.is_symlink()
+                    or getattr(info, "st_file_attributes", 0)
+                    & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+                raise FolderMemoryCardError("Folder card contains a linked entry.")
+            if stat.S_ISREG(info.st_mode):
+                identity = card_file_identity(str(path))
+            elif stat.S_ISDIR(info.st_mode):
+                identity = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+            else:
+                raise FolderMemoryCardError("Folder card contains an unsupported entry.")
+            identities.append((str(path.relative_to(root)), identity))
+        return inspection, tuple(identities)
+
+    def _export_complete_save_directory(self, card, directory, destination):
+        if getattr(self, "_folder_card", False):
+            return export_folder_save_directory(card, directory, destination)
+        return export_save_directory(card, directory, destination)
 
     def _create_card(self):
         """Create a new blank PCSX2-format memory card image."""
@@ -1215,6 +1354,9 @@ class MemoryCardPanel(BasePanel):
         self._export_busy = True
         self._update_save_actions()
         try:
+            identity = (
+                self._save_export_identity(card) if getattr(self, "_folder_card", False) else None
+            )
             destination = QFileDialog.getExistingDirectory(
                 self, "Export Complete Save Folder",
                 self._last_paths_bucket().get("memcard_export_dir", ""),
@@ -1226,12 +1368,17 @@ class MemoryCardPanel(BasePanel):
                 or not self._card_valid
                 or self._selected_save() is None
                 or self._selected_save().dir_name != save_name
+                or (identity is not None and self._save_export_identity(card) != identity)
             ):
                 raise MemoryCardError(
                     "Card or save selection changed while choosing the destination; no export was made."
                 )
             self._remember_last_path("memcard_export_dir", destination)
-            exported = export_save_directory(card, save_name, destination)
+            exported = self._export_complete_save_directory(card, save_name, destination)
+            if identity is not None and self._save_export_identity(card) != identity:
+                raise MemoryCardError(
+                    f"Source changed during export. Keep the output for verification:\n{exported}"
+                )
             QMessageBox.information(
                 self, "Save Folder Exported",
                 f"Complete save files were extracted to:\n{exported}\n\n"
@@ -1239,13 +1386,376 @@ class MemoryCardPanel(BasePanel):
                 "preserves PS2 attributes and timestamps.",
             )
             self.emit_status(f"Exported save folder {save_name}.")
-        except MemoryCardError as exc:
+        except (MemoryCardError, FolderMemoryCardError, OSError) as exc:
             QMessageBox.warning(self, "Save Export Failed", str(exc))
         finally:
             self._export_busy = False
             self._update_save_actions()
 
+    def _selected_save_directories(self):
+        selected = {
+            item.data(Qt.ItemDataRole.UserRole)
+            for item in self._saves_list.selectedItems()
+        }
+        return tuple(save.dir_name for save in self._shown_saves if save.dir_name in selected)
+
+    def _show_batch_save_menu(self, position):
+        from PyQt6.QtWidgets import QMenu
+
+        menu = QMenu(self)
+        directories = self._selected_save_directories()
+        enabled = (
+            bool(directories) and self._card_valid
+            and not (self._export_busy or self._write_busy)
+        )
+        for label, callback in self._batch_save_menu_actions(len(directories)):
+            action = menu.addAction(label)
+            action.setEnabled(enabled)
+            action.triggered.connect(callback)
+        menu.exec(self._saves_list.viewport().mapToGlobal(position))
+
+    def _batch_save_menu_actions(self, selected_count):
+        """Extension point for additional selected-save batch workflows."""
+        actions = (
+            (f"Back Up Selected Save Folders… ({selected_count})", self._export_selected_save_folders),
+        )
+        if not getattr(self, "_folder_card", False):
+            actions += (
+                (f"Delete Selected Saves… ({selected_count}, Experimental)", self._delete_selected_saves),
+                (f"Copy Selected Saves to Card… ({selected_count}, Experimental)", self._copy_selected_saves),
+            )
+        return actions
+
+    def _confirm_batch_write(self, title, text, details):
+        question = QMessageBox(self)
+        question.setWindowTitle(title)
+        question.setTextFormat(Qt.TextFormat.PlainText)
+        question.setIcon(QMessageBox.Icon.Warning)
+        question.setText(
+            text + "\n\nClose PCSX2 first. This batch is not atomic: every attempted write "
+            "requires its own verified full-card backup. Cancellation stops between saves. "
+            "Inspect the card and backups before retrying any failed or uncertain item."
+        )
+        question.setDetailedText(details)
+        question.setStandardButtons(QMessageBox.StandardButton(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        ))
+        question.setDefaultButton(QMessageBox.StandardButton.No)
+        return question.exec() == QMessageBox.StandardButton.Yes
+
+    def _batch_write_selection_matches(self, card, names):
+        return (
+            self._current_card == card and self._card_valid
+            and not getattr(self, "_folder_card", False)
+            and self._selected_save_directories() == names
+        )
+
+    def _batch_write_progress(self, title, count):
+        from PyQt6.QtWidgets import QProgressDialog
+
+        progress = QProgressDialog(
+            "Preparing confirmed batch…\nCancellation stops between saves.", "Cancel", 0, count, self,
+        )
+        progress.setWindowTitle(title)
+        progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.show()
+        return progress
+
+    @staticmethod
+    def _batch_write_cancelled(progress):
+        from PyQt6.QtWidgets import QApplication
+
+        QApplication.processEvents()
+        return progress.wasCanceled()
+
+    def _show_batch_write_result(self, title, source, destination, result):
+        succeeded = sum(item.status in ("deleted", "copied") for item in result.items)
+        box = QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(
+            f"Completed {succeeded} of {len(result.items)} selected save(s).\n"
+            f"Source: {source}\n"
+            + (f"Destination: {destination}\n" if destination else "")
+            + f"Stop reason: {result.stop_reason or 'finished'}\n{result.error}\n\n"
+            "The batch is not atomic. Keep all full-card backups shown in details.\n"
+            "Failed deletion outcomes and uncertain copies may have modified the card. "
+            "Inspect the card and recovery paths before retrying. Verify compatibility in PCSX2."
+        )
+        box.setIcon(
+            QMessageBox.Icon.Information
+            if succeeded == len(result.items) and not result.stop_reason else QMessageBox.Icon.Warning
+        )
+        box.setDetailedText("\n\n".join(
+            f"{item.save_name}: "
+            + ("failed — outcome unknown" if item.status == "failed" else item.status)
+            + f"\nVerified backup returned: {item.backup_path or '(none returned; inspect error details)'}"
+            + (f"\n{item.error}" if item.error else "")
+            for item in result.items
+        ))
+        box.exec()
+        self.emit_status(f"{title}: completed {succeeded}/{len(result.items)} saves.")
+
+    def _delete_selected_saves(self):
+        if (getattr(self, "_folder_card", False) or self._write_busy or self._export_busy
+                or not self._card_valid or not self._current_card):
+            return
+        names = self._selected_save_directories()
+        if not names:
+            return
+        card = self._current_card
+        progress = None
+        self._write_busy = True
+        self._update_save_actions()
+        try:
+            preview = prepare_batch_delete(card, names)
+            if (not self._batch_write_selection_matches(card, names)
+                    or card_file_identity(card) != preview.card_identity):
+                raise MemoryCardError("Card or selection changed during preview; no deletion was attempted.")
+            if not self._confirm_batch_write(
+                "Delete Selected Saves — Experimental",
+                f"Delete {len(names)} selected saves from:\n{card}\n\n"
+                "Deletion cannot be undone without restoring the relevant full-card backup.\n"
+                "See details for the exact frozen save IDs. Delete these saves?",
+                "\n".join(
+                    f"{save.dir_name}: {save.size_bytes:,} bytes" for save in preview.saves
+                ),
+            ):
+                return
+            if (not self._batch_write_selection_matches(card, names)
+                    or card_file_identity(card) != preview.card_identity):
+                raise MemoryCardError("Card or selection changed after confirmation; no deletion was attempted.")
+            progress = self._batch_write_progress("Deleting Selected Saves", len(names))
+            completed = 0
+
+            def on_progress(item):
+                nonlocal completed
+                completed += 1
+                progress.setLabelText(
+                    f"{item.save_name}: {item.status}\nBackup: {item.backup_path or '(none returned)'}\n"
+                    "Cancellation stops before the next save."
+                )
+                progress.setValue(completed)
+
+            result = delete_batch(
+                preview, confirm=True,
+                is_cancelled=lambda: self._batch_write_cancelled(progress),
+                on_progress=on_progress,
+            )
+            progress.close()
+            self._load_saves()
+            self._show_batch_write_result("Selected Save Deletion Results", card, "", result)
+        except (MemoryCardError, MemoryCardBackendError, OSError, RuntimeError) as exc:
+            self._show_card_result("Batch Save Deletion Stopped", str(exc), failed=True)
+        finally:
+            if progress is not None:
+                progress.close()
+                progress.deleteLater()
+            self._write_busy = False
+            self._update_save_actions()
+
+    def _copy_selected_saves(self):
+        if (getattr(self, "_folder_card", False) or self._write_busy or self._export_busy
+                or not self._card_valid or not self._current_card):
+            return
+        names = self._selected_save_directories()
+        if not names:
+            return
+        source = self._current_card
+        progress = None
+        self._write_busy = True
+        self._update_save_actions()
+        try:
+            source_identity = card_file_identity(source)
+            destination, _ = QFileDialog.getOpenFileName(
+                self, "Copy Selected Saves to an Image Card",
+                self._last_paths_bucket().get("memcard_copy_card_dir", self.config.memcards_path or ""),
+                "Memory Cards (*.ps2 *.mcd *.mc2 *.bin);;All Files (*)",
+            )
+            if not destination:
+                return
+            if (not self._batch_write_selection_matches(source, names)
+                    or card_file_identity(source) != source_identity):
+                raise MemoryCardCopyError("Source or selection changed; no copy was attempted.")
+            if not Path(destination).is_file():
+                raise MemoryCardCopyError("Destination must be an image card; folder-card writes are unsupported.")
+            destination_identity = card_file_identity(destination)
+            with tempfile.TemporaryDirectory(
+                prefix=".ps2mm-batch-copy-", dir=str(Path(destination).absolute().parent),
+            ) as staging:
+                preview = prepare_batch_copy(source, names, destination, staging)
+                if (preview.source_identity != source_identity
+                        or preview.destination_identity != destination_identity
+                        or not self._batch_write_selection_matches(source, names)):
+                    raise MemoryCardCopyError("A card or selection changed during preview; no copy was attempted.")
+                conflicts = sum(item.import_preview.replaces_existing for item in preview.items)
+                if not self._confirm_batch_write(
+                    "Copy Selected Saves — Experimental",
+                    f"Copy {len(names)} selected saves from:\n{source}\nTo:\n{destination}\n\n"
+                    f"Conflicting saves to skip: {conflicts}. Existing saves will NOT be replaced.\n"
+                    f"Initial free space: {preview.initial_free_bytes:,} bytes\n"
+                    f"Estimated new allocation: {preview.estimated_new_bytes:,} bytes\n"
+                    f"{preview.capacity_note}\n\nThe source is not modified. Copy these saves?",
+                    "\n\n".join(
+                        f"{item.save_name}: "
+                        + ("CONFLICT — will be skipped" if item.import_preview.replaces_existing
+                           else f"{item.import_preview.total_size_bytes:,} bytes")
+                        + "\n" + "\n".join(item.import_preview.metadata_warnings)
+                        for item in preview.items
+                    ),
+                ):
+                    return
+                if (not self._batch_write_selection_matches(source, names)
+                        or card_file_identity(source) != source_identity
+                        or card_file_identity(destination) != destination_identity):
+                    raise MemoryCardCopyError("Card or selection changed after confirmation; no copy was attempted.")
+                self._remember_last_path("memcard_copy_card_dir", str(Path(destination).parent))
+                progress = self._batch_write_progress("Copying Selected Saves", len(names))
+
+                def on_progress(item, completed, total):
+                    progress.setLabelText(
+                        f"{completed}/{total}: {item.save_name} — {item.status}\n"
+                        f"Backup: {item.backup_path or '(none returned)'}\n"
+                        "Final outcomes require post-write verification. Cancellation stops between saves."
+                    )
+                    progress.setValue(completed)
+
+                result = copy_batch(
+                    preview, confirm=True, replace_save_names=(),
+                    is_cancelled=lambda: self._batch_write_cancelled(progress),
+                    progress=on_progress,
+                )
+            progress.close()
+            self._show_batch_write_result("Selected Save Copy Results", source, destination, result)
+        except (MemoryCardCopyError, MemoryCardError, MemoryCardBackendError, OSError, RuntimeError) as exc:
+            self._show_card_result("Batch Save Copy Stopped", str(exc), failed=True)
+        finally:
+            if progress is not None:
+                progress.close()
+                progress.deleteLater()
+            self._write_busy = False
+            self._update_save_actions()
+
+    def _export_selected_save_folders(self):
+        """Export a frozen selection; cancellation takes effect between complete saves."""
+        from PyQt6.QtWidgets import QApplication, QProgressDialog
+
+        if self._export_busy or self._write_busy or not self._card_valid or not self._current_card:
+            return
+        directories = self._selected_save_directories()
+        if not directories:
+            return
+        card = self._current_card
+        self._export_busy = True
+        self._update_save_actions()
+        progress = None
+        results = []
+        destination = ""
+        try:
+            identity = self._save_export_identity(card)
+            destination = QFileDialog.getExistingDirectory(
+                self, f"Back Up {len(directories)} Selected Save Folders",
+                self._last_paths_bucket().get("memcard_export_dir", ""),
+            )
+            if not destination:
+                return
+            if self._selected_save_directories() != directories:
+                raise MemoryCardError("Save selection changed; no export was made.")
+            root = Path(destination)
+            info = root.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or root.is_symlink()
+                    or getattr(info, "st_file_attributes", 0)
+                    & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+                raise MemoryCardError("Destination must be a regular, non-linked directory.")
+            root_identity = (info.st_dev, info.st_ino)
+
+            def check_identity():
+                if (self._current_card != card or not self._card_valid
+                        or self._save_export_identity(card) != identity):
+                    raise MemoryCardError("Source card changed; remaining exports were stopped.")
+                current = root.lstat()
+                if (root.is_symlink() or not stat.S_ISDIR(current.st_mode)
+                        or (current.st_dev, current.st_ino) != root_identity):
+                    raise MemoryCardError("Destination changed; remaining exports were stopped.")
+
+            check_identity()
+            self._remember_last_path("memcard_export_dir", destination)
+            progress = QProgressDialog(
+                "Preparing save folder backups…", "Cancel", 0, len(directories), self,
+            )
+            progress.setWindowTitle("Back Up Selected Saves")
+            progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+            progress.setMinimumDuration(0)
+            progress.setAutoClose(False)
+            progress.setAutoReset(False)
+            progress.show()
+            for index, directory in enumerate(directories):
+                progress.setLabelText(
+                    f"Save {index + 1}/{len(directories)}: {directory}\n"
+                    "Cancellation stops before the next save; existing folders are never replaced."
+                )
+                progress.setValue(index)
+                QApplication.processEvents()
+                if progress.wasCanceled():
+                    results.extend((name, "Cancelled", "") for name in directories[index:])
+                    break
+                try:
+                    check_identity()
+                except (MemoryCardError, FolderMemoryCardError, OSError, RuntimeError) as exc:
+                    results.extend((name, "Stopped", str(exc)) for name in directories[index:])
+                    break
+                try:
+                    exported = self._export_complete_save_directory(card, directory, destination)
+                except (MemoryCardError, FolderMemoryCardError, MemoryCardBackendError, OSError, RuntimeError) as exc:
+                    results.append((directory, "Failed", str(exc)))
+                else:
+                    try:
+                        check_identity()
+                    except (MemoryCardError, FolderMemoryCardError, OSError, RuntimeError) as exc:
+                        results.append((directory, "Needs verification", f"{exported}\n{exc}"))
+                        results.extend((name, "Stopped", str(exc)) for name in directories[index + 1:])
+                        break
+                    results.append((directory, "Exported", exported))
+            progress.setValue(len(results))
+            progress.close()
+            self._show_batch_export_result(card, destination, results)
+        except (MemoryCardError, FolderMemoryCardError, MemoryCardBackendError, OSError, RuntimeError) as exc:
+            results.extend((name, "Stopped", str(exc)) for name in directories[len(results):])
+            self._show_batch_export_result(card, destination, results)
+        finally:
+            if progress is not None:
+                progress.close()
+                progress.deleteLater()
+            self._export_busy = False
+            self._update_save_actions()
+
+    def _show_batch_export_result(self, card, destination, results):
+        exported = sum(status == "Exported" for _, status, _ in results)
+        result = QMessageBox(self)
+        result.setWindowTitle("Selected Save Backup Results")
+        result.setTextFormat(Qt.TextFormat.PlainText)
+        result.setText(
+            f"Exported {exported} of {len(results)} selected save folders.\n"
+            f"Source: {card}\nDestination: {destination or '(not chosen)'}\n\n"
+            "Existing folders were not overwritten. This operation does not modify the card.\n"
+            "Keep each complete folder, including its hidden metadata sidecar, for restore.\n"
+            "See details for each save's result."
+        )
+        result.setIcon(
+            QMessageBox.Icon.Information if exported == len(results) else QMessageBox.Icon.Warning
+        )
+        result.setDetailedText("\n\n".join(
+            f"{directory}: {status}\n{detail}" for directory, status, detail in results
+        ))
+        result.exec()
+        self.emit_status(f"Selected save backups: exported {exported}/{len(results)}.")
+
     def _export_psu(self):
+        if getattr(self, "_folder_card", False):
+            return
         if self._export_busy or self._write_busy or not self._card_valid or not self._current_card:
             return
         save = self._selected_save()
@@ -1290,6 +1800,8 @@ class MemoryCardPanel(BasePanel):
         return "sps" if selected.startswith("SPS") else "xps"
 
     def _export_xps(self):
+        if getattr(self, "_folder_card", False):
+            return
         if self._export_busy or self._write_busy or not self._card_valid or not self._current_card:
             return
         save = self._selected_save()
@@ -1335,6 +1847,8 @@ class MemoryCardPanel(BasePanel):
             self._update_save_actions()
 
     def _export_cbs(self):
+        if getattr(self, "_folder_card", False):
+            return
         if self._export_busy or self._write_busy or not self._card_valid or not self._current_card:
             return
         save = self._selected_save()
@@ -1402,6 +1916,8 @@ class MemoryCardPanel(BasePanel):
         self._export_saves("All Saves (including hidden)", self._all_saves)
 
     def _export_saves(self, scope, saves):
+        if getattr(self, "_folder_card", False):
+            return
         if self._export_busy or self._write_busy or not self._current_card or not self._card_valid:
             return
         card = self._current_card
@@ -1452,6 +1968,8 @@ class MemoryCardPanel(BasePanel):
 
     def _backup_card(self):
         """Back up the current memory card to a timestamped file."""
+        if getattr(self, "_folder_card", False):
+            return
         if self._write_busy or self._export_busy:
             return
         if not self._current_card:
@@ -1487,6 +2005,8 @@ class MemoryCardPanel(BasePanel):
         result.exec()
 
     def _restore_card(self):
+        if getattr(self, "_folder_card", False):
+            return
         if self._write_busy or self._export_busy or not self._card_valid:
             return
         self._write_busy = True
@@ -1734,6 +2254,8 @@ class MemoryCardPanel(BasePanel):
             self._update_save_actions()
 
     def _import_psu(self):
+        if getattr(self, "_folder_card", False):
+            return
         if self._write_busy or self._export_busy or not self._card_valid or not self._current_card:
             return
         card = self._current_card
@@ -1815,6 +2337,8 @@ class MemoryCardPanel(BasePanel):
                 self._load_saves()
 
     def _import_xps(self):
+        if getattr(self, "_folder_card", False):
+            return
         if self._write_busy or self._export_busy or not self._card_valid or not self._current_card:
             return
         card = self._current_card
@@ -2166,6 +2690,8 @@ class MemoryCardPanel(BasePanel):
             self._update_save_actions()
 
     def _restore_selected_save_folder(self):
+        if getattr(self, "_folder_card", False):
+            return
         if self._write_busy or self._export_busy or not self._card_valid or not self._current_card:
             return
         save = self._selected_save()
@@ -2254,6 +2780,8 @@ class MemoryCardPanel(BasePanel):
 
     def _import_save_folder(self):
         """Import a validated extracted save folder as an experimental staged write."""
+        if getattr(self, "_folder_card", False):
+            return
         if self._write_busy or self._export_busy or not self._card_valid or not self._current_card:
             return
         card = self._current_card
@@ -2337,6 +2865,8 @@ class MemoryCardPanel(BasePanel):
 
     def _import_save(self):
         """Import a .bin save dump into the current memory card."""
+        if getattr(self, "_folder_card", False):
+            return
         if self._write_busy or self._export_busy or not self._card_valid:
             return
         if not self._current_card:
@@ -2383,6 +2913,8 @@ class MemoryCardPanel(BasePanel):
     # ------------------------------------------------------------------
 
     def _delete_selected_save(self):
+        if getattr(self, "_folder_card", False):
+            return
         if self._write_busy or self._export_busy or not self._card_valid or not self._current_card:
             return
         save = self._selected_save()
@@ -2438,6 +2970,8 @@ class MemoryCardPanel(BasePanel):
             self._update_save_actions()
 
     def _copy_filesystem_save(self):
+        if getattr(self, "_folder_card", False):
+            return
         if self._write_busy or self._export_busy or not self._card_valid or not self._current_card:
             return
         save = self._selected_save()
@@ -2525,6 +3059,8 @@ class MemoryCardPanel(BasePanel):
             self._update_save_actions()
 
     def _move_filesystem_save(self):
+        if getattr(self, "_folder_card", False):
+            return
         if self._write_busy or self._export_busy or not self._card_valid or not self._current_card:
             return
         save = self._selected_save()
@@ -2614,6 +3150,8 @@ class MemoryCardPanel(BasePanel):
 
     def _copy_save_to_other_card(self):
         """Copy the selected save to a different memory card."""
+        if getattr(self, "_folder_card", False):
+            return
         if self._write_busy or self._export_busy or not self._card_valid:
             return
         save = self._selected_save()
