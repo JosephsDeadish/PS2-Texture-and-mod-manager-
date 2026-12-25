@@ -2563,3 +2563,74 @@ Windows packaging, independent fixtures, the unresolved crash, and the
 remaining roadmap (Settings/Recovery Center, database interoperability,
 metadata-aware and intelligent/LOD-aware texture management, final visual
 polish and release acceptance) remain outstanding.
+
+Memory Cards & Saves follow-up (2026-12-25)
+-----------------------------------------
+
+The pinned mymc-py filesystem exposes directory and file write methods, but
+its PSU/MAX/CBS save-package methods require an unbundled `ps2save` module
+and raise NotImplementedError without it. The retained import code also needs
+compatibility assessment before use with the port's byte-oriented paths.
+Source examined:
+https://github.com/G4brym/mymc-py/blob/0b9380399447f722e93461b440cbc480699ea05c/src/mymc_py/ps2mc.py
+No external package or card fixtures were incorporated, and no independent
+interoperability was demonstrated. Consequently, no production PSU export or
+import, filesystem write, copy, move, or delete is enabled by this increment.
+Existing experimental raw-page operations remain separate and are not
+validated save-package operations.
+
+Commits 4076aca and 59657fa add optional local user-defined display labels for
+unidentified saves, scoped by card path and internal save directory. Labels
+are explicitly marked as user-provided, are searchable and sortable, and do
+not modify the card or establish a game association. Validated cards now
+identify the filesystem inspection as read-only. Focused panel-state tests
+passed (46 tests), primarily using Qt stubs. Backend, discovery, whole-card
+restore and creation safety suites passed (67 tests). A separate real offscreen Qt
+exercise selected one of two synthetic cards, enumerated two synthetic saves,
+edited and searched a label, selected a damaged image, and verified the source
+card hash remained unchanged. This is not independent interoperability.
+
+Offscreen screenshots were captured and visually inspected at 1100x760 and
+800x600, plus a damaged-card view, under the session artifact directory as
+`memcard-workspace-large.png`, `memcard-workspace-compact.png`, and
+`memcard-workspace-damaged.png`. They show the panel without the full
+application theme, no backup history, and no supported package formats. The
+compact screenshot shows that the save list remains cramped; the requested
+game-centric redesign and visual acceptance are not complete.
+Large: https://github.com/user-attachments/assets/0bd94c6e-fee7-441c-8f2b-b71ced3156bd
+Compact: https://github.com/user-attachments/assets/0fd8826a-8f2e-4d92-990c-26b26c0d9c23
+Damaged: https://github.com/user-attachments/assets/c2fb586d-82a6-4ba9-90cc-e4c16b008cb1
+
+The restored Linux/Python 3.12 headless environment ran the full discovery
+suite once with `QT_QPA_PLATFORM=offscreen`, `PYTHONFAULTHANDLER=1`,
+`PYTHONUNBUFFERED=1`, and `.venv/bin/python -X faulthandler -m unittest
+discover -v`. It aborted with SIGABRT before completion, after 2,288 reported
+passes, two errors, one failure, and one skip. The errors were
+`TestMainWindowNavigationState.test_discover_install_refreshes_panels_to_invalidate_issue_caches`
+and `TestScraperDialogClassifier.test_cover_art_preview_caches_successful_fetches`;
+the failure was
+`TestScraperDialogClassifier.test_cover_art_preview_logs_when_payload_too_small`.
+The abort prevented unittest from printing their full traceback summaries.
+Isolated diagnostic runs of those three tests reported missing `QThread` or
+`QAbstractTableModel` imports from their Qt stubs; those isolated errors do
+not prove the corresponding full-suite failure causes.
+
+The fatal event occurred in
+`tests.test_download_history_qt.DownloadHistoryQtTests.test_review_button_recovers_after_dialog_failure`
+after the Discover workspace tests. A queued `_on_queue_ready` callback
+called `_refresh_queue`, which called `_db.all()` on the test's `db=object()`;
+the resulting AttributeError crossed the Qt callback boundary and Python
+aborted. The faulthandler trace points to `downloads_panel.py:1233,1296` and
+`test_download_history_qt.py:36`. This is not a successful full regression
+and does not establish the cause of the earlier Recovery Center segmentation
+fault. Both remain release blockers; no tests were skipped to conceal them.
+CI's latest test workflow required approval and had no job logs.
+
+The game-centric table/gallery, confirmed library associations and navigation,
+individual save package support, safe production mutation and recovery,
+backup history and retention, independent interoperability, complete visual
+acceptance, Windows acceptance and PCSX2 runtime verification remain open.
+Preserve the remaining Settings and Recovery Center, PS2 Texture Database
+interoperability, entity-based texture conflicts, LOD-aware grouping and
+application-wide polish roadmap. The earlier Recovery Center crash is not
+considered fixed without evidence of its cause.
