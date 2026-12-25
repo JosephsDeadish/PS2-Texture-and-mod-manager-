@@ -75,9 +75,8 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
         self.card = self.parent / "folder-card"
         self.card.mkdir()
         (self.card / "_pcsx2_superblock").write_bytes(_superblock())
-        (self.card / "_pcsx2_index").write_text(
-            "$ROOT:\n  timeCreated: 1\nHOSTSAVE:\n  order: 2\n",
-            encoding="utf-8",
+        (self.card / "_pcsx2_index").write_bytes(
+            b"$ROOT:\n  timeCreated: 1\nHOSTSAVE:\n  order: 2\n"
         )
         self.save = self.card / "HOSTSAVE"
         self.save.mkdir()
@@ -85,9 +84,8 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
             _directory_entry("BESLES-TEST00001")
         )
         (self.save / "DATA.BIN").write_bytes(b"synthetic fixture payload")
-        (self.save / "_pcsx2_index").write_text(
-            "$ROOT:\n  timeCreated: 1\nDATA.BIN:\n  order: 4\n",
-            encoding="utf-8",
+        (self.save / "_pcsx2_index").write_bytes(
+            b"$ROOT:\n  timeCreated: 1\nDATA.BIN:\n  order: 4\n"
         )
 
     def test_delete_retains_verified_raw_and_shared_backups_and_restore_is_exact(self):

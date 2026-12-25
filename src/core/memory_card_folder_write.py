@@ -1153,12 +1153,19 @@ def _windows_restore_folder_save(
             if not entry.name.startswith("index-transaction-"):
                 continue
             transaction = FolderCardIndexTransaction(root, entry)
-            transaction.recover()
+            try:
+                transaction.recover()
+            except FolderCardTransactionError as exc:
+                raise FolderMemoryCardWriteError(
+                    "Root index changed externally or its transaction state is "
+                    "inconsistent; all recovery data was preserved."
+                ) from exc
         archive_exists = archive.exists()
         restored_exists = restored.exists()
         if archive_exists and restored_exists:
             raise FolderMemoryCardWriteError(
-                "Both save locations exist; recovery requires manual review."
+                "Both save locations exist; recovery will not overwrite either and "
+                "requires manual review."
             )
         if not archive_exists and not restored_exists:
             raise FolderMemoryCardWriteError(
