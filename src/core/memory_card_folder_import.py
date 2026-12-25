@@ -35,6 +35,7 @@ from .memory_card_folder import (
     _DEFAULT_FILE_MODE,
     _index_metadata,
     _safe_component,
+    _set_file_times_no_follow,
     _validate_allocated_contents,
     inspect_folder_memory_card,
 )
@@ -189,7 +190,7 @@ def _write_exclusive(path, data, *, mode=0o600):
         os.fsync(stream.fileno())
 
 
-def _copy_plan_file(item, target, *, progress, done, total, cancel):
+def _copy_plan_file(item, target, *, modified_at, progress, done, total, cancel):
     source = item.source_path
     info = source.lstat()
     if (
@@ -234,6 +235,11 @@ def _copy_plan_file(item, target, *, progress, done, total, cancel):
                 out_stream.write(chunk)
                 _progress(progress, done + count, total, f"Staging {item.relative_path}")
             out_stream.flush()
+            if modified_at is not None:
+                _set_file_times_no_follow(
+                    target, out_stream.fileno(), modified_at.timestamp(),
+                )
+                out_stream.flush()
             os.fsync(out_stream.fileno())
             final = os.fstat(input_stream.fileno())
         current = source.lstat()
@@ -403,7 +409,8 @@ def _materialize_save(plan, save, destination, *, progress, cancel):
         item = by_relative[file_record.relative_path]
         target = destination.joinpath(*file_record.relative_path.split("/"))
         _copy_plan_file(
-            item, target, progress=progress, done=done,
+            item, target, modified_at=file_record.modified_at,
+            progress=progress, done=done,
             total=max(1, plan.total_size_bytes), cancel=cancel,
         )
         done += item.size_bytes
@@ -419,9 +426,6 @@ def _materialize_save(plan, save, destination, *, progress, cancel):
                 file_record.attributes, file_record.created_at, file_record.modified_at,
             ),
         )
-        if file_record.modified_at is not None:
-            stamp = file_record.modified_at.timestamp()
-            os.utime(target, (stamp, stamp), follow_symlinks=False)
 
     children = {}
     for item in save.files:

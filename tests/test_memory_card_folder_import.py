@@ -92,6 +92,12 @@ class FolderSaveImportTests(unittest.TestCase):
         self.assertEqual(imported.created_at, source_save.created_at)
         self.assertEqual(imported.modified_at, source_save.modified_at)
         self.assertEqual(imported.files, source_save.files)
+        native_file = next(item for item in imported.files if item.name == "DATA.BIN")
+        self.assertIsNotNone(native_file.modified_at)
+        self.assertEqual(
+            int((self.destination / imported.source_relative_path / "DATA.BIN").stat().st_mtime),
+            int(native_file.modified_at.timestamp()),
+        )
         self.assertEqual(
             (self.destination / imported.source_relative_path / "DATA.BIN").read_bytes(),
             b"imported data",
