@@ -2,6 +2,7 @@
 
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -9,10 +10,11 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QPoint, QTimer
-from PyQt6.QtWidgets import QApplication, QFileDialog, QMenu, QProgressDialog
+from PyQt6.QtWidgets import QApplication, QFileDialog, QMenu, QMessageBox
 from mymc_py.builder import build_card
 
 from src.models.mod import AppConfig
+from src.ui import memcard_batch_existing as batch
 from tests.test_memcard_psu_ui import _load_real_memcard_panel
 
 
@@ -63,6 +65,32 @@ class BatchSaveUiTests(unittest.TestCase):
 
     def statuses(self):
         return [status for _, status, _ in self.results[-1][2]]
+
+    def cancel_after_first_worker_item(self):
+        ready = threading.Event()
+        release = threading.Event()
+        timer = QTimer()
+        timer.setInterval(5)
+
+        def cancel():
+            if not ready.is_set():
+                return
+            timer.stop()
+            state = getattr(self.app, "_memcard_existing_batches", {}).get(id(self.panel))
+            if state is not None:
+                state.cancel()
+            release.set()
+
+        def wait_for_cancel():
+            ready.set()
+            if not release.wait(10):
+                raise RuntimeError("The GUI did not process the cancellation request.")
+
+        timer.timeout.connect(cancel)
+        timer.start()
+        self.addCleanup(timer.stop)
+        self.addCleanup(release.set)
+        return wait_for_cancel
 
     def test_real_batch_partial_failure_and_no_overwrites(self):
         conflict = self.destination / self.names[1]
@@ -123,7 +151,7 @@ class BatchSaveUiTests(unittest.TestCase):
                 stream.write(b"changed")
             return str(self.destination)
 
-        with patch.object(self.module, "export_save_directory") as exporter:
+        with patch.object(batch, "export_save_directory") as exporter:
             self.run_batch(choose)
         exporter.assert_not_called()
         self.assertEqual(self.statuses(), ["Stopped"] * 3)
@@ -134,7 +162,7 @@ class BatchSaveUiTests(unittest.TestCase):
             self.panel._saves_list.item(1).setSelected(False)
             return str(self.destination)
 
-        with patch.object(self.module, "export_save_directory") as exporter:
+        with patch.object(batch, "export_save_directory") as exporter:
             self.run_batch(choose)
         exporter.assert_not_called()
         self.assertEqual(self.statuses(), ["Stopped"] * 3)
@@ -144,7 +172,7 @@ class BatchSaveUiTests(unittest.TestCase):
             self.panel._current_card = str(self.root / "other.ps2")
             return str(self.destination)
 
-        with patch.object(self.module, "export_save_directory") as exporter:
+        with patch.object(batch, "export_save_directory") as exporter:
             self.run_batch(choose)
         exporter.assert_not_called()
         self.assertEqual(self.statuses(), ["Stopped"] * 3)
@@ -152,29 +180,22 @@ class BatchSaveUiTests(unittest.TestCase):
 
     def test_cancel_chooser_does_not_export_or_show_results(self):
         with patch.object(QFileDialog, "getExistingDirectory", return_value=""), \
-                patch.object(self.module, "export_save_directory") as exporter:
+                patch.object(batch, "export_save_directory") as exporter:
             self.panel._export_selected_save_folders()
         exporter.assert_not_called()
         self.assertEqual(self.results, [])
         self.assertFalse(self.panel._export_busy)
 
     def test_cancellation_keeps_completed_backup_and_marks_remaining(self):
-        progress = []
-
-        def make_progress(*args):
-            dialog = QProgressDialog(*args)
-            progress.append(dialog)
-            return dialog
-
-        original_exporter = self.module.export_save_directory
+        wait_for_cancel = self.cancel_after_first_worker_item()
+        original_exporter = batch.export_save_directory
 
         def export(*args):
             path = original_exporter(*args)
-            progress[0].cancel()
+            wait_for_cancel()
             return path
 
-        with patch("PyQt6.QtWidgets.QProgressDialog", side_effect=make_progress), \
-                patch.object(self.module, "export_save_directory", side_effect=export) as exporter:
+        with patch.object(batch, "export_save_directory", side_effect=export) as exporter:
             self.run_batch()
         self.assertEqual(exporter.call_count, 1)
         self.assertEqual(self.statuses(), ["Exported", "Cancelled", "Cancelled"])
@@ -183,7 +204,7 @@ class BatchSaveUiTests(unittest.TestCase):
         self.assertFalse((self.destination / self.names[1]).exists())
 
     def test_source_change_after_export_stops_and_flags_output(self):
-        original_exporter = self.module.export_save_directory
+        original_exporter = batch.export_save_directory
 
         def export(*args):
             path = original_exporter(*args)
@@ -191,14 +212,14 @@ class BatchSaveUiTests(unittest.TestCase):
                 stream.write(b"changed")
             return path
 
-        with patch.object(self.module, "export_save_directory", side_effect=export) as exporter:
+        with patch.object(batch, "export_save_directory", side_effect=export) as exporter:
             self.run_batch()
         self.assertEqual(exporter.call_count, 1)
         self.assertEqual(self.statuses(), ["Needs verification", "Stopped", "Stopped"])
         self.assertTrue((self.destination / self.names[0] / "DATA").is_file())
 
     def test_destination_replacement_stops_remaining_exports(self):
-        original_exporter = self.module.export_save_directory
+        original_exporter = batch.export_save_directory
 
         def export(*args):
             path = original_exporter(*args)
@@ -206,7 +227,7 @@ class BatchSaveUiTests(unittest.TestCase):
             self.destination.mkdir()
             return path
 
-        with patch.object(self.module, "export_save_directory", side_effect=export) as exporter:
+        with patch.object(batch, "export_save_directory", side_effect=export) as exporter:
             self.run_batch()
         self.assertEqual(exporter.call_count, 1)
         self.assertEqual(self.statuses(), ["Needs verification", "Stopped", "Stopped"])
@@ -216,7 +237,7 @@ class BatchSaveUiTests(unittest.TestCase):
         link = self.root / "linked"
         link.symlink_to(self.destination, target_is_directory=True)
         with patch.object(QFileDialog, "getExistingDirectory", return_value=str(link)), \
-                patch.object(self.module, "export_save_directory") as exporter:
+                patch.object(batch, "export_save_directory") as exporter:
             self.panel._export_selected_save_folders()
         exporter.assert_not_called()
         self.assertEqual(self.statuses(), ["Stopped"] * 3)
@@ -233,21 +254,41 @@ class BatchWriteUiTests(unittest.TestCase):
         self.write_results = []
         self.errors = []
         self.prompts = []
+        self._response_timers = []
+        self._response_errors = []
+        self.addCleanup(self.finish_responses)
         self.panel._show_batch_write_result = (
             lambda title, source, destination, result:
             self.write_results.append((title, source, destination, result))
         )
         self.panel._show_card_result = lambda *args, **kwargs: self.errors.append((args, kwargs))
 
+    def finish_responses(self):
+        for timer in self._response_timers:
+            timer.stop()
+        if self._response_errors:
+            raise self._response_errors[0]
+
     def respond(self, answer, before=None):
+        timer = QTimer()
+        self._response_timers.append(timer)
+
         def callback():
             box = self.app.activeModalWidget()
-            self.prompts.append((box.text(), box.detailedText(),
-                                 box.standardButton(box.defaultButton())))
-            if before:
-                before()
-            box.done(answer)
-        QTimer.singleShot(0, callback)
+            if not isinstance(box, QMessageBox):
+                return
+            timer.stop()
+            try:
+                self.prompts.append((box.text(), box.detailedText(),
+                                     box.standardButton(box.defaultButton())))
+                if before:
+                    before()
+            except Exception as exc:
+                self._response_errors.append(exc)
+            finally:
+                box.done(answer)
+        timer.timeout.connect(callback)
+        timer.start(5)
 
     def destination_card(self, *, conflict=False):
         destination = self.root / "destination.ps2"
@@ -264,7 +305,7 @@ class BatchWriteUiTests(unittest.TestCase):
 
     def test_delete_decline_defaults_to_no_and_writes_nothing(self):
         self.respond(self.module.QMessageBox.StandardButton.No)
-        with patch.object(self.module, "delete_batch") as deleter:
+        with patch.object(batch, "delete_batch") as deleter:
             self.panel._delete_selected_saves()
         deleter.assert_not_called()
         self.assertEqual(self.card.read_bytes(), self.original_card)
@@ -294,7 +335,7 @@ class BatchWriteUiTests(unittest.TestCase):
             self.module.QMessageBox.StandardButton.Yes,
             lambda: self.panel._saves_list.item(1).setSelected(False),
         )
-        with patch.object(self.module, "delete_batch") as deleter:
+        with patch.object(batch, "delete_batch") as deleter:
             self.panel._delete_selected_saves()
         deleter.assert_not_called()
         self.assertIn("changed after confirmation", self.errors[-1][0][1])
@@ -302,7 +343,17 @@ class BatchWriteUiTests(unittest.TestCase):
 
     def test_delete_cancellation_between_items_retains_completed_backup(self):
         self.respond(self.module.QMessageBox.StandardButton.Yes)
-        with patch.object(self.panel, "_batch_write_cancelled", side_effect=[False, True]):
+        wait_for_cancel = BatchSaveUiTests.cancel_after_first_worker_item(self)
+        original = batch.delete_batch
+
+        def delete(preview, *, confirm, is_cancelled, on_progress):
+            def progress(item):
+                on_progress(item)
+                wait_for_cancel()
+            return original(preview, confirm=confirm, is_cancelled=is_cancelled,
+                            on_progress=progress)
+
+        with patch.object(batch, "delete_batch", side_effect=delete):
             self.panel._delete_selected_saves()
         result = self.write_results[-1][3]
         self.assertEqual([item.status for item in result.items], ["deleted", "cancelled", "cancelled"])
@@ -315,7 +366,7 @@ class BatchWriteUiTests(unittest.TestCase):
         before = destination.read_bytes()
         self.respond(self.module.QMessageBox.StandardButton.No)
         with patch.object(QFileDialog, "getOpenFileName", return_value=(str(destination), "")), \
-                patch.object(self.module, "copy_batch") as copier:
+                patch.object(batch, "copy_batch") as copier:
             self.panel._copy_selected_saves()
         copier.assert_not_called()
         self.assertEqual(destination.read_bytes(), before)
@@ -353,7 +404,7 @@ class BatchWriteUiTests(unittest.TestCase):
 
         self.respond(self.module.QMessageBox.StandardButton.Yes, change)
         with patch.object(QFileDialog, "getOpenFileName", return_value=(str(destination), "")), \
-                patch.object(self.module, "copy_batch") as copier:
+                patch.object(batch, "copy_batch") as copier:
             self.panel._copy_selected_saves()
         copier.assert_not_called()
         self.assertIn("changed after confirmation", self.errors[-1][0][1])
@@ -382,7 +433,7 @@ class BatchWriteUiTests(unittest.TestCase):
         self.panel._folder_card = True
         actions = self.panel._batch_save_menu_actions(3)
         self.assertEqual(len(actions), 1)
-        with patch.object(self.module, "prepare_batch_delete") as preview_delete, \
+        with patch.object(batch, "prepare_batch_delete") as preview_delete, \
                 patch.object(QFileDialog, "getOpenFileName") as chooser:
             self.panel._delete_selected_saves()
             self.panel._copy_selected_saves()

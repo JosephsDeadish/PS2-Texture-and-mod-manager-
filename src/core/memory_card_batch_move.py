@@ -331,16 +331,16 @@ def move_batch(
                 break
 
             results.append(result)
-            expected_source_saves = [
-                save for save in expected_source_saves
-                if save.dir_name != item.save_name
-            ]
-            expected_source_snapshots.pop(item.save_name, None)
-            expected_destination_saves[item.save_name] = next(
-                save for save in preview.copy_preview.source_saves
-                if save.dir_name == item.save_name
-            )
             try:
+                expected_source_saves = [
+                    save for save in expected_source_saves
+                    if save.dir_name != item.save_name
+                ]
+                expected_source_snapshots.pop(item.save_name, None)
+                expected_destination_saves[item.save_name] = next(
+                    save for save in preview.copy_preview.source_saves
+                    if save.dir_name == item.save_name
+                )
                 current_source, expected_source = _resolve_card(source)
                 current_destination, expected_destination = _resolve_card(destination)
                 source_state = inspect_memory_card(current_source)
@@ -372,13 +372,20 @@ def move_batch(
                     raise MemoryCardError("Card changed or failed verification after the move.")
                 expected_destination_snapshots = destination_current_snapshots
             except Exception as exc:
-                reason, error = "changed", str(exc)
+                reason, error = "changed", str(exc) or (
+                    f"{type(exc).__name__} during post-move verification."
+                )
+                result = replace(result, status="uncertain", error=error)
+                results[-1] = result
 
         if progress is not None:
             try:
                 progress(result, len(results), len(preview.items))
             except Exception as exc:
-                reason, error = "failure", f"Progress callback failed: {exc}"
+                if reason:
+                    error += f"; progress callback failed: {exc}"
+                else:
+                    reason, error = "failure", f"Progress callback failed: {exc}"
         if reason:
             break
 

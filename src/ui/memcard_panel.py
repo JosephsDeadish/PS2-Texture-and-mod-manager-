@@ -92,6 +92,19 @@ from src.core.memory_card_packages import (
 from src.models.mod import AppConfig
 from src.ui.base_panel import BasePanel
 
+try:
+    from PyQt6.QtCore import QThread
+except ImportError:
+    # Lightweight Qt stubs used by non-GUI state tests do not provide threads.
+    class ExistingBatchMixin:
+        pass
+
+    class BatchMoveMixin:
+        pass
+else:
+    from src.ui.memcard_batch_existing import ExistingBatchMixin
+    from src.ui.memcard_batch_move import BatchMoveMixin
+
 logger = logging.getLogger(__name__)
 
 _SAVE_SORTS = ("Card order", "Name (A–Z)", "Largest first")
@@ -114,7 +127,7 @@ def _filter_saves(saves, query, sort, labels=None):
     return matches
 
 
-class MemoryCardPanel(BasePanel):
+class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
     """Panel for browsing and managing PS2 memory cards and saves."""
 
     def __init__(self, config: AppConfig, parent=None):
@@ -133,6 +146,8 @@ class MemoryCardPanel(BasePanel):
         self._filter_timer.setInterval(200)
         self._filter_timer.timeout.connect(self._on_save_filter_changed)
         self._build()
+        from src.ui.memcard_workspace_layout import install_memcard_workspace_layout
+        install_memcard_workspace_layout(self)
 
     def _last_paths_bucket(self) -> dict:
         return ui_state_bucket(self.config, "last_paths")
@@ -435,12 +450,16 @@ class MemoryCardPanel(BasePanel):
         self._backup_btn.setEnabled(self._card_exists and not busy)
         if hasattr(self, "_restore_card_btn"):
             self._restore_card_btn.setEnabled(self._card_valid and not busy)
+        if hasattr(self, "_batch_import_btn"):
+            self._batch_import_btn.setEnabled(self._card_valid and not busy)
+            self._batch_restore_btn.setEnabled(self._card_valid and selected_count > 0 and not busy)
+            self._batch_convert_btn.setEnabled(not busy)
         image_only = (
             "_export_btn", "_export_psu_btn", "_export_xps_btn", "_export_cbs_btn",
             "_copy_btn", "_copy_filesystem_btn", "_move_filesystem_btn", "_delete_save_btn",
             "_restore_save_btn", "_import_btn", "_import_folder_btn", "_import_psu_btn",
             "_import_xps_btn", "_export_all_btn", "_export_shown_btn", "_backup_btn",
-            "_restore_card_btn",
+            "_restore_card_btn", "_batch_import_btn", "_batch_restore_btn",
         )
         for name in image_only:
             button = getattr(self, name, None)
@@ -865,6 +884,10 @@ class MemoryCardPanel(BasePanel):
         self._restore_save_btn.clicked.connect(self._restore_selected_save_folder)
         right_layout.addWidget(self._restore_save_btn)
 
+        self._batch_restore_btn = QPushButton("Restore Selected Saves from Folders… (Experimental)")
+        self._batch_restore_btn.clicked.connect(self._batch_restore_selected)
+        right_layout.addWidget(self._batch_restore_btn)
+
         self._export_shown_btn = QPushButton("Export Shown (0)")
         self._export_shown_btn.setToolTip("Export only saves matching the current search; existing dumps are never overwritten")
         self._export_shown_btn.clicked.connect(self._export_shown)
@@ -908,6 +931,10 @@ class MemoryCardPanel(BasePanel):
         self._import_xps_btn.clicked.connect(self._import_xps)
         right_layout.addWidget(self._import_xps_btn)
 
+        self._batch_import_btn = QPushButton("Batch Import Save Packages… (Experimental)")
+        self._batch_import_btn.clicked.connect(self._batch_import_packages)
+        right_layout.addWidget(self._batch_import_btn)
+
         self._extract_psu_btn = QPushButton("Inspect and Extract PSU… (Experimental)")
         self._extract_psu_btn.setToolTip(
             "Inspect a PSU package and extract a save folder without replacing existing output."
@@ -935,6 +962,9 @@ class MemoryCardPanel(BasePanel):
         )
         self._convert_folder_btn.clicked.connect(self._convert_save_folder)
         right_layout.addWidget(self._convert_folder_btn)
+        self._batch_convert_btn = QPushButton("Batch Convert Save Packages… (Experimental)")
+        self._batch_convert_btn.clicked.connect(self._batch_convert_packages)
+        right_layout.addWidget(self._batch_convert_btn)
         self._folder_to_psu_btn = QPushButton("Convert Extracted Save Folder to PSU… (Experimental)")
         self._folder_to_psu_btn.setToolTip(
             "Convert an extracted save folder to PSU without overwriting; nested directories are unsupported."
@@ -1423,6 +1453,7 @@ class MemoryCardPanel(BasePanel):
             actions += (
                 (f"Delete Selected Saves… ({selected_count}, Experimental)", self._delete_selected_saves),
                 (f"Copy Selected Saves to Card… ({selected_count}, Experimental)", self._copy_selected_saves),
+                self._batch_move_menu_action(selected_count),
             )
         return actions
 
@@ -1449,6 +1480,314 @@ class MemoryCardPanel(BasePanel):
             and not getattr(self, "_folder_card", False)
             and self._selected_save_directories() == names
         )
+
+    def _run_workspace_phase(self, title, count, operation):
+        from PyQt6.QtCore import QEventLoop
+        from PyQt6.QtWidgets import QProgressDialog
+        from src.ui.memcard_batch_worker import BatchProgress, BatchWorker
+
+        worker = BatchWorker(operation)
+        dialog = QProgressDialog(
+            "Working in the background. Cancellation takes effect between items.",
+            "Cancel", 0, count, None,
+        )
+        dialog.setWindowTitle(title)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
+        dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
+        dialog.setMinimumDuration(0)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        dialog.canceled.connect(worker.cancel_event.set)
+        receiver = BatchProgress(dialog)
+        worker.progress.connect(receiver.update, Qt.ConnectionType.QueuedConnection)
+        loop = QEventLoop()
+        worker.finished.connect(loop.quit)
+        self._workspace_guard.worker = worker
+        if self._workspace_guard.closed:
+            worker.cancel_event.set()
+        dialog.show()
+        worker.start()
+        try:
+            loop.exec()
+        finally:
+            # Application shutdown can end nested loops before the worker.
+            if worker.isRunning():
+                worker.cancel_event.set()
+            worker.wait()
+            self._workspace_guard.worker = None
+            cancelled = worker.cancel_event.is_set()
+            dialog.canceled.disconnect(worker.cancel_event.set)
+            dialog.close()
+            dialog.deleteLater()
+            worker.deleteLater()
+        if worker.error is not None:
+            raise worker.error
+        return worker.result, cancelled
+
+    def _workspace_confirmation(self, title, text, details):
+        box = QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText(text)
+        box.setDetailedText(details)
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        return box.exec() == QMessageBox.StandardButton.Yes
+
+    @staticmethod
+    def _workspace_preview_details(preview):
+        lines = []
+        for index, item in enumerate(preview.items, 1):
+            source = getattr(item, "source_path", None) or getattr(item, "source_directory", "")
+            save_id = getattr(item, "directory_id", None) or getattr(item, "save_id", None)
+            lines.append(f"{index}. {source}\nSave ID: {save_id or '(unavailable)'}")
+            output = getattr(item, "output_path", None)
+            if output:
+                lines.append(f"Output: {output}")
+            plan = getattr(item, "import_preview", None)
+            if plan is not None:
+                lines.append(
+                    f"Size: {plan.total_size_bytes:,} bytes; initial free: {plan.free_bytes:,} bytes; "
+                    f"estimated card space: {plan.estimated_size_bytes:,} bytes"
+                )
+            for warning in (tuple(getattr(item, "conflicts", ()))
+                            + tuple(getattr(item, "metadata_warnings", ()))
+                            + tuple(getattr(plan, "metadata_warnings", ()))):
+                lines.append(f"WARNING: {warning}")
+            if getattr(item, "error", None):
+                lines.append(f"ERROR: {item.error}")
+            lines.append("")
+        return "\n".join(lines)
+
+    def _show_workspace_result(self, title, result):
+        lines = []
+        for entry in result.items:
+            item = entry.item
+            source = getattr(item, "source_path", None) or getattr(item, "source_directory", "")
+            lines.append(f"{source}: {entry.status}")
+            if getattr(entry, "output_path", None):
+                lines.append(f"Output: {entry.output_path}")
+            if getattr(entry, "backup_path", None):
+                lines.append(f"Verified card backup: {entry.backup_path}")
+            if entry.error:
+                lines.append(f"Details: {entry.error}")
+            lines.append("")
+        error = getattr(result, "error", None)
+        outcome = getattr(result, "outcome", None) or (
+            "cancelled" if getattr(result, "cancelled", False) else "finished"
+        )
+        succeeded = sum(entry.status == "succeeded" for entry in result.items)
+        self._show_card_result(
+            title,
+            f"Outcome: {outcome}; succeeded {succeeded}/{len(result.items)}.\n"
+            f"Stop reason: {getattr(result, 'stop_reason', None) or 'none'}\n"
+            f"{error or ''}\n\n" + "\n".join(lines)
+            + "\nBatches are not atomic. Inspect failures and uncertain outcomes before retrying; "
+              "retain verified backups and verify saves in PCSX2.",
+            failed=bool(error or succeeded != len(result.items)),
+        )
+
+    def _workspace_execute(self, title, prepare, execute, matches, summary):
+        preview, cancelled = self._run_workspace_phase(
+            f"{title} — Preview", 0, lambda cancel, progress: prepare(),
+        )
+        if cancelled or self._workspace_guard.closed:
+            return
+        if not matches():
+            raise MemoryCardError("Card or selection changed during preview; nothing was written.")
+        if not self._workspace_confirmation(
+            title, summary(preview), self._workspace_preview_details(preview),
+        ):
+            return
+        if self._workspace_guard.closed:
+            return
+        if not matches():
+            raise MemoryCardError("Card or selection changed after confirmation; nothing was written.")
+        result, _ = self._run_workspace_phase(
+            title, len(preview.items),
+            lambda cancel, progress: execute(preview, cancel, progress),
+        )
+        if self._workspace_guard.closed:
+            logger.warning(
+                "%s finished after its window closed: %s",
+                title, "; ".join(
+                    f"{getattr(item.item, 'source_path', None) or getattr(item.item, 'source_directory', '')}: "
+                    f"{item.status}; backup={getattr(item, 'backup_path', None)}; "
+                    f"output={getattr(item, 'output_path', None)}; error={item.error}"
+                    for item in result.items
+                ),
+            )
+        else:
+            self._show_workspace_result(f"{title} — Results", result)
+
+    def _begin_workspace(self):
+        from src.ui.memcard_batch_worker import BatchGuard
+
+        try:
+            self._workspace_guard = BatchGuard(self)
+        except RuntimeError as exc:
+            self._show_card_result("Batch Workspace Busy", str(exc), failed=True)
+            return False
+        self._write_busy = True
+        self._update_save_actions()
+        return True
+
+    def _finish_workspace(self, card=None):
+        from PyQt6 import sip
+
+        guard = self._workspace_guard
+        guard.release()
+        self._write_busy = False
+        if sip.isdeleted(self):
+            return
+        if card is not None and self._current_card == card:
+            self._load_saves()
+        self._update_save_actions()
+
+    def _workspace_error(self, title, exc):
+        from PyQt6 import sip
+
+        if self._workspace_guard.closed or sip.isdeleted(self):
+            logger.warning("%s after window closed: %s", title, exc)
+        else:
+            self._show_card_result(title, str(exc), failed=True)
+
+    def _batch_import_packages(self):
+        if (self._write_busy or self._export_busy or not self._card_valid
+                or not self._current_card or self._folder_card):
+            return
+        from src.core.memory_card_batch_import import (
+            import_batch_package_saves, preview_batch_package_import,
+        )
+
+        card = self._current_card
+        if not self._begin_workspace():
+            return
+        try:
+            sources, _ = QFileDialog.getOpenFileNames(
+                self, "Select Save Packages to Import", self.config.memcards_path or "",
+                "Save Packages (*.psu *.xps *.sps *.max *.cbs);;All Files (*)",
+            )
+            if not sources or self._workspace_guard.closed:
+                return
+            sources = tuple(sources)
+            matches = lambda: self._current_card == card and self._card_valid and not self._folder_card
+            if not matches():
+                raise MemoryCardError("Card selection changed; nothing was written.")
+            self._workspace_execute(
+                "Batch Package Import — Experimental",
+                lambda: preview_batch_package_import(sources, card),
+                lambda preview, cancel, progress: import_batch_package_saves(
+                    preview,
+                    skip_items=tuple(i for i, item in enumerate(preview.items) if item.conflicts),
+                    is_cancelled=cancel, progress=progress,
+                ),
+                matches,
+                lambda preview: (
+                    f"Import {len(preview.items)} packages to:\n{preview.card_path}\n\n"
+                    "Review every item and warning in Show Details. Conflicts are always skipped; "
+                    "no replacements are authorized. " + preview.capacity_notice
+                    + "\n\nClose PCSX2. Each attempted write requires a verified full-card backup. "
+                    "This batch is non-atomic; cancellation stops between saves. Continue?"
+                ),
+            )
+        except Exception as exc:
+            self._workspace_error("Batch Import Stopped", exc)
+        finally:
+            self._finish_workspace(card)
+
+    def _batch_restore_selected(self):
+        if (self._write_busy or self._export_busy or not self._card_valid
+                or not self._current_card or self._folder_card):
+            return
+        from src.core.memory_card_batch_restore import preview_batch_restore, restore_batch
+
+        card = self._current_card
+        names = self._selected_save_directories()
+        if not names:
+            return
+        if not self._begin_workspace():
+            return
+        try:
+            pairs = []
+            for name in names:
+                folder = QFileDialog.getExistingDirectory(
+                    self, f"Select Backup Folder for {name}", self.config.memcards_path or "",
+                )
+                if not folder or self._workspace_guard.closed:
+                    return
+                pairs.append((name, folder))
+                if not self._batch_write_selection_matches(card, names):
+                    raise MemoryCardError("Card or selection changed; nothing was written.")
+            self._workspace_execute(
+                "Batch Restore — Experimental",
+                lambda: preview_batch_restore(tuple(pairs), card),
+                lambda preview, cancel, progress: restore_batch(
+                    preview, confirm_replacements=True, is_cancelled=cancel, progress=progress,
+                ),
+                lambda: self._batch_write_selection_matches(card, names),
+                lambda preview: (
+                    f"Replace {len(preview.items)} selected saves on:\n{preview.card_path}\n"
+                    f"Save IDs: {', '.join(names)}\n\n"
+                    "Review the exact folders and warnings in Show Details. "
+                    + preview.capacity_notice
+                    + "\n\nClose PCSX2. Each replacement needs a verified full-card backup. "
+                    "This batch is non-atomic; cancellation stops between saves. "
+                    "Confirm all listed replacements?"
+                ),
+            )
+        except Exception as exc:
+            self._workspace_error("Batch Restore Stopped", exc)
+        finally:
+            self._finish_workspace(card)
+
+    def _batch_convert_packages(self):
+        if self._write_busy or self._export_busy:
+            return
+        from src.core.memory_card_batch import convert_batch, preview_batch_conversion
+
+        if not self._begin_workspace():
+            return
+        try:
+            sources, _ = QFileDialog.getOpenFileNames(
+                self, "Select Save Packages to Convert", "",
+                "Save Packages (*.psu *.xps *.sps *.max *.cbs);;All Files (*)",
+            )
+            if not sources or self._workspace_guard.closed:
+                return
+            choices = ("directory", "psu", "xps", "sps", "cbs")
+            target, accepted = QInputDialog.getItem(
+                self, "Batch Conversion", "Destination format:", choices, 0, False,
+            )
+            if not accepted or target not in choices or self._workspace_guard.closed:
+                return
+            destination = QFileDialog.getExistingDirectory(self, "Select Conversion Destination", "")
+            if not destination or self._workspace_guard.closed:
+                return
+            sources = tuple(sources)
+            self._workspace_execute(
+                "Batch Conversion — Experimental",
+                lambda: preview_batch_conversion(sources, target, destination),
+                lambda preview, cancel, progress: convert_batch(
+                    preview, allow_metadata_loss=preview.requires_metadata_loss_opt_in,
+                    is_cancelled=cancel, progress=progress,
+                ),
+                lambda: True,
+                lambda preview: (
+                    f"Convert {len(preview.items)} packages to {preview.destination_format.upper()} in:\n"
+                    f"{preview.destination_directory}\n\n"
+                    "Review each source, output, conflict and warning in Show Details. "
+                    "Existing or duplicate outputs are skipped and never replaced.\n"
+                    + ("Confirming explicitly accepts the metadata losses shown in details.\n"
+                       if preview.requires_metadata_loss_opt_in else "")
+                    + "\nThis batch is non-atomic; cancellation stops between items. Continue?"
+                ),
+            )
+        except Exception as exc:
+            self._workspace_error("Batch Conversion Stopped", exc)
+        finally:
+            self._finish_workspace()
 
     def _batch_write_progress(self, title, count):
         from PyQt6.QtWidgets import QProgressDialog
@@ -1499,7 +1838,7 @@ class MemoryCardPanel(BasePanel):
         box.exec()
         self.emit_status(f"{title}: completed {succeeded}/{len(result.items)} saves.")
 
-    def _delete_selected_saves(self):
+    def _legacy_delete_selected_saves(self):
         if (getattr(self, "_folder_card", False) or self._write_busy or self._export_busy
                 or not self._card_valid or not self._current_card):
             return
@@ -1557,7 +1896,7 @@ class MemoryCardPanel(BasePanel):
             self._write_busy = False
             self._update_save_actions()
 
-    def _copy_selected_saves(self):
+    def _legacy_copy_selected_saves(self):
         if (getattr(self, "_folder_card", False) or self._write_busy or self._export_busy
                 or not self._card_valid or not self._current_card):
             return
@@ -1639,7 +1978,7 @@ class MemoryCardPanel(BasePanel):
             self._write_busy = False
             self._update_save_actions()
 
-    def _export_selected_save_folders(self):
+    def _legacy_export_selected_save_folders(self):
         """Export a frozen selection; cancellation takes effect between complete saves."""
         from PyQt6.QtWidgets import QApplication, QProgressDialog
 

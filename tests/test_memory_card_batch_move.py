@@ -9,6 +9,7 @@ from mymc_py.builder import build_card
 
 from src.core.memory_card import MemoryCardError, create_formatted_memcard
 from src.core.memory_card_backend import inspect_memory_card
+from src.core import memory_card_batch_move as batch_move_module
 from src.core.memory_card_batch_move import move_batch, prepare_batch_move
 from src.core.memory_card_operations import _save_snapshots, move_single_save
 
@@ -145,6 +146,47 @@ class BatchMoveTests(unittest.TestCase):
         self.assertTrue(Path(first.source_backup).is_file())
         self.assertEqual(second.status, "skipped")
         self.assertEqual(result.stop_reason, "failure")
+        self.assertEqual(
+            {save.dir_name for save in inspect_memory_card(self.source).saves},
+            {NAMES[1], "BESLES-KEEP00001"},
+        )
+
+    def test_post_move_verification_failure_reports_uncertain_and_preserves_recovery(self):
+        preview = self.prepare()
+        original_resolve = batch_move_module._resolve_card
+        move_finished = False
+        events = []
+
+        def finish_move(*args, **kwargs):
+            nonlocal move_finished
+            moved = move_single_save(*args, **kwargs)
+            move_finished = True
+            return moved
+
+        def resolve(path):
+            if move_finished:
+                raise OSError("post-move identity probe failed")
+            return original_resolve(path)
+
+        def progress(item, completed, total):
+            events.append((item.status, item.error, completed, total))
+            raise RuntimeError("progress unavailable")
+
+        with patch.object(batch_move_module, "move_single_save", side_effect=finish_move) as mover, \
+                patch.object(batch_move_module, "_resolve_card", side_effect=resolve):
+            result = move_batch(preview, confirm=True, progress=progress)
+
+        first, second = result.items
+        mover.assert_called_once()
+        self.assertEqual([first.status, second.status], ["uncertain", "skipped"])
+        self.assertEqual(first.error, "post-move identity probe failed")
+        self.assertEqual(result.stop_reason, "changed")
+        self.assertIn(first.error, result.error)
+        self.assertIn("progress unavailable", result.error)
+        self.assertEqual(events, [("uncertain", first.error, 1, 2)])
+        for path in (first.destination_backup, first.source_backup,
+                     first.deletion_backup, first.recovery_record):
+            self.assertTrue(Path(path).is_file(), path)
         self.assertEqual(
             {save.dir_name for save in inspect_memory_card(self.source).saves},
             {NAMES[1], "BESLES-KEEP00001"},

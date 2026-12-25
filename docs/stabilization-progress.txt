@@ -3091,3 +3091,61 @@ Settings and Recovery Center work, PS2 Texture Database interoperability,
 entity-based texture conflict management, large-scale grouping and bulk
 preferences, automatic LOD relationships, final UI polish, Windows packaging
 and PCSX2 runtime acceptance remain mandatory.
+
+Batch workspace and folder-write development checkpoint
+-------------------------------------------------------
+
+The starting branch was clean at 589c562 and matched its remote-tracking
+branch. The following entries supersede the corresponding prior workspace
+and folder-backend descriptions, without implying release readiness.
+
+Format / operation | Detection and inspection | Import, export, modification and conversion | Independent interoperability / runtime
+--- | --- | --- | ---
+PS2 image cards | Existing inspection and ECC checks | Experimental batch package import, save-folder restore, copy, move, deletion and backup are exposed in the workspace; batch package conversion is also exposed. Conflicting imports and copies are skipped; replacements are not silently authorized | Prior ps2mcd payload recovery evidence remains limited to the cases recorded above; no new PCSX2, Windows or independent filesystem verification
+PCSX2 folder cards | Existing content-based inspection | A Linux-only experimental backend supports logical single-save deletion and exact restoration with a verified extracted backup, raw recovery tree and journal. It is not exposed in the workspace. Folder import, copying, moving, whole-card backup and image/folder conversion remain unimplemented | Synthetic fixtures only. `_pcsx2_index` is not rewritten; native filtering, ordering, metadata preservation and deletion interoperability have not been independently verified. Folder cards remain read-only in the workspace
+PS2 packages / extracted folders | Existing content-based inspection | Batch conversion through the shared representation is available for packages; selecting extracted folders as batch conversion inputs is not supported. MAX export remains unsupported | No new independent device-produced fixtures or emulator verification
+
+Batch actions use bounded background workers and cooperative cancellation
+between saves; they are not atomic. Previews and results identify conflicts,
+capacity, backups and partial or uncertain outcomes where provided by the
+backend. Close PCSX2 and other writers first; cooperative checks do not exclude
+uncooperative external writes. Some individual non-batch operations remain
+synchronous. Folder-card writes remain experimental, backend-only and Linux
+specific; the raw recovery tree must be retained for exact restoration.
+
+PCSX2 source investigated at commit
+a06903e805d0e83612fc38d035aeb565ff3cd3e3:
+https://github.com/PCSX2/pcsx2/blob/a06903e805d0e83612fc38d035aeb565ff3cd3e3/pcsx2/SIO/Memcard/MemoryCardFolder.cpp#L1780-L1892
+https://github.com/PCSX2/pcsx2/blob/a06903e805d0e83612fc38d035aeb565ff3cd3e3/pcsx2/SIO/Memcard/MemoryCardFolder.cpp#L1380-L1406
+PCSX2 maintains index ordering and timestamp information and removes deleted
+entries from the parent index; the experimental backend does not perform that
+index update. This is a compatibility restriction, not a verification claim.
+
+Focused tests reported 10 folder-write, 20 asynchronous existing-action,
+14 move UI, 8 initial new-action and 38 integrated workspace tests passing;
+these runs overlap. A combined full-suite attempt aborted after 304 seconds
+when an older Qt test treated the new asynchronous progress dialog as a
+confirmation dialog. The test was corrected without removing coverage; 73
+related focused Qt tests subsequently passed. This aborted run was not a
+regression pass. A review also found that failed post-move verification could
+be reported as a successful move; results now mark that item uncertain and
+retain its recovery paths. Seven batch-move backend tests passed.
+The corrected combined suite completed: 5,061 tests in 923.506 seconds,
+OK with 6 skipped and exit status 0. `config.json` SHA-256 remained
+53f61b5d85442426608d0355ad22d1a05f11fce815d4cf573cab36c59c8f7c62.
+Qt interaction tests used disposable synthetic cards and
+isolated configuration. The full application window, including sidebar, was
+visually inspected with a populated synthetic card. Search, copy-directory-ID
+and category navigation were exercised. Destructive operations were not
+executed as part of the screenshot session.
+* 1280x900: https://github.com/user-attachments/assets/88c14bc6-ad64-4e21-8da6-e2d1b65f64c2
+* 1920x1080: https://github.com/user-attachments/assets/7b7f1b4c-71c8-410c-b83e-1be57960d3c5
+* Import category, 1280x900: https://github.com/user-attachments/assets/ff8e3ae1-b99a-4101-9090-08412b083e60
+
+No outer clipping was observed at these sizes; package/conversion controls
+still need internal scrolling and card details have low contrast. The
+remaining compatibility and product roadmap in the prior checkpoint remains
+mandatory, including PS1 support, MAX export, PSV/PWS, comprehensive
+conversion, resizing/merging, archives, PCSX2 assignments and runtime
+acceptance, Game Library integration, Settings and Recovery Center, texture
+database and conflict/LOD work, final polish and Windows packaging.

@@ -1,0 +1,424 @@
+"""Background versions of the existing selected-save workflows.
+
+Integration (no constructor changes required)::
+
+    from src.ui.memcard_batch_existing import ExistingBatchMixin
+    class MemoryCardPanel(ExistingBatchMixin, BasePanel):
+        ...
+
+Put this mixin before bases defining the same three action handlers. Existing
+menu bindings, confirmation/result dialogs and single-save actions are retained.
+Only pure-data operations run on the worker; panel helpers run on the GUI thread.
+"""
+
+import stat
+import tempfile
+from pathlib import Path
+from threading import Event
+
+from PyQt6 import sip
+from PyQt6.QtCore import QEvent, QEventLoop, QObject, Qt, pyqtSlot
+from PyQt6.QtWidgets import QApplication, QFileDialog, QProgressDialog
+
+from src.core.memory_card import card_file_identity, export_save_directory
+from src.core.memory_card_batch_copy import copy_batch, prepare_batch_copy
+from src.core.memory_card_batch_delete import delete_batch, prepare_batch_delete
+from src.core.memory_card_folder import (
+    export_folder_save_directory, inspect_folder_memory_card,
+)
+from src.ui.memcard_batch_worker import BatchWorker
+
+
+def _export_identity(card, folder):
+    if not folder:
+        return card_file_identity(card)
+    inspection = inspect_folder_memory_card(card)
+    root = Path(card)
+    identities = []
+    for path in [root, *sorted(root.rglob("*"))]:
+        info = path.lstat()
+        if _linked(path, info):
+            raise RuntimeError("Folder card contains a linked entry.")
+        if stat.S_ISREG(info.st_mode):
+            identity = card_file_identity(str(path))
+        elif stat.S_ISDIR(info.st_mode):
+            identity = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+        else:
+            raise RuntimeError("Folder card contains an unsupported entry.")
+        identities.append((str(path.relative_to(root)), identity))
+    return inspection, tuple(identities)
+
+
+def _linked(path, info):
+    return path.is_symlink() or (
+        getattr(info, "st_file_attributes", 0)
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    )
+
+
+def _destination_identity(destination):
+    root = Path(destination)
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or _linked(root, info):
+        raise RuntimeError("Destination must be a regular, non-linked directory.")
+    return info.st_dev, info.st_ino
+
+
+def _export_folders(card, names, folder, identity, destination, root_identity,
+                    cancelled, progress):
+    """Preserve complete outputs, marking uncertain outputs instead of retrying."""
+    exporter = export_folder_save_directory if folder else export_save_directory
+    results = []
+
+    def check():
+        if _export_identity(card, folder) != identity:
+            raise RuntimeError("Source card changed; remaining exports were stopped.")
+        if _destination_identity(destination) != root_identity:
+            raise RuntimeError("Destination changed; remaining exports were stopped.")
+
+    for index, name in enumerate(names):
+        if cancelled():
+            results.extend((rest, "Cancelled", "") for rest in names[index:])
+            break
+        try:
+            check()
+        except Exception as exc:
+            results.extend((rest, "Stopped", str(exc)) for rest in names[index:])
+            break
+        try:
+            exported = exporter(card, name, destination)
+        except Exception as exc:
+            results.append((name, "Failed", str(exc)))
+        else:
+            try:
+                check()
+            except Exception as exc:
+                results.append((name, "Needs verification", f"{exported}\n{exc}"))
+                results.extend((rest, "Stopped", str(exc)) for rest in names[index + 1:])
+                break
+            results.append((name, "Exported", exported))
+        progress(results[-1], len(results), len(names))
+    return results
+
+
+class _BatchLifetime(QObject):
+    """App-owned reservation: survives panel destruction until every worker stops."""
+
+    def __init__(self, owner, registry):
+        super().__init__(QApplication.instance())
+        self.key = id(owner)
+        self.registry = registry
+        self.cancelled = Event()
+        self.closed = False
+        self.worker = None
+        self.dialog = None
+        self.watched = [owner]
+        window = owner.window()
+        if window is not owner:
+            self.watched.append(window)
+        for widget in self.watched:
+            widget.installEventFilter(self)
+            widget.destroyed.connect(self.owner_destroyed)
+
+    @pyqtSlot()
+    def owner_destroyed(self):
+        self.closed = True
+        self.cancel()
+
+    @pyqtSlot()
+    def cancel(self):
+        self.cancelled.set()
+        if self.worker is not None:
+            self.worker.cancel_event.set()
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Type.Close, QEvent.Type.DeferredDelete):
+            self.owner_destroyed()
+        return False
+
+    @pyqtSlot(object, int, int)
+    def update(self, item, completed, total):
+        dialog = self.dialog
+        if self.closed or dialog is None or sip.isdeleted(dialog):
+            return
+        if isinstance(item, tuple):
+            name, status, detail = item
+        else:
+            name, status = item.save_name, item.status
+            detail = f"Backup: {item.backup_path or '(none returned)'}"
+        dialog.setLabelText(
+            f"{completed}/{total}: {name} — {status}\n{detail}\n"
+            "Cancellation stops between complete saves; keep all backups."
+        )
+        dialog.setValue(completed)
+
+    def phase(self, title, count, operation):
+        if self.cancelled.is_set():
+            return None
+        worker = BatchWorker(operation)
+        # Both app-owned state and this stack retain the parentless QThread.
+        self.worker = worker
+        dialog = QProgressDialog(
+            "Working in the background. Cancellation stops between complete saves.",
+            "Cancel", 0, count,
+        )
+        self.dialog = dialog
+        dialog.setWindowTitle(title)
+        dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
+        dialog.setMinimumDuration(0)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        dialog.canceled.connect(self.cancel)
+        dialog.destroyed.connect(self.cancel)
+        worker.progress.connect(self.update, Qt.ConnectionType.QueuedConnection)
+        loop = QEventLoop()
+        worker.finished.connect(loop.quit)
+        app = QApplication.instance()
+        app.aboutToQuit.connect(self.owner_destroyed)
+        dialog.show()
+        worker.start()
+        try:
+            loop.exec()
+        finally:
+            # Shutdown may exit nested loops early. Never abandon/terminate a
+            # write in flight or let its QThread wrapper be garbage collected.
+            if worker.isRunning():
+                self.cancel()
+            worker.wait()
+            app.aboutToQuit.disconnect(self.owner_destroyed)
+            self.dialog = None
+            if not sip.isdeleted(dialog):
+                dialog.canceled.disconnect(self.cancel)
+                dialog.destroyed.disconnect(self.cancel)
+                dialog.close()
+                dialog.deleteLater()
+            self.worker = None
+            worker.deleteLater()
+        if worker.error is not None:
+            raise worker.error
+        return worker.result
+
+    def release(self):
+        assert self.worker is None
+        for widget in self.watched:
+            if not sip.isdeleted(widget):
+                widget.removeEventFilter(self)
+                widget.destroyed.disconnect(self.owner_destroyed)
+        self.registry.pop(self.key, None)
+        self.deleteLater()
+
+
+class ExistingBatchMixin:
+    """One bounded worker at a time, with frozen selections and GUI-only hooks."""
+
+    def _existing_batch(self, writing, action):
+        if (self._write_busy or self._export_busy or not self._card_valid
+                or not self._current_card
+                or (writing and getattr(self, "_folder_card", False))):
+            return
+        names = tuple(self._selected_save_directories())
+        if not names:
+            return
+        app = QApplication.instance()
+        registry = getattr(app, "_memcard_existing_batches", None)
+        if registry is None:
+            registry = app._memcard_existing_batches = {}
+        if (registry or getattr(app, "_memcard_workspace_guards", None)
+                or getattr(app, "_memcard_batch_move_active", False)):
+            return
+        state = _BatchLifetime(self, registry)
+        registry[id(self)] = state
+        busy = "_write_busy" if writing else "_export_busy"
+        setattr(self, busy, True)
+        card = self._current_card
+        try:
+            self._update_save_actions()
+            action(state, card, names)
+        finally:
+            try:
+                if not sip.isdeleted(self):
+                    setattr(self, busy, False)
+                    if not state.closed:
+                        self._update_save_actions()
+            finally:
+                state.release()
+
+    def _existing_matches(self, state, card, names, folder=False):
+        return (
+            not state.closed and not sip.isdeleted(self)
+            and self._current_card == card and self._card_valid
+            and getattr(self, "_folder_card", False) == folder
+            and tuple(self._selected_save_directories()) == names
+        )
+
+    def _existing_write_error(self, state, title, exc, started, cards):
+        if state.closed or sip.isdeleted(self):
+            return
+        text = str(exc)
+        if started:
+            text += (
+                "\n\nBatch outcome may be partial or uncertain. Inspect the cards "
+                "and all full-card backups before retrying:\n" + cards
+            )
+        self._show_card_result(title, text, failed=True)
+
+    def _delete_selected_saves(self):
+        self._existing_batch(True, self._existing_delete)
+
+    def _existing_delete(self, state, card, names):
+        started = False
+        try:
+            preview = state.phase("Preparing Selected Save Deletion", 0,
+                                  lambda cancel, progress: prepare_batch_delete(card, names))
+            if state.cancelled.is_set():
+                return
+            if not self._existing_matches(state, card, names):
+                raise RuntimeError("Card or selection changed during preview; no deletion was attempted.")
+            if not self._confirm_batch_write(
+                "Delete Selected Saves — Experimental",
+                f"Delete {len(names)} selected saves from:\n{card}\n\n"
+                "Deletion cannot be undone without restoring the relevant full-card backup.\n"
+                "See details for the exact frozen save IDs. Delete these saves?",
+                "\n".join(f"{save.dir_name}: {save.size_bytes:,} bytes" for save in preview.saves),
+            ):
+                return
+            if not self._existing_matches(state, card, names):
+                raise RuntimeError("Card or selection changed after confirmation; no deletion was attempted.")
+
+            def execute(cancel, progress):
+                if card_file_identity(card) != preview.card_identity:
+                    raise RuntimeError("Card changed after confirmation; no deletion was attempted.")
+                completed = 0
+
+                def report(item):
+                    nonlocal completed
+                    completed += 1
+                    progress(item, completed, len(names))
+
+                return delete_batch(preview, confirm=True, is_cancelled=cancel, on_progress=report)
+
+            started = True
+            result = state.phase("Deleting Selected Saves", len(names), execute)
+            if state.closed or result is None:
+                return
+            if self._current_card == card:
+                self._load_saves()
+            self._show_batch_write_result("Selected Save Deletion Results", card, "", result)
+        except Exception as exc:
+            self._existing_write_error(state, "Batch Save Deletion Stopped", exc, started, card)
+
+    def _copy_selected_saves(self):
+        self._existing_batch(True, self._existing_copy)
+
+    def _existing_copy(self, state, source, names):
+        started = False
+        destination = ""
+        try:
+            source_identity = state.phase("Checking Source Card", 0,
+                                         lambda cancel, progress: card_file_identity(source))
+            if state.cancelled.is_set():
+                return
+            destination, _ = QFileDialog.getOpenFileName(
+                self, "Copy Selected Saves to an Image Card",
+                self._last_paths_bucket().get("memcard_copy_card_dir", self.config.memcards_path or ""),
+                "Memory Cards (*.ps2 *.mcd *.mc2 *.bin);;All Files (*)",
+            )
+            if not destination or state.closed:
+                return
+            if not self._existing_matches(state, source, names):
+                raise RuntimeError("Source or selection changed; no copy was attempted.")
+            with tempfile.TemporaryDirectory(
+                prefix=".ps2mm-batch-copy-", dir=str(Path(destination).absolute().parent),
+            ) as staging:
+                def prepare(cancel, progress):
+                    if card_file_identity(source) != source_identity:
+                        raise RuntimeError("Source changed; no copy was attempted.")
+                    if not Path(destination).is_file():
+                        raise RuntimeError("Destination must be an image card; folder-card writes are unsupported.")
+                    target_identity = card_file_identity(destination)
+                    preview = prepare_batch_copy(source, names, destination, staging)
+                    if (preview.source_identity != source_identity
+                            or preview.destination_identity != target_identity):
+                        raise RuntimeError("A card changed during preview; no copy was attempted.")
+                    return preview
+
+                preview = state.phase("Preparing Selected Save Copy", 0, prepare)
+                if state.cancelled.is_set():
+                    return
+                if not self._existing_matches(state, source, names):
+                    raise RuntimeError("Source or selection changed during preview; no copy was attempted.")
+                conflicts = sum(item.import_preview.replaces_existing for item in preview.items)
+                if not self._confirm_batch_write(
+                    "Copy Selected Saves — Experimental",
+                    f"Copy {len(names)} selected saves from:\n{source}\nTo:\n{destination}\n\n"
+                    f"Conflicting saves to skip: {conflicts}. Existing saves will NOT be replaced.\n"
+                    f"Initial free space: {preview.initial_free_bytes:,} bytes\n"
+                    f"Estimated new allocation: {preview.estimated_new_bytes:,} bytes\n"
+                    f"{preview.capacity_note}\n\nThe source is not modified. Copy these saves?",
+                    "\n\n".join(
+                        f"{item.save_name}: "
+                        + ("CONFLICT — will be skipped" if item.import_preview.replaces_existing
+                           else f"{item.import_preview.total_size_bytes:,} bytes")
+                        + "\n" + "\n".join(item.import_preview.metadata_warnings)
+                        for item in preview.items
+                    ),
+                ):
+                    return
+                if not self._existing_matches(state, source, names):
+                    raise RuntimeError("Card or selection changed after confirmation; no copy was attempted.")
+                self._remember_last_path("memcard_copy_card_dir", str(Path(destination).parent))
+
+                def execute(cancel, progress):
+                    if (card_file_identity(source) != source_identity
+                            or card_file_identity(destination) != preview.destination_identity):
+                        raise RuntimeError("Card changed after confirmation; no copy was attempted.")
+                    return copy_batch(preview, confirm=True, replace_save_names=(),
+                                      is_cancelled=cancel, progress=progress)
+
+                started = True
+                result = state.phase("Copying Selected Saves", len(names), execute)
+            if not state.closed and result is not None:
+                self._show_batch_write_result("Selected Save Copy Results", source, destination, result)
+        except Exception as exc:
+            self._existing_write_error(state, "Batch Save Copy Stopped", exc, started,
+                                       f"{source}\n{destination}")
+
+    def _export_selected_save_folders(self):
+        self._existing_batch(False, self._existing_export)
+
+    def _existing_export(self, state, card, names):
+        folder = getattr(self, "_folder_card", False)
+        destination = ""
+        try:
+            identity = state.phase("Checking Source Card", 0,
+                                  lambda cancel, progress: _export_identity(card, folder))
+            if state.cancelled.is_set():
+                return
+            destination = QFileDialog.getExistingDirectory(
+                self, f"Back Up {len(names)} Selected Save Folders",
+                self._last_paths_bucket().get("memcard_export_dir", ""),
+            )
+            if not destination or state.closed:
+                return
+            if not self._existing_matches(state, card, names, folder):
+                raise RuntimeError("Card or save selection changed; no export was made.")
+            root_identity = state.phase("Checking Backup Destination", 0,
+                                        lambda cancel, progress: _destination_identity(destination))
+            if state.cancelled.is_set():
+                return
+            if not self._existing_matches(state, card, names, folder):
+                raise RuntimeError("Card or save selection changed; no export was made.")
+            self._remember_last_path("memcard_export_dir", destination)
+            results = state.phase(
+                "Back Up Selected Saves", len(names),
+                lambda cancel, progress: _export_folders(
+                    card, names, folder, identity, destination, root_identity, cancel, progress,
+                ),
+            )
+            if not state.closed and results is not None:
+                self._show_batch_export_result(card, destination, results)
+        except Exception as exc:
+            if not state.closed and not sip.isdeleted(self):
+                self._show_batch_export_result(
+                    card, destination, [(name, "Stopped", str(exc)) for name in names],
+                )
