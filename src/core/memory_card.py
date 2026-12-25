@@ -93,6 +93,7 @@ class _SaveImportFile:
     modified_at: datetime | None
     sha256: str
     identity: tuple
+    order: int | None = None
 
 
 @dataclass(frozen=True)
@@ -927,7 +928,7 @@ def _read_extracted_save(source_directory):
             }
             if (
                 not isinstance(record, dict) or not fields.issubset(record)
-                or not set(record).issubset(fields | {"created_at"})
+                or not set(record).issubset(fields | {"created_at", "order"})
             ):
                 raise MemoryCardError("Save metadata contains an invalid file record.")
             components = _manifest_relative_path(record["path"])
@@ -941,6 +942,10 @@ def _read_extracted_save(source_directory):
             ):
                 raise MemoryCardError("Save metadata contains an invalid file digest.")
             size = _manifest_int(record["size_bytes"], "file size", maximum=64 * 1024 * 1024)
+            order = (
+                _manifest_int(record["order"], "file order")
+                if "order" in record else None
+            )
             total_size += size
             if total_size > 64 * 1024 * 1024:
                 raise MemoryCardError("Save exceeds the maximum supported card capacity.")
@@ -1075,6 +1080,7 @@ def _read_extracted_save(source_directory):
                 modified_at=modified,
                 sha256=expected_hash,
                 identity=_path_identity(info),
+                order=order,
             ))
 
         import_directories = []

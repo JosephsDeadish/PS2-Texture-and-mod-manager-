@@ -100,6 +100,16 @@ class FolderCardFilesystemTransactionTests(unittest.TestCase):
             "already completed",
         )
 
+    def test_expected_original_index_refuses_external_modification(self):
+        external = b"$ROOT:\n  timeCreated: 9\nSAVE:\n  order: 4\n"
+        self.index.write_bytes(external)
+        with self.assertRaisesRegex(FolderCardTransactionError, "changed before"):
+            self.transaction.replace_index(
+                self.replacement, expected_original=self.original,
+            )
+        self.assertEqual(self.index.read_bytes(), external)
+        self.assertFalse((self.recovery / "transaction.jsonl").exists())
+
     def test_completed_transaction_can_be_checked_after_a_later_index_update(self):
         self.transaction.replace_index(self.replacement)
         later_recovery = self.root / "later-recovery"

@@ -60,6 +60,7 @@ class FolderMemoryCardFile:
     attributes: int
     created_at: datetime | None
     modified_at: datetime | None
+    order: int | None = None
 
 
 @dataclass(frozen=True)
@@ -475,12 +476,16 @@ def _scan_card_directory(
     total_size = 0
     logical_names: set[str] = set()
     names = sorted(by_name, key=lambda value: (_collision_key(value), value))
+    file_orders = {}
     if index is not None:
         regular_names = [name for name in names if stat.S_ISREG(by_name[name][1].st_mode)]
         orders = [index.get(name, {}).get("order") for name in regular_names]
         if any(order is None for order in orders) or len(set(orders)) != len(orders):
             counters["index_fallbacks"].append(source_relative or ".")
         else:
+            file_orders = {
+                name: index[name]["order"] for name in regular_names
+            }
             # PCSX2 orders directories before files; its directory order is
             # host-dependent, so retain deterministic ordering for those.
             names.sort(key=lambda name: (
@@ -513,6 +518,7 @@ def _scan_card_directory(
                     attributes=item.attributes,
                     created_at=item.created_at,
                     modified_at=item.modified_at,
+                    order=item.order,
                 )
                 for item in child_files
             ]
@@ -571,6 +577,7 @@ def _scan_card_directory(
             modified_at=metadata["modified_at"] if metadata else (
                 _host_time(info.st_mtime) if not index_affects_times else None
             ),
+            order=file_orders.get(name),
         ))
         total_size += info.st_size
 
@@ -672,6 +679,7 @@ def _validate_allocated_contents(saves, alloc_end: int) -> None:
         raise FolderMemoryCardError(
             "Folder-card contents exceed the declared virtual capacity; PCSX2 may omit saves."
         )
+    return required
 
 
 def inspect_folder_memory_card(path) -> FolderMemoryCardInspection:
@@ -991,6 +999,7 @@ def export_folder_save_directory(folder_path, save_name: str, dest_dir) -> str:
                 "created_at": item.created_at.isoformat() if item.created_at else None,
                 "modified_at": item.modified_at.isoformat() if item.modified_at else None,
                 "sha256": digest.hexdigest(),
+                **({"order": item.order} if item.order is not None else {}),
             })
 
         manifest = {

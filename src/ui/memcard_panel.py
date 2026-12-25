@@ -486,8 +486,8 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         image_only = (
             "_export_btn", "_export_psu_btn", "_export_xps_btn", "_export_cbs_btn",
             "_copy_btn", "_copy_filesystem_btn", "_move_filesystem_btn", "_delete_save_btn",
-            "_restore_save_btn", "_import_btn", "_import_folder_btn", "_import_psu_btn",
-            "_import_xps_btn", "_export_all_btn", "_export_shown_btn", "_backup_btn",
+            "_restore_save_btn", "_import_btn", "_import_psu_btn",
+            "_export_all_btn", "_export_shown_btn", "_backup_btn",
             "_restore_card_btn", "_batch_import_btn", "_batch_restore_btn",
         )
         for name in image_only:
@@ -522,6 +522,16 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
                 )
             else:
                 self._delete_save_btn.setText("Delete Selected Save… (Experimental)")
+        for name in ("_import_folder_btn", "_import_xps_btn"):
+            button = getattr(self, name, None)
+            if button is not None and getattr(self, "_folder_card", False):
+                button.setEnabled(folder_writes and not busy)
+                button.setToolTip(
+                    "Import one new save without replacing existing saves. The source and "
+                    "destination are validated, capacity is checked, a verified full-card "
+                    "backup is retained, and native save metadata is staged and verified. "
+                    f"{folder_write_reason}"
+                )
         if hasattr(self, "_restore_save_btn"):
             if getattr(self, "_folder_card", False):
                 self._restore_save_btn.setText("Restore Selected Save from Recovery… (Experimental)")
@@ -1338,8 +1348,9 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             f"Declared virtual capacity: {inspection.physical_capacity_bytes:,} bytes\n"
             f"Stored save files: {inspection.stored_file_bytes:,} bytes\n"
             "Selected-save deletion and individual recovery are available only on verified "
-            "filesystem backends. Other folder writes, imports, raw-page operations and "
-            "whole-card backup/restore are unavailable.\n"
+            "filesystem backends. Single-save imports are experimental and require the "
+            "verified filesystem backend; copy, move, batch operations, raw-page operations "
+            "and whole-card restore remain unavailable.\n"
             "No independent guest filesystem validation. Unsupported or ambiguous ordering "
             "metadata falls back to deterministic host-name order; index-controlled timestamps "
             "may be unknown. Compatibility is not emulator-verified.\n"
@@ -3132,6 +3143,7 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
 
     def _import_xps(self):
         if getattr(self, "_folder_card", False):
+            self._import_native_folder_save(package=True)
             return
         if self._write_busy or self._export_busy or not self._card_valid or not self._current_card:
             return
@@ -3573,9 +3585,140 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             if self._card_valid and self._current_card == card:
                 self._load_saves()
 
+    def _import_native_folder_save(self, *, package):
+        """Preview and worker-import one new save into a native folder card."""
+        if (
+            self._write_busy or self._export_busy or not self._card_valid
+            or not getattr(self, "_folder_card", False) or not self._current_card
+        ):
+            return
+        card = self._current_card
+        if not self._begin_workspace():
+            return
+        try:
+            if package:
+                source, _selected_filter = QFileDialog.getOpenFileName(
+                    self,
+                    "Select Save Package for Folder Card",
+                    self._last_paths_bucket().get(
+                        "memcard_import_psu_dir", self.config.memcards_path or "",
+                    ),
+                    "PS2 save packages (*.psu *.xps *.sps *.max *.cbs);;All files (*)",
+                )
+            else:
+                source = QFileDialog.getExistingDirectory(
+                    self,
+                    "Select Extracted Save Folder",
+                    self._last_paths_bucket().get(
+                        "memcard_import_folder_dir", self.config.memcards_path or "",
+                    ),
+                )
+            if not source:
+                return
+
+            from src.core.memory_card_folder_import import (
+                import_folder_save,
+                preview_folder_save_import,
+            )
+
+            def adapt_progress(callback):
+                def report(done, total, message):
+                    value = min(1000, int(done * 1000 / max(1, total)))
+                    item = SimpleNamespace(directory_id=message)
+                    callback(SimpleNamespace(item=item, status=message), value, 1000)
+                return report
+
+            preview, cancelled = self._run_workspace_phase(
+                "Preview Native Folder-Card Import",
+                1000,
+                lambda cancel, progress: preview_folder_save_import(
+                    source, card, progress=adapt_progress(progress), cancel=cancel,
+                ),
+            )
+            if cancelled or self._workspace_guard.closed:
+                return
+            if (
+                self._current_card != card or not self._card_valid
+                or not getattr(self, "_folder_card", False)
+            ):
+                raise MemoryCardError(
+                    "Destination folder card changed during preview; no import was attempted."
+                )
+            self._remember_last_path(
+                "memcard_import_psu_dir" if package else "memcard_import_folder_dir",
+                str(Path(source).parent if package else source),
+            )
+            warnings = (
+                "\n\nSource metadata warnings:\n• "
+                + "\n• ".join(preview.metadata_warnings)
+                if preview.metadata_warnings else ""
+            )
+            question = QMessageBox(self)
+            question.setWindowTitle("Import Save to Folder Card — Experimental")
+            question.setTextFormat(Qt.TextFormat.PlainText)
+            question.setIcon(QMessageBox.Icon.Warning)
+            question.setText(
+                f"Source: {source} ({preview.package_format.upper()})\n"
+                f"Save directory: {preview.directory_id}\n"
+                f"Files: {preview.file_count} · data: {preview.total_size_bytes:,} bytes\n"
+                f"Destination folder card: {card}\n"
+                f"Available virtual capacity: approximately {preview.free_bytes:,} bytes\n"
+                f"Estimated allocation: approximately {preview.estimated_size_bytes:,} bytes"
+                f"{warnings}\n\n"
+                "Existing saves are never replaced. A verified full-card backup is made "
+                "before the staged save is published. Native metadata and a new ordering "
+                "entry are verified; the complete recovery directory is retained. Close "
+                "PCSX2 and other writers first. Folder-card writes are experimental and "
+                "independent PCSX2 interoperability is not established.\n\n"
+                "Import this save?"
+            )
+            question.setStandardButtons(
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            question.setDefaultButton(QMessageBox.StandardButton.No)
+            if question.exec() != QMessageBox.StandardButton.Yes:
+                return
+            if (
+                self._workspace_guard.closed or self._current_card != card
+                or not self._card_valid or not getattr(self, "_folder_card", False)
+            ):
+                raise MemoryCardError(
+                    "Destination folder card changed after confirmation; no import was attempted."
+                )
+            result, cancelled = self._run_workspace_phase(
+                "Import Native Folder-Card Save",
+                1000,
+                lambda cancel, progress: import_folder_save(
+                    preview, progress=adapt_progress(progress), cancel=cancel,
+                ),
+            )
+            if cancelled or self._workspace_guard.closed:
+                logger.warning(
+                    "Folder-card import stopped or window closed; inspect recovery directory %s",
+                    getattr(result, "recovery_directory", ""),
+                )
+                return
+            self._show_card_result(
+                "Folder-Card Save Import Finished",
+                f"Imported and verified {result.directory_id} on:\n{card}\n\n"
+                f"Verified pre-import full-card backup:\n{result.verified_backup}\n\n"
+                f"Recovery journal and retained transaction data:\n{result.recovery_directory}\n\n"
+                "Verify the imported save in PCSX2 before relying on it.",
+            )
+            self.emit_status(
+                f"Folder-card save import finished; recovery: {result.recovery_directory}"
+            )
+        except (MemoryCardError, FolderMemoryCardError, OSError, RuntimeError, ValueError) as exc:
+            logger.warning("Native folder-card save import failed: %s", exc)
+            self._workspace_error("Folder-Card Save Import Failed", exc)
+        finally:
+            if getattr(self, "_workspace_guard", None) is not None:
+                self._finish_workspace(card)
+
     def _import_save_folder(self):
         """Import a validated extracted save folder as an experimental staged write."""
         if getattr(self, "_folder_card", False):
+            self._import_native_folder_save(package=False)
             return
         if self._write_busy or self._export_busy or not self._card_valid or not self._current_card:
             return

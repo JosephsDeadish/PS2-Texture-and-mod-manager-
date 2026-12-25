@@ -3945,3 +3945,45 @@ The entire application roadmap above remains outstanding, including card
 conversions and remaining memory-card formats, PCSX2 interoperability, texture
 database integration, advanced conflict resolution, LOD grouping, UI polish
 and final release testing.
+
+Experimental single-save folder-card import implementation
+---------------------------------------------------------
+
+The workspace now offers single-save imports to a validated PCSX2 folder card
+from a validated extracted-save directory or any package supported by the
+existing content-based PSU/MAX/CBS/XPS adapters. Existing save IDs are always
+conflicts and are never replaced. Preview validates the source, destination
+snapshot, native capacity allocation, and supported root-index representation.
+Imports make a verified whole-card backup, stage native file/directory metadata
+and data, retain a transaction journal, atomically publish without replacement,
+update the root index through the existing index transaction, and verify the
+result. Post-publication failures attempt identity- and digest-checked rollback;
+ambiguous states and all recovery material are retained. PCSX2 and other
+writers must be closed. Linux no-replace transactions and the existing local
+NTFS-only Windows gate remain unchanged; Windows directory-entry durability is
+still best-effort.
+
+Extracted folder saves now carry file order in their shared manifest when the
+source folder card exposes it. Imports preserve that order; packages or sources
+without recorded order receive deterministic ordering. Native file/directory
+metadata and timestamps available in the shared representation are retained.
+The inspector still does not interpret index timestamps, and generated
+synthetic fixtures are not independent PCSX2 interoperability evidence.
+
+The Memory Cards workspace enables extracted-folder and supported-package
+imports only for the verified folder-card backend. Preview and import run in
+the existing background worker/progress/cancellation workspace, with a
+default-No confirmation and a retained verified backup/recovery location.
+Single-save folder imports are not full support: folder-card copies, moves,
+batch imports/transfers, and image/folder conversion remain outstanding.
+
+Local validation: 58 focused import, filesystem transaction, and folder-save
+backend tests passed with 5 expected platform skips. Actual offscreen Qt
+workspace validation passed 24 tests, including extracted-folder and PSU
+package imports. These local Linux results do not validate Windows behavior.
+Hosted Windows and Linux verification for this milestone is pending.
+
+The complete application roadmap remains mandatory: conversions and remaining
+memory-card formats, independent PCSX2 interoperability, texture database
+integration, advanced conflict resolution, LOD grouping, remaining Settings
+and Recovery Center work, UI polish, and final Windows/release testing.

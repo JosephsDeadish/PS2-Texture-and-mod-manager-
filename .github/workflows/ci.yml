@@ -108,6 +108,7 @@ jobs:
         shell: bash
         run: |
           python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_folder_write
+          python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_folder_import
           python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_folder_create
           python -m tests.ci_unittest_shard --timed-module tests.test_memcard_folder_create_qt
           python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_folder_backup

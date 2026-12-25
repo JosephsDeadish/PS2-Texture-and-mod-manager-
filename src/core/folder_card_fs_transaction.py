@@ -782,7 +782,7 @@ class FolderCardIndexTransaction:
             (json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8"),
         )
 
-    def replace_index(self, replacement, *, fail_install=False):
+    def replace_index(self, replacement, *, fail_install=False, expected_original=None):
         replacement = bytes(replacement)
         with _backend_lock:
             with self.backend.open_directory(self.card_path) as card, \
@@ -794,6 +794,10 @@ class FolderCardIndexTransaction:
                         "Card and recovery directory must be on the same filesystem."
                     )
                 original = self.backend.read_file(card, "_pcsx2_index")
+                if expected_original is not None and original != expected_original:
+                    raise FolderCardTransactionError(
+                        "Root index changed before the transaction; no update was made."
+                    )
                 original_hash = self._digest(original)
                 replacement_hash = self._digest(replacement)
                 token = hashlib.sha256(os.urandom(32)).hexdigest()[:24]

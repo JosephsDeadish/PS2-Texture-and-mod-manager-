@@ -16,6 +16,7 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
 
 from src.core.memory_card import create_formatted_memcard, discover_memcards
+from src.core.memory_card_folder import export_folder_save_directory, inspect_folder_memory_card
 from src.core.memory_card_folder_write import folder_save_recovery_preview
 from src.models.mod import AppConfig
 from src.ui import memcard_batch_existing as batch
@@ -120,6 +121,8 @@ class FolderWorkspaceUiTests(unittest.TestCase):
         self.assertIn("No independent guest filesystem validation", self.panel._info_lbl.text())
         self.assertIn("Selected-save deletion", self.panel._info_lbl.text())
         self.assertNotIn("No folder writes", self.panel._info_lbl.text())
+        self.assertTrue(self.panel._import_folder_btn.isEnabled())
+        self.assertTrue(self.panel._import_xps_btn.isEnabled())
         for name in ("_import_btn", "_copy_filesystem_btn",
                      "_move_filesystem_btn", "_backup_btn", "_restore_card_btn",
                      "_export_psu_btn", "_export_btn"):
@@ -127,19 +130,70 @@ class FolderWorkspaceUiTests(unittest.TestCase):
             self.assertFalse(button.isEnabled(), name)
             self.assertIn("Unsupported for experimental folder cards", button.toolTip())
         with patch.object(self.module, "folder_card_write_support", return_value=(False, "unsupported")):
+            self.panel._update_save_actions()
             self.assertEqual(
                 [label for label, _callback in self.panel._batch_save_menu_actions(2)],
                 ["Back Up Selected Save Folders… (2)"],
             )
+        self.assertFalse(self.panel._import_folder_btn.isEnabled())
+        self.assertFalse(self.panel._import_xps_btn.isEnabled())
+        self.panel._update_save_actions()
         self.assertTrue(self.panel._delete_save_btn.isEnabled())
         self.assertTrue(self.panel._restore_save_btn.isEnabled())
         with patch.object(QFileDialog, "getExistingDirectory") as chooser, \
                 patch.object(QFileDialog, "getOpenFileName") as file_chooser:
-            self.panel._import_save_folder()
             self.panel._backup_card()
             self.panel._export_psu()
         chooser.assert_not_called()
         file_chooser.assert_not_called()
+
+    def test_extracted_folder_import_runs_through_worker_and_real_workspace(self):
+        source_card = _folder_card(self.root, "source-card", save_name="NEWSAVE")
+        export_root = self.root / "source-export"
+        export_root.mkdir()
+        source = export_folder_save_directory(source_card, "NEWSAVE", export_root)
+        results = []
+        self.panel._show_card_result = lambda title, text, **kwargs: results.append(
+            (title, text, kwargs)
+        )
+        with patch.object(QFileDialog, "getExistingDirectory", return_value=source), \
+                patch.object(
+                    QMessageBox, "exec",
+                    return_value=QMessageBox.StandardButton.Yes,
+                ):
+            self.panel._import_save_folder()
+        self.assertEqual(
+            [save.name for save in inspect_folder_memory_card(self.card).saves],
+            ["NEWSAVE", "SAVE"],
+        )
+        self.assertEqual(len(results), 1)
+        self.assertIn("Verified pre-import full-card backup", results[0][1])
+        self.assertIn("Recovery journal", results[0][1])
+
+    def test_package_import_runs_through_worker_and_native_folder_path(self):
+        from tests.test_memory_card_psu import _package
+
+        package = self.root / "save.psu"
+        package.write_bytes(_package([(b"DATA.BIN", b"package save")]))
+        results = []
+        self.panel._show_card_result = lambda title, text, **kwargs: results.append(
+            (title, text, kwargs)
+        )
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(package), "")), \
+                patch.object(
+                    QMessageBox, "exec",
+                    return_value=QMessageBox.StandardButton.Yes,
+                ):
+            self.panel._import_xps()
+        imported = next(
+            save for save in inspect_folder_memory_card(self.card).saves
+            if save.name == "BESLES-TEST"
+        )
+        self.assertEqual(
+            (self.card / imported.source_relative_path / "DATA.BIN").read_bytes(),
+            b"package save",
+        )
+        self.assertEqual(len(results), 1)
 
     def test_folder_card_delete_and_individual_recovery_restore_use_worker(self):
         outcomes = []
@@ -527,7 +581,7 @@ class FolderWorkspaceUiTests(unittest.TestCase):
         self.assertEqual(restarted._current_card, str(card))
         self.assertTrue(restarted._card_valid)
         self.assertTrue(restarted._folder_card)
-        self.assertFalse(restarted._import_folder_btn.isEnabled())
+        self.assertTrue(restarted._import_folder_btn.isEnabled())
         self.assertEqual(restarted._saves_list.count(), 1)
         with patch.object(QFileDialog, "getExistingDirectory", return_value=str(card)):
             self.panel._browse_folder_card()
