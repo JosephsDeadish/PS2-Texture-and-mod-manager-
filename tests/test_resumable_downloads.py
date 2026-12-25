@@ -471,6 +471,12 @@ class ResumableDownloadTests(unittest.TestCase):
         )["status"] in ("completed", "failed"))
         self.assertTrue(queue.claim_install(automatic, automatic=True))
         self.assertFalse(queue.claim_install(automatic, automatic=True))
+        recovered = DownloadQueue(self.store)
+        recovered_entry = next(
+            entry for entry in recovered.entries() if entry["id"] == automatic
+        )
+        self.assertEqual(recovered_entry["install_state"], "awaiting_review")
+        self.assertIn("interrupted", recovered_entry["install_error"].lower())
         queue.set_installation_state(automatic, "awaiting_review", "retryable failure")
         self.assertEqual(
             next(entry for entry in queue.entries() if entry["id"] == automatic)["install_error"],

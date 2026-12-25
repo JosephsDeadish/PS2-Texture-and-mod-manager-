@@ -380,10 +380,16 @@ class SettingsPanel(BasePanel):
             key: getattr(self, chooser).get_path().strip()
             for chooser, key, _label in _PATH_FIELDS
         }
+        install_mode_widget = getattr(self, "_download_install_mode", None)
+        install_mode = (
+            install_mode_widget.currentData()
+            if install_mode_widget is not None else
+            getattr(getattr(self, "config", None), "download_install_mode", None)
+        )
         values.update(
             show_conflict_warnings=self._conflicts_check.isChecked(),
             check_updates_on_start=self._updates_check.isChecked(),
-            download_install_mode=self._download_install_mode.currentData() or "download_only",
+            download_install_mode=install_mode or "download_only",
             theme=self._theme_combo.currentData() or "dark",
             tooltip_mode=self._tooltip_combo.currentData() or "normal",
             favorite_authors=[
@@ -727,11 +733,12 @@ class SettingsPanel(BasePanel):
             self._on_game_lib_changed(config.game_library_path)
             self._conflicts_check.setChecked(config.show_conflict_warnings)
             self._updates_check.setChecked(config.check_updates_on_start)
-            install_idx = self._download_install_mode.findData(
-                getattr(config, "download_install_mode", "download_only")
-            )
-            if install_idx >= 0:
-                self._download_install_mode.setCurrentIndex(install_idx)
+            if hasattr(self, "_download_install_mode"):
+                install_idx = self._download_install_mode.findData(
+                    getattr(config, "download_install_mode", "download_only")
+                )
+                if install_idx >= 0:
+                    self._download_install_mode.setCurrentIndex(install_idx)
             idx = self._theme_combo.findData(getattr(config, "theme", "dark"))
             if idx >= 0:
                 self._theme_combo.blockSignals(True)

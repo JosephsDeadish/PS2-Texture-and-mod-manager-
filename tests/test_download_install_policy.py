@@ -257,6 +257,9 @@ class DownloadInstallPolicyTests(unittest.TestCase):
                 self.assertTrue((Path(mod.path) / "cover-two.png").exists())
                 self.assertEqual(self.server.requests, 2)
                 panel._refresh_queue()
+                panel._refresh_queue()
+                self.assertEqual(len(db.mods), 1)
+                self.assertEqual(self.server.requests, 2)
                 self.assertIn("Installed in the mod library", panel._queue_location.text())
                 screenshot = os.environ.get("DOWNLOAD_INSTALL_SCREENSHOT")
                 if screenshot:
