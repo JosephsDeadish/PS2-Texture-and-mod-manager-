@@ -234,7 +234,10 @@ class DownloadQueue:
         if not isinstance(metadata, dict) or any(
             not isinstance(key, str) or not isinstance(value, str) or len(key) > 64 or len(value) > 512
             for key, value in metadata.items()
-        ) or set(metadata) - {"name", "author", "version", "description", "game_id", "mod_type"}:
+        ) or set(metadata) - {
+            "name", "author", "version", "description", "game_id", "mod_type",
+            "catalogue_id", "source_url",
+        }:
             raise ValueError()
 
     def _save(self):
@@ -334,7 +337,10 @@ class DownloadQueue:
             not isinstance(key, str) or not isinstance(value, str)
             or len(key) > 64 or len(value) > 512
             for key, value in metadata.items()
-        ) or set(metadata) - {"name", "author", "version", "description", "game_id", "mod_type"}:
+        ) or set(metadata) - {
+            "name", "author", "version", "description", "game_id", "mod_type",
+            "catalogue_id", "source_url",
+        }:
             raise DownloadError("Download installation details are invalid.")
         if not dest.name or not dest.parent.is_dir():
             raise DownloadError("Choose a destination in an existing directory.")
@@ -397,7 +403,10 @@ class DownloadQueue:
             not isinstance(key, str) or not isinstance(value, str)
             or len(key) > 64 or len(value) > 512
             for key, value in metadata.items()
-        ) or set(metadata) - {"name", "author", "version", "description", "game_id", "mod_type"}:
+        ) or set(metadata) - {
+            "name", "author", "version", "description", "game_id", "mod_type",
+            "catalogue_id", "source_url",
+        }:
             raise DownloadError("Download installation details are invalid.")
         normalized = []
         for url, destination in parts:

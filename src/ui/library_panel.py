@@ -900,6 +900,7 @@ class _AllModsPane(QWidget):
 
         # ── Scrollable mod list ──────────────────────────────────────
         scroll = QScrollArea()
+        self._scroll = scroll
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
 
@@ -997,6 +998,17 @@ class _AllModsPane(QWidget):
         self._list_layout.addStretch()
 
         self._apply_filter()
+
+    def focus_mod(self, mod_id: str) -> bool:
+        mod = self.db.get(mod_id)
+        if mod is None:
+            return False
+        self._search_edit.setText(mod.name)
+        for row in self._rows:
+            if row.mod.id == mod_id:
+                self._scroll.ensureWidgetVisible(row)
+                return True
+        return False
 
     def _request_mod_enabled(self, mod_id, enabled):
         self.enabled_requested.emit({mod_id: enabled}, "Single mod in All Mods", False)
@@ -2631,6 +2643,12 @@ class LibraryPanel(BasePanel):
         self._mod_feedback.hide()
         self._mod_retry_btn.hide()
         self._mod_dismiss_btn.hide()
+
+    def focus_mod(self, mod_id: str) -> bool:
+        if self.db.get(mod_id) is None:
+            return False
+        self._switch_to_all_mods()
+        return self._all_mods_pane.focus_mod(mod_id)
 
     def refresh(self):
         self._invalidate_library_scan_cache()

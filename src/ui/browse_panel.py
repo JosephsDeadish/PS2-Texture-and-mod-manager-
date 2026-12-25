@@ -24,16 +24,19 @@ from typing import List, Optional
 from urllib.parse import unquote, urlparse
 
 from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QImage, QPixmap
+from PyQt6.QtGui import QImage, QPixmap, QAction
 from PyQt6.QtWidgets import (
+    QAbstractTableModel,
     QComboBox,
     QFrame,
     QGridLayout,
+    QHeaderView,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -44,6 +47,11 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QSizePolicy,
     QCheckBox,
+    QSlider,
+    QSplitter,
+    QStackedWidget,
+    QTableView,
+    QToolButton,
 )
 
 from src.core.catalogue_loader import (
@@ -170,6 +178,27 @@ def _entry_is_in_app_downloadable(entry: dict) -> bool:
     if action == "" and bool(entry.get("direct_download_url", "")):
         return True
     return False
+
+
+def _catalogue_identity(entry: dict) -> str:
+    """Return a stable source/type/entry key used only for explicit provenance."""
+    mod_type = entry.get("type")
+    type_key = mod_type.value if isinstance(mod_type, ModType) else str(mod_type or "")
+    return "/".join((
+        str(entry.get("source", "")).strip().casefold(),
+        type_key.casefold(),
+        str(entry.get("id", "")).strip(),
+    ))
+
+
+def _comparable_version(value: str):
+    """Return a numeric tuple only for plain dotted versions we can compare safely."""
+    if not isinstance(value, str) or not re.fullmatch(r"\d+(?:\.\d+){0,3}", value.strip()):
+        return None
+    try:
+        return tuple(int(part) for part in value.strip().split("."))
+    except ValueError:
+        return None
 
 
 def _entry_copy_url(entry: dict) -> str:
@@ -402,6 +431,7 @@ class CatalogueCard(QFrame):
     download_cover = pyqtSignal(dict)
     favorite_toggled = pyqtSignal(str, bool)   # author, is_favorite
     install_direct = pyqtSignal(dict)           # entry dict — in-app install requested
+    selected = pyqtSignal(object)
 
     def __init__(self, entry: dict, config: AppConfig, parent=None):
         super().__init__(parent)
@@ -816,6 +846,15 @@ class CatalogueCard(QFrame):
         self._body_layout.setSpacing(4 if compact else 8)
         for widget in self._detail_widgets:
             widget.setVisible(not compact)
+
+    def set_card_size(self, size: int) -> None:
+        self.setMinimumWidth(max(180, int(size) - 24))
+        self.setMaximumWidth(max(220, int(size)))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.selected.emit(self.entry)
+        super().mousePressEvent(event)
 
     def _toggle_favorite(self):
         author = self.entry["author"]
@@ -2846,6 +2885,120 @@ _PAGE_SIZE = 30
 _COVER_DOWNLOAD_STATE_KEY = "cover_download_dialog"
 
 
+_CATALOGUE_COLUMNS = (
+    ("name", "Name"),
+    ("game", "Game"),
+    ("serial", "Serial"),
+    ("creator", "Creator"),
+    ("type", "Type"),
+    ("source", "Source"),
+    ("version", "Version"),
+    ("status", "Status"),
+)
+
+
+class _CatalogueTableModel(QAbstractTableModel):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._entries = []
+        self._columns = [key for key, _label in _CATALOGUE_COLUMNS]
+        self._sort_column = 0
+        self._sort_order = Qt.SortOrder.AscendingOrder
+        self._status_provider = None
+
+    def rowCount(self, _parent=None):
+        return len(self._entries)
+
+    def columnCount(self, _parent=None):
+        return len(self._columns)
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if role != Qt.ItemDataRole.DisplayRole:
+            return None
+        if orientation == Qt.Orientation.Horizontal and 0 <= section < len(self._columns):
+            return dict(_CATALOGUE_COLUMNS).get(self._columns[section], "")
+        if orientation == Qt.Orientation.Vertical:
+            return str(section + 1)
+        return None
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid() or not (0 <= index.row() < len(self._entries)):
+            return None
+        entry = self._entries[index.row()]
+        if role == Qt.ItemDataRole.UserRole:
+            return entry
+        if role != Qt.ItemDataRole.DisplayRole:
+            return None
+        key = self._columns[index.column()]
+        if key == "serial":
+            return ", ".join(sorted(catalogue_entry_serials(entry)))
+        if key == "creator":
+            return entry.get("author", "") or "Unknown"
+        if key == "type":
+            return _TYPE_LABELS.get(entry.get("type"), "")
+        if key == "version":
+            return entry.get("version", "") or "—"
+        if key == "status":
+            return self._status_provider(entry) if self._status_provider else "Unknown"
+        return str(entry.get(key, "") or "")
+
+    def set_entries(self, entries):
+        self.beginResetModel()
+        self._entries = list(entries)
+        self._sort_entries()
+        self.endResetModel()
+
+    def set_columns(self, columns):
+        valid = [key for key, _label in _CATALOGUE_COLUMNS]
+        selected = [key for key in columns if key in valid]
+        if not selected:
+            selected = ["name"]
+        if selected == self._columns:
+            return
+        self.beginResetModel()
+        self._columns = selected
+        self.endResetModel()
+
+    def set_status_provider(self, provider):
+        self._status_provider = provider
+        if self._entries and self._columns:
+            self.dataChanged.emit(
+                self.index(0, 0), self.index(len(self._entries) - 1, len(self._columns) - 1),
+                [Qt.ItemDataRole.DisplayRole],
+            )
+
+    def entry_at(self, row):
+        return self._entries[row] if 0 <= row < len(self._entries) else None
+
+    def sort(self, column, order=Qt.SortOrder.AscendingOrder):
+        if not (0 <= column < len(self._columns)):
+            return
+        self.layoutAboutToBeChanged.emit()
+        self._sort_column = column
+        self._sort_order = order
+        self._sort_entries()
+        self.layoutChanged.emit()
+
+    def _sort_entries(self):
+        if not self._entries or not self._columns:
+            return
+        key = self._columns[min(self._sort_column, len(self._columns) - 1)]
+        reverse = self._sort_order == Qt.SortOrder.DescendingOrder
+        if key == "status":
+            value = lambda entry: (
+                self._status_provider(entry) if self._status_provider else "Unknown"
+            ).casefold()
+        elif key == "serial":
+            value = lambda entry: ", ".join(sorted(catalogue_entry_serials(entry))).casefold()
+        elif key == "creator":
+            value = lambda entry: str(entry.get("author", "")).casefold()
+        elif key == "type":
+            value = lambda entry: str(_TYPE_LABELS.get(entry.get("type"), "")).casefold()
+        else:
+            value = lambda entry: str(entry.get(key, "")).casefold()
+        self._entries.sort(key=value, reverse=reverse)
+
+
 class _CatalogueTabContent(QWidget):
     favorite_toggled = pyqtSignal(str, bool)
     copy_url = pyqtSignal(str)
@@ -2853,6 +3006,7 @@ class _CatalogueTabContent(QWidget):
     result_count_changed = pyqtSignal(int, int)  # (visible, total)
     clear_filters_requested = pyqtSignal()
     reload_requested = pyqtSignal()
+    selected_entry = pyqtSignal(object)
 
     def __init__(self, entries: list, config: AppConfig, parent=None):
         super().__init__(parent)
@@ -2872,6 +3026,12 @@ class _CatalogueTabContent(QWidget):
         self._owned_serials: set[str] = set()
         self._last_filter_key = None
         self._compact = bool(ui_state_bucket(config, "browse_panel").get("compact_cards", False))
+        browse_state = ui_state_bucket(config, "browse_panel")
+        self._card_size = max(200, min(420, int(browse_state.get("card_size", 300))))
+        self._view_mode = browse_state.get("view_mode", "gallery")
+        self._table_columns = browse_state.get(
+            "table_columns", [key for key, _label in _CATALOGUE_COLUMNS]
+        )
         self._cards = []
         self._empty_widget = None
 
@@ -2892,8 +3052,49 @@ class _CatalogueTabContent(QWidget):
         self._cards_layout.setContentsMargins(4, 8, 4, 8)
         self._cards_layout.setSpacing(8 if self._compact else 14)
         self._scroll.setWidget(self._cards_container)
-        layout.addWidget(self._scroll, 1)
+        self._view_stack = QStackedWidget()
+        self._view_stack.addWidget(self._scroll)
+        self._table = QTableView()
+        self._table.setObjectName("catalogue_table")
+        self._table.setAlternatingRowColors(True)
+        self._table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+        self._table.setSelectionMode(QTableView.SelectionMode.SingleSelection)
+        self._table.setSortingEnabled(True)
+        self._table_model = _CatalogueTableModel(self._table)
+        self._table_model.set_columns(self._table_columns)
+        self._table.setModel(self._table_model)
+        header = self._table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setStretchLastSection(True)
+        self._table.selectionModel().currentRowChanged.connect(self._table_row_selected)
+        self._view_stack.addWidget(self._table)
+        self._view_stack.setCurrentIndex(1 if self._view_mode == "table" else 0)
+        layout.addWidget(self._view_stack, 1)
+        self._table_model.sort(0, Qt.SortOrder.AscendingOrder)
         # Cards are created only when this tab becomes active.
+
+    def set_view_mode(self, mode):
+        self._view_mode = "table" if mode == "table" else "gallery"
+        self._view_stack.setCurrentIndex(1 if self._view_mode == "table" else 0)
+
+    def set_card_size(self, size):
+        self._card_size = max(200, min(420, int(size)))
+        for card in self._cards:
+            card.set_card_size(self._card_size)
+        self._reflow_cards()
+
+    def set_table_columns(self, columns):
+        self._table_columns = list(columns)
+        self._table_model.set_columns(columns)
+
+    def set_status_provider(self, provider):
+        self._table_model.set_status_provider(provider)
+
+    def refresh_entry_states(self):
+        self._table_model.set_status_provider(self._table_model._status_provider)
+
+    def _table_row_selected(self, current, _previous):
+        self.selected_entry.emit(self._table_model.entry_at(current.row()) if current.isValid() else None)
 
     def apply_filters(self, query: str = "", source: str = "",
                       author: str = "", favs_only: bool = False,
@@ -2934,6 +3135,9 @@ class _CatalogueTabContent(QWidget):
 
         q = query.strip()
         fav_authors = getattr(self.config, "favorite_authors", [])
+        favorite_entries = set(
+            ui_state_bucket(self.config, "browse_panel").get("catalogue_favorites", [])
+        )
 
         # Resolve alias-aware game title matching via the serial database.
         # This lets users search "DMC3", "GoW", "GTA III" etc. and find entries
@@ -2977,7 +3181,10 @@ class _CatalogueTabContent(QWidget):
                 continue
             if author and e.get("author", "") != author:
                 continue
-            if favs_only and e.get("author", "") not in fav_authors:
+            if favs_only and (
+                e.get("author", "") not in fav_authors
+                and _catalogue_identity(e) not in favorite_entries
+            ):
                 continue
             filtered.append(e)
 
@@ -3004,6 +3211,7 @@ class _CatalogueTabContent(QWidget):
                 item.widget().deleteLater()
 
         self._all_filtered = entries
+        self._table_model.set_entries(entries)
         self._shown_count = 0
         self._load_more_btn = None
         self._cards = []
@@ -3068,6 +3276,8 @@ class _CatalogueTabContent(QWidget):
             card.download_cover.connect(self._download_cover)
             card.favorite_toggled.connect(self.favorite_toggled)
             card.install_direct.connect(self.install_direct.emit)
+            card.selected.connect(self.selected_entry.emit)
+            card.set_card_size(self._card_size)
             self._cards.append(card)
 
         self._shown_count = end
@@ -3080,7 +3290,9 @@ class _CatalogueTabContent(QWidget):
             if widget is not None and widget not in self._cards and widget is not self._empty_widget:
                 widget.deleteLater()
         self._load_more_btn = None
-        cols = calculate_catalogue_columns(self._scroll.viewport().width())
+        cols = calculate_catalogue_columns(
+            self._scroll.viewport().width(), self._card_size,
+        )
         self._current_columns = cols
         if self._empty_widget is not None:
             self._cards_layout.addWidget(self._empty_widget, 0, 0, 1, cols)
@@ -3113,7 +3325,9 @@ class _CatalogueTabContent(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        cols = calculate_catalogue_columns(self._scroll.viewport().width())
+        cols = calculate_catalogue_columns(
+            self._scroll.viewport().width(), self._card_size,
+        )
         if cols != self._current_columns:
             self._reflow_cards()
 
@@ -3154,6 +3368,9 @@ class BrowsePanel(BasePanel):
     """Panel for discovering and downloading mods from public sources."""
 
     mod_installed = pyqtSignal()   # emitted after a successful browse-triggered install
+    catalogue_download_requested = pyqtSignal(object)
+    view_download_requested = pyqtSignal(str)
+    view_mod_requested = pyqtSignal(str)
 
     def __init__(self, config: AppConfig, parent=None):
         super().__init__(
@@ -3163,11 +3380,235 @@ class BrowsePanel(BasePanel):
         )
         self.config = config
         self._db = None
+        self._download_queue = None
+        self._queue_loaded = False
         self._owned_game_serials: set[str] = set()
+        self._selected_entry = None
+        self._selected_mod_id = ""
+        self._selected_queue_id = ""
         self._build()
 
     def set_db(self, db):
         self._db = db
+        self._apply_filters()
+
+    def set_download_queue(self, queue):
+        self._download_queue = queue
+        self._queue_loaded = queue is not None
+        self._refresh_catalogue_status()
+
+    def _refresh_catalogue_status(self):
+        for tab in getattr(self, "_tab_contents", ()):
+            tab.refresh_entry_states()
+        if self._selected_entry is not None:
+            self._show_entry_details(self._selected_entry)
+
+    def _entry_state(self, entry):
+        if self._db is None:
+            return "Unknown status", None, None
+        identity = _catalogue_identity(entry)
+        installed = [
+            mod for mod in self._db.all()
+            if getattr(mod, "catalogue_id", "") == identity
+        ]
+        if len(installed) > 1:
+            return "Installed · duplicate provenance", installed[0], None
+        if installed:
+            mod = installed[0]
+            catalogue_version = _comparable_version(entry.get("version", ""))
+            installed_version = _comparable_version(getattr(mod, "version", ""))
+            if (
+                catalogue_version is not None
+                and installed_version is not None
+                and catalogue_version > installed_version
+            ):
+                return "Update available", mod, None
+            return ("Enabled" if mod.enabled else "Installed · disabled"), mod, None
+        if not self._queue_loaded:
+            return "Unknown status", None, None
+        matches = [
+            item for item in self._download_queue.entries()
+            if item.get("install_metadata", {}).get("catalogue_id") == identity
+        ]
+        priority = {
+            "downloading": 0, "queued": 1, "paused": 2, "failed": 3,
+            "completed": 4, "cancelled": 5,
+        }
+        matches.sort(key=lambda item: priority.get(item.get("status"), 6))
+        if not matches:
+            return "Available", None, None
+        item = matches[0]
+        if item.get("install_state") == "installing":
+            label = "Installing"
+        elif item.get("install_state") == "awaiting_review":
+            label = "Awaiting installation review"
+        elif item.get("install_state") == "installed":
+            label = "Installed"
+        elif item.get("status") == "completed":
+            label = "Downloaded"
+        elif item.get("status") == "downloading":
+            label = "Downloading"
+        elif item.get("status") in ("queued", "paused"):
+            label = "Queued"
+        elif item.get("status") == "failed":
+            label = "Failed download"
+        else:
+            label = "Unknown status"
+        return label, None, item
+
+    def _build_details_inspector(self):
+        inspector = QFrame()
+        inspector.setObjectName("browse_details_inspector")
+        inspector.setMinimumWidth(230)
+        inspector.setMaximumWidth(520)
+        layout = QVBoxLayout(inspector)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+        self._details_title = QLabel("Select a catalogue entry")
+        self._details_title.setWordWrap(True)
+        self._details_title.setStyleSheet("font-size: 16px; font-weight: bold;")
+        layout.addWidget(self._details_title)
+        self._details_status = QLabel("Browse entries to inspect their details.")
+        self._details_status.setWordWrap(True)
+        layout.addWidget(self._details_status)
+        self._details_game = QLabel()
+        self._details_game.setWordWrap(True)
+        layout.addWidget(self._details_game)
+        self._details_creator = QLabel()
+        self._details_creator.setWordWrap(True)
+        layout.addWidget(self._details_creator)
+        self._details_version = QLabel()
+        layout.addWidget(self._details_version)
+        self._details_description = QLabel()
+        self._details_description.setWordWrap(True)
+        self._details_description.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        layout.addWidget(self._details_description, 1)
+        self._details_context = QLabel()
+        self._details_context.setWordWrap(True)
+        layout.addWidget(self._details_context)
+        self._details_tags = QLabel()
+        self._details_tags.setWordWrap(True)
+        layout.addWidget(self._details_tags)
+        actions = QHBoxLayout()
+        self._details_favorite = QPushButton("☆ Favorite")
+        self._details_favorite.clicked.connect(self._toggle_catalogue_favorite)
+        actions.addWidget(self._details_favorite)
+        self._details_source = QPushButton("Open source")
+        self._details_source.clicked.connect(self._open_selected_source)
+        actions.addWidget(self._details_source)
+        layout.addLayout(actions)
+        self._details_action = QPushButton("Download")
+        self._details_action.setObjectName("primary_btn")
+        self._details_action.clicked.connect(self._activate_selected_catalogue_item)
+        layout.addWidget(self._details_action)
+        self._details_existing = QPushButton("View related download")
+        self._details_existing.clicked.connect(self._open_selected_download)
+        self._details_existing.hide()
+        layout.addWidget(self._details_existing)
+        self._details_mod = QPushButton("View installed mod")
+        self._details_mod.clicked.connect(self._open_selected_mod)
+        self._details_mod.hide()
+        layout.addWidget(self._details_mod)
+        layout.addStretch(1)
+        return inspector
+
+    def _show_entry_details(self, entry):
+        self._selected_entry = entry
+        if entry is None:
+            self._details_title.setText("Select a catalogue entry")
+            self._details_status.setText("Browse entries to inspect their details.")
+            self._details_game.clear()
+            self._details_creator.clear()
+            self._details_version.clear()
+            self._details_description.clear()
+            self._details_context.clear()
+            self._details_tags.clear()
+            self._details_mod.hide()
+            self._details_existing.hide()
+            self._details_action.setText("Download")
+            return
+        title = entry.get("name", "Untitled")
+        self._details_title.setText(title)
+        status, mod, queued = self._entry_state(entry)
+        self._details_status.setText(f"Status: {status}")
+        serials = sorted(catalogue_entry_serials(entry))
+        serials_text = ", ".join(serials) if serials else "Game serial not specified"
+        game = entry.get("game", "") or "Unknown game"
+        regions = entry.get("regions", [])
+        region_text = ", ".join(regions) if isinstance(regions, list) else str(regions or "")
+        self._details_game.setText(
+            f"Game: {game}\nSupported serials: {serials_text}"
+            + (f"\nRegions: {region_text}" if region_text else "")
+        )
+        creator = entry.get("author", "") or "Unknown creator"
+        self._details_creator.setText(f"Creator: {creator}")
+        self._details_version.setText(
+            f"Version: {entry.get('version') or 'Not provided'}  ·  "
+            f"Category: {entry.get('category') or _TYPE_LABELS.get(entry.get('type'), 'Mod')}"
+        )
+        self._details_description.setText(entry.get("description", "") or "No description provided.")
+        self._details_context.setText(entry.get("context", "") or "")
+        tags = entry.get("tags", [])
+        self._details_tags.setText("Tags: " + (", ".join(tags) if tags else "None"))
+        favorite_ids = set(
+            ui_state_bucket(self.config, "browse_panel").get("catalogue_favorites", [])
+        )
+        favorite = _catalogue_identity(entry) in favorite_ids
+        self._details_favorite.setText("★ Favorited" if favorite else "☆ Favorite")
+        self._details_mod_id = getattr(mod, "id", "")
+        self._selected_mod_id = self._details_mod_id
+        self._selected_queue_id = queued.get("id", "") if queued else ""
+        self._details_mod.setVisible(bool(mod))
+        self._details_existing.setVisible(bool(queued))
+        if mod:
+            self._details_action.setText("View installed mod")
+            self._details_action.setEnabled(False)
+        elif queued and queued.get("status") == "completed":
+            self._details_action.setText("Install completed download")
+            self._details_action.setEnabled(True)
+        elif queued:
+            self._details_action.setText("Retry download" if queued.get("status") == "failed" else "View download")
+            self._details_action.setEnabled(True)
+        else:
+            self._details_action.setText("Download")
+            self._details_action.setEnabled(True)
+
+    def _toggle_catalogue_favorite(self):
+        if self._selected_entry is None:
+            return
+        state = ui_state_bucket(self.config, "browse_panel")
+        favorites = set(state.get("catalogue_favorites", []))
+        key = _catalogue_identity(self._selected_entry)
+        if key in favorites:
+            favorites.remove(key)
+        else:
+            favorites.add(key)
+        state["catalogue_favorites"] = sorted(favorites)
+        _save_browse_config(self.config, "updating catalogue favorites")
+        self._show_entry_details(self._selected_entry)
+        self._apply_filters()
+
+    def _open_selected_source(self):
+        if self._selected_entry:
+            self._open_url(self._selected_entry.get("url", ""))
+
+    def _activate_selected_catalogue_item(self):
+        if self._selected_mod_id:
+            self.view_mod_requested.emit(self._selected_mod_id)
+        elif self._selected_queue_id:
+            self.view_download_requested.emit(self._selected_queue_id)
+        elif self._selected_entry:
+            self._install_catalogue_entry(self._selected_entry)
+
+    def _open_selected_download(self):
+        if self._selected_queue_id:
+            self.view_download_requested.emit(self._selected_queue_id)
+
+    def _open_selected_mod(self):
+        if self._selected_mod_id:
+            self.view_mod_requested.emit(self._selected_mod_id)
 
     def _browse_state(self) -> tuple[str, str, str, bool, str, int]:
         tabs = getattr(self, "_tabs", None)
@@ -3393,6 +3834,49 @@ class BrowsePanel(BasePanel):
         )
         self._compact_check.toggled.connect(self._on_compact_toggled)
         tools_row.addWidget(self._compact_check)
+        tools_row.addWidget(QLabel("View:"))
+        self._view_mode_combo = QComboBox()
+        self._view_mode_combo.addItem("Gallery", "gallery")
+        self._view_mode_combo.addItem("Table", "table")
+        current_mode = ui_state_bucket(self.config, "browse_panel").get("view_mode", "gallery")
+        mode_index = self._view_mode_combo.findData(current_mode)
+        self._view_mode_combo.setCurrentIndex(max(0, mode_index))
+        self._view_mode_combo.currentIndexChanged.connect(self._on_view_mode_changed)
+        tools_row.addWidget(self._view_mode_combo)
+        tools_row.addWidget(QLabel("Card size:"))
+        self._card_size_slider = QSlider(Qt.Orientation.Horizontal)
+        self._card_size_slider.setRange(220, 380)
+        self._card_size_slider.setFixedWidth(100)
+        saved_card_size = max(
+            220, min(380, int(ui_state_bucket(self.config, "browse_panel").get("card_size", 300)))
+        )
+        self._card_size_slider.setValue(saved_card_size)
+        self._card_size_slider.valueChanged.connect(self._on_card_size_changed)
+        tools_row.addWidget(self._card_size_slider)
+        self._columns_button = QToolButton()
+        self._columns_button.setText("Columns ▾")
+        self._columns_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        columns_menu = QMenu(self._columns_button)
+        self._table_column_actions = {}
+        saved_columns = ui_state_bucket(self.config, "browse_panel").get(
+            "table_columns", [key for key, _label in _CATALOGUE_COLUMNS]
+        )
+        for key, label in _CATALOGUE_COLUMNS:
+            action = QAction(label, columns_menu)
+            action.setCheckable(True)
+            action.setChecked(key in saved_columns)
+            action.setData(key)
+            action.toggled.connect(self._on_table_column_toggled)
+            columns_menu.addAction(action)
+            self._table_column_actions[key] = action
+        self._columns_button.setMenu(columns_menu)
+        tools_row.addWidget(self._columns_button)
+        self._inspector_toggle = QCheckBox("Details")
+        self._inspector_toggle.setChecked(
+            bool(ui_state_bucket(self.config, "browse_panel").get("show_inspector", True))
+        )
+        self._inspector_toggle.toggled.connect(self._on_inspector_toggled)
+        tools_row.addWidget(self._inspector_toggle)
         content.addLayout(tools_row)
 
         # ── Filter row ───────────────────────────────────────────────────
@@ -3560,6 +4044,8 @@ class BrowsePanel(BasePanel):
             tab.favorite_toggled.connect(self._on_favorite_toggled)
             tab.copy_url.connect(self._copy_url)
             tab.install_direct.connect(self._install_catalogue_entry)
+            tab.selected_entry.connect(self._show_entry_details)
+            tab.set_status_provider(self._entry_status_text)
             tab.result_count_changed.connect(self._on_result_count_changed)
             tab.clear_filters_requested.connect(self._clear_filters)
             tab.reload_requested.connect(self._reload_catalogue)
@@ -3567,7 +4053,25 @@ class BrowsePanel(BasePanel):
             self._tab_mod_types.append(mod_type)
             self._tabs.addTab(tab, label)
 
-        content.addWidget(self._tabs, 1)
+        self._workspace_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._workspace_splitter.setObjectName("browse_workspace_splitter")
+        self._workspace_splitter.addWidget(self._tabs)
+        self._details_inspector = self._build_details_inspector()
+        self._workspace_splitter.addWidget(self._details_inspector)
+        self._workspace_splitter.setStretchFactor(0, 1)
+        self._workspace_splitter.setCollapsible(0, False)
+        self._workspace_splitter.setCollapsible(1, True)
+        sizes = ui_state_bucket(self.config, "browse_panel").get("splitter_sizes")
+        if isinstance(sizes, (list, tuple)) and len(sizes) == 2:
+            try:
+                self._workspace_splitter.setSizes([max(1, int(value)) for value in sizes])
+            except (TypeError, ValueError):
+                self._workspace_splitter.setSizes([760, 320])
+        else:
+            self._workspace_splitter.setSizes([760, 320])
+        self._workspace_splitter.splitterMoved.connect(self._save_inspector_splitter)
+        self._details_inspector.setVisible(self._inspector_toggle.isChecked())
+        content.addWidget(self._workspace_splitter, 1)
 
         self._restore_browse_state()
 
@@ -3626,6 +4130,51 @@ class BrowsePanel(BasePanel):
         index = self._active_tab_index()
         if 0 <= index < len(self._tab_contents):
             self._tab_contents[index].apply_filters(*args)
+
+    def _entry_status_text(self, entry):
+        return self._entry_state(entry)[0]
+
+    def _on_view_mode_changed(self, *_):
+        mode = self._view_mode_combo.currentData() or "gallery"
+        ui_state_bucket(self.config, "browse_panel")["view_mode"] = mode
+        _save_browse_config(self.config, "changing catalogue view")
+        for tab in self._tab_contents:
+            tab.set_view_mode(mode)
+
+    def _on_card_size_changed(self, size):
+        ui_state_bucket(self.config, "browse_panel")["card_size"] = int(size)
+        _save_browse_config(self.config, "changing catalogue card size")
+        for tab in self._tab_contents:
+            tab.set_card_size(size)
+
+    def _on_table_column_toggled(self, *_):
+        columns = [
+            key for key, _label in _CATALOGUE_COLUMNS
+            if self._table_column_actions[key].isChecked()
+        ]
+        if not columns:
+            # Keep at least one visible column without silently removing the last choice.
+            action = self.sender()
+            if action is not None:
+                action.blockSignals(True)
+                action.setChecked(True)
+                action.blockSignals(False)
+            return
+        ui_state_bucket(self.config, "browse_panel")["table_columns"] = columns
+        _save_browse_config(self.config, "configuring catalogue table columns")
+        for tab in self._tab_contents:
+            tab.set_table_columns(columns)
+
+    def _on_inspector_toggled(self, visible):
+        self._details_inspector.setVisible(bool(visible))
+        ui_state_bucket(self.config, "browse_panel")["show_inspector"] = bool(visible)
+        _save_browse_config(self.config, "showing or hiding catalogue details")
+
+    def _save_inspector_splitter(self, *_):
+        ui_state_bucket(self.config, "browse_panel")["splitter_sizes"] = (
+            self._workspace_splitter.sizes()
+        )
+        _save_browse_config(self.config, "resizing catalogue details inspector")
 
     def _apply_filters(self):
         self._search_timer.stop()

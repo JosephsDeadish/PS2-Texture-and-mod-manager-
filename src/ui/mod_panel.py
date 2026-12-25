@@ -1216,6 +1216,26 @@ class ModPanel(BasePanel):
         self._refresh_group_controls()
         self._apply_filter()
 
+    def focus_mod(self, mod_id: str) -> bool:
+        """Filter this manager to a known mod and select its stable ID row."""
+        mod = self.db.get(mod_id)
+        if mod is None:
+            return False
+        self._search.setText(mod.name)
+        self._apply_filter()
+        row = self._workspace_widgets.get(mod_id)
+        if isinstance(row, int) and self._mod_table.rowCount() > row:
+            self._mod_table.setCurrentCell(row, 1)
+            self._mod_table.selectRow(row)
+            item = self._mod_table.item(row, 1)
+            if item is not None:
+                self._mod_table.scrollToItem(item)
+            return True
+        if row is not None:
+            row.setFocus()
+            return True
+        return False
+
     def _invalidate_library_serial_cache(self) -> None:
         self._library_serials_cache_path = ""
         self._library_serials_cache = frozenset()

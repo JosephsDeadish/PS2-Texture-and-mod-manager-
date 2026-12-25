@@ -126,6 +126,8 @@ class NavButton(QPushButton):
 class MainWindow(QMainWindow):
     """The main application window."""
 
+    _mod_state_changed = pyqtSignal()
+
     def __init__(self, config: AppConfig):
         super().__init__()
         self.config = config
@@ -137,6 +139,8 @@ class MainWindow(QMainWindow):
         self._update_signals = _UpdateSignals()
         self._update_signals.updates_found.connect(self._on_updates_found)
         self._build_ui()
+        self._mod_state_changed.connect(self._refresh_shared_mod_state)
+        self.db.subscribe_changed(self._mod_state_changed.emit)
         self._fit_to_available_screen()
         self._check_first_run()
         self._maybe_start_update_checker()
@@ -292,6 +296,11 @@ class MainWindow(QMainWindow):
         self._browse_panel = BrowsePanel(self.config)
         self._browse_panel.set_db(self.db)
         self._browse_panel.mod_installed.connect(self._on_mod_installed)
+        self._browse_panel.catalogue_download_requested.connect(
+            self._queue_catalogue_download
+        )
+        self._browse_panel.view_download_requested.connect(self._open_download_entry)
+        self._browse_panel.view_mod_requested.connect(self._open_installed_mod)
         self._stack.addWidget(self._browse_panel)       # index 1
 
         self._library_panel = LibraryPanel(self.db, self.config)
@@ -301,6 +310,10 @@ class MainWindow(QMainWindow):
 
         self._downloads_panel = DownloadsPanel(self.config, db=self.db)
         self._downloads_panel.mod_installed.connect(self._on_mod_installed)
+        self._downloads_panel._queue_ready.connect(self._browse_panel.set_download_queue)
+        self._downloads_panel.queue_state_changed.connect(
+            self._browse_panel._refresh_catalogue_status
+        )
         self._stack.addWidget(self._downloads_panel)    # index 3
 
         self._texture_panel = ModPanel(ModType.TEXTURE_PACK, self.db, self.config)
@@ -461,8 +474,16 @@ class MainWindow(QMainWindow):
             self._browse_panel._open_download_dialog()
 
     def _on_mod_installed(self):
-        """Refresh all mod panels after a mod is installed from the Discover panel."""
+        """Refresh shared workspace state after a completed installation."""
+        self._refresh_shared_mod_state()
+
+    def _refresh_shared_mod_state(self):
+        """Refresh each workspace after a durable mod-database mutation."""
         for panel in (
+            self._dashboard,
+            self._browse_panel,
+            self._downloads_panel,
+            self._library_panel,
             self._texture_panel,
             self._pnach_panel,
             self._cover_panel,
@@ -471,14 +492,10 @@ class MainWindow(QMainWindow):
                 panel.refresh()
             except Exception as exc:
                 logger.warning(
-                    "Failed to refresh %s after mod install: %s",
+                    "Failed to refresh %s after mod database change: %s",
                     panel.__class__.__name__,
                     exc,
                 )
-        try:
-            self._library_panel.refresh()
-        except Exception as exc:
-            logger.warning("Failed to refresh library panel after mod install: %s", exc)
 
     def _on_library_browse_game(self, serial: str):
         """Navigate to the Discover panel and pre-filter by *serial*."""
@@ -490,7 +507,57 @@ class MainWindow(QMainWindow):
             )
         if hasattr(self._browse_panel, "filter_by_serial"):
             self._browse_panel.filter_by_serial(serial)
-        self._show_status(f"Browsing catalogue for {serial}")
+        game_title = next(
+            (
+                getattr(game, "title", "") or getattr(game, "name", "")
+                for game in scanned_games
+                if getattr(game, "serial", "").casefold() == serial.casefold()
+            ),
+            "",
+        )
+        if not game_title:
+            try:
+                from src.core.game_registry import lookup_game_title
+                game_title = lookup_game_title(serial)
+            except Exception:
+                game_title = ""
+        self._show_status(
+            f"Browsing catalogue for {game_title} · {serial}"
+            if game_title else f"Browsing catalogue for {serial}"
+        )
+
+    def _queue_catalogue_download(self, entry):
+        entry_id = self._downloads_panel.enqueue_catalogue_entry(entry)
+        if not entry_id:
+            return
+        self._activate_nav(3)
+        self._downloads_panel.focus_queue_entry(entry_id)
+
+    def _open_download_entry(self, entry_id):
+        self._activate_nav(3)
+        self._downloads_panel.focus_queue_entry(entry_id)
+
+    def _open_installed_mod(self, mod_id):
+        mod = self.db.get(mod_id)
+        if mod is None:
+            self._show_status("That installed mod is no longer in the library.")
+            self._refresh_shared_mod_state()
+            return
+        panel_index = {
+            ModType.TEXTURE_PACK: 4,
+            ModType.PNACH: 5,
+            ModType.CHEAT: 5,
+            ModType.COVER_ART: 6,
+        }.get(mod.mod_type)
+        if panel_index is None:
+            self._activate_nav(2)
+            if hasattr(self._library_panel, "focus_mod"):
+                self._library_panel.focus_mod(mod_id)
+            return
+        self._activate_nav(panel_index)
+        panel = self._stack.widget(panel_index)
+        if hasattr(panel, "focus_mod"):
+            panel.focus_mod(mod_id)
 
     def _on_library_manage_patches(self, game):
         self._pnach_panel.set_game(game)

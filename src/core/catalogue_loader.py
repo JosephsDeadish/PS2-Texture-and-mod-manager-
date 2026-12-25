@@ -95,6 +95,7 @@ _OPTIONAL_DEFAULTS: Dict[str, object] = {
     "requires_account":   False,
     "is_complete":        True,
     "size_label":         "",
+    "version":            "",
 }
 
 # Valid download actions used by the shipped catalogue and supported by the UI.
@@ -406,6 +407,7 @@ def _validate_and_fill(entry: dict, type_str: str, source_file: Path) -> dict:
         "direct_download_url",
         "upscale_tech",
         "size_label",
+        "version",
     ):
         if isinstance(entry.get(field), str):
             entry[field] = entry[field].strip()
@@ -427,6 +429,7 @@ def _validate_and_fill(entry: dict, type_str: str, source_file: Path) -> dict:
         "direct_download_url",
         "upscale_tech",
         "size_label",
+        "version",
     ):
         if field in entry and entry[field] is not None and not isinstance(entry[field], str):
             raise ValueError(

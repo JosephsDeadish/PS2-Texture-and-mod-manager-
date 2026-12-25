@@ -649,6 +649,7 @@ class ModDatabase:
         _cfg.ensure_dirs()
         self._mods: Dict[str, ModInfo] = {}
         self._lock = threading.RLock()
+        self._change_callbacks = []
         self._recovery_required = False
         self._recovery_backup = None
         self._texture_winners: Dict[str, str] = {}
@@ -699,6 +700,20 @@ class ModDatabase:
             _atomic_json_write(db_file, data)
             self._recovery_required = False
             self._recovery_backup = None
+            callbacks = tuple(self._change_callbacks)
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:
+                logger.exception("Mod database change callback failed")
+
+    def subscribe_changed(self, callback):
+        """Register an application callback for durable mod database changes."""
+        if not callable(callback):
+            raise TypeError("Mod database change callback must be callable.")
+        with self._lock:
+            if callback not in self._change_callbacks:
+                self._change_callbacks.append(callback)
 
     def reload(self):
         """Reload mod and texture-preference state after an explicit recovery."""

@@ -12,6 +12,7 @@ import logging
 import threading as _threading
 import tempfile
 import webbrowser
+import uuid
 from pathlib import Path
 from typing import List
 from urllib.parse import urlparse
@@ -41,6 +42,16 @@ logger = logging.getLogger(__name__)
 
 _queue_install_lock = _threading.Lock()
 _queue_install_inflight: set[str] = set()
+
+
+def _catalogue_key(entry):
+    kind = entry.get("type")
+    kind = kind.value if isinstance(kind, ModType) else str(kind or "")
+    return "/".join((
+        str(entry.get("source", "")).strip().casefold(),
+        kind.casefold(),
+        str(entry.get("id", "")).strip(),
+    ))
 
 
 class _QueueInstallResult(QObject):
@@ -169,11 +180,13 @@ def _prepare_queued_install(
                 source_path=str(staged), mod_type=mod_type, dest_base=storage,
                 name=metadata.get("name", ""), author=metadata.get("author", ""),
                 version=metadata.get("version", ""), game_id=metadata.get("game_id", ""),
-                description=metadata.get("description", ""), source_url="",
+                description=metadata.get("description", ""),
+                source_url=metadata.get("source_url", ""),
             )
         mod.version = metadata.get("version", "")
         mod.enabled = False
         mod.download_queue_id = group_id or entry_id
+        mod.catalogue_id = metadata.get("catalogue_id", "")
         result.prepared.emit(mod, "")
     except Exception as exc:
         reason = str(exc) or type(exc).__name__
@@ -496,6 +509,7 @@ class DownloadsPanel(BasePanel):
     """Full-page panel for active downloads and download history."""
 
     mod_installed = pyqtSignal()
+    queue_state_changed = pyqtSignal()
     _queue_ready = pyqtSignal(object)
     _queue_feedback = pyqtSignal(str)
 
@@ -1334,6 +1348,86 @@ class DownloadsPanel(BasePanel):
             self._queue_message.setText(self._download_queue.load_error)
         self._start_automatic_installs()
         self._queue_selection_changed()
+        self.queue_state_changed.emit()
+
+    def enqueue_catalogue_entry(self, entry):
+        """Create a persisted queue entry using the active installation preference."""
+        if self._download_queue is None:
+            self._notify_status("Download queue is still loading. Try again in a moment.")
+            return ""
+        url = str(entry.get("direct_download_url", "") or "").strip()
+        if not url:
+            self._notify_status("This catalogue entry has no direct in-app download link.")
+            return ""
+        from urllib.parse import unquote, urlsplit
+        from src.core.config_manager import get_exe_dir
+        import re
+
+        source_name = Path(unquote(urlsplit(url).path.replace("\\", "/"))).name
+        suffix = Path(source_name).suffix
+        if not re.fullmatch(r"\.[A-Za-z0-9]{1,8}", suffix):
+            suffix = ".zip"
+        download_dir = Path(get_exe_dir()) / "downloads"
+        try:
+            download_dir.mkdir(parents=True, exist_ok=True)
+            metadata = {
+                "name": str(entry.get("name", "") or "")[:512],
+                "author": str(entry.get("author", "") or "")[:512],
+                "version": str(entry.get("version", "") or "")[:512],
+                "description": str(entry.get("description", "") or "")[:512],
+                "game_id": str(entry.get("game_serial", "") or "")[:512],
+                "mod_type": entry.get("type").value,
+                "catalogue_id": _catalogue_key(entry)[:512],
+            }
+            source_url = str(entry.get("url", "") or "")
+            if len(source_url) <= 512:
+                from src.core.resumable_downloads import _safe_to_persist_url
+                if _safe_to_persist_url(source_url):
+                    metadata["source_url"] = source_url
+            destination = download_dir / (
+                f"catalogue-{uuid.uuid4().hex}{suffix.lower()}"
+            )
+            mode = getattr(self.config, "download_install_mode", "download_only")
+            entry_id = self._download_queue.add(
+                url, str(destination), install_mode=mode, metadata=metadata,
+            )
+            _threading.Thread(
+                target=self._start_catalogue_queue_entry,
+                args=(entry_id,),
+                daemon=True,
+            ).start()
+        except Exception as exc:
+            logger.warning("Could not queue catalogue entry %s: %s", entry.get("id"), exc)
+            self._notify_status(f"Could not queue this catalogue download: {exc}")
+            return ""
+        self._refresh_queue()
+        self._notify_status(f"Queued {entry.get('name', 'catalogue download')}.")
+        return entry_id
+
+    def _start_catalogue_queue_entry(self, entry_id):
+        try:
+            self._download_queue.start(entry_id)
+        except Exception as exc:
+            logger.warning("Could not start catalogue queue entry: %s", exc)
+            try:
+                self._queue_feedback.emit("Could not start catalogue download; retry is available.")
+            except RuntimeError:
+                pass
+
+    def focus_queue_entry(self, entry_id):
+        if self._download_queue is None:
+            return False
+        self._queue_status_filter.setCurrentIndex(
+            max(0, self._queue_status_filter.findData("all"))
+        )
+        self._refresh_queue()
+        for row in range(self._queue_list.rowCount()):
+            item = self._queue_list.item(row, 0)
+            if item is not None and item.data(Qt.ItemDataRole.UserRole) == entry_id:
+                self._queue_list.setCurrentCell(row, 0)
+                self._queue_list.selectRow(row)
+                return True
+        return False
 
     def _start_automatic_installs(self):
         if (
