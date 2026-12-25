@@ -1811,6 +1811,7 @@ def backup_memcard(src_path: str, backup_dir: str) -> str:
                         raise MemoryCardError(
                             f"Backup file changed while being written: {backup_path}"
                         )
+                    output.flush()
                     if hasattr(os, "fchmod"):
                         os.fchmod(output.fileno(), stat.S_IMODE(source_info.st_mode))
                     if os.utime in getattr(os, "supports_fd", set()):
@@ -1818,7 +1819,6 @@ def backup_memcard(src_path: str, backup_dir: str) -> str:
                             output.fileno(),
                             ns=(source_info.st_atime_ns, source_info.st_mtime_ns),
                         )
-                    output.flush()
                     os.fsync(output.fileno())
                 if directory_fd is not None:
                     _sync_directory_fd(directory_fd, dest)

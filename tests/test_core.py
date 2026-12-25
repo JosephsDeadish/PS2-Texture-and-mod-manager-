@@ -9939,19 +9939,22 @@ class TestScraperDialogClassifier(unittest.TestCase):
             TransformationMode=types.SimpleNamespace(SmoothTransformation=1),
         )
         qtcore.QTimer = type("QTimer", (), {})
+        qtcore.QAbstractTableModel = type("QAbstractTableModel", (), {})
         qtcore.QObject = type("QObject", (), {})
         qtcore.pyqtSlot = lambda *args: lambda func: func
         qtcore.pyqtSignal = lambda *args, **kwargs: type("Signal", (), {})()
         qtwidgets = types.ModuleType("PyQt6.QtWidgets")
         for name in (
             "QCheckBox", "QComboBox", "QDialog", "QFrame", "QGridLayout",
-            "QHBoxLayout", "QLabel", "QLineEdit", "QListWidget",
+            "QHeaderView", "QHBoxLayout", "QLabel", "QLineEdit", "QListWidget",
             "QListWidgetItem", "QMessageBox", "QPushButton", "QScrollArea",
-            "QSplitter",
+            "QMenu", "QSlider", "QSplitter", "QStackedWidget", "QTableView",
+            "QToolButton",
             "QTabWidget", "QVBoxLayout", "QWidget", "QProgressBar", "QSizePolicy",
         ):
             setattr(qtwidgets, name, type(name, (), {}))
         qtgui = types.ModuleType("PyQt6.QtGui")
+        qtgui.QAction = type("QAction", (), {})
         qtgui.QPixmap = type("QPixmap", (), {})
         qtgui.QImage = type(
             "QImage",
@@ -9995,19 +9998,22 @@ class TestScraperDialogClassifier(unittest.TestCase):
             TransformationMode=types.SimpleNamespace(SmoothTransformation=1),
         )
         qtcore.QTimer = type("QTimer", (), {"singleShot": staticmethod(lambda *args, **kwargs: None)})
+        qtcore.QAbstractTableModel = type("QAbstractTableModel", (), {})
         qtcore.QObject = type("QObject", (), {})
         qtcore.pyqtSlot = lambda *args: lambda func: func
         qtcore.pyqtSignal = lambda *args, **kwargs: type("Signal", (), {})()
         qtwidgets = types.ModuleType("PyQt6.QtWidgets")
         for name in (
             "QCheckBox", "QComboBox", "QDialog", "QFrame", "QGridLayout",
-            "QHBoxLayout", "QLabel", "QLineEdit", "QListWidget",
+            "QHeaderView", "QHBoxLayout", "QLabel", "QLineEdit", "QListWidget",
             "QListWidgetItem", "QMessageBox", "QPushButton", "QScrollArea",
-            "QSplitter", "QTabWidget", "QVBoxLayout", "QWidget",
+            "QMenu", "QSlider", "QSplitter", "QStackedWidget", "QTableView",
+            "QToolButton", "QTabWidget", "QVBoxLayout", "QWidget",
             "QProgressBar", "QSizePolicy",
         ):
             setattr(qtwidgets, name, type(name, (), {}))
         qtgui = types.ModuleType("PyQt6.QtGui")
+        qtgui.QAction = type("QAction", (), {})
         qtgui.QPixmap = type("QPixmap", (), {})
         qtgui.QImage = type(
             "QImage",
@@ -10054,19 +10060,22 @@ class TestScraperDialogClassifier(unittest.TestCase):
         qtcore = types.ModuleType("PyQt6.QtCore")
         qtcore.Qt = types.SimpleNamespace()
         qtcore.QTimer = type("QTimer", (), {"singleShot": staticmethod(lambda *args, **kwargs: None)})
+        qtcore.QAbstractTableModel = type("QAbstractTableModel", (), {})
         qtcore.QObject = type("QObject", (), {})
         qtcore.pyqtSlot = lambda *args: lambda func: func
         qtcore.pyqtSignal = lambda *args, **kwargs: type("Signal", (), {})()
         qtwidgets = types.ModuleType("PyQt6.QtWidgets")
         for name in (
             "QCheckBox", "QComboBox", "QDialog", "QFrame", "QGridLayout",
-            "QHBoxLayout", "QLabel", "QLineEdit", "QListWidget",
+            "QHeaderView", "QHBoxLayout", "QLabel", "QLineEdit", "QListWidget",
             "QListWidgetItem", "QMessageBox", "QPushButton", "QScrollArea",
-            "QSplitter", "QTabWidget", "QVBoxLayout", "QWidget",
+            "QMenu", "QSlider", "QSplitter", "QStackedWidget", "QTableView",
+            "QToolButton", "QTabWidget", "QVBoxLayout", "QWidget",
             "QProgressBar", "QSizePolicy",
         ):
             setattr(qtwidgets, name, type(name, (), {}))
         qtgui = types.ModuleType("PyQt6.QtGui")
+        qtgui.QAction = type("QAction", (), {})
         qtgui.QPixmap = type("QPixmap", (), {})
         qtgui.QImage = type(
             "QImage",
@@ -10116,19 +10125,22 @@ class TestScraperDialogClassifier(unittest.TestCase):
             TransformationMode=types.SimpleNamespace(SmoothTransformation=1),
         )
         qtcore.QTimer = type("QTimer", (), {"singleShot": staticmethod(lambda _ms, fn: fn())})
+        qtcore.QAbstractTableModel = type("QAbstractTableModel", (), {})
         qtcore.QObject = type("QObject", (), {})
         qtcore.pyqtSlot = lambda *args: lambda func: func
         qtcore.pyqtSignal = lambda *args, **kwargs: type("Signal", (), {})()
         qtwidgets = types.ModuleType("PyQt6.QtWidgets")
         for name in (
             "QCheckBox", "QComboBox", "QDialog", "QFrame", "QGridLayout",
-            "QHBoxLayout", "QLabel", "QLineEdit", "QListWidget",
+            "QHeaderView", "QHBoxLayout", "QLabel", "QLineEdit", "QListWidget",
             "QListWidgetItem", "QMessageBox", "QPushButton", "QScrollArea",
-            "QSplitter", "QTabWidget", "QVBoxLayout", "QWidget",
+            "QMenu", "QSlider", "QSplitter", "QStackedWidget", "QTableView",
+            "QToolButton", "QTabWidget", "QVBoxLayout", "QWidget",
             "QProgressBar", "QSizePolicy",
         ):
             setattr(qtwidgets, name, type(name, (), {}))
         qtgui = types.ModuleType("PyQt6.QtGui")
+        qtgui.QAction = type("QAction", (), {})
 
         class _FakePixmap:
             def __init__(self, path):
@@ -10432,19 +10444,22 @@ class TestScraperDialogClassifier(unittest.TestCase):
         qtcore = types.ModuleType("PyQt6.QtCore")
         qtcore.Qt = types.SimpleNamespace()
         qtcore.QTimer = type("QTimer", (), {})
+        qtcore.QAbstractTableModel = type("QAbstractTableModel", (), {})
         qtcore.QObject = type("QObject", (), {})
         qtcore.pyqtSlot = lambda *args: lambda func: func
         qtcore.pyqtSignal = lambda *args, **kwargs: type("Signal", (), {})()
         qtwidgets = types.ModuleType("PyQt6.QtWidgets")
         for name in (
             "QCheckBox", "QComboBox", "QDialog", "QFrame", "QGridLayout",
-            "QHBoxLayout", "QLabel", "QLineEdit", "QListWidget",
+            "QHeaderView", "QHBoxLayout", "QLabel", "QLineEdit", "QListWidget",
             "QListWidgetItem", "QMessageBox", "QPushButton", "QScrollArea",
-            "QSplitter", "QTabWidget", "QVBoxLayout", "QWidget",
+            "QMenu", "QSlider", "QSplitter", "QStackedWidget", "QTableView",
+            "QToolButton", "QTabWidget", "QVBoxLayout", "QWidget",
             "QProgressBar", "QSizePolicy",
         ):
             setattr(qtwidgets, name, type(name, (), {}))
         qtgui = types.ModuleType("PyQt6.QtGui")
+        qtgui.QAction = type("QAction", (), {})
         qtgui.QPixmap = type("QPixmap", (), {})
         qtgui.QImage = type(
             "QImage",
@@ -14080,7 +14095,7 @@ class TestDashboardWorkflows(unittest.TestCase):
         qtcore.pyqtSignal = lambda *args: MagicMock()
         qtwidgets = types.ModuleType("PyQt6.QtWidgets")
         for name in (
-            "QFrame", "QGridLayout", "QHBoxLayout", "QLabel", "QPushButton",
+            "QBoxLayout", "QFrame", "QGridLayout", "QHBoxLayout", "QLabel", "QPushButton",
             "QScrollArea", "QVBoxLayout", "QWidget", "QLineEdit",
         ):
             setattr(qtwidgets, name, type(name, (), {}))
@@ -14189,6 +14204,7 @@ class TestMainWindowNavigationState(unittest.TestCase):
                 "PyQt6.QtGui": qtgui,
                 "src.ui.dashboard": types.SimpleNamespace(DashboardPanel=stub_panel),
                 "src.ui.browse_panel": types.SimpleNamespace(BrowsePanel=stub_panel),
+                "src.ui.cheats_panel": types.SimpleNamespace(CheatsPanel=stub_panel),
                 "src.ui.downloads_panel": types.SimpleNamespace(DownloadsPanel=stub_panel),
                 "src.ui.library_panel": types.SimpleNamespace(LibraryPanel=stub_panel),
                 "src.ui.memcard_panel": types.SimpleNamespace(MemoryCardPanel=stub_panel),
@@ -14277,10 +14293,12 @@ class TestMainWindowNavigationState(unittest.TestCase):
     def test_discover_install_refreshes_panels_to_invalidate_issue_caches(self):
         main_window = self._import_main_window()
         window = main_window.MainWindow.__new__(main_window.MainWindow)
-        panels = [MagicMock(), MagicMock(), MagicMock()]
-        window._texture_panel, window._pnach_panel, window._cover_panel = panels
-        window._library_panel = MagicMock()
-        window._dashboard = MagicMock()
+        panels = [MagicMock() for _ in range(7)]
+        (
+            window._dashboard, window._browse_panel, window._downloads_panel,
+            window._library_panel, window._texture_panel, window._pnach_panel,
+            window._cover_panel,
+        ) = panels
         window._on_mod_installed()
         for panel in panels:
             panel.refresh.assert_called_once()
@@ -23747,7 +23765,7 @@ class TestBackupBrowser(unittest.TestCase):
         box.exec.return_value = 2
         box_type = MagicMock(return_value=box)
         box_type.Icon.Warning = 1
-        box_type.StandardButton = SimpleNamespace(Yes=1, No=2)
+        box_type.StandardButton = type("StandardButton", (int,), {"Yes": 1, "No": 2})
         with patch.object(self.module, "QMessageBox", box_type):
             confirmed = self.module.BackupManagerDialog._confirm_action(
                 self.d, "Delete", "<b>archive</b>", "/backups/a.zip"
