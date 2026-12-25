@@ -2723,7 +2723,26 @@ Queued Qt failure investigation:
   Center SIGSEGV; no evidence links their causes.
 * Queue refresh now catches/logs DB read failures and reports installation
   status as unknown. The real-Qt regression waits for the queued callback and
-  asserts the diagnostic rather than racing widget teardown. Targeted results
-  and any full-suite outcome will be recorded after this increment's tests.
+  asserts the diagnostic rather than racing widget teardown.
 * The Recovery Center segmentation fault remains unresolved. Prior focused
   runs did not reproduce it; do not infer a fix from the unrelated queue guard.
+
+Full diagnostic regression update (2026-12-25):
+
+* One full `unittest discover -v` run completed normally in 191.773 seconds:
+  4,814 tests, 10 skipped, 5 failures, and 5 errors. Neither the prior
+  Recovery Center segmentation fault nor the queued-download SIGABRT recurred.
+  This is not a passing full suite.
+* Four Recovery Center tests failed because `QMessageBox.StandardButton.Yes |
+  No` reached `setStandardButtons` as an `int` in the shared-process test
+  environment. The two Recovery Center confirmations and the related Backup
+  Manager confirmation now explicitly convert the flags to `StandardButton`.
+  Recovery Center plus queued-download Qt regressions then passed together:
+  17 tests, zero failures.
+* Other full-suite failures remain visible: three tests could not import Pillow
+  although it is declared in `requirements.txt`; the MainWindow navigation test
+  used a partial object without `_browse_panel`; and two Browse tests failed
+  with incomplete Qt stubs / a cover-preview log expectation. These were not
+  suppressed or changed in this focused crash investigation.
+* The earlier Recovery Center SIGSEGV cause is still unknown. Its absence in
+  this run and the passing focused tests are not evidence that it is fixed.

@@ -4376,7 +4376,9 @@ class BackupManagerDialog(QDialog):
             box.setTextFormat(Qt.TextFormat.PlainText)
             box.setText(text)
             box.setDetailedText(details)
-            box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            box.setStandardButtons(QMessageBox.StandardButton(
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            ))
             box.setDefaultButton(QMessageBox.StandardButton.No)
             return box.exec() == QMessageBox.StandardButton.Yes
         finally:
@@ -4799,7 +4801,9 @@ class RecoveryCenterDialog(QDialog):
             f"Journal: {deployment.get('path')}\n"
             + "\n".join(deployment.get("files", [])[:100])
         )
-        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setStandardButtons(QMessageBox.StandardButton(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        ))
         box.setDefaultButton(QMessageBox.StandardButton.No)
         if box.exec() != QMessageBox.StandardButton.Yes:
             return
@@ -4832,7 +4836,9 @@ class RecoveryCenterDialog(QDialog):
             "checks can fail and a partial rollback is possible. The snapshot is retained."
         )
         box.setDetailedText(f"Snapshot:\n{snapshot.path}\n\nOriginal archive:\n{entry.path}\n\n{destinations}")
-        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setStandardButtons(QMessageBox.StandardButton(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        ))
         box.setDefaultButton(QMessageBox.StandardButton.No)
         if box.exec() != QMessageBox.StandardButton.Yes:
             return
