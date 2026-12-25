@@ -123,8 +123,8 @@ class FolderWorkspaceUiTests(unittest.TestCase):
         self.assertNotIn("No folder writes", self.panel._info_lbl.text())
         self.assertTrue(self.panel._import_folder_btn.isEnabled())
         self.assertTrue(self.panel._import_xps_btn.isEnabled())
-        for name in ("_import_btn", "_copy_filesystem_btn",
-                     "_move_filesystem_btn", "_backup_btn", "_restore_card_btn",
+        self.assertTrue(self.panel._copy_filesystem_btn.isEnabled())
+        for name in ("_import_btn", "_move_filesystem_btn", "_backup_btn", "_restore_card_btn",
                      "_export_psu_btn", "_export_btn"):
             button = getattr(self.panel, name)
             self.assertFalse(button.isEnabled(), name)

@@ -803,7 +803,16 @@ def export_folder_save_directory(
         except MemoryCardError as exc:
             raise FolderMemoryCardError(str(exc)) from exc
 
-    inspection = inspect_folder_memory_card(folder_path)
+    from .memory_card_folder_backup import (
+        FolderCardBackupError,
+        preview_folder_card_backup,
+    )
+
+    try:
+        card_snapshot = preview_folder_card_backup(folder_path)
+        inspection = inspect_folder_memory_card(folder_path)
+    except FolderCardBackupError as exc:
+        raise FolderMemoryCardError(f"Could not snapshot source folder card: {exc}") from exc
     if not isinstance(save_name, str) or not save_name:
         raise FolderMemoryCardError("A valid save directory ID is required.")
     selected = [save for save in inspection.saves if save.name == save_name]
@@ -1066,7 +1075,13 @@ def export_folder_save_directory(
                 current.st_mtime_ns, current.st_ctime_ns,
             ) != identity:
                 raise FolderMemoryCardError("Card changed during save export.")
-        if inspect_folder_memory_card(root) != inspection:
+        try:
+            unchanged = preview_folder_card_backup(root) == card_snapshot
+        except FolderCardBackupError as exc:
+            raise FolderMemoryCardError(
+                f"Could not revalidate source folder card: {exc}"
+            ) from exc
+        if not unchanged:
             raise FolderMemoryCardError("Card changed during save export.")
         return str(output)
     except FolderMemoryCardError:
