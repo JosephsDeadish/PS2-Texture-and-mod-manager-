@@ -237,10 +237,20 @@ class FolderWorkspaceUiTests(unittest.TestCase):
         self.select(self.card)
         for index in range(self.panel._saves_list.count()):
             self.panel._saves_list.item(index).setSelected(True)
-        (self.card / "SAVE" / "DATA").write_bytes(b"externally changed")
         errors = []
         self.panel._show_card_result = lambda title, message, **kwargs: errors.append(message)
-        with patch.object(self.panel, "_confirm_batch_write", return_value=True):
+        def modify_after_confirmation(*_args, **_kwargs):
+            (self.card / "SAVE" / "DATA").write_bytes(b"externally changed")
+            return True
+
+        with patch.object(
+            self.panel, "_confirm_batch_write", side_effect=modify_after_confirmation,
+        ), patch.object(
+            self.panel, "_show_folder_batch_delete_result",
+            side_effect=lambda *_args, **_kwargs: self.fail(
+                "Changed card must not reach the success result."
+            ),
+        ):
             self.panel._delete_selected_folder_saves()
         self.assertTrue(errors)
         self.assertIn("changed after confirmation", errors[0])
