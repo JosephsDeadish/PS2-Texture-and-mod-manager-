@@ -3856,3 +3856,25 @@ portability is not supported; directory-entry durability is best-effort and any
 uncertain published output must be retained for review. The focused hosted
 Windows run and its actual Qt/backend results are pending. No unrelated
 application roadmap item above is closed or removed.
+
+First focused hosted validation and follow-up
+---------------------------------------------
+
+Focused dispatch 51826709382 ran on the committed safety/CI milestone. Ubuntu
+3.11 and 3.12 focused modules passed, including real offscreen Qt backup,
+restore and collision interactions. Windows setup, Qt runtime verification,
+transaction tests, and unsafe-name checks passed, but all four Windows backend
+backup tests errored before staging: `_win_identity` called a nonexistent
+`_WindowsApi.path_identity`. This exposed a Windows-only defect that Linux
+tests cannot exercise. `_win_identity` now obtains the volume/file ID from the
+existing reparse-aware handle-open API and closes the handle; hosted Windows
+rerun, including actual Qt backup/restore interactions, is pending.
+
+The completed local shard 0 covered 1,295 of 5,180 discovered tests and
+passed. Its timing report identified
+`MemoryCardBackendTests.test_imports_on_all_supported_ecc_card_capacities`
+at about 42 seconds and several batch-copy tests at about 12 seconds each.
+These are slow but progressing tests; the 30-minute CI cancellation was
+caused by the specific blocked Qt methods recorded above, not by those
+measured backend tests. The other three full shards and complete hosted matrix
+remain to be validated.

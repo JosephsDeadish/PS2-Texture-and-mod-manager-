@@ -775,7 +775,16 @@ _WIN_BACKUP_API = None
 
 
 def _win_identity(path):
-    volume, file_id = _windows.path_identity(path)
+    info = os.stat(path, follow_symlinks=False)
+    handle, native_identity, _attributes = _win_open(
+        path,
+        directory=stat.S_ISDIR(info.st_mode),
+        access=_windows.FILE_READ_ATTRIBUTES,
+    )
+    try:
+        volume, file_id = native_identity
+    finally:
+        _windows.kernel32.CloseHandle(handle)
     return volume, int.from_bytes(file_id, "big")
 
 
