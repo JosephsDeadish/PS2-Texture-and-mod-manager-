@@ -26,6 +26,11 @@ from src.core.memory_card_batch_delete import delete_batch, prepare_batch_delete
 from src.core.memory_card_folder import (
     export_folder_save_directory, inspect_folder_memory_card,
 )
+from src.core.memory_card_folder_write import (
+    delete_folder_save, folder_save_identity, folder_save_recovery_preview,
+    restore_folder_save,
+)
+from src.core.folder_card_fs_transaction import folder_card_write_support
 from src.ui.memcard_batch_worker import BatchWorker
 
 
@@ -211,16 +216,19 @@ class _BatchLifetime(QObject):
 class ExistingBatchMixin:
     """One bounded worker at a time, with frozen selections and GUI-only hooks."""
 
-    def _existing_batch(self, writing, action, *, single=False):
+    def _existing_batch(
+        self, writing, action, *, single=False, folder_writes=False,
+        allow_empty_folder_selection=False,
+    ):
         if (self._write_busy or self._export_busy or not self._card_valid
                 or not self._current_card
-                or (writing and getattr(self, "_folder_card", False))):
+                or (writing and getattr(self, "_folder_card", False) and not folder_writes)):
             return
         save = self._selected_save() if single else None
         names = (save.dir_name,) if save is not None else (
             () if single else tuple(self._selected_save_directories())
         )
-        if not names:
+        if not names and not allow_empty_folder_selection:
             return
         app = QApplication.instance()
         registry = getattr(app, "_memcard_existing_batches", None)
@@ -256,19 +264,158 @@ class ExistingBatchMixin:
                  else tuple(self._selected_save_directories()) == names)
         )
 
-    def _existing_write_error(self, state, title, exc, started, cards):
+    def _existing_write_error(self, state, title, exc, started, cards, *, folder_card=False):
         if state.closed or sip.isdeleted(self):
             return
         text = str(exc)
         if started:
-            text += (
-                "\n\nBatch outcome may be partial or uncertain. Inspect the cards "
-                "and all full-card backups before retrying:\n" + cards
-            )
+            if folder_card:
+                text += (
+                    "\n\nOutcome may be partial or uncertain. Preserve the original save, "
+                    "recovery journal and all verified backups for examination:\n" + cards
+                )
+            else:
+                text += (
+                    "\n\nBatch outcome may be partial or uncertain. Inspect the cards "
+                    "and all full-card backups before retrying:\n" + cards
+                )
         self._show_card_result(title, text, failed=True)
 
     def _delete_selected_saves(self):
         self._existing_batch(True, self._existing_delete)
+
+    def _delete_selected_folder_save(self):
+        self._existing_batch(
+            True, self._existing_folder_delete, single=True, folder_writes=True,
+        )
+
+    def _existing_folder_delete(self, state, card, names):
+        started = False
+        try:
+            identity = state.phase(
+                "Verifying Folder-Card Save",
+                0,
+                lambda cancel, progress: folder_save_identity(card, names[0]),
+            )
+            if state.cancelled.is_set():
+                return
+            supported, reason = folder_card_write_support(card)
+            if not supported:
+                raise RuntimeError(reason)
+            if not self._existing_matches(state, card, names, folder=True, single=True):
+                raise RuntimeError("Card or selection changed; no deletion was attempted.")
+            if not self._confirm_batch_write(
+                "Delete Folder-Card Save — Experimental",
+                f"Move {names[0]} out of the card and retain verified recovery copies:\n"
+                f"{card}\n\nClose PCSX2 and all other writers first. Directory-entry "
+                "persistence after power loss depends on Windows, the NTFS driver and "
+                "storage hardware. Keep the recovery directory. Continue?",
+                f"Save tree SHA-256: {identity.tree_sha256}\n"
+                "The original save tree, extracted save backup and prior root index are retained.",
+                folder_card=True,
+            ):
+                return
+            if not self._existing_matches(state, card, names, folder=True, single=True):
+                raise RuntimeError("Card or selection changed after confirmation; no deletion was attempted.")
+
+            def execute(cancel, progress):
+                if cancel():
+                    raise RuntimeError("Deletion cancelled before the filesystem transaction began.")
+                return delete_folder_save(card, names[0], expected_identity=identity)
+
+            started = True
+            result = state.phase("Deleting Folder-Card Save", 1, execute)
+            if result is None or state.closed:
+                return
+            self._load_saves()
+            self._show_card_result(
+                "Folder-Card Save Deleted — Experimental",
+                f"Save: {names[0]}\nRecovery directory:\n{result.recovery_directory}\n\n"
+                f"Verified raw save tree: {result.backup_sha256}\n"
+                f"Extracted backup:\n{result.extracted_save_backup}\n\n"
+                "Keep all recovery data. Verify the card in PCSX2 before relying on it.",
+            )
+        except Exception as exc:
+            self._existing_write_error(
+                state, "Folder-Card Save Deletion Stopped", exc, started, card,
+                folder_card=True,
+            )
+
+    def _restore_selected_folder_save(self):
+        self._existing_batch(
+            True, self._existing_folder_restore, folder_writes=True,
+            allow_empty_folder_selection=True,
+        )
+
+    def _existing_folder_restore(self, state, card, names):
+        started = False
+        recovery = ""
+        try:
+            if len(names) > 1:
+                raise RuntimeError(
+                    "Select no more than one save before restoring from recovery."
+                )
+            supported, reason = folder_card_write_support(card)
+            if not supported:
+                raise RuntimeError(reason)
+            recovery = QFileDialog.getExistingDirectory(
+                self,
+                (f"Select Recovery Directory for {names[0]}" if names
+                 else "Select Folder-Card Save Recovery"),
+                str(Path(card).parent),
+            )
+            if not recovery or state.closed:
+                return
+            preview = state.phase(
+                "Verifying Folder-Card Recovery",
+                0,
+                lambda cancel, progress: folder_save_recovery_preview(recovery),
+            )
+            if state.cancelled.is_set():
+                return
+            if (names and preview["save_name"] != names[0]
+                    or Path(preview["card_path"]) != Path(card)):
+                raise RuntimeError(
+                    "Recovery is not for the selected save on this exact card."
+                )
+            if not preview["archived_save_present"]:
+                raise RuntimeError("The verified raw save archive is unavailable.")
+            if not self._existing_matches(state, card, names, folder=True):
+                raise RuntimeError("Card or selection changed; no restore was attempted.")
+            if not self._confirm_batch_write(
+                "Restore Folder-Card Save — Experimental",
+                f"Restore {preview['save_name']} to:\n{card}\n\nRecovery source:\n{recovery}\n\n"
+                "The operation refuses occupied paths or changed card/index state. "
+                "Keep the recovery directory after restoration. Continue?",
+                f"Verified save tree SHA-256: {preview['tree_sha256']}",
+                folder_card=True,
+            ):
+                return
+            if not self._existing_matches(state, card, names, folder=True):
+                raise RuntimeError("Card or selection changed after confirmation; no restore was attempted.")
+
+            def execute(cancel, progress):
+                if cancel():
+                    raise RuntimeError("Restore cancelled before the filesystem transaction began.")
+                return restore_folder_save(
+                    recovery, expected_save_name=preview["save_name"],
+                )
+
+            started = True
+            restored = state.phase("Restoring Folder-Card Save", 1, execute)
+            if restored is None or state.closed:
+                return
+            self._load_saves()
+            self._show_card_result(
+                "Folder-Card Save Restored — Experimental",
+                f"Restored save:\n{restored}\n\nRecovery data remains at:\n{recovery}\n\n"
+                "Verify the card in PCSX2 before relying on it.",
+            )
+        except Exception as exc:
+            self._existing_write_error(
+                state, "Folder-Card Save Restore Stopped", exc, started,
+                f"{card}\n{recovery}", folder_card=True,
+            )
 
     def _existing_delete(self, state, card, names):
         started = False

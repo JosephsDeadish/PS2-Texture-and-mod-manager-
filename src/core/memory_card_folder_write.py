@@ -61,6 +61,13 @@ from .memory_card_folder import (
     export_folder_save_directory,
     inspect_folder_memory_card,
 )
+from .folder_card_fs_transaction import (
+    FolderCardIndexTransaction,
+    FolderCardTransactionError,
+    _WindowsBackend,
+    _windows,
+    folder_card_write_support,
+)
 
 
 _SUPERBLOCK = "_pcsx2_superblock"
@@ -216,6 +223,46 @@ def _tree_digest(root: Path) -> str:
 
 def _sync_tree(root: Path) -> None:
     """Flush existing save data and directory entries before the atomic move."""
+    if os.name == "nt":
+        backend = _WindowsBackend()
+
+        def sync(directory):
+            with backend.open_directory(directory) as opened:
+                for entry in os.scandir(directory):
+                    info = entry.stat(follow_symlinks=False)
+                    if _is_reparse_point(info):
+                        raise FolderMemoryCardWriteError(
+                            "Save tree contains a linked filesystem entry."
+                        )
+                    path = Path(entry.path)
+                    if stat.S_ISDIR(info.st_mode):
+                        sync(path)
+                    elif stat.S_ISREG(info.st_mode):
+                        handle = _windows.open_path(
+                            path,
+                            access=_windows.FILE_READ_ATTRIBUTES | _windows.FILE_READ_DATA,
+                            share=_windows.FILE_SHARE_READ,
+                            flags=_windows.FILE_FLAG_OPEN_REPARSE_POINT,
+                        )
+                        try:
+                            identity, attributes = _windows.identity(handle)
+                            if (attributes & _windows.FILE_ATTRIBUTE_REPARSE_POINT
+                                    or attributes & _windows.FILE_ATTRIBUTE_DIRECTORY):
+                                raise FolderMemoryCardWriteError(
+                                    "Save changed while being synchronized."
+                                )
+                            _windows.flush_file(handle)
+                        finally:
+                            _windows.kernel32.CloseHandle(handle)
+                backend.flush_directory(opened)
+
+        try:
+            sync(root)
+        except (OSError, FolderCardTransactionError) as exc:
+            raise FolderMemoryCardWriteError(
+                f"Could not synchronize save data: {exc}"
+            ) from exc
+        return
     directory_fd, _ = _open_directory(root)
     try:
         for entry in os.scandir(directory_fd):
@@ -548,6 +595,183 @@ def _export_shared_backup(card_path: Path, save_name: str, export_parent: Path, 
     return export_dir
 
 
+def _windows_append_state(directory: Path, status: str) -> None:
+    backend = _WindowsBackend()
+    with backend.open_directory(directory) as opened:
+        backend.append_record(
+            opened, "states.jsonl",
+            (json.dumps({"status": status}, separators=(",", ":")) + "\n").encode("ascii"),
+        )
+        backend.flush_directory(opened)
+
+
+def _windows_index_replace(root: Path, recovery: Path, replacement: bytes) -> Path:
+    backend = _WindowsBackend()
+    token = secrets.token_hex(12)
+    name = f"index-transaction-{token}"
+    with backend.open_directory(recovery) as opened:
+        index_recovery = backend.create_directory_exclusive(opened, name)
+    index_recovery.close()
+    transaction = FolderCardIndexTransaction(root, recovery / name)
+    try:
+        transaction.replace_index(replacement)
+    except (OSError, FolderCardTransactionError) as exc:
+        try:
+            transaction.recover()
+        except (OSError, FolderCardTransactionError):
+            pass
+        raise FolderMemoryCardWriteError(
+            f"Root index transaction did not complete; retain recovery data: {exc}"
+        ) from exc
+    return recovery / name
+
+
+def _delete_folder_save_windows(
+    current: FolderSaveIdentity, save_name: str, updated_index: bytes | None
+) -> FolderSaveWriteResult:
+    root = Path(current.card_path)
+    host_name = Path(current.source_relative_path).name
+    original_index = _read_index(root / _INDEX)
+    inspection = inspect_folder_memory_card(root)
+    save = _select_save(inspection, save_name)
+    support, reason = folder_card_write_support(root)
+    if not support:
+        raise FolderMemoryCardWriteError(reason)
+    backend = _WindowsBackend()
+    parent = root.parent
+    operation_path = None
+    moved = False
+    try:
+        with backend.open_directory(parent) as parent_handle, \
+                backend.open_directory(root) as card_handle:
+            card_stat = root.lstat()
+            if (card_stat.st_dev, card_stat.st_ino) != (
+                current.card_device, current.card_inode
+            ):
+                raise FolderMemoryCardWriteError("Folder card changed before deletion.")
+            source_stat = (root / host_name).lstat()
+            if (
+                not stat.S_ISDIR(source_stat.st_mode)
+                or _is_reparse_point(source_stat)
+                or (source_stat.st_dev, source_stat.st_ino)
+                != (current.save_device, current.save_inode)
+                or _tree_digest(root / host_name) != current.tree_sha256
+            ):
+                raise FolderMemoryCardWriteError("Selected save changed before deletion.")
+            for _attempt in range(8):
+                operation_name = (
+                    f".{root.name}-folder-card-recovery-{secrets.token_hex(12)}"
+                )
+                try:
+                    operation_handle = backend.create_directory_exclusive(
+                        parent_handle, operation_name,
+                    )
+                except FileExistsError:
+                    continue
+                operation_path = parent / operation_name
+                break
+            else:
+                raise FolderMemoryCardWriteError(
+                    "Could not reserve a unique folder-card recovery directory."
+                )
+            with operation_handle:
+                if backend.identity(card_handle)[0] != backend.identity(operation_handle)[0]:
+                    raise FolderMemoryCardWriteError(
+                        "Recovery directory is not on the card's NTFS volume."
+                    )
+                journal = {
+                    "format": "ps2mm-folder-save-recovery",
+                    "version": 2,
+                    "operation": "delete",
+                    "status": "prepared",
+                    "card_path": str(root),
+                    "card_device": current.card_device,
+                    "card_inode": current.card_inode,
+                    "superblock_sha256": current.superblock_sha256,
+                    "card_index_sha256": current.card_index_sha256,
+                    "post_index_sha256": _index_hash(updated_index),
+                    "save_name": current.save_name,
+                    "source_relative_path": current.source_relative_path,
+                    "save_device": current.save_device,
+                    "save_inode": current.save_inode,
+                    "tree_sha256": current.tree_sha256,
+                    "operation_directory": operation_name,
+                }
+                if original_index is not None:
+                    backend.create_exclusive(
+                        operation_handle, _INDEX_BACKUP, original_index,
+                    )
+                    if backend.read_file(operation_handle, _INDEX_BACKUP) != original_index:
+                        raise FolderMemoryCardWriteError(
+                            "Root index backup failed verification."
+                        )
+                journal_raw = (
+                    json.dumps(journal, sort_keys=True, separators=(",", ":"))
+                    .encode("utf-8")
+                )
+                backend.create_exclusive(operation_handle, _JOURNAL, journal_raw)
+                backend.create_exclusive(operation_handle, "states.jsonl", b"")
+                backend.flush_directory(operation_handle)
+                export_parent = operation_path / _EXPORTED_BACKUP
+                export_parent.mkdir(mode=0o700)
+                exported = _export_shared_backup(root, save_name, export_parent, save)
+                _sync_tree(exported)
+                if folder_save_identity(root, save_name) != current:
+                    raise FolderMemoryCardWriteError(
+                        "Selected save changed while preparing its backup."
+                    )
+                _sync_tree(root / host_name)
+                if folder_save_identity(root, save_name) != current:
+                    raise FolderMemoryCardWriteError(
+                        "Selected save changed before the atomic move."
+                    )
+                source_identity = backend.path_identity(root / host_name)
+                backend.move_noreplace(
+                    root / host_name, operation_handle, _SAVE_ARCHIVE, source_identity,
+                )
+                moved = True
+                _windows_append_state(operation_path, "save_moved")
+                archived = operation_path / _SAVE_ARCHIVE
+                archived_info = _plain_directory(archived)
+                if (
+                    (archived_info.st_dev, archived_info.st_ino)
+                    != (source_stat.st_dev, source_stat.st_ino)
+                    or _tree_digest(archived) != current.tree_sha256
+                ):
+                    raise FolderMemoryCardWriteError(
+                        "Moved save failed verification; preserve recovery data."
+                    )
+                if original_index != updated_index and original_index is not None:
+                    _windows_index_replace(root, operation_path, updated_index)
+                elif _read_index(root / _INDEX) != original_index:
+                    raise FolderMemoryCardWriteError(
+                        "Root index changed before deletion completed."
+                    )
+                _windows_append_state(operation_path, "index_updated")
+                _windows_append_state(operation_path, "deleted")
+                return FolderSaveWriteResult(
+                    recovery_directory=str(operation_path),
+                    raw_save_backup=str(archived),
+                    extracted_save_backup=str(exported),
+                    journal_path=str(operation_path / _JOURNAL),
+                    backup_sha256=current.tree_sha256,
+                )
+    except (FolderMemoryCardWriteError, OSError, ValueError, TypeError) as exc:
+        if operation_path is not None:
+            detail = (
+                " The original save or its verified backup may be in the recovery directory; "
+                "preserve it for recovery."
+                if moved else
+                " Preparation data was retained if created; inspect it before retrying."
+            )
+            raise FolderMemoryCardWriteError(f"{exc}{detail}") from exc
+        if isinstance(exc, FolderMemoryCardWriteError):
+            raise
+        raise FolderMemoryCardWriteError(
+            f"Folder-card save deletion failed: {exc}"
+        ) from exc
+
+
 def delete_folder_save(
     card_path,
     save_name: str,
@@ -561,16 +785,18 @@ def delete_folder_save(
     raw tree and a verified root-index backup are retained.
     """
     current = _check_expected(card_path, save_name, expected_identity)
-    _require_linux_rename_noreplace()
-    root = Path(current.card_path)
-    save_name_on_host = Path(current.source_relative_path).name
-    original_index = _read_index(root / _INDEX)
+    original_index = _read_index(Path(current.card_path) / _INDEX)
     if _index_hash(original_index) != current.card_index_sha256:
         raise FolderMemoryCardWriteError("Root index changed after confirmation.")
     updated_index = (
-        _index_without_entry(original_index, save_name_on_host)
+        _index_without_entry(original_index, Path(current.source_relative_path).name)
         if original_index is not None else None
     )
+    if os.name == "nt":
+        return _delete_folder_save_windows(current, save_name, updated_index)
+    _require_linux_rename_noreplace()
+    root = Path(current.card_path)
+    save_name_on_host = Path(current.source_relative_path).name
     inspection = inspect_folder_memory_card(root)
     save = _select_save(inspection, save_name)
     parent = root.parent
@@ -781,11 +1007,211 @@ def _load_journal(recovery_directory: Path) -> dict:
     return journal
 
 
-def restore_folder_save(recovery_directory) -> str:
-    """Resume restoration only when recorded index and save identities still match."""
-    _require_linux_rename_noreplace()
+def folder_save_recovery_preview(recovery_directory) -> dict:
+    """Return verified, non-mutating details for one retained save recovery."""
     recovery = Path(recovery_directory).expanduser().absolute()
     journal = _load_journal(recovery)
+    if journal["version"] == 2 and journal["card_index_sha256"] is not None:
+        index_backup = _read_index(recovery / _INDEX_BACKUP)
+        if _index_hash(index_backup) != journal["card_index_sha256"]:
+            raise FolderMemoryCardWriteError("Root index backup failed verification.")
+    archived = recovery / _SAVE_ARCHIVE
+    if archived.exists():
+        info = _plain_directory(archived)
+        if (
+            info.st_dev != journal["save_device"]
+            or info.st_ino != journal["save_inode"]
+            or _tree_digest(archived) != journal["tree_sha256"]
+        ):
+            raise FolderMemoryCardWriteError("Retained save backup failed verification.")
+    return {
+        "card_path": journal["card_path"],
+        "save_name": journal["save_name"],
+        "tree_sha256": journal["tree_sha256"],
+        "recovery_directory": str(recovery),
+        "archived_save_present": archived.exists(),
+    }
+
+
+def _windows_recovery_states(recovery: Path) -> tuple[str, ...]:
+    backend = _WindowsBackend()
+    try:
+        with backend.open_directory(recovery) as opened:
+            raw = backend.read_file(opened, "states.jsonl")
+    except FileNotFoundError:
+        return ()
+    lines = raw.splitlines(keepends=True)
+    if lines and not lines[-1].endswith(b"\n"):
+        lines.pop()
+    states = []
+    permitted = {
+        None: {"save_moved"},
+        "save_moved": {"index_updated", "restore_started"},
+        "index_updated": {"deleted", "restore_started"},
+        "deleted": {"restore_started"},
+        "restore_started": {"index_restored"},
+        "index_restored": {"save_restored"},
+        "save_restored": {"restored"},
+        "restored": set(),
+    }
+    current = None
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise FolderMemoryCardWriteError(
+                "A complete folder-card recovery state is malformed."
+            ) from exc
+        if (
+            not isinstance(record, dict) or set(record) != {"status"}
+            or record["status"] not in permitted.get(current, set())
+        ):
+            raise FolderMemoryCardWriteError(
+                "Folder-card recovery states are invalid or out of order."
+            )
+        current = record["status"]
+        states.append(current)
+    return tuple(states)
+
+
+def _windows_restore_folder_save(
+    recovery: Path, journal: dict, expected_save_name: str | None
+) -> str:
+    root = Path(journal["card_path"])
+    if expected_save_name is not None and expected_save_name != journal["save_name"]:
+        raise FolderMemoryCardWriteError(
+            "Recovery save ID does not match the selected save."
+        )
+    support, reason = folder_card_write_support(root)
+    if not support:
+        raise FolderMemoryCardWriteError(reason)
+    backend = _WindowsBackend()
+    card_info = _plain_directory(root)
+    if (
+        (card_info.st_dev, card_info.st_ino)
+        != (journal["card_device"], journal["card_inode"])
+        or _hash_file(root / _SUPERBLOCK, (root / _SUPERBLOCK).lstat())
+        != journal["superblock_sha256"]
+    ):
+        raise FolderMemoryCardWriteError(
+            "Original card identity changed; restore was refused."
+        )
+    save_name = journal["source_relative_path"]
+    archive = recovery / _SAVE_ARCHIVE
+    restored = root / save_name
+    original_index = None
+    updated_index = None
+    if journal["version"] == 2 and journal["card_index_sha256"] is not None:
+        original_index = _read_index(recovery / _INDEX_BACKUP)
+        if _index_hash(original_index) != journal["card_index_sha256"]:
+            raise FolderMemoryCardWriteError("Root index backup failed verification.")
+        updated_index = _index_without_entry(original_index, save_name)
+    if journal["version"] == 2 and _index_hash(updated_index) != journal["post_index_sha256"]:
+        raise FolderMemoryCardWriteError("Recovery journal index state failed verification.")
+
+    with backend.open_directory(root) as card_handle, \
+            backend.open_directory(recovery) as recovery_handle:
+        if backend.identity(card_handle)[0] != backend.identity(recovery_handle)[0]:
+            raise FolderMemoryCardWriteError(
+                "Card and recovery data are no longer on the same NTFS volume."
+            )
+        states = _windows_recovery_states(recovery)
+        # Complete any interrupted index swap before interpreting the card.
+        for entry in recovery.iterdir():
+            if not entry.name.startswith("index-transaction-"):
+                continue
+            transaction = FolderCardIndexTransaction(root, entry)
+            transaction.recover()
+        archive_exists = archive.exists()
+        restored_exists = restored.exists()
+        if archive_exists and restored_exists:
+            raise FolderMemoryCardWriteError(
+                "Both save locations exist; recovery requires manual review."
+            )
+        if not archive_exists and not restored_exists:
+            raise FolderMemoryCardWriteError(
+                "Retained save is missing; recovery data was not changed."
+            )
+        save_path = archive if archive_exists else restored
+        info = _plain_directory(save_path)
+        if (
+            info.st_dev != journal["save_device"]
+            or info.st_ino != journal["save_inode"]
+            or _tree_digest(save_path) != journal["tree_sha256"]
+        ):
+            raise FolderMemoryCardWriteError("Save failed verification; restore was refused.")
+        if restored_exists:
+            if not any(state in states for state in ("restore_started", "save_restored", "restored")):
+                raise FolderMemoryCardWriteError(
+                    "The save path changed outside a recorded restore; preserve recovery data."
+                )
+            if _read_index(root / _INDEX) != original_index:
+                raise FolderMemoryCardWriteError(
+                    "Root index changed externally; recovery data was preserved."
+                )
+            if states[-1] != "restored":
+                if states[-1] == "restore_started":
+                    _windows_append_state(recovery, "index_restored")
+                    _windows_append_state(recovery, "save_restored")
+                elif states[-1] == "index_restored":
+                    _windows_append_state(recovery, "save_restored")
+                _windows_append_state(recovery, "restored")
+            return str(restored)
+
+        current_index = _read_index(root / _INDEX)
+        allowed_indexes = [updated_index]
+        if not states or states[-1] in {
+            "save_moved", "index_updated", "restore_started", "index_restored",
+        }:
+            allowed_indexes.append(original_index)
+        if current_index not in allowed_indexes:
+            raise FolderMemoryCardWriteError(
+                "Root index changed externally; recovery data was preserved."
+            )
+        if not states:
+            _windows_append_state(recovery, "save_moved")
+            states = ("save_moved",)
+        if not states or states[-1] not in {"restore_started", "index_restored"}:
+            _windows_append_state(recovery, "restore_started")
+        if current_index != original_index:
+            if original_index is None:
+                raise FolderMemoryCardWriteError(
+                    "Original root index is unavailable; recovery data was preserved."
+                )
+            _windows_index_replace(root, recovery, original_index)
+        if _read_index(root / _INDEX) != original_index:
+            raise FolderMemoryCardWriteError(
+                "Restored root index failed verification; recovery data was preserved."
+            )
+        states = _windows_recovery_states(recovery)
+        if states[-1] == "restore_started":
+            _windows_append_state(recovery, "index_restored")
+        archived_identity = backend.path_identity(archive)
+        backend.move_noreplace(
+            archive, card_handle, save_name, archived_identity,
+        )
+        if _tree_digest(restored) != journal["tree_sha256"]:
+            raise FolderMemoryCardWriteError(
+                "Restored save failed verification; preserve both recovery paths."
+            )
+        _windows_append_state(recovery, "save_restored")
+        _windows_append_state(recovery, "restored")
+        return str(restored)
+
+
+def restore_folder_save(
+    recovery_directory, *, expected_save_name: str | None = None
+) -> str:
+    """Resume restoration only when recorded index and save identities still match."""
+    recovery = Path(recovery_directory).expanduser().absolute()
+    journal = _load_journal(recovery)
+    if os.name == "nt":
+        return _windows_restore_folder_save(recovery, journal, expected_save_name)
+    _require_linux_rename_noreplace()
+    if expected_save_name is not None and expected_save_name != journal["save_name"]:
+        raise FolderMemoryCardWriteError(
+            "Recovery save ID does not match the selected save."
+        )
     root = Path(journal["card_path"])
     card_info = _plain_directory(root)
     if (

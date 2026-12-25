@@ -69,6 +69,7 @@ from src.core.memory_card_folder import (
     export_folder_save_directory,
     inspect_folder_memory_card,
 )
+from src.core.folder_card_fs_transaction import folder_card_write_support
 from src.core.memory_card_copy import (
     MemoryCardCopyError,
     copy_single_save,
@@ -476,6 +477,36 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             elif hasattr(button, "_image_tooltip"):
                 button.setToolTip(button._image_tooltip)
                 del button._image_tooltip
+        folder_writes = False
+        folder_write_reason = "Select a validated folder card to check write support."
+        if getattr(self, "_folder_card", False) and self._card_valid and self._current_card:
+            folder_writes, folder_write_reason = folder_card_write_support(self._current_card)
+        if hasattr(self, "_delete_save_btn"):
+            if getattr(self, "_folder_card", False):
+                self._delete_save_btn.setText("Delete Folder-Card Save… (Experimental)")
+                self._delete_save_btn.setEnabled(
+                    folder_writes and selected and not busy
+                )
+                self._delete_save_btn.setToolTip(
+                    "Move one save into verified recovery on a supported filesystem. "
+                    f"{folder_write_reason}"
+                )
+            else:
+                self._delete_save_btn.setText("Delete Selected Save… (Experimental)")
+        if hasattr(self, "_restore_save_btn"):
+            if getattr(self, "_folder_card", False):
+                self._restore_save_btn.setText("Restore Selected Save from Recovery… (Experimental)")
+                self._restore_save_btn.setEnabled(
+                    folder_writes and selected_count <= 1 and not busy
+                )
+                self._restore_save_btn.setToolTip(
+                    "Resume an interrupted restore or restore a retained folder-card save. "
+                    f"{folder_write_reason}"
+                )
+            else:
+                self._restore_save_btn.setText(
+                    "Restore Selected Save from Folder… (Experimental)"
+                )
         save = self._selected_save()
         label = self._save_labels().get(save.dir_name, "") if save else ""
         self._selected_save_info.setText(
@@ -1461,16 +1492,25 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             )
         return actions
 
-    def _confirm_batch_write(self, title, text, details):
+    def _confirm_batch_write(self, title, text, details, *, folder_card=False):
         question = QMessageBox(self)
         question.setWindowTitle(title)
         question.setTextFormat(Qt.TextFormat.PlainText)
         question.setIcon(QMessageBox.Icon.Warning)
-        question.setText(
-            text + "\n\nClose PCSX2 first. This batch is not atomic: every attempted write "
-            "requires its own verified full-card backup. Cancellation stops between saves. "
-            "Inspect the card and backups before retrying any failed or uncertain item."
-        )
+        if folder_card:
+            safeguard = (
+                "\n\nClose PCSX2 first. Keep the verified raw save, extracted backup, "
+                "root-index backup and recovery record. Cancellation stops before the "
+                "filesystem transaction begins. Inspect retained recovery data after "
+                "any failed or interrupted operation."
+            )
+        else:
+            safeguard = (
+                "\n\nClose PCSX2 first. This batch is not atomic: every attempted write "
+                "requires its own verified full-card backup. Cancellation stops between saves. "
+                "Inspect the card and backups before retrying any failed or uncertain item."
+            )
+        question.setText(text + safeguard)
         question.setDetailedText(details)
         question.setStandardButtons(QMessageBox.StandardButton(
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
@@ -3034,6 +3074,7 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
 
     def _restore_selected_save_folder(self):
         if getattr(self, "_folder_card", False):
+            self._restore_selected_folder_save()
             return
         if self._write_busy or self._export_busy or not self._card_valid or not self._current_card:
             return
@@ -3257,6 +3298,7 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
 
     def _delete_selected_save(self):
         if getattr(self, "_folder_card", False):
+            self._delete_selected_folder_save()
             return
         if self._write_busy or self._export_busy or not self._card_valid or not self._current_card:
             return

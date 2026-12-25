@@ -15,6 +15,7 @@ from src.core.memory_card_folder_write import (
     folder_save_identity,
     restore_folder_save,
 )
+from src.core.folder_card_fs_transaction import FolderCardIndexTransaction
 
 
 def _superblock():
@@ -39,6 +40,12 @@ def _directory_entry(name):
     encoded = name.encode("latin-1")
     raw[0x40:0x40 + len(encoded)] = encoded
     return bytes(raw)
+
+
+linux_writer_fault_injection = unittest.skipIf(
+    os.name == "nt",
+    "This fault injection targets the Linux directory-descriptor writer.",
+)
 
 
 class FolderMemoryCardWriteTests(unittest.TestCase):
@@ -225,6 +232,7 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
                 self.assertFalse(self.save.exists())
                 self.assertTrue(Path(result.raw_save_backup).is_dir())
 
+    @linux_writer_fault_injection
     def test_index_install_failure_rolls_back_delete(self):
         index = self.card / "_pcsx2_index"
         original = index.read_bytes()
@@ -242,6 +250,7 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
         self.assertEqual(index.read_bytes(), original)
         self.assertTrue(self.save.is_dir())
 
+    @linux_writer_fault_injection
     def test_restore_move_failure_is_resumable(self):
         index = self.card / "_pcsx2_index"
         result = delete_folder_save(
@@ -264,6 +273,7 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
         self.assertFalse(self.save.exists())
         restore_folder_save(result.recovery_directory)
 
+    @linux_writer_fault_injection
     def test_restore_resumes_after_each_durable_transition(self):
         class SimulatedCrash(BaseException):
             pass
@@ -308,6 +318,7 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
                 self.assertEqual(index.read_bytes(), original)
                 self.assertTrue(self.save.is_dir())
 
+    @linux_writer_fault_injection
     def test_interrupted_restore_refuses_external_changes(self):
         class SimulatedCrash(BaseException):
             pass
@@ -334,6 +345,7 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
         self.assertFalse(self.save.exists())
         self.assertTrue(Path(result.raw_save_backup).is_dir())
 
+    @linux_writer_fault_injection
     def test_interrupted_restore_refuses_missing_index_between_renames(self):
         class SimulatedCrash(BaseException):
             pass
@@ -358,6 +370,7 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
         self.assertTrue(displaced.is_file())
         self.assertTrue(Path(result.raw_save_backup).is_dir())
 
+    @linux_writer_fault_injection
     def _interrupt_index_swap(self, during):
         class SimulatedCrash(BaseException):
             pass
@@ -387,6 +400,7 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
                     restore_folder_save(recovery)
         return recovery
 
+    @linux_writer_fault_injection
     def test_recovers_verified_missing_index_during_delete_and_restore(self):
         index = self.card / "_pcsx2_index"
         original = index.read_bytes()
@@ -399,6 +413,7 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
                 self.assertEqual(restore_folder_save(recovery), str(self.save))
                 self.assertTrue(next(recovery.glob("index-staged-*")).is_file())
 
+    @linux_writer_fault_injection
     def test_missing_index_recovery_rejects_ambiguous_or_tampered_pair(self):
         recovery = self._interrupt_index_swap("restore")
         displaced = next(recovery.glob("index-displaced-*"))
@@ -443,6 +458,7 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
                 journal_path.write_text(json.dumps(journal))
         self.assertEqual(restore_folder_save(recovery), str(self.save))
 
+    @linux_writer_fault_injection
     def test_missing_index_recovery_does_not_overwrite_new_index(self):
         recovery = self._interrupt_index_swap("restore")
         index = self.card / "_pcsx2_index"
@@ -463,6 +479,7 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
         index.unlink()
         self.assertEqual(restore_folder_save(recovery), str(self.save))
 
+    @linux_writer_fault_injection
     def test_missing_index_recovery_checks_save_and_backup_first(self):
         recovery = self._interrupt_index_swap("restore")
         backup = recovery / "root-index.backup"
@@ -479,6 +496,7 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
         self.assertTrue(next(recovery.glob("index-displaced-*")).is_file())
         self.assertFalse(self.save.exists())
 
+    @linux_writer_fault_injection
     def test_missing_index_recovery_can_resume_after_displaced_move(self):
         class SimulatedCrash(BaseException):
             pass
@@ -501,6 +519,7 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
                 self.assertEqual(restore_folder_save(recovery), str(self.save))
                 self.assertEqual(index.read_bytes(), original)
 
+    @linux_writer_fault_injection
     def test_interrupted_after_save_move_checks_index_and_save_identity(self):
         class SimulatedCrash(BaseException):
             pass
@@ -557,6 +576,7 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
         self.assertEqual(index.read_bytes(), b"OTHER:\n  order: 2\n")
         self.assertFalse(self.save.exists())
 
+    @linux_writer_fault_injection
     def test_journal_failure_after_index_update_rolls_back_delete(self):
         index = self.card / "_pcsx2_index"
         original = index.read_bytes()
@@ -574,6 +594,7 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
         self.assertEqual(index.read_bytes(), original)
         self.assertTrue(self.save.is_dir())
 
+    @linux_writer_fault_injection
     def test_external_creation_during_index_swap_is_not_overwritten(self):
         index = self.card / "_pcsx2_index"
         original = index.read_bytes()
@@ -608,4 +629,116 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
         self.assertEqual(index.read_bytes(), after)
         self.assertTrue(Path(result.raw_save_backup).is_dir())
         self.assertFalse(self.save.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows native folder-card backend only.")
+    def test_windows_delete_restore_updates_index_and_retains_verified_backups(self):
+        original_index = (self.card / "_pcsx2_index").read_bytes()
+        identity = folder_save_identity(self.card, "BESLES-TEST00001")
+        result = delete_folder_save(
+            self.card, "BESLES-TEST00001", expected_identity=identity,
+        )
+        recovery = Path(result.recovery_directory)
+        self.assertFalse(self.save.exists())
+        self.assertEqual(
+            (self.card / "_pcsx2_index").read_bytes(),
+            b"$ROOT:\n  timeCreated: 1\n",
+        )
+        self.assertEqual((recovery / "root-index.backup").read_bytes(), original_index)
+        self.assertEqual(writer._tree_digest(recovery / "save"), identity.tree_sha256)
+        self.assertTrue((recovery / "shared-save" / "BESLES-TEST00001"
+                         / ".ps2mm-save-metadata.json").is_file())
+        states = (recovery / "states.jsonl").read_text().splitlines()
+        self.assertEqual(
+            [json.loads(line)["status"] for line in states],
+            ["save_moved", "index_updated", "deleted"],
+        )
+
+        restored = restore_folder_save(
+            recovery, expected_save_name="BESLES-TEST00001",
+        )
+        self.assertEqual(Path(restored), self.save)
+        self.assertEqual((self.card / "_pcsx2_index").read_bytes(), original_index)
+        self.assertEqual(writer._tree_digest(self.save), identity.tree_sha256)
+        self.assertTrue((recovery / "save").is_dir())
+        self.assertEqual(
+            restore_folder_save(recovery, expected_save_name="BESLES-TEST00001"),
+            str(self.save),
+        )
+
+    @unittest.skipUnless(os.name == "nt", "Windows native folder-card backend only.")
+    def test_windows_restart_recovery_after_save_move_and_index_move(self):
+        class SimulatedCrash(BaseException):
+            pass
+
+        identity = folder_save_identity(self.card, "BESLES-TEST00001")
+        append_state = writer._windows_append_state
+
+        def interrupt_after_save_move(recovery, status):
+            append_state(recovery, status)
+            if status == "save_moved":
+                raise SimulatedCrash()
+
+        with mock.patch.object(
+            writer, "_windows_append_state", side_effect=interrupt_after_save_move,
+        ):
+            with self.assertRaises(SimulatedCrash):
+                delete_folder_save(
+                    self.card, "BESLES-TEST00001", expected_identity=identity,
+                )
+        recovery, = self.parent.glob(".folder-card-folder-card-recovery-*")
+        self.assertFalse(self.save.exists())
+        self.assertTrue((recovery / "save").is_dir())
+        self.assertEqual(
+            restore_folder_save(recovery, expected_save_name="BESLES-TEST00001"),
+            str(self.save),
+        )
+        self.assertTrue(self.save.is_dir())
+
+        identity = folder_save_identity(self.card, "BESLES-TEST00001")
+        append = FolderCardIndexTransaction._append
+
+        def interrupt_after_displacement(transaction, directory, event):
+            append(transaction, directory, event)
+            if event.get("status") == "displaced":
+                raise SimulatedCrash()
+
+        with mock.patch.object(
+            FolderCardIndexTransaction, "_append", interrupt_after_displacement,
+        ):
+            with self.assertRaises(SimulatedCrash):
+                delete_folder_save(
+                    self.card, "BESLES-TEST00001", expected_identity=identity,
+                )
+        recovery = max(
+            self.parent.glob(".folder-card-folder-card-recovery-*"),
+            key=lambda path: path.stat().st_mtime_ns,
+        )
+        self.assertFalse((self.card / "_pcsx2_index").exists())
+        self.assertTrue((recovery / "save").is_dir())
+        self.assertEqual(
+            restore_folder_save(recovery, expected_save_name="BESLES-TEST00001"),
+            str(self.save),
+        )
+        self.assertEqual(
+            (self.card / "_pcsx2_index").read_bytes(),
+            b"$ROOT:\n  timeCreated: 1\nHOSTSAVE:\n  order: 2\n",
+        )
+
+    @unittest.skipUnless(os.name == "nt", "Windows native folder-card backend only.")
+    def test_windows_restore_refuses_external_index_and_occupied_save(self):
+        result = delete_folder_save(
+            self.card, "BESLES-TEST00001",
+            expected_identity=folder_save_identity(self.card, "BESLES-TEST00001"),
+        )
+        external_index = b"$ROOT:\n  timeCreated: 10\n"
+        (self.card / "_pcsx2_index").write_bytes(external_index)
+        with self.assertRaisesRegex(FolderMemoryCardWriteError, "changed externally"):
+            restore_folder_save(result.recovery_directory)
+        self.assertEqual((self.card / "_pcsx2_index").read_bytes(), external_index)
+        self.assertTrue(Path(result.raw_save_backup).is_dir())
+        (self.card / "_pcsx2_index").write_bytes(b"$ROOT:\n  timeCreated: 1\n")
+        (self.card / "HOSTSAVE").mkdir()
+        with self.assertRaisesRegex(FolderMemoryCardWriteError, "Both save locations"):
+            restore_folder_save(result.recovery_directory)
+        self.assertTrue(Path(result.raw_save_backup).is_dir())
 

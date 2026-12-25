@@ -3485,3 +3485,72 @@ Windows API references:
 * [FlushFileBuffers](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers)
 * [MoveFileEx](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexa)
 * [ReplaceFile](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilea)
+
+Folder-card transaction integration follow-up
+---------------------------------------------
+
+The native transaction component remains the implementation used for
+Windows index swaps; it was not replaced. Its directory opener now walks each
+path component relative to a held directory handle and refuses reparse points.
+Windows writes are gated to local NTFS paths; UNC paths, other filesystems,
+and unsupported API behavior fail closed. The existing Linux `renameat2`
+writer remains unchanged.
+
+The Memory Cards workspace now exposes experimental, individual folder-card
+save deletion and restoration only when the platform/filesystem gate passes.
+Both run in the existing background worker/progress lifecycle and use
+default-No confirmation. Deletion retains the verified original save tree,
+an extracted save backup, the pre-change root index, and explicit append-only
+state records. Restore verifies card identity, save-tree digest, selected save
+ID and index state, refuses occupied destinations, and resumes interrupted
+index swaps without replacing unexpected entries. The hidden sibling recovery
+directory remains after a successful restore; it is deliberately not cleaned
+up automatically.
+
+Durability contract and recovery limits:
+
+* A worker/process termination or application crash leaves filesystem state
+  for the next explicit restore attempt. Restart recovery validates the
+  retained recovery record and backups, completes any in-flight index
+  transaction conservatively, and either restores the selected save or
+  refuses with all observed copies left in place.
+* On Windows, `FlushFileBuffers` is checked for file contents and journal
+  records. Directory-handle flush is best-effort and is not represented as a
+  documented, portable guarantee that rename/create directory entries reached
+  stable media. Windows documents flushing file handles and volume handles;
+  a volume flush is privileged and still cannot control a drive/controller's
+  volatile cache or promise that all filesystem drivers persist each namespace
+  update in the application's requested order.
+* Therefore an operating-system crash or unexpected power loss can leave the
+  namespace at a state not covered by process-termination tests. On restart,
+  missing, torn, inconsistent, or externally changed state is not guessed at:
+  the operation stops and the recovery directory is preserved for examination.
+  This is not a guarantee against a filesystem/device failure that loses both
+  the active save and every retained copy. Windows support is experimental,
+  NTFS-only, and is not claimed power-loss-proof.
+* External PCSX2 or third-party writers remain unsupported. Close PCSX2 and
+  other writers before an operation. Identity, content, reparse-point and
+  collision checks detect many changes, but cannot provide a system-wide
+  lock against writers that do not cooperate.
+* The verified recovery copy is operation-scoped (the complete selected save
+  tree plus its index state), not a full-card clone. Keep the recovery
+  directory; deletion/restore does not purge it.
+
+Local Linux verification after integration:
+
+* `python -m unittest tests.test_folder_card_fs_transaction tests.test_memory_card_folder_write -v`
+  — 44 tests passed, 3 Windows-only tests skipped.
+* `python -m compileall -q src/core/folder_card_fs_transaction.py src/core/memory_card_folder_write.py src/ui/memcard_batch_existing.py src/ui/memcard_panel.py tests/test_folder_card_fs_transaction.py tests/test_memory_card_folder_write.py tests/test_memcard_folder_workspace_ui.py`
+  and `git diff --check` — passed.
+* The local Python environment does not have PyQt6, so the real Qt workspace
+  test was not run locally. Hosted Windows transaction, writer and Qt
+  interaction validation is still required before treating these operations
+  as accepted.
+
+Python compatibility is intentionally 3.11+. Pillow 13 declares
+`Requires-Python >=3.11`; the failing 3.10 CI log confirmed that no matching
+`Pillow>=13.0.0` distribution can be installed on 3.10. The CI matrix and
+README now consistently target Python 3.11 and newer. The hosted full-suite
+run on Python 3.11 also has unrelated existing errors in conflict review and
+legacy memory-card state tests plus downloader logging failures; these are
+not fixed or represented as passing.

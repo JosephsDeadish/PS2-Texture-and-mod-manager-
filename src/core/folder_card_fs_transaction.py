@@ -1,11 +1,13 @@
-"""Small handle-oriented filesystem transaction proof of concept for folder cards.
+"""Handle-oriented filesystem transactions for PCSX2 folder cards.
 
 Windows moves use NtSetInformationFile(FileRenameInformation) with a
 destination directory handle and replacement disabled. Windows file creation
 is relative to an open directory handle via NtCreateFile. Directory-entry
-durability is not claimed on Windows: FlushFileBuffers on a directory handle
-is best-effort and filesystem/driver dependent. This module is not yet a
-replacement for the Linux-only folder-card writer.
+durability is not guaranteed on Windows: FlushFileBuffers on a directory
+handle is best-effort and filesystem/driver dependent. Transactions keep
+verified originals and fail closed when restart recovery cannot establish an
+unambiguous state. They cannot protect against storage hardware or filesystem
+failures that lose both the live entry and its recovery copy.
 """
 
 from __future__ import annotations
@@ -217,10 +219,18 @@ class _WindowsBackend:
             raise OSError("The Windows folder-card backend is available only on Windows.")
 
     def open_directory(self, path):
+        path = Path(path).absolute()
+        if not path.drive or str(path).startswith("\\\\"):
+            raise FolderCardTransactionError(
+                "Windows folder-card transactions require a local drive path."
+            )
+        if _windows.filesystem_name(path) != "NTFS":
+            raise FolderCardTransactionError(
+                "Windows folder-card transactions are supported only on local NTFS volumes."
+            )
         handle = _windows.open_path(
-            path,
-            access=_windows.FILE_LIST_DIRECTORY | _windows.FILE_READ_ATTRIBUTES
-            | _windows.FILE_ADD_FILE | _windows.FILE_ADD_SUBDIRECTORY,
+            path.anchor,
+            access=_windows.FILE_LIST_DIRECTORY | _windows.FILE_READ_ATTRIBUTES,
             share=_windows.FILE_SHARE_READ | _windows.FILE_SHARE_WRITE,
             flags=_windows.FILE_FLAG_BACKUP_SEMANTICS | _windows.FILE_FLAG_OPEN_REPARSE_POINT,
         )
@@ -229,8 +239,28 @@ class _WindowsBackend:
             if not attributes & _windows.FILE_ATTRIBUTE_DIRECTORY or (
                 attributes & _windows.FILE_ATTRIBUTE_REPARSE_POINT
             ):
-                raise FolderCardTransactionError("Transaction parent is not a directory.")
-            return _WindowsHandle(handle, identity, Path(path))
+                raise FolderCardTransactionError("Transaction ancestor is not a plain directory.")
+            for component in path.parts[1:]:
+                child = _windows.create_relative(
+                    handle,
+                    component,
+                    _windows.FILE_LIST_DIRECTORY | _windows.FILE_READ_ATTRIBUTES,
+                    _windows.FILE_SHARE_READ | _windows.FILE_SHARE_WRITE,
+                    _windows.FILE_OPEN,
+                    _windows.FILE_DIRECTORY_FILE
+                    | _windows.FILE_SYNCHRONOUS_IO_NONALERT
+                    | _windows.FILE_OPEN_REPARSE_POINT,
+                )
+                _windows.kernel32.CloseHandle(handle)
+                handle = child
+                identity, attributes = _windows.identity(handle)
+                if not attributes & _windows.FILE_ATTRIBUTE_DIRECTORY or (
+                    attributes & _windows.FILE_ATTRIBUTE_REPARSE_POINT
+                ):
+                    raise FolderCardTransactionError(
+                        "Transaction path contains a reparse point or non-directory."
+                    )
+            return _WindowsHandle(handle, identity, path)
         except BaseException:
             _windows.kernel32.CloseHandle(handle)
             raise
@@ -269,6 +299,29 @@ class _WindowsBackend:
             return identity
         finally:
             _windows.kernel32.CloseHandle(handle)
+
+    def create_directory_exclusive(self, directory, name):
+        _validate_name(name)
+        handle = _windows.create_relative(
+            directory.value, name,
+            _windows.FILE_LIST_DIRECTORY | _windows.FILE_READ_ATTRIBUTES
+            | _windows.FILE_ADD_FILE | _windows.FILE_ADD_SUBDIRECTORY,
+            _windows.FILE_SHARE_READ | _windows.FILE_SHARE_WRITE,
+            _windows.FILE_CREATE,
+            _windows.FILE_DIRECTORY_FILE | _windows.FILE_SYNCHRONOUS_IO_NONALERT
+            | _windows.FILE_OPEN_REPARSE_POINT | _windows.FILE_OPEN_FOR_BACKUP_INTENT,
+        )
+        try:
+            identity, attributes = _windows.identity(handle)
+            if (not attributes & _windows.FILE_ATTRIBUTE_DIRECTORY
+                    or attributes & _windows.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise FolderCardTransactionError(
+                    "Created transaction directory is a reparse point or non-directory."
+                )
+            return _WindowsHandle(handle, identity, directory.path / name)
+        except BaseException:
+            _windows.kernel32.CloseHandle(handle)
+            raise
 
     def read_file(self, directory, name):
         _validate_name(name)
@@ -360,7 +413,9 @@ class _WindowsApi:
     FILE_OPEN = 1
     OPEN_EXISTING = 3
     FILE_NON_DIRECTORY_FILE = 0x00000040
+    FILE_DIRECTORY_FILE = 0x00000001
     FILE_SYNCHRONOUS_IO_NONALERT = 0x00000020
+    FILE_OPEN_FOR_BACKUP_INTENT = 0x00004000
     FILE_OPEN_REPARSE_POINT = 0x00200000
     FILE_ATTRIBUTE_TAG_INFO_CLASS = 9
     FILE_ID_INFO_CLASS = 18
@@ -398,6 +453,16 @@ class _WindowsApi:
         w.ReadFile.restype = ctypes.c_int
         w.FlushFileBuffers.argtypes = [ctypes.c_void_p]
         w.FlushFileBuffers.restype = ctypes.c_int
+        w.GetVolumePathNameW.argtypes = [
+            ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32,
+        ]
+        w.GetVolumePathNameW.restype = ctypes.c_int
+        w.GetVolumeInformationW.argtypes = [
+            ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32), ctypes.c_wchar_p, ctypes.c_uint32,
+        ]
+        w.GetVolumeInformationW.restype = ctypes.c_int
         w.CloseHandle.argtypes = [ctypes.c_void_p]
         w.CloseHandle.restype = ctypes.c_int
         self.kernel32 = w
@@ -412,6 +477,24 @@ class _WindowsApi:
             ctypes.c_int,
         ]
         self.ntdll.NtSetInformationFile.restype = ctypes.c_long
+
+    def filesystem_name(self, path):
+        volume_path = ctypes.create_unicode_buffer(32768)
+        if not self.kernel32.GetVolumePathNameW(
+            os.fspath(path), volume_path, len(volume_path)
+        ):
+            self._raise_last_error()
+        filesystem = ctypes.create_unicode_buffer(256)
+        serial = ctypes.c_uint32()
+        maximum_component = ctypes.c_uint32()
+        flags = ctypes.c_uint32()
+        if not self.kernel32.GetVolumeInformationW(
+            volume_path.value, None, 0, ctypes.byref(serial),
+            ctypes.byref(maximum_component), ctypes.byref(flags),
+            filesystem, len(filesystem),
+        ):
+            self._raise_last_error()
+        return filesystem.value.upper()
 
     def open_path(self, path, *, access, share, flags):
         handle = self.kernel32.CreateFileW(
@@ -581,6 +664,24 @@ def _validate_name(name):
         }
     ):
         raise FolderCardTransactionError("Transaction entry name is not a safe Windows name.")
+
+
+def folder_card_write_support(path):
+    """Describe the verified write backend available for a folder-card path."""
+    if sys.platform.startswith("linux"):
+        libc = ctypes.CDLL(None, use_errno=True)
+        if getattr(libc, "renameat2", None) is None:
+            return False, "Linux renameat2(RENAME_NOREPLACE) is unavailable."
+        return True, "Experimental folder-card writes use Linux renameat2."
+    if os.name == "nt":
+        try:
+            backend = _WindowsBackend()
+            with backend.open_directory(path):
+                pass
+        except (OSError, FolderCardTransactionError) as exc:
+            return False, str(exc)
+        return True, "Experimental folder-card writes require a local NTFS volume."
+    return False, "No verified folder-card write backend exists for this platform."
 
 
 def _write_all(descriptor, data):
@@ -832,7 +933,8 @@ class FolderCardIndexTransaction:
             directory.value, name, _windows.FILE_READ_ATTRIBUTES | _windows.FILE_READ_DATA,
             _windows.FILE_SHARE_READ, _windows.FILE_OPEN,
             _windows.FILE_NON_DIRECTORY_FILE | _windows.FILE_SYNCHRONOUS_IO_NONALERT
-            | _windows.FILE_OPEN_REPARSE_POINT,
+            | _windows.FILE_OPEN_REPARSE_POINT
+            | _windows.FILE_OPEN_FOR_BACKUP_INTENT,
         )
         try:
             identity, attributes = _windows.identity(handle)

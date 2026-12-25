@@ -115,20 +115,45 @@ class FolderWorkspaceUiTests(unittest.TestCase):
         self.assertTrue(self.panel._label_btn.isEnabled())
         self.assertIn("Experimental", self.panel._info_lbl.text())
         self.assertIn("No independent guest filesystem validation", self.panel._info_lbl.text())
-        for name in ("_import_btn", "_delete_save_btn", "_copy_filesystem_btn",
+        for name in ("_import_btn", "_copy_filesystem_btn",
                      "_move_filesystem_btn", "_backup_btn", "_restore_card_btn",
-                     "_export_psu_btn", "_export_btn", "_restore_save_btn"):
+                     "_export_psu_btn", "_export_btn"):
             button = getattr(self.panel, name)
             self.assertFalse(button.isEnabled(), name)
             self.assertIn("read-only folder cards", button.toolTip())
+        self.assertTrue(self.panel._delete_save_btn.isEnabled())
+        self.assertTrue(self.panel._restore_save_btn.isEnabled())
         with patch.object(QFileDialog, "getExistingDirectory") as chooser, \
                 patch.object(QFileDialog, "getOpenFileName") as file_chooser:
             self.panel._import_save_folder()
-            self.panel._delete_selected_save()
             self.panel._backup_card()
             self.panel._export_psu()
         chooser.assert_not_called()
         file_chooser.assert_not_called()
+
+    def test_folder_card_delete_and_individual_recovery_restore_use_worker(self):
+        outcomes = []
+        with patch.object(self.panel, "_confirm_batch_write", return_value=True), \
+                patch.object(self.panel, "_show_card_result", side_effect=lambda *args, **kwargs:
+                             outcomes.append((args[0], args[1], kwargs))):
+            self.panel._delete_save_btn.click()
+            recovery = next(self.root.glob(".folder-card-folder-card-recovery-*"))
+            self.assertFalse((self.card / "SAVE").exists())
+            self.assertTrue((recovery / "shared-save" / "SAVE").is_dir())
+            with patch.object(
+                QFileDialog, "getExistingDirectory", return_value=str(recovery),
+            ):
+                self.panel._restore_save_btn.click()
+        self.assertTrue((self.card / "SAVE").is_dir())
+        self.assertEqual([save.dir_name for save in self.panel._all_saves], ["SAVE"])
+        self.assertEqual(
+            [title for title, _text, _kwargs in outcomes],
+            [
+                "Folder-Card Save Deleted — Experimental",
+                "Folder-Card Save Restored — Experimental",
+            ],
+        )
+        self.assertTrue((recovery / "shared-save" / "SAVE").is_dir())
 
     def test_real_single_and_batch_folder_exports_no_overwrite(self):
         original = (self.card / "SAVE" / "DATA").read_bytes()
