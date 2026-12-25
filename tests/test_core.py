@@ -14731,6 +14731,53 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
                 self.assertEqual(module._filter_saves(saves, "", sort), expected)
         self.assertEqual([save.dir_name for save in saves], ["1", "2", "3"])
 
+    def test_user_labels_are_card_scoped_searchable_and_do_not_change_ids(self):
+        from src.core.memory_card import SaveEntry
+        module = self._import_memcard_panel()
+        panel = self._make_panel(module)
+        panel._current_card = "/cards/a.ps2"
+        panel._card_valid = True
+        panel._all_saves = [SaveEntry("Unknown", "SAVE-ID", 512)]
+        panel._saves_list = self._make_save_list(panel)
+        with patch.object(module, "save_config") as save_config:
+            panel._apply_save_filters()
+            panel._saves_list.setCurrentRow(0)
+            with patch.object(module.QInputDialog, "getText", return_value=(" My game ", True), create=True):
+                panel._edit_save_label()
+            self.assertEqual(panel._save_labels(), {"SAVE-ID": "My game"})
+            self.assertIn("My game · SAVE-ID", panel._saves_list.items[0].text)
+            self.assertEqual(panel._all_saves[0].dir_name, "SAVE-ID")
+            panel._search_edit.text.return_value = "my game save-id"
+            panel._apply_save_filters()
+            self.assertEqual(len(panel._shown_saves), 1)
+            panel._current_card = "/cards/b.ps2"
+            self.assertEqual(panel._save_labels(), {})
+            panel._current_card = "/cards/a.ps2"
+            panel._search_edit.text.return_value = ""
+            panel._apply_save_filters()
+            with patch.object(module.QInputDialog, "getText", return_value=("", True), create=True):
+                panel._edit_save_label()
+            self.assertEqual(panel._save_labels(), {})
+            self.assertTrue(save_config.called)
+
+    def test_label_edit_does_not_apply_to_a_different_card_after_dialog(self):
+        from src.core.memory_card import SaveEntry
+        module = self._import_memcard_panel()
+        panel = self._make_panel(module)
+        panel._current_card = "/cards/a.ps2"
+        panel._card_valid = True
+        panel._all_saves = [SaveEntry("Unknown", "SAVE-ID", 512)]
+        panel._saves_list = self._make_save_list(panel)
+        with patch.object(module, "save_config"):
+            panel._apply_save_filters()
+            panel._saves_list.setCurrentRow(0)
+            def switch_card(*args, **kwargs):
+                panel._current_card = "/cards/b.ps2"
+                return "Label", True
+            with patch.object(module.QInputDialog, "getText", side_effect=switch_card, create=True):
+                panel._edit_save_label()
+            self.assertNotIn("save_labels_by_card", panel._panel_state_bucket())
+
     def test_filtering_preserves_selection_without_reparsing_card(self):
         from src.core.memory_card import SaveEntry
         module = self._import_memcard_panel()

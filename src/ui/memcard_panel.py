@@ -50,14 +50,18 @@ logger = logging.getLogger(__name__)
 _SAVE_SORTS = ("Card order", "Name (A–Z)", "Largest first")
 
 
-def _filter_saves(saves, query, sort):
+def _filter_saves(saves, query, sort, labels=None):
+    labels = labels or {}
     terms = query.casefold().split()
     matches = [
         save for save in saves
-        if all(term in f"{save.name} {save.dir_name}".casefold() for term in terms)
+        if all(
+            term in f"{save.name} {save.dir_name} {labels.get(save.dir_name, '')}".casefold()
+            for term in terms
+        )
     ]
     if sort == "Name (A–Z)":
-        matches.sort(key=lambda save: save.name.casefold())
+        matches.sort(key=lambda save: (labels.get(save.dir_name) or save.name).casefold())
     elif sort == "Largest first":
         matches.sort(key=lambda save: save.size_bytes, reverse=True)
     return matches
@@ -94,6 +98,52 @@ class MemoryCardPanel(BasePanel):
             bucket = {}
             self._panel_state_bucket()["selected_save_dir_by_card"] = bucket
         return bucket
+
+    def _save_labels(self):
+        labels = self._panel_state_bucket().get("save_labels_by_card", {})
+        if not isinstance(labels, dict):
+            return {}
+        labels = labels.get(self._current_card, {})
+        if not isinstance(labels, dict):
+            return {}
+        return {
+            key: value for key, value in labels.items()
+            if isinstance(key, str) and isinstance(value, str) and value.strip()
+        }
+
+    def _edit_save_label(self):
+        save = self._selected_save() if self._card_valid else None
+        if save is None:
+            return
+        card = self._current_card
+        labels = self._save_labels()
+        label, accepted = QInputDialog.getText(
+            self, "Save Display Label",
+            "User-defined label (leave blank to clear). The card is not modified:",
+            text=labels.get(save.dir_name, ""),
+        )
+        if not accepted or self._current_card != card:
+            return
+        label = label.strip()
+        if label:
+            labels[save.dir_name] = label
+        else:
+            labels.pop(save.dir_name, None)
+        bucket = self._panel_state_bucket()
+        all_labels = bucket.get("save_labels_by_card")
+        if not isinstance(all_labels, dict):
+            all_labels = {}
+            bucket["save_labels_by_card"] = all_labels
+        if labels:
+            all_labels[self._current_card] = labels
+        else:
+            all_labels.pop(self._current_card, None)
+        try:
+            save_config(self.config)
+        except Exception as exc:
+            logger.warning("Could not save memory card display label: %s", exc)
+            self.emit_status("Display label changed for this session, but could not be saved.")
+        self._apply_save_filters()
 
     def _remember_last_path(self, key: str, path: str) -> None:
         self._last_paths_bucket()[key] = path
@@ -282,6 +332,8 @@ class MemoryCardPanel(BasePanel):
         self._export_btn.setEnabled(self._card_valid and selected and not busy)
         self._copy_btn.setEnabled(self._card_valid and selected and not busy)
         self._copy_id_btn.setEnabled(self._card_valid and selected)
+        if hasattr(self, "_label_btn"):
+            self._label_btn.setEnabled(self._card_valid and selected)
         self._import_btn.setEnabled(self._card_valid and not busy)
         self._export_all_btn.setEnabled(self._card_valid and bool(self._all_saves) and not busy)
         self._export_shown_btn.setEnabled(self._card_valid and bool(self._shown_saves) and not busy)
@@ -292,8 +344,11 @@ class MemoryCardPanel(BasePanel):
         if hasattr(self, "_restore_card_btn"):
             self._restore_card_btn.setEnabled(self._card_valid and not busy)
         save = self._selected_save()
+        label = self._save_labels().get(save.dir_name, "") if save else ""
         self._selected_save_info.setText(
             (
+                (f"User label: {label}\n" if label else "")
+                +
                 f"Game title: unavailable\nInternal save ID: {save.dir_name}\n"
                 f"Save data size: {save.size_bytes:,} bytes\n"
                 f"Modified: {self._format_save_date(getattr(save, 'modified_at', None))}\n"
@@ -396,8 +451,9 @@ class MemoryCardPanel(BasePanel):
         self._saves_loading = True
         try:
             self._saves_list.clear()
+            labels = self._save_labels()
             saves = _filter_saves(
-                self._all_saves, self._search_edit.text(), self._sort_combo.currentText(),
+                self._all_saves, self._search_edit.text(), self._sort_combo.currentText(), labels,
             )
             self._shown_saves = saves
             total = len(self._all_saves)
@@ -420,7 +476,7 @@ class MemoryCardPanel(BasePanel):
                         getattr(save, "modified_at", None)
                     )
                     item = QListWidgetItem(
-                        f"💾  Unknown game · {save.dir_name}\n"
+                        f"💾  {labels.get(save.dir_name, 'Unknown game')} · {save.dir_name}\n"
                         f"{save.size_bytes:,} bytes · Modified {modified}"
                     )
                     item.setData(Qt.ItemDataRole.UserRole, save.dir_name)
@@ -589,6 +645,10 @@ class MemoryCardPanel(BasePanel):
         self._copy_id_btn = QPushButton("Copy Directory ID")
         self._copy_id_btn.clicked.connect(self._copy_save_id)
         right_layout.addWidget(self._copy_id_btn)
+        self._label_btn = QPushButton("Edit Display Label…")
+        self._label_btn.setToolTip("Set a local label without changing the card or identifying the game")
+        self._label_btn.clicked.connect(self._edit_save_label)
+        right_layout.addWidget(self._label_btn)
 
         save_actions = QHBoxLayout()
         export_btn = QPushButton("📤 Export Raw Pages…")
@@ -824,7 +884,7 @@ class MemoryCardPanel(BasePanel):
             self._info_lbl.setText(
                 f"File: {card_path.name}\n"
                 f"Image size: {size_bytes:,} bytes · {inspection.format_name}\n"
-                f"Filesystem: validated · {len(inspection.saves)} save directory(ies)\n"
+                f"Filesystem: validated, read-only inspection · {len(inspection.saves)} save directory(ies)\n"
                 f"Card geometry: {inspection.physical_capacity_bytes:,} bytes data capacity\n"
                 f"Filesystem allocation: {inspection.used_bytes:,} used / "
                 f"{inspection.allocatable_capacity_bytes:,} bytes · "
