@@ -2344,3 +2344,46 @@ registration failure or a process interruption and require manual recovery.
 Live sources, real-library and separate-process testing, Windows/Pillow
 packaging and PCSX2 runtime remain unverified. Implementation checkpoint:
 6547f31.
+
+2026-12-25 Multipart download coordination and optional auto-install
+--------------------------------------------------------------------
+This follow-up completes the two download-workflow deliverables left open at
+the 6547f31 checkpoint. Persistent download groups now hold explicit
+per-part membership and installation metadata; grouping is a user action, so
+similar filenames alone never join unrelated downloads. The Downloads table
+shows part rows and aggregate group state, with group pause/resume/cancel,
+individual retry, missing-part detection, and recovery from the persisted
+queue. Extraction requires all expected grouped parts and successful transfer
+integrity checks. Existing archive preflight and extraction budgets remain in
+force; format availability still depends on the configured extraction backend.
+
+Settings now persists Download only as the default, Download and review, or
+Download and automatically install when safe. Automatic installation goes
+through the existing reviewed preparation path and falls back to review when
+the archive, serial, layout, destination, multipart completeness, or ownership
+checks are uncertain. Installation claims prevent duplicate registration;
+an interrupted install is recovered to review, installed mods remain disabled,
+and neither automatic deployment nor enabling is performed. Failed installs
+retain downloaded archives for retry or review.
+
+Verification on Linux x86_64 / Python 3.12.3 used synthetic archives and
+controlled local HTTP servers, not live mod sources:
+- Focused multipart/download/archive/UI workflow suite: 48 tests passed.
+- Settings compatibility plus focused installation suite: 46 tests passed.
+- Full suite: `QT_QPA_PLATFORM=offscreen LD_LIBRARY_PATH=/tmp/qt-runtime/root/usr/lib/x86_64-linux-gnu python -m unittest discover -q`;
+  4,787 tests ran, 9 skipped, all remaining tests passed. The declared
+  Pillow requirement was installed in the environment to run the full suite.
+- Qt controls were exercised through UI interactions. The populated multipart
+  queue and automatic-install result were captured and visually inspected in
+  `docs/multipart-auto-install.png`; the installation preference was captured
+  and inspected in `docs/download-install-preference.png`.
+
+This evidence is fixture-based only. It does not verify live-provider behavior,
+actual RAR/7z extraction tools on Windows, Windows packaging/runtime, a real
+PCSX2 installation, or real mod sources. Preserve the remaining roadmap:
+Discover table/list view, details inspector and installed indicators;
+cross-workspace synchronization; Memory Cards & Saves; continued Settings and
+Recovery Center work; PS2 Texture Database interoperability; intelligent
+texture conflict management; and final Windows acceptance. Earlier notes at
+6547f31 describe the state at that checkpoint and are superseded only for the
+two deliverables documented here.
