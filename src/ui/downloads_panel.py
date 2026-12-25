@@ -48,24 +48,44 @@ class _QueueInstallResult(QObject):
     installed = pyqtSignal()
     finished = pyqtSignal(str)
 
-    def __init__(self, queue_id, db, config):
+    def __init__(self, queue_id, db, config, queue=None, *, group_id="", automatic=False):
         from PyQt6.QtCore import QCoreApplication
 
         super().__init__(QCoreApplication.instance())
         self._queue_id = queue_id
         self._db = db
         self._config = config
+        self._queue = queue
+        self._group_id = group_id
+        self._automatic = automatic
         self.prepared.connect(self._complete)
 
     @pyqtSlot(object, str)
     def _complete(self, mod, error):
         message = error
+        success = False
         try:
             if mod is not None:
                 try:
+                    if self._automatic:
+                        owners = {
+                            path for existing in self._db.all() if existing.installed
+                            for path in existing.files
+                        }
+                        conflicts = owners.intersection(mod.files)
+                        if conflicts:
+                            import shutil
+                            storage = Path(self._config.mods_storage_path).resolve()
+                            prepared = Path(mod.path)
+                            if prepared.parent.resolve() == storage:
+                                shutil.rmtree(prepared, ignore_errors=True)
+                            raise ValueError(
+                                "The archive conflicts with existing installed mod ownership; review is required."
+                            )
                     if any(m.download_queue_id == self._queue_id and m.installed
                            for m in self._db.all()):
                         raise ValueError("This download is already registered in the mod library.")
+                    mod.enabled = False
                     self._db.add(mod)
                 except Exception as exc:
                     message = (
@@ -73,7 +93,13 @@ class _QueueInstallResult(QObject):
                         f"Prepared files remain at {mod.path}; the original archive was kept."
                     )
                 else:
+                    success = True
                     message = f"Installed {mod.name} disabled. Enable and deploy it in the Mod Manager."
+                    if self._queue is not None:
+                        if self._group_id:
+                            self._queue.set_group_installation_state(self._group_id, "installed")
+                        else:
+                            self._queue.set_installation_state(self._queue_id, "installed")
                     try:
                         from src.core.download_history import record_event, STATUS_SUCCESS
                         record_event(
@@ -85,6 +111,15 @@ class _QueueInstallResult(QObject):
                         logger.exception("Could not record completed download installation")
                         message += " Installation history could not be saved."
                     self.installed.emit()
+            if self._queue is not None and not success:
+                if self._group_id:
+                    self._queue.set_group_installation_state(
+                        self._group_id, "awaiting_review", message,
+                    )
+                else:
+                    self._queue.set_installation_state(
+                        self._queue_id, "awaiting_review", message,
+                    )
             self.finished.emit(message)
         finally:
             with _queue_install_lock:
@@ -92,17 +127,44 @@ class _QueueInstallResult(QObject):
             self.deleteLater()
 
 
-def _prepare_queued_install(result, queue, entry_id, path, mod_type, storage, metadata):
+def _prepare_queued_install(
+    result, queue, entry_id, path, mod_type, storage, metadata,
+    *, group_id="", automatic=False,
+):
     try:
-        from src.core.archive import is_archive, is_multipart_archive
+        from src.core.archive import (
+            find_multipart_parts, is_archive, is_multipart_archive,
+        )
         from src.core.mod_manager import ModManager
 
-        if is_multipart_archive(path):
-            raise ValueError("Multipart downloads need an explicitly verified group before installation.")
-        if not is_archive(path):
-            raise ValueError("Only supported single-file archives can be installed from the queue.")
         with tempfile.TemporaryDirectory(prefix="ps2mm_queue_install_") as directory:
-            staged = queue.stage_completed(entry_id, directory)
+            if group_id:
+                staged_parts = queue.stage_group_completed(group_id, directory)
+                if not staged_parts:
+                    raise ValueError("Multipart group has no downloaded parts.")
+                staged = staged_parts[0]
+                if not is_multipart_archive(str(staged)):
+                    raise ValueError("Selected parts do not form a supported multipart archive.")
+                found_parts = find_multipart_parts(str(staged))
+                if {Path(part).name.casefold() for part in found_parts} != {
+                    part.name.casefold() for part in staged_parts
+                }:
+                    raise ValueError(
+                        "Grouped files do not exactly match one supported multipart archive."
+                    )
+                staged = Path(found_parts[0])
+            else:
+                if is_multipart_archive(path):
+                    raise ValueError(
+                        "This is a multipart archive. Group every part in Downloads before installation."
+                    )
+                staged = queue.stage_completed(entry_id, directory)
+                if is_multipart_archive(str(staged)):
+                    raise ValueError(
+                        "This is a multipart archive. Group every part in Downloads before installation."
+                    )
+            if not is_archive(str(staged)):
+                raise ValueError("Only supported archive downloads can be installed from the queue.")
             mod = ModManager.prepare_install(
                 source_path=str(staged), mod_type=mod_type, dest_base=storage,
                 name=metadata.get("name", ""), author=metadata.get("author", ""),
@@ -111,10 +173,58 @@ def _prepare_queued_install(result, queue, entry_id, path, mod_type, storage, me
             )
         mod.version = metadata.get("version", "")
         mod.enabled = False
-        mod.download_queue_id = entry_id
+        mod.download_queue_id = group_id or entry_id
         result.prepared.emit(mod, "")
     except Exception as exc:
-        result.prepared.emit(None, f"Installation failed: {exc}. The downloaded archive was kept.")
+        reason = str(exc) or type(exc).__name__
+        prefix = "Automatic installation moved to review" if automatic else "Installation failed"
+        result.prepared.emit(
+            None, f"{prefix}: {reason}. The downloaded archive was kept."
+        )
+
+
+def _automatic_install_problem(entry, queue, storage):
+    """Return why an automatic install is unsafe, or an empty string if eligible."""
+    from src.core.archive import is_archive, is_multipart_archive
+    from src.core.game_registry import is_valid_serial
+
+    metadata = entry.get("install_metadata", {})
+    try:
+        ModType(metadata.get("mod_type", ""))
+    except ValueError:
+        return "No supported mod type was supplied."
+    game_id = metadata.get("game_id", "")
+    if not game_id or not is_valid_serial(game_id):
+        return "A reliable PS2 game serial is required."
+    if not storage:
+        return "Configure a mod storage folder before automatic installation."
+    root = Path(storage)
+    try:
+        for current in (root, *root.parents):
+            info = current.lstat()
+            if current != Path(current.anchor) and not current.is_dir():
+                return "The mod storage path has a non-directory component."
+            if current.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
+                return "The mod storage path contains a link or reparse point."
+        if not root.is_dir():
+            return "The mod storage folder is missing."
+    except OSError:
+        return "The mod storage folder cannot be inspected safely."
+    if entry.get("group_id"):
+        group = next(
+            (item for item in queue.groups() if item["id"] == entry["group_id"]),
+            None,
+        )
+        if group is None or group["status"] != "completed":
+            return "All required multipart files must finish downloading first."
+        if not is_multipart_archive(entry["destination"]):
+            return "The selected group is not a recognized multipart archive."
+    else:
+        if is_multipart_archive(entry["destination"]):
+            return "Group all archive parts in Downloads before automatic installation."
+        if not is_archive(entry["destination"]):
+            return "Only supported ZIP, 7z, or RAR archives can be installed automatically."
+    return ""
 
 
 def _history_summary_message(
@@ -732,6 +842,8 @@ class DownloadsPanel(BasePanel):
         more_button.setToolTip("Additional actions for the selected download")
         more_menu = QMenu(more_button)
         more_menu.addAction("Review and install…", self._queue_review_install)
+        more_menu.addAction("Group selected as multipart…", self._queue_group_selected)
+        more_menu.addAction("Retry selected part only…", self._queue_resume_part)
         more_menu.addAction("Open archive folder", self._queue_open_folder)
         more_menu.addSeparator()
         more_menu.addAction("Refresh source…", self._queue_refresh_source)
@@ -741,8 +853,9 @@ class DownloadsPanel(BasePanel):
         queue_controls.addWidget(more_button)
         content.addLayout(queue_controls)
         self._queue_message = QLabel(
-            "Completed transfers are not installed automatically. Use More to review installation or open "
-            "the archive folder. Signed/private URLs may need to be re-entered after restart."
+            "Automatic installation is opt-in in Settings and only runs when archive and target checks pass. "
+            "Use More to review installation or open the archive folder. Mods stay disabled; "
+            "signed/private URLs may need to be re-entered after restart."
         )
         self._queue_message.setWordWrap(True)
         content.addWidget(self._queue_message)
@@ -1166,6 +1279,7 @@ class DownloadsPanel(BasePanel):
         self._queue_list.setRowCount(len(entries))
         for row, entry in enumerate(entries):
             path = Path(entry["destination"])
+            install_key = entry.get("group_id") or entry["id"]
             downloaded = _download_size(entry["received"])
             if entry["total"]:
                 downloaded += " / " + _download_size(entry["total"])
@@ -1176,13 +1290,29 @@ class DownloadsPanel(BasePanel):
             eta = entry.get("eta_seconds")
             speed_text = f"{_download_size(int(speed))}/s" if speed else "—"
             eta_text = self._format_eta(eta)
-            installation = (
-                "Unknown" if self._db is None else
-                "Installed" if entry["id"] in installed_ids else
-                "Awaiting review" if entry["status"] == "completed" else "—"
-            )
+            if self._db is None:
+                installation = "Unknown"
+            elif install_key in installed_ids or entry.get("install_state") == "installed":
+                installation = "Installed"
+            elif entry.get("install_state") == "installing":
+                installation = "Installing…"
+            elif entry["status"] == "completed" and entry.get("install_state") == "awaiting_review":
+                installation = "Awaiting review"
+            elif entry.get("install_mode") == "automatic":
+                installation = "Auto if safe"
+            elif entry.get("install_mode") == "review":
+                installation = "Review after download"
+            else:
+                installation = "Download only"
+            if entry.get("group_id"):
+                path_name = (
+                    f"{entry['group_label'] or 'Multipart'} "
+                    f"({entry['group_index']}/{entry['group_count']}) · {path.name}"
+                )
+            else:
+                path_name = path.name
             values = (
-                path.name, entry["status"].capitalize(), downloaded, speed_text,
+                path_name, entry["status"].capitalize(), downloaded, speed_text,
                 eta_text, installation,
             )
             for column, text in enumerate(values):
@@ -1192,6 +1322,8 @@ class DownloadsPanel(BasePanel):
                     item.setData(Qt.ItemDataRole.UserRole, entry["id"])
                 if entry.get("error"):
                     item.setToolTip(f"{text}\n{entry['error']}")
+                if column == 5 and entry.get("install_error"):
+                    item.setToolTip(f"{text}\n{entry['install_error']}")
                 self._queue_list.setItem(row, column, item)
             if entry["id"] in selected:
                 self._queue_list.selectRow(row)
@@ -1200,7 +1332,107 @@ class DownloadsPanel(BasePanel):
         self._queue_list.setSortingEnabled(False)
         if self._download_queue.load_error:
             self._queue_message.setText(self._download_queue.load_error)
+        self._start_automatic_installs()
         self._queue_selection_changed()
+
+    def _start_automatic_installs(self):
+        if (
+            self._download_queue is None
+            or getattr(self.config, "download_install_mode", "download_only") != "automatic"
+        ):
+            return
+        entries = self._download_queue.entries()
+        by_group = {
+            group["id"]: group for group in self._download_queue.groups()
+        }
+        for entry in entries:
+            if (
+                entry.get("install_mode") != "automatic"
+                or entry["status"] != "completed"
+                or entry.get("install_state") in ("installing", "installed")
+                or entry.get("install_error")
+            ):
+                continue
+            group_id = entry.get("group_id", "")
+            if group_id:
+                group = by_group.get(group_id)
+                if not group or entry["id"] != group["entries"][0]["id"]:
+                    continue
+            install_key = group_id or entry["id"]
+            if self._db is None:
+                problem = "Load the mod library before automatic installation."
+            elif not self.config.mods_storage_path:
+                problem = "Configure a mod storage folder before automatic installation."
+            else:
+                problem = _automatic_install_problem(
+                    entry, self._download_queue, self.config.mods_storage_path,
+                )
+            if problem:
+                try:
+                    if group_id:
+                        self._download_queue.set_group_installation_state(
+                            group_id, "awaiting_review", problem,
+                        )
+                    else:
+                        self._download_queue.set_installation_state(
+                            entry["id"], "awaiting_review", problem,
+                        )
+                except Exception:
+                    logger.warning("Could not persist automatic-install review state")
+                continue
+            if any(
+                mod.download_queue_id == install_key and mod.installed
+                for mod in self._db.all()
+            ):
+                if group_id:
+                    self._download_queue.set_group_installation_state(group_id, "installed")
+                else:
+                    self._download_queue.set_installation_state(entry["id"], "installed")
+                continue
+            with _queue_install_lock:
+                if install_key in _queue_install_inflight:
+                    continue
+                try:
+                    if not self._download_queue.claim_install(entry["id"], automatic=True):
+                        continue
+                except Exception:
+                    logger.warning("Could not claim completed download for automatic installation")
+                    continue
+                _queue_install_inflight.add(install_key)
+            try:
+                metadata = dict(entry.get("install_metadata", {}))
+                mod_type = ModType(metadata["mod_type"])
+                install_entry = group["entries"][0] if group_id else entry
+                result = _QueueInstallResult(
+                    install_key, self._db, self.config, self._download_queue,
+                    group_id=group_id, automatic=True,
+                )
+                result.installed.connect(self.mod_installed)
+                result.finished.connect(self._queue_feedback)
+                _threading.Thread(
+                    target=_prepare_queued_install,
+                    args=(
+                        result, self._download_queue, install_entry["id"],
+                        install_entry["destination"], mod_type,
+                        self.config.mods_storage_path, metadata,
+                    ),
+                    kwargs={"group_id": group_id, "automatic": True},
+                    daemon=True,
+                ).start()
+            except Exception as exc:
+                with _queue_install_lock:
+                    _queue_install_inflight.discard(install_key)
+                try:
+                    if group_id:
+                        self._download_queue.set_group_installation_state(
+                            group_id, "awaiting_review", str(exc),
+                        )
+                    else:
+                        self._download_queue.set_installation_state(
+                            entry["id"], "awaiting_review", str(exc),
+                        )
+                except Exception:
+                    logger.warning("Could not record interrupted automatic-install setup")
 
     @staticmethod
     def _format_eta(seconds):
@@ -1233,8 +1465,9 @@ class DownloadsPanel(BasePanel):
         destination = Path(entry["destination"])
         source = self._download_queue.source_host(entry_id) or "source URL must be re-entered"
         status = entry["status"].capitalize()
+        install_key = entry.get("group_id") or entry_id
         installed = self._db is not None and any(
-            mod.download_queue_id == entry_id and mod.installed for mod in self._db.all()
+            mod.download_queue_id == install_key and mod.installed for mod in self._db.all()
         )
         lines = [
             f"<b>{html.escape(destination.name)}</b>",
@@ -1249,6 +1482,31 @@ class DownloadsPanel(BasePanel):
             lines.append(
                 f"Transfer: {_download_size(entry['received'])} of {_download_size(entry['total'])}"
             )
+        if entry.get("group_id"):
+            group = next(
+                (item for item in self._download_queue.groups()
+                 if item["id"] == entry["group_id"]),
+                None,
+            )
+            if group:
+                aggregate = _download_size(group["received"])
+                if group["total"]:
+                    aggregate += f" of {_download_size(group['total'])}"
+                else:
+                    aggregate += " (part sizes not fully known)"
+                lines.append(
+                    f"Multipart group: {html.escape(group['label'])} — "
+                    f"{html.escape(group['status'])}; {html.escape(aggregate)}"
+                )
+                if group["missing_parts"]:
+                    missing = ", ".join(map(str, group["missing_parts"]))
+                    lines.append(f"Missing queued part number(s): {html.escape(missing)}")
+                lines.append(
+                    f"Parts: {sum(item['status'] == 'completed' for item in group['entries'])}"
+                    f"/{group['count']} completed."
+                )
+        if entry.get("install_error"):
+            lines.append(f"Installation: {html.escape(entry['install_error'])}")
         if entry.get("retry_count"):
             lines.append(f"Automatic retries: {entry['retry_count']}")
         if entry.get("error"):
@@ -1298,10 +1556,23 @@ class DownloadsPanel(BasePanel):
         if not entry or entry["status"] != "completed":
             self._notify_status("Select a completed download to review installation.")
             return
+        group_id = entry.get("group_id", "")
+        group = next(
+            (item for item in self._download_queue.groups() if item["id"] == group_id),
+            None,
+        ) if group_id else None
+        if group_id and (group is None or group["status"] != "completed"):
+            missing = group.get("missing_parts", []) if group else []
+            detail = f" Missing part numbers: {', '.join(map(str, missing))}." if missing else ""
+            self._notify_status("Complete every multipart part before installation." + detail)
+            return
+        if group:
+            entry = group["entries"][0]
+        install_key = group_id or entry_id
         if self._db is None or not self.config.mods_storage_path:
             self._notify_status("Configure mod storage and load the mod library before installation.")
             return
-        if any(m.download_queue_id == entry_id and m.installed for m in self._db.all()):
+        if any(m.download_queue_id == install_key and m.installed for m in self._db.all()):
             self._notify_status("This download is already installed in the mod library.")
             return
         kinds = (
@@ -1328,23 +1599,37 @@ class DownloadsPanel(BasePanel):
             self._notify_status("The source changed; select its own queue entry instead.")
             return
         with _queue_install_lock:
-            if entry_id in _queue_install_inflight:
+            if install_key in _queue_install_inflight:
                 self._notify_status("This download is already being installed.")
                 return
-            _queue_install_inflight.add(entry_id)
-        result = _QueueInstallResult(entry_id, self._db, self.config)
+            if not self._download_queue.claim_install(entry["id"]):
+                self._notify_status("This download is already being installed or was already installed.")
+                return
+            _queue_install_inflight.add(install_key)
+        result = _QueueInstallResult(
+            install_key, self._db, self.config, self._download_queue, group_id=group_id,
+        )
         result.installed.connect(self.mod_installed)
         result.finished.connect(self._queue_feedback)
         try:
             _threading.Thread(
                 target=_prepare_queued_install,
-                args=(result, self._download_queue, entry_id, entry["destination"], mod_type,
+                args=(result, self._download_queue, entry["id"], entry["destination"], mod_type,
                       self.config.mods_storage_path, dict(dialog.meta)),
+                kwargs={"group_id": group_id},
                 daemon=True,
             ).start()
         except Exception:
             with _queue_install_lock:
-                _queue_install_inflight.discard(entry_id)
+                _queue_install_inflight.discard(install_key)
+            if group_id:
+                self._download_queue.set_group_installation_state(
+                    group_id, "awaiting_review", "Could not start installation; retry is available.",
+                )
+            else:
+                self._download_queue.set_installation_state(
+                    entry["id"], "awaiting_review", "Could not start installation; retry is available.",
+                )
             result.deleteLater()
             self._notify_status("Could not start installation; the archive was kept.")
             return
@@ -1361,17 +1646,81 @@ class DownloadsPanel(BasePanel):
         destination, _ = QFileDialog.getSaveFileName(self, "Save download as")
         if not destination:
             return
+        install_mode = getattr(self.config, "download_install_mode", "download_only")
+        metadata = {}
+        if install_mode == "automatic":
+            kinds = (
+                ("Texture pack", ModType.TEXTURE_PACK),
+                ("PNACH patch", ModType.PNACH),
+                ("Cover art", ModType.COVER_ART),
+                ("Game save", ModType.SAVE_FILE),
+                ("Cheat", ModType.CHEAT),
+            )
+            selected, ok = QInputDialog.getItem(
+                self, "Automatic installation details", "Mod type:",
+                [name for name, _kind in kinds], 0, False,
+            )
+            if not ok:
+                return
+            game_id, ok = QInputDialog.getText(
+                self, "Automatic installation details", "PS2 game serial (required):",
+            )
+            if not ok:
+                return
+            name, ok = QInputDialog.getText(
+                self, "Automatic installation details", "Mod name:",
+                text=Path(destination).stem,
+            )
+            if not ok:
+                return
+            mod_type = next(kind for label, kind in kinds if label == selected)
+            metadata = {
+                "mod_type": mod_type.value, "game_id": game_id.strip(),
+                "name": name.strip(),
+            }
         def add_and_start():
-            entry_id = self._download_queue.add(url, destination)
+            entry_id = self._download_queue.add(
+                url, destination, install_mode=install_mode, metadata=metadata,
+            )
             self._download_queue.start(entry_id)
         self._queue_dispatch(add_and_start, "Download started.",
                              "Could not start download. Check the URL and destination.")
 
+    def _queue_group_selected(self):
+        from PyQt6.QtWidgets import QInputDialog
+
+        if self._download_queue is None:
+            return
+        entry_ids = self._queue_selected_ids()
+        if len(entry_ids) < 2:
+            self._notify_status("Select at least two queue parts to create a multipart group.")
+            return
+        label, ok = QInputDialog.getText(
+            self, "Group multipart downloads", "Group name (optional):",
+        )
+        if not ok:
+            return
+        def create_group():
+            group_id = self._download_queue.group_entries(entry_ids, label=label.strip())
+            return group_id
+        self._queue_dispatch(
+            create_group, "Selected downloads grouped. Parts are not installed until all complete.",
+            "Could not group the selected downloads. Check their status and filenames.",
+        )
+
     def _queue_pause(self):
         entry_ids = self._queue_selected_ids()
         if entry_ids:
+            entries = {entry["id"]: entry for entry in self._download_queue.entries()}
+            groups = {entries[entry_id].get("group_id") for entry_id in entry_ids
+                      if entry_id in entries and entries[entry_id].get("group_id")}
+            singles = [entry_id for entry_id in entry_ids
+                       if entry_id in entries and not entries[entry_id].get("group_id")]
             self._queue_dispatch(
-                lambda: [self._download_queue.pause(entry_id) for entry_id in entry_ids],
+                lambda: (
+                    [self._download_queue.pause_group(group_id) for group_id in groups]
+                    + [self._download_queue.pause(entry_id) for entry_id in singles]
+                ),
                 "Selected downloads paused.",
                 "Could not pause every selected download.",
             )
@@ -1384,6 +1733,50 @@ class DownloadsPanel(BasePanel):
             if not entry_id:
                 return
             entry_ids = [entry_id]
+        current_entries = {entry["id"]: entry for entry in self._download_queue.entries()}
+        groups = {
+            current_entries[entry_id].get("group_id")
+            for entry_id in entry_ids if entry_id in current_entries
+            and current_entries[entry_id].get("group_id")
+        }
+        if groups:
+            missing_urls = [
+                member for group in self._download_queue.groups() if group["id"] in groups
+                for member in group["entries"]
+                if self._download_queue.needs_url(member["id"])
+                and member["status"] in ("paused", "failed")
+            ]
+            refreshed = []
+            for member in missing_urls:
+                url, ok = QInputDialog.getText(
+                    self, "Resume multipart part",
+                    f"Re-enter the original URL for part {member['group_index']}:",
+                )
+                if not ok:
+                    return
+                refreshed.append((member["id"], url))
+            singles = [entry_id for entry_id in entry_ids
+                       if entry_id in current_entries
+                       and not current_entries[entry_id].get("group_id")]
+            for single_id in singles:
+                if self._download_queue.needs_url(single_id):
+                    url, ok = QInputDialog.getText(
+                        self, "Resume download", "Re-enter the original URL:",
+                    )
+                    if not ok:
+                        return
+                    refreshed.append((single_id, url))
+            self._queue_dispatch(
+                lambda: (
+                    [self._download_queue.start(part_id, url) for part_id, url in refreshed]
+                    + [self._download_queue.resume_group(group_id) for group_id in groups]
+                    + [self._download_queue.start(entry_id) for entry_id in singles
+                       if not self._download_queue.needs_url(entry_id)]
+                ),
+                "Selected downloads resumed or queued.",
+                "Could not resume every selected download.",
+            )
+            return
         if len(entry_ids) > 1 and any(
             self._download_queue.needs_url(entry_id) for entry_id in entry_ids
         ):
@@ -1400,6 +1793,32 @@ class DownloadsPanel(BasePanel):
             lambda: [self._download_queue.start(entry_id, url) for entry_id in entry_ids],
             "Selected downloads resumed or queued.",
             "Could not resume every selected download. Check the URL and download state.",
+        )
+
+    def _queue_resume_part(self):
+        from PyQt6.QtWidgets import QInputDialog
+
+        entry_id = self._queue_selected()
+        if not entry_id or self._download_queue is None:
+            return
+        entry = next(
+            (item for item in self._download_queue.entries() if item["id"] == entry_id),
+            None,
+        )
+        if not entry or entry["status"] not in ("paused", "failed", "queued"):
+            self._notify_status("Select a paused or failed part to retry.")
+            return
+        url = None
+        if self._download_queue.needs_url(entry_id):
+            url, ok = QInputDialog.getText(
+                self, "Retry download part", "Re-enter the original URL for this part:",
+            )
+            if not ok:
+                return
+        self._queue_dispatch(
+            lambda: self._download_queue.start(entry_id, url),
+            "Selected part resumed or queued.",
+            "Could not retry this part. Check its original URL and state.",
         )
 
     def _queue_pause_all(self):
@@ -1462,7 +1881,22 @@ class DownloadsPanel(BasePanel):
             entry_ids = [entry_id]
         def cancel_selected():
             errors = []
-            for entry_id in entry_ids:
+            entries = {entry["id"]: entry for entry in self._download_queue.entries()}
+            groups = {
+                entries[entry_id].get("group_id")
+                for entry_id in entry_ids if entry_id in entries
+                and entries[entry_id].get("group_id")
+            }
+            selected = [
+                entry_id for entry_id in entry_ids
+                if entry_id in entries and not entries[entry_id].get("group_id")
+            ]
+            for group_id in groups:
+                try:
+                    self._download_queue.cancel_group(group_id)
+                except Exception as exc:
+                    errors.append(str(exc))
+            for entry_id in selected:
                 try:
                     self._download_queue.cancel(entry_id)
                 except Exception as exc:

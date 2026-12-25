@@ -230,6 +230,10 @@
 - First-use guidance when no mods are installed
 
 ### 📥 Downloads & History
+- Direct downloads now have explicit, persistent multipart groups; group parts manually when needed, track each part and aggregate progress, pause/resume/cancel the group, and retry an individual failed part without replacing completed parts
+- Numbered split ZIP, RAR `.partNN.rar`, and 7z `.7z.NNN` volumes are not extracted until every grouped part has completed and passed transfer integrity checks; archive extraction then applies the existing traversal, collision, resource-budget, and format-integrity protections
+- **Settings → Completed downloads** offers Download only (default), Download and review installation, or Download and automatically install when safe. Automatic installation requires a supported, verified archive, reliable PS2 serial, safe managed-storage destination, complete multipart group, and no ownership conflicts; uncertain cases remain available for review
+- Queue installs reuse the reviewed installation preparation, are recorded against the download/group identity, remain disabled, and never deploy automatically. Downloaded parts are retained when installation fails so users can review or retry without downloading again
 - Downloads use temporary files so a failed transfer leaves an existing destination intact; incomplete unencoded transfers are rejected
 - Unexpected partial/range responses are rejected instead of being installed as complete files; completed temporary downloads are synchronized before publication. Retry is a fresh transfer, not HTTP resume
 - Active transfers keep stable rows while polling, with byte totals and large-file-safe progress; unknown totals stay indeterminate

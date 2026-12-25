@@ -198,6 +198,29 @@ class SettingsPanel(BasePanel):
         self._updates_check.setChecked(self.config.check_updates_on_start)
         layout.addWidget(self._updates_check)
 
+        install_row = QHBoxLayout()
+        install_row.addWidget(QLabel("Completed downloads:"))
+        self._download_install_mode = QComboBox()
+        self._download_install_mode.setAccessibleName("Completed download installation mode")
+        self._download_install_mode.addItem("Download only", "download_only")
+        self._download_install_mode.addItem("Download and review installation", "review")
+        self._download_install_mode.addItem("Download and automatically install when safe", "automatic")
+        install_mode = getattr(self.config, "download_install_mode", "download_only")
+        install_index = self._download_install_mode.findData(install_mode)
+        self._download_install_mode.setCurrentIndex(max(0, install_index))
+        install_row.addWidget(self._download_install_mode, 1)
+        layout.addLayout(install_row)
+
+        install_note = QLabel(
+            "Automatic installation is off by default. It requires a verified archive, "
+            "a reliable game serial, a supported unambiguous layout, and no ownership "
+            "or safety conflicts. Anything uncertain remains downloaded for review; "
+            "installed mods stay disabled and are never deployed automatically."
+        )
+        install_note.setStyleSheet("color: #7070a0; font-size: 12px;")
+        install_note.setWordWrap(True)
+        layout.addWidget(install_note)
+
         deploy_note = QLabel(
             "ℹ  Enabling or disabling imported mods updates their PCSX2 files. "
             "Existing content detected in PCSX2 stays in place and is not copied "
@@ -327,6 +350,7 @@ class SettingsPanel(BasePanel):
             chooser.path_changed.connect(self._on_form_changed)
         for signal in (
             self._conflicts_check.toggled, self._updates_check.toggled,
+            self._download_install_mode.currentIndexChanged,
             self._theme_combo.currentIndexChanged, self._tooltip_combo.currentIndexChanged,
             self._fav_authors_edit.textChanged,
         ):
@@ -359,6 +383,7 @@ class SettingsPanel(BasePanel):
         values.update(
             show_conflict_warnings=self._conflicts_check.isChecked(),
             check_updates_on_start=self._updates_check.isChecked(),
+            download_install_mode=self._download_install_mode.currentData() or "download_only",
             theme=self._theme_combo.currentData() or "dark",
             tooltip_mode=self._tooltip_combo.currentData() or "normal",
             favorite_authors=[
@@ -702,6 +727,11 @@ class SettingsPanel(BasePanel):
             self._on_game_lib_changed(config.game_library_path)
             self._conflicts_check.setChecked(config.show_conflict_warnings)
             self._updates_check.setChecked(config.check_updates_on_start)
+            install_idx = self._download_install_mode.findData(
+                getattr(config, "download_install_mode", "download_only")
+            )
+            if install_idx >= 0:
+                self._download_install_mode.setCurrentIndex(install_idx)
             idx = self._theme_combo.findData(getattr(config, "theme", "dark"))
             if idx >= 0:
                 self._theme_combo.blockSignals(True)

@@ -150,7 +150,17 @@ class DownloadQueue:
                 for members in grouped.values():
                     counts = {entry["group_count"] for entry in members}
                     indexes = [entry["group_index"] for entry in members]
-                    if len(counts) != 1 or len(indexes) != len(set(indexes)):
+                    install_details = {
+                        (
+                            entry.get("install_mode", "download_only"),
+                            tuple(sorted(entry.get("install_metadata", {}).items())),
+                        )
+                        for entry in members
+                    }
+                    if (
+                        len(counts) != 1 or len(indexes) != len(set(indexes))
+                        or len(install_details) != 1
+                    ):
                         raise ValueError()
         except (OSError, ValueError, TypeError, KeyError):
             self._entries.clear()
@@ -196,7 +206,10 @@ class DownloadQueue:
         ):
             raise ValueError()
         for key in ("group_index", "group_count"):
-            if key in entry and (type(entry[key]) is not int or entry[key] < 0):
+            if key in entry and (
+                type(entry[key]) is not int or entry[key] < 0
+                or (key == "group_count" and entry[key] > 100)
+            ):
                 raise ValueError()
         if entry.get("group_id"):
             if not 1 <= entry.get("group_index", 0) <= entry.get("group_count", 0):
@@ -468,12 +481,23 @@ class DownloadQueue:
                     raise DownloadError("A selected download is no longer in the queue.")
                 if entry.get("group_id"):
                     raise DownloadError("A selected download already belongs to a multipart group.")
+                if entry.get("install_state") in ("installing", "installed"):
+                    raise DownloadError("An installed or installing download cannot be regrouped.")
                 if entry["status"] not in ("paused", "failed", "completed", "queued"):
                     raise DownloadError("Pause selected downloads before grouping them.")
                 entries.append(entry)
+            if len({
+                (entry.get("install_mode", "download_only"),
+                 tuple(sorted(entry.get("install_metadata", {}).items())))
+                for entry in entries
+            }) != 1:
+                raise DownloadError(
+                    "Selected parts must share the same installation preference and details."
+                )
             previous = [
                 (entry, entry.get("group_id", ""), entry.get("group_index", 0),
-                 entry.get("group_count", 0), entry.get("group_label", ""))
+                 entry.get("group_count", 0), entry.get("group_label", ""),
+                 entry.get("install_error", ""))
                 for entry in entries
             ]
             group_id = uuid.uuid4().hex
@@ -481,14 +505,16 @@ class DownloadQueue:
                 entry.update(
                     group_id=group_id, group_index=index,
                     group_count=len(entries), group_label=label,
+                    install_error="",
                 )
             try:
                 self._save()
             except Exception:
-                for entry, old_id, old_index, old_count, old_label in previous:
+                for entry, old_id, old_index, old_count, old_label, old_error in previous:
                     entry.update(
                         group_id=old_id, group_index=old_index,
                         group_count=old_count, group_label=old_label,
+                        install_error=old_error,
                     )
                 raise
             return group_id
@@ -517,6 +543,10 @@ class DownloadQueue:
                     status = "downloading"
                 elif any(value == "failed" for value in statuses):
                     status = "failed"
+                elif any(value == "cancelled" for value in statuses) and all(
+                    value in ("completed", "cancelled") for value in statuses
+                ):
+                    status = "cancelled"
                 elif all(value == "cancelled" for value in statuses):
                     status = "cancelled"
                 else:
@@ -547,6 +577,10 @@ class DownloadQueue:
             if entry["status"] in ("paused", "failed", "queued"):
                 self.start(entry_id)
 
+    def resume_group(self, group_id):
+        """Resume or queue every paused/failed part in a group."""
+        self.start_group(group_id)
+
     def pause_group(self, group_id):
         with self._lock:
             entry_ids = self._group_entry_ids_locked(group_id)
@@ -558,12 +592,32 @@ class DownloadQueue:
         """Cancel unfinished parts without deleting successfully downloaded parts."""
         with self._lock:
             entry_ids = self._group_entry_ids_locked(group_id)
+            running = []
+            for entry_id in entry_ids:
+                entry = self._entries[entry_id]
+                if entry["status"] in ("completed", "cancelled"):
+                    continue
+                stop = self._stops.get(entry_id)
+                if stop is not None:
+                    entry["status"] = "pausing"
+                    stop.set()
+                    running.append(entry_id)
+                elif entry["status"] == "queued":
+                    entry["status"] = "paused"
+            self._save()
+        deadline = time.monotonic() + 35
+        for entry_id in running:
+            while time.monotonic() < deadline:
+                with self._lock:
+                    if entry_id not in self._stops:
+                        break
+                time.sleep(0.01)
+        with self._lock:
+            if any(entry_id in self._stops for entry_id in running):
+                raise DownloadError("Wait for active parts to stop before cancelling the group.")
         for entry_id in entry_ids:
             entry = self._entries[entry_id]
-            if entry["status"] == "completed" or entry["status"] == "cancelled":
-                continue
-            if entry_id in self._stops:
-                self.pause(entry_id)
+            if entry["status"] in ("completed", "cancelled"):
                 continue
             self.cancel(entry_id)
 
@@ -621,6 +675,27 @@ class DownloadQueue:
                 self._save()
             except Exception:
                 entry["install_state"], entry["install_error"] = previous
+                raise
+
+    def set_group_installation_state(self, group_id: str, state: str, error: str = "") -> None:
+        if state not in ("download_only", "awaiting_review", "installing", "installed"):
+            raise DownloadError("Invalid installation state.")
+        with self._lock:
+            entry_ids = self._group_entry_ids_locked(group_id)
+            previous = [
+                (self._entries[entry_id].get("install_state"),
+                 self._entries[entry_id].get("install_error", ""))
+                for entry_id in entry_ids
+            ]
+            for entry_id in entry_ids:
+                entry = self._entries[entry_id]
+                entry["install_state"] = state
+                entry["install_error"] = error[:1000] if isinstance(error, str) else ""
+            try:
+                self._save()
+            except Exception:
+                for entry_id, values in zip(entry_ids, previous):
+                    self._entries[entry_id]["install_state"], self._entries[entry_id]["install_error"] = values
                 raise
 
     def start(self, entry_id: str, url: str | None = None):

@@ -143,6 +143,7 @@ class AppConfig:
     show_paid: bool = False
     show_account_required: bool = False
     show_incomplete: bool = True
+    download_install_mode: str = "download_only"
     browse_query: str = ""
     browse_source_filter: str = ""
     browse_author_filter: str = ""
@@ -175,6 +176,7 @@ class AppConfig:
             "show_paid": self.show_paid,
             "show_account_required": self.show_account_required,
             "show_incomplete": self.show_incomplete,
+            "download_install_mode": self.download_install_mode,
             "browse_query": self.browse_query,
             "browse_source_filter": self.browse_source_filter,
             "browse_author_filter": self.browse_author_filter,
@@ -192,4 +194,8 @@ class AppConfig:
     def from_dict(cls, data: dict) -> "AppConfig":
         valid_keys = {f.name for f in cls.__dataclass_fields__.values()}
         filtered = {k: v for k, v in data.items() if k in valid_keys}
+        if filtered.get("download_install_mode", "download_only") not in (
+            "download_only", "review", "automatic",
+        ):
+            filtered["download_install_mode"] = "download_only"
         return cls(**filtered)

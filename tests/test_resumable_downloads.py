@@ -381,6 +381,76 @@ class ResumableDownloadTests(unittest.TestCase):
         self.assertEqual(self.server.requests, requests_before_retry + 1)
         self.assertEqual(completed_part.read_bytes(), DATA)
 
+    def test_group_pause_resume_and_cancel_preserves_completed_parts(self):
+        queue = DownloadQueue(self.store, max_concurrent=2, retry_limit=0)
+        group_id = queue.add_group(
+            [
+                (self.url, str(self.root / "Pack_Part1.zip")),
+                (self.url + "&part=2", str(self.root / "Pack_Part2.zip")),
+            ],
+        )
+        queue.start_group(group_id)
+        self.assertTrue(self.server.first_chunk.wait(5))
+        queue.pause_group(group_id)
+        self.server.release.set()
+        wait_for(lambda: all(
+            entry["status"] == "paused" for entry in queue.groups()[0]["entries"]
+        ))
+        queue.resume_group(group_id)
+        wait_for(lambda: queue.groups()[0]["status"] == "completed")
+
+        completed = queue.groups()[0]["entries"][0]
+        completed_path = Path(completed["destination"])
+        self.assertTrue(completed_path.exists())
+
+        cancel_group_id = queue.add_group(
+            [
+                (self.url + "&cancel=1", str(self.root / "Cancel_Part1.zip")),
+                (self.url + "&cancel=2", str(self.root / "Cancel_Part2.zip")),
+            ],
+        )
+        self.server.hold = False
+        cancel_entries = next(
+            group["entries"] for group in queue.groups()
+            if group["id"] == cancel_group_id
+        )
+        queue.start(cancel_entries[0]["id"])
+        wait_for(lambda: next(
+            item for item in queue.entries() if item["id"] == cancel_entries[0]["id"]
+        )["status"] == "completed")
+        completed_path = Path(cancel_entries[0]["destination"])
+        self.server.hold = True
+        self.server.release.clear()
+        self.server.first_chunk.clear()
+        queue.start(cancel_entries[1]["id"])
+        self.assertTrue(self.server.first_chunk.wait(5))
+        errors = []
+        cancel = threading.Thread(
+            target=lambda: self._capture_error(errors, queue.cancel_group, cancel_group_id),
+            daemon=True,
+        )
+        cancel.start()
+        wait_for(lambda: any(
+            entry["status"] == "pausing"
+            for group in queue.groups() if group["id"] == cancel_group_id
+            for entry in group["entries"]
+        ))
+        self.server.release.set()
+        cancel.join(5)
+        self.assertFalse(cancel.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(next(
+            group for group in queue.groups() if group["id"] == cancel_group_id
+        )["status"], "cancelled")
+        self.assertTrue(completed_path.exists())
+
+    @staticmethod
+    def _capture_error(errors, callback, *args):
+        try:
+            callback(*args)
+        except Exception as exc:
+            errors.append(exc)
+
     def test_installation_mode_defaults_to_download_only_and_claim_is_atomic(self):
         self.server.hold = False
         queue = DownloadQueue(self.store)
@@ -418,7 +488,7 @@ class ResumableDownloadTests(unittest.TestCase):
             result, queue, "entry", str(self.root / "Pack.7z.001"),
             ModType.TEXTURE_PACK, str(self.root / "storage"), {},
         )
-        self.assertIn("Multipart downloads", result.prepared.emit.call_args.args[1])
+        self.assertIn("Group every part", result.prepared.emit.call_args.args[1])
         queue.stage_completed.assert_not_called()
 
         self.server.hold = False
@@ -434,6 +504,37 @@ class ResumableDownloadTests(unittest.TestCase):
         )
         self.assertIn("Installation failed", result.prepared.emit.call_args.args[1])
         self.assertTrue(archive.exists())
+
+    def test_corrupt_completed_group_is_not_installed_and_keeps_all_parts(self):
+        from unittest.mock import MagicMock
+        from src.models.mod import ModType
+        from src.ui.downloads_panel import _prepare_queued_install
+
+        self.server.hold = False
+        queue = DownloadQueue(self.store, max_concurrent=2, retry_limit=0)
+        group_id = queue.add_group(
+            [
+                (self.url, str(self.root / "Broken_Part1.zip")),
+                (self.url + "&part=2", str(self.root / "Broken_Part2.zip")),
+            ],
+        )
+        queue.start_group(group_id)
+        wait_for(lambda: queue.groups()[0]["status"] == "completed")
+        result = MagicMock()
+        storage = self.root / "storage"
+        storage.mkdir()
+        _prepare_queued_install(
+            result, queue, queue.groups()[0]["entries"][0]["id"],
+            queue.groups()[0]["entries"][0]["destination"],
+            ModType.COVER_ART, str(storage), {}, group_id=group_id,
+        )
+        error = result.prepared.emit.call_args.args[1]
+        self.assertIn("Installation failed", error)
+        self.assertIn("downloaded archive was kept", error)
+        self.assertTrue(all(
+            Path(entry["destination"]).exists()
+            for entry in queue.groups()[0]["entries"]
+        ))
 
     def test_download_queue_status_filter_groups_live_transfer_states(self):
         from src.ui.downloads_panel import _filter_queue_entries
