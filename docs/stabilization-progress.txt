@@ -2448,3 +2448,42 @@ module passes in isolation. Do not treat this as a full-suite pass; the
 shared-process Qt crash remains unexplained and full-suite completion is
 outstanding. CodeQL reported zero Python/actions alerts, and the changed text
 and screenshot files had no detected secrets.
+
+Memory Cards & Saves initial increment (2026-12-25)
+----------------------------------------------------
+
+The Recovery Center failure was investigated before memory-card changes. The
+affected test holds a worker on a threading event while calling close, and the
+dialog's recovery worker emits through a QObject relay before scheduling relay
+deletion. No proven lifetime defect or crash cause was established. A focused
+`test_restore_preview` then `test_recovery_center` run used Python
+`-X faulthandler`; the first attempt could not import PyQt6. After installing
+the existing PyQt6 project dependency, Qt still could not load because this
+environment lacks `libEGL.so.1`. The Qt Recovery Center setup and neighboring
+Qt tests therefore errored before execution; the attempted sequence did not
+reproduce the segmentation fault. `gdb` is also unavailable. The non-Qt
+Recovery Center diagnostics/stub tests passed (9 tests). Keep the original
+full-suite segmentation fault an explicit release blocker; no fix is claimed.
+
+Added non-recursive, read-only discovery for the configured memory-card
+directory, the configured PCSX2 installation (including a selected portable
+installation), existing standard PCSX2 roots, and persisted user-added
+directories. Discovery keeps malformed files with known card-image extensions
+visible, reports missing/inaccessible search locations, deduplicates cards,
+and identifies folder-based candidates as unsupported. Manual file browsing
+continues to work. The panel now shows discovery diagnostics, disambiguates
+duplicate card filenames, and reports exact image size, modification time,
+header recognition, and only a clearly labeled heuristic save-entry count.
+Filesystem capacity/free-space, game association, and save format support are
+not inferred. Existing raw-page save import/copy is explicitly labeled
+experimental; no PSU, MAX, CBS, XPS, or production individual-save support is
+claimed.
+
+Focused validation: memory-card discovery and panel state 49 passed; memory
+card creation/backup/restore safety 55 passed; non-Qt Recovery Center tests 9
+passed; modified Python files compiled successfully. A full suite was not run.
+Real Qt interactions, the crash reproducer, populated screenshots, external
+reader verification, Windows, and PCSX2 runtime checks remain outstanding.
+The broader game-centric workspace, validated filesystem/save parsing and
+transactional individual-save operations remain unimplemented and must not be
+treated as completed acceptance criteria.

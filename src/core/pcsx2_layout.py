@@ -577,6 +577,23 @@ def auto_detect_pcsx2() -> str:
     return str(scored[0][1])
 
 
+def find_pcsx2_config_dirs() -> List[str]:
+    """Return existing standard PCSX2 configuration roots without modifying them."""
+    found = []
+    seen = set()
+    for candidate in _candidate_paths():
+        try:
+            if not candidate.is_dir():
+                continue
+            identity = str(candidate.resolve())
+        except OSError:
+            continue
+        if identity not in seen:
+            seen.add(identity)
+            found.append(str(candidate))
+    return found
+
+
 def detect_pcsx2_subfolders(pcsx2_root: str) -> Dict[str, str]:
     """
     Given a PCSX2 root directory, return a dict of all relevant sub-folder

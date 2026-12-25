@@ -54,8 +54,134 @@ class SaveEntry:
     icon_data: bytes = b""
 
 
+@dataclass(frozen=True)
+class MemoryCardDirectory:
+    """A searched card directory and its discovery status."""
+    path: str
+    source: str
+    status: str
+    diagnostic: str = ""
+
+
+@dataclass
+class MemoryCardDiscovery:
+    """Non-destructive memory-card image discovery results."""
+    cards: List[str] = field(default_factory=list)
+    directories: List[MemoryCardDirectory] = field(default_factory=list)
+
+
 class MemoryCardError(Exception):
     pass
+
+
+def discover_memcards(config, custom_directories=()) -> MemoryCardDiscovery:
+    """Find card images in configured, standard, portable, and custom locations.
+
+    Discovery is non-recursive and read-only. It reports missing or inaccessible
+    search roots rather than treating them as empty, and includes recognized
+    image extensions even when their card header is invalid so callers can show
+    diagnostics for malformed files.
+    """
+    candidates = []
+
+    def add(path, source):
+        if not path:
+            return
+        try:
+            directory = Path(path).expanduser()
+            key = os.path.normcase(os.path.abspath(directory))
+        except (OSError, TypeError, ValueError):
+            return
+        for existing, sources in candidates:
+            if existing == key:
+                sources.append(source)
+                return
+        candidates.append((key, [source]))
+
+    def add_installation(root, source, *, report_missing):
+        try:
+            root = Path(root).expanduser()
+            if root.is_file():
+                root = root.parent
+            standard = root / "memcards"
+            alternate = root / "MemoryCards"
+            if standard.is_dir():
+                add(standard, source)
+            elif alternate.is_dir():
+                add(alternate, source)
+            elif report_missing:
+                add(standard, source)
+        except (OSError, TypeError, ValueError):
+            return
+
+    add(getattr(config, "memcards_path", ""), "configured memory-card directory")
+
+    pcsx2_path = getattr(config, "pcsx2_path", "")
+    if pcsx2_path:
+        try:
+            root = Path(pcsx2_path).expanduser()
+            if root.name.casefold() in {"memcards", "memorycards"}:
+                add(root, "configured PCSX2 card directory")
+            else:
+                add_installation(
+                    root, "configured/portable PCSX2 installation", report_missing=True,
+                )
+        except OSError:
+            pass
+
+    try:
+        from src.core.pcsx2_layout import find_pcsx2_config_dirs
+        for root in find_pcsx2_config_dirs():
+            add_installation(root, "standard PCSX2 installation", report_missing=False)
+    except (ImportError, OSError) as exc:
+        logger.warning("Could not inspect standard PCSX2 memory-card locations: %s", exc)
+
+    if isinstance(custom_directories, (str, os.PathLike)):
+        custom_directories = [custom_directories]
+    for directory in custom_directories or ():
+        add(directory, "custom directory")
+
+    result = MemoryCardDiscovery()
+    seen_cards = set()
+    extensions = {".ps2", ".mcd", ".mc2", ".bin"}
+    for path, sources in candidates:
+        source = ", ".join(dict.fromkeys(sources))
+        try:
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    if Path(entry.name).suffix.casefold() not in extensions:
+                        continue
+                    try:
+                        if not entry.is_file():
+                            if entry.is_dir(follow_symlinks=False):
+                                result.directories.append(MemoryCardDirectory(
+                                    entry.path, source, "unsupported",
+                                    "Folder-based memory-card candidates are not supported.",
+                                ))
+                            continue
+                    except OSError as exc:
+                        result.directories.append(MemoryCardDirectory(
+                            path, source, "inaccessible",
+                            f"Could not inspect {entry.path}: {exc}",
+                        ))
+                        continue
+                    card = os.path.abspath(entry.path)
+                    identity = os.path.normcase(card)
+                    if identity not in seen_cards:
+                        seen_cards.add(identity)
+                        result.cards.append(card)
+            result.directories.append(MemoryCardDirectory(path, source, "available"))
+        except FileNotFoundError:
+            result.directories.append(MemoryCardDirectory(
+                path, source, "missing", "Directory does not exist.",
+            ))
+        except OSError as exc:
+            result.directories.append(MemoryCardDirectory(
+                path, source, "inaccessible", f"Could not read directory: {exc}",
+            ))
+
+    result.cards.sort(key=lambda card: (Path(card).name.casefold(), card.casefold()))
+    return result
 
 
 def _require_absent_path(path: Path) -> None:

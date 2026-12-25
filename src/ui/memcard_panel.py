@@ -1,6 +1,8 @@
 """Memory Card / Save File manager panel."""
 
 import logging
+import os
+from datetime import datetime
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QTimer
@@ -28,10 +30,10 @@ from src.core.memory_card import (
     card_file_identity,
     copy_save_between_cards,
     create_memcard,
+    discover_memcards,
     export_save,
     import_raw_save,
     is_valid_memcard,
-    list_memcard_files,
     list_saves,
     restore_memcard,
     validate_card_restore,
@@ -414,7 +416,16 @@ class MemoryCardPanel(BasePanel):
         browse_btn.clicked.connect(self._browse_card)
         card_row.addWidget(browse_btn)
 
+        add_folder_btn = QPushButton("Add Folder")
+        add_folder_btn.setToolTip("Search another folder for memory-card images")
+        add_folder_btn.clicked.connect(self._add_card_directory)
+        card_row.addWidget(add_folder_btn)
+
         content.addLayout(card_row)
+        self._discovery_status = QLabel()
+        self._discovery_status.setWordWrap(True)
+        self._discovery_status.setTextFormat(Qt.TextFormat.PlainText)
+        content.addWidget(self._discovery_status)
         card_actions = QHBoxLayout()
         new_btn = QPushButton("➕ New Card")
         new_btn.setToolTip("Create a new blank PS2 memory card")
@@ -422,7 +433,8 @@ class MemoryCardPanel(BasePanel):
         new_btn.clicked.connect(self._create_card)
         card_actions.addWidget(new_btn)
         safety_hint = QLabel(
-            "Close PCSX2 before changing saves. Import/copy backs up the destination card first."
+            "Close PCSX2 before changing saves. Raw-page import/copy is experimental and backs up "
+            "the destination card first; compatible save packages are not supported."
         )
         safety_hint.setWordWrap(True)
         card_actions.addWidget(safety_hint, 1)
@@ -595,19 +607,73 @@ class MemoryCardPanel(BasePanel):
         self._remember_selected_save(save_name)
 
     def refresh(self):
-        """Reload the list of memory card files."""
+        """Reload cards from configured, detected, and user-added locations."""
         self._card_combo.blockSignals(True)
         self._card_combo.clear()
         self._card_combo.addItem("— Select a memory card —", "")
 
-        cards_dir = self.config.memcards_path
-        if cards_dir:
-            for path in list_memcard_files(cards_dir):
-                self._card_combo.addItem(Path(path).name, path)
+        panel_state = self._panel_state_bucket()
+        custom_directories = panel_state.get("discovery_directories", [])
+        if not isinstance(custom_directories, list):
+            custom_directories = []
+        discovery = discover_memcards(self.config, custom_directories)
+        name_counts = {}
+        for path in discovery.cards:
+            name_counts[Path(path).name.casefold()] = (
+                name_counts.get(Path(path).name.casefold(), 0) + 1
+            )
+        for path in discovery.cards:
+            card_path = Path(path)
+            label = card_path.name
+            if name_counts[label.casefold()] > 1:
+                label = f"{label} — {card_path.parent.name}"
+            self._card_combo.addItem(label, path)
+
+        status = getattr(self, "_discovery_status", None)
+        if status is not None:
+            warnings = [item for item in discovery.directories if item.status != "available"]
+            if discovery.cards:
+                message = f"{len(discovery.cards)} card image(s) found."
+            else:
+                message = "No card images found. Browse for an image or add a search folder."
+            if warnings:
+                message += f" {len(warnings)} search location(s) need attention:"
+                message += "\n" + "\n".join(
+                    f"• {item.path}: {item.diagnostic}"
+                    for item in warnings[:4]
+                )
+                if len(warnings) > 4:
+                    message += f"\n• {len(warnings) - 4} additional location(s) not shown."
+            status.setText(message)
 
         self._restore_selected_card()
         self._card_combo.blockSignals(False)
         self._load_saves()
+
+    def _add_card_directory(self):
+        panel_state = self._panel_state_bucket()
+        current = panel_state.get("discovery_directories", [])
+        directories = list(current) if isinstance(current, list) else []
+        path = QFileDialog.getExistingDirectory(
+            self,
+            "Add Memory Card Search Folder",
+            directories[-1] if directories else (self.config.memcards_path or ""),
+        )
+        if not path:
+            return
+        identity = os.path.normcase(os.path.abspath(path))
+        if not any(
+            os.path.normcase(os.path.abspath(item)) == identity
+            for item in directories
+            if isinstance(item, str)
+        ):
+            directories.append(path)
+        panel_state["discovery_directories"] = directories
+        try:
+            save_config(self.config)
+        except Exception as exc:
+            logger.warning("Could not save memory card search folders: %s", exc)
+        self.refresh()
 
     def _on_card_selected(self, idx: int):
         path = self._card_combo.itemData(idx)
@@ -662,22 +728,35 @@ class MemoryCardPanel(BasePanel):
                 return
 
             self._card_exists = True
-            size_mb = card_path.stat().st_size / (1024 * 1024)
+            card_stat = card_path.stat()
+            size_bytes = card_stat.st_size
             valid = is_valid_memcard(self._current_card)
             self._set_saves_placeholder_visible(False)
 
-            self._info_lbl.setText(
+            try:
+                modified = (
+                    datetime.fromtimestamp(card_stat.st_mtime).astimezone().strftime(
+                        "%Y-%m-%d %H:%M"
+                    )
+                    if isinstance(getattr(card_stat, "st_mtime", None), (int, float))
+                    else "unavailable"
+                )
+            except (OSError, OverflowError, ValueError):
+                modified = "unavailable"
+            card_info = (
                 f"File: {card_path.name}\n"
-                f"Size: {size_mb:.2f} MB\n"
-                f"Valid PS2 card: {'Yes ✅' if valid else 'Unknown ⚠'}"
+                f"Image size: {size_bytes:,} bytes\n"
+                f"Last modified: {modified}\n"
+                + (
+                    "Recognition: PS2 image header detected; filesystem not validated. "
+                    "Safe full-filesystem editing is unsupported; raw transfers are experimental."
+                    if valid else
+                    "Recognition: Unrecognized or malformed image; save operations unavailable."
+                )
             )
+            self._info_lbl.setText(card_info)
 
             if not valid:
-                self._info_lbl.setText(
-                    f"File: {card_path.name}\n"
-                    f"Size: {size_mb:.2f} MB\n"
-                    "This file doesn't look like a valid PS2 memory card image."
-                )
                 self._show_saves_empty("This file is not a valid PS2 memory card.", "browse", "Choose Another Card")
                 return
 
@@ -688,6 +767,10 @@ class MemoryCardPanel(BasePanel):
                 logger.warning("Failed to load memory card saves for %s: %s", self._current_card, exc)
                 self._show_saves_empty(f"Error reading card: {exc}", "refresh", "Retry")
                 return
+            self._info_lbl.setText(
+                card_info
+                + f"\nHeuristic save entries (not filesystem-validated): {len(self._all_saves)}"
+            )
             self._apply_save_filters()
         except OSError as exc:
             logger.warning("Could not inspect memory card %s: %s", self._current_card, exc)

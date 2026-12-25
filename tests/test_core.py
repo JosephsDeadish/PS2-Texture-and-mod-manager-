@@ -14466,6 +14466,26 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
         panel._load_saves.assert_called_once()
         save_mock.assert_called_once_with(panel.config)
 
+    def test_add_search_folder_persists_discovery_directory(self):
+        memcard_panel = self._import_memcard_panel()
+        panel = self._make_panel(memcard_panel)
+        panel.refresh = MagicMock()
+
+        with patch.object(
+            memcard_panel.QFileDialog,
+            "getExistingDirectory",
+            return_value="/extra/cards",
+            create=True,
+        ), patch.object(memcard_panel, "save_config") as save_mock:
+            memcard_panel.MemoryCardPanel._add_card_directory(panel)
+
+        self.assertEqual(
+            panel.config.ui_state["memcard_panel"]["discovery_directories"],
+            ["/extra/cards"],
+        )
+        panel.refresh.assert_called_once_with()
+        save_mock.assert_called_once_with(panel.config)
+
     def test_save_selection_updates_ui_state(self):
         memcard_panel = self._import_memcard_panel()
         MemoryCardPanel = memcard_panel.MemoryCardPanel
@@ -14540,7 +14560,14 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
         panel._current_card = ""
         panel._load_saves = MagicMock()
 
-        with patch.object(memcard_panel, "list_memcard_files", return_value=["/cards/alpha.ps2", "/cards/beta.ps2"]):
+        with patch.object(
+            memcard_panel,
+            "discover_memcards",
+            return_value=SimpleNamespace(
+                cards=["/cards/alpha.ps2", "/cards/beta.ps2"],
+                directories=[],
+            ),
+        ):
             MemoryCardPanel.refresh(panel)
 
         self.assertEqual(panel._current_card, "/cards/beta.ps2")
