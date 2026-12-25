@@ -3133,6 +3133,8 @@ retain its recovery paths. Seven batch-move backend tests passed.
 The corrected combined suite completed: 5,061 tests in 923.506 seconds,
 OK with 6 skipped and exit status 0. `config.json` SHA-256 remained
 53f61b5d85442426608d0355ad22d1a05f11fce815d4cf573cab36c59c8f7c62.
+Secret scanning found no secrets, and the post-commit CodeQL check reported
+zero Python and Actions alerts.
 Qt interaction tests used disposable synthetic cards and
 isolated configuration. The full application window, including sidebar, was
 visually inspected with a populated synthetic card. Search, copy-directory-ID
