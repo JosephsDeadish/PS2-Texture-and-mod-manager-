@@ -211,12 +211,15 @@ class _BatchLifetime(QObject):
 class ExistingBatchMixin:
     """One bounded worker at a time, with frozen selections and GUI-only hooks."""
 
-    def _existing_batch(self, writing, action):
+    def _existing_batch(self, writing, action, *, single=False):
         if (self._write_busy or self._export_busy or not self._card_valid
                 or not self._current_card
                 or (writing and getattr(self, "_folder_card", False))):
             return
-        names = tuple(self._selected_save_directories())
+        save = self._selected_save() if single else None
+        names = (save.dir_name,) if save is not None else (
+            () if single else tuple(self._selected_save_directories())
+        )
         if not names:
             return
         app = QApplication.instance()
@@ -243,12 +246,14 @@ class ExistingBatchMixin:
             finally:
                 state.release()
 
-    def _existing_matches(self, state, card, names, folder=False):
+    def _existing_matches(self, state, card, names, folder=False, *, single=False):
+        save = self._selected_save() if single and not sip.isdeleted(self) else None
         return (
             not state.closed and not sip.isdeleted(self)
             and self._current_card == card and self._card_valid
             and getattr(self, "_folder_card", False) == folder
-            and tuple(self._selected_save_directories()) == names
+            and ((save is not None and (save.dir_name,) == names) if single
+                 else tuple(self._selected_save_directories()) == names)
         )
 
     def _existing_write_error(self, state, title, exc, started, cards):
@@ -386,7 +391,14 @@ class ExistingBatchMixin:
     def _export_selected_save_folders(self):
         self._existing_batch(False, self._existing_export)
 
-    def _existing_export(self, state, card, names):
+    def _export_single_folder_card_save(self):
+        self._existing_batch(
+            False, lambda state, card, names: self._existing_export(
+                state, card, names, single=True,
+            ), single=True,
+        )
+
+    def _existing_export(self, state, card, names, *, single=False):
         folder = getattr(self, "_folder_card", False)
         destination = ""
         try:
@@ -400,13 +412,13 @@ class ExistingBatchMixin:
             )
             if not destination or state.closed:
                 return
-            if not self._existing_matches(state, card, names, folder):
+            if not self._existing_matches(state, card, names, folder, single=single):
                 raise RuntimeError("Card or save selection changed; no export was made.")
             root_identity = state.phase("Checking Backup Destination", 0,
                                         lambda cancel, progress: _destination_identity(destination))
             if state.cancelled.is_set():
                 return
-            if not self._existing_matches(state, card, names, folder):
+            if not self._existing_matches(state, card, names, folder, single=single):
                 raise RuntimeError("Card or save selection changed; no export was made.")
             self._remember_last_path("memcard_export_dir", destination)
             results = state.phase(

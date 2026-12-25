@@ -19,14 +19,19 @@ https://github.com/PCSX2/pcsx2/blob/a06903e805d0e83612fc38d035aeb565ff3cd3e3/pcs
 https://github.com/PCSX2/pcsx2/blob/a06903e805d0e83612fc38d035aeb565ff3cd3e3/pcsx2/SIO/Memcard/MemoryCardFolder.cpp#L1690-L1708
 https://github.com/PCSX2/pcsx2/blob/a06903e805d0e83612fc38d035aeb565ff3cd3e3/pcsx2/SIO/Memcard/MemoryCardFolder.cpp#L506-L520
 https://github.com/PCSX2/pcsx2/blob/a06903e805d0e83612fc38d035aeb565ff3cd3e3/pcsx2/SIO/Memcard/MemoryCardFolder.cpp#L2040-L2065
+https://github.com/PCSX2/pcsx2/blob/a06903e805d0e83612fc38d035aeb565ff3cd3e3/pcsx2/SIO/Memcard/MemoryCardFolder.cpp#L1780-L1892
 
 The format source has no persisted guest FAT/directory tree for this backend to
 cross-check: PCSX2 reconstructs that view by enumerating the host tree. This
 inspector therefore validates the formatted superblock's geometry and the
 host-tree/metadata structure, not an independent guest filesystem image.
-``_pcsx2_index`` ordering YAML is intentionally not interpreted. The returned
-ordering is deterministic host-name order. The tests use small fixtures built
-from the published layout; they are not PCSX2-produced card fixtures.
+Only a narrow, unambiguous subset of ``_pcsx2_index`` is interpreted for file
+ordering. Directory and fallback ordering are deterministic host-name order,
+not PCSX2's host enumeration order. Numeric and non-ASCII index keys are among
+the unsupported forms. Index timestamps are not interpreted; without binary
+entry metadata, timestamps are withheld for entries whose parent has an index,
+even if the index cannot be interpreted. Unmatched file metadata is rejected.
+Fixtures are not PCSX2-produced cards.
 """
 
 from dataclasses import dataclass
@@ -35,6 +40,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import struct
 import unicodedata
@@ -190,7 +196,12 @@ def _read_regular_file(path: Path, expected: os.stat_result, max_size: int) -> b
             if len(content) != expected.st_size or len(content) > max_size:
                 raise FolderMemoryCardError("Card metadata file changed while being read.")
             current = path.lstat()
-            if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+            final = os.fstat(stream.fileno())
+            snapshot = (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns)
+            if any(
+                (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns) != snapshot
+                for item in (current, final)
+            ):
                 raise FolderMemoryCardError("Card changed while it was being inspected.")
             return content
     except FolderMemoryCardError:
@@ -280,12 +291,60 @@ def _superblock_geometry(raw: bytes) -> tuple[int, int]:
     return clusters, alloc_end
 
 
-def _index_metadata(path: Path, info: os.stat_result) -> None:
-    _check_plain_entry(path, info, directory=False)
+def _index_metadata(path: Path, info: os.stat_result) -> dict | None:
     if info.st_size > _MAX_INDEX_SIZE:
         raise FolderMemoryCardError("Folder-card ordering metadata is too large.")
-    # PCSX2 treats this as ordering metadata, not save payload. It is left
-    # uninterpreted here so parsing does not require an optional YAML package.
+    raw = _read_regular_file(path, info, _MAX_INDEX_SIZE)
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if any(ord(c) < 32 and c not in "\r\n" or ord(c) == 127 for c in text):
+        return None
+    # Accept only block mappings with plain, unambiguous string keys and
+    # canonical decimal integer values; never partially interpret YAML.
+    header = re.compile(r"([A-Za-z_$][A-Za-z0-9_.$+-]*):(?: +\#.*| *)")
+    field = re.compile(r"  (order|timeCreated|timeModified): +(-?(?:0|[1-9][0-9]*))(?: +\#.*| *)")
+    result = {}
+    active = None
+    for line in text.split("\n"):
+        line = line.removesuffix("\r")
+        if "\r" in line:
+            return None
+        if not line.strip(" ") or line.lstrip(" ").startswith("#"):
+            continue
+        match = header.fullmatch(line)
+        if match:
+            name = match[1]
+            if name.lower() in {"null", "true", "false", "yes", "no", "on", "off"} or name in result:
+                return None
+            result[name] = {}
+            active = result[name]
+            continue
+        match = field.fullmatch(line)
+        if not match or active is None or match[1] in active:
+            return None
+        value_text = match[2]
+        if len(value_text) > 20 or value_text == "-0":
+            return None
+        value = int(value_text)
+        if match[1] == "order":
+            if not 0 <= value <= 0xFFFFFFFF:
+                return None
+        elif not -(2**63) <= value < 2**63:
+            return None
+        active[match[1]] = value
+    if not result or any(not fields for fields in result.values()):
+        return None
+    return result
+
+
+def _record_index(path: Path, info: os.stat_result, source_relative: str, counters: dict):
+    index = _index_metadata(path, info)
+    counters["indexes"].add(source_relative)
+    if index is None:
+        counters["index_fallbacks"].append(source_relative or ".")
+    return index
 
 
 def _scan_card_directory(
@@ -360,11 +419,11 @@ def _scan_card_directory(
             # metadata cleanup and carry no ambiguity.
             pass
 
-    if _INDEX_NAME in by_name:
+    index = None
+    has_index = _INDEX_NAME in by_name
+    if has_index:
         path, info = by_name.pop(_INDEX_NAME)
-        _index_metadata(path, info)
-        counters["has_index"] = True
-        counters["indexes"].add(source_relative)
+        index = _record_index(path, info, source_relative, counters)
 
     for name in tuple(by_name):
         if name.startswith("_pcsx2_"):
@@ -383,7 +442,20 @@ def _scan_card_directory(
     directories: list[FolderMemoryCardDirectory] = []
     total_size = 0
     logical_names: set[str] = set()
-    for name in sorted(by_name, key=lambda value: (_collision_key(value), value)):
+    names = sorted(by_name, key=lambda value: (_collision_key(value), value))
+    if index is not None:
+        regular_names = [name for name in names if stat.S_ISREG(by_name[name][1].st_mode)]
+        orders = [index.get(name, {}).get("order") for name in regular_names]
+        if any(order is None for order in orders) or len(set(orders)) != len(orders):
+            counters["index_fallbacks"].append(source_relative or ".")
+        else:
+            # PCSX2 orders directories before files; its directory order is
+            # host-dependent, so retain deterministic ordering for those.
+            names.sort(key=lambda name: (
+                0 if stat.S_ISDIR(by_name[name][1].st_mode) else 1,
+                0 if stat.S_ISDIR(by_name[name][1].st_mode) else index[name]["order"],
+            ))
+    for name in names:
         path, info = by_name[name]
         if stat.S_ISDIR(info.st_mode):
             child_source = f"{source_relative}/{name}" if source_relative else name
@@ -563,8 +635,8 @@ def inspect_folder_memory_card(path) -> FolderMemoryCardInspection:
 
         counters = {
             "entries": 0,
-            "has_index": False,
             "indexes": set(),
+            "index_fallbacks": [],
             "directory_metadata": {},
         }
         root_entries = _list_root_entries(root, counters)
@@ -606,10 +678,17 @@ def inspect_folder_memory_card(path) -> FolderMemoryCardInspection:
             root_info.st_dev, root_info.st_ino, root_info.st_mtime_ns
         ):
             raise FolderMemoryCardError("Card changed while it was being inspected.")
-        diagnostics = (
-            ("PCSX2 ordering metadata is not interpreted; entries use host-name order.",)
-            if counters["has_index"] else ()
-        )
+        diagnostics = ()
+        if counters["indexes"]:
+            diagnostics = (
+                "PCSX2 directory ordering uses deterministic host-name order; "
+                "index timestamps are not interpreted. Without binary entry metadata, "
+                "timestamps are unknown when the parent has an index, including "
+                "unsupported or incomplete indexes.",
+            ) + tuple(
+                f"Unsupported, malformed, incomplete, or ambiguous PCSX2 ordering metadata in {name!r}; entries use host-name order."
+                for name in sorted(counters["index_fallbacks"])
+            )
         return FolderMemoryCardInspection(
             path=str(root.resolve(strict=True)),
             format_name="PCSX2 folder-based PS2 memory card",
@@ -635,8 +714,8 @@ def export_folder_save_directory(folder_path, save_name: str, dest_dir) -> str:
     when present in binary entry metadata. Standard modes and attributes are
     reconstructed from PCSX2's documented defaults. Host timestamps are used
     only when there is no relevant ``_pcsx2_index``; timestamps affected by an
-    index are left unknown because this backend deliberately does not parse its
-    YAML. Entry ordering is also not represented by the extracted-save format.
+    index are left unknown because this backend does not interpret its timestamps.
+    Entry ordering is also not represented by the extracted-save format.
     """
     from .memory_card import (
         MemoryCardError,
@@ -933,9 +1012,7 @@ def _list_root_entries(
                 continue
             entry_path = Path(entry.path)
             if entry.name == _INDEX_NAME:
-                _index_metadata(entry_path, info)
-                counters["has_index"] = True
-                counters["indexes"].add("")
+                _record_index(entry_path, info, "", counters)
             elif entry.name == _META_DIR_NAME:
                 _check_plain_entry(entry_path, info, directory=True)
             else:

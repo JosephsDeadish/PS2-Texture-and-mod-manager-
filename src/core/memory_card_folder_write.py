@@ -31,10 +31,10 @@ including quoted keys, flow collections, aliases and duplicate keys, is
 refused before the save moves. An absent index is left absent. Index updates
 use Linux no-replace renames; the index can be briefly absent between renames.
 Interrupted restores can be resumed when the index matches a recorded state
-and the retained or restored save verifies. If interrupted while the index is
-absent between its two renames, automatic recovery refuses: absence cannot be
-distinguished safely from an external removal. Preserve the recovery directory
-and inspect the displaced index manually. An older ``deleted`` journal with
+and the retained or restored save verifies. A missing index between renames is
+recoverable only with a matching, verified displaced/staged pair and a
+compatible journal state; other missing-index cases require manual inspection.
+An older ``deleted`` journal with
 an already-restored index is also ambiguous and requires manual inspection;
 only the durable ``restoring`` transition authorizes resuming that state.
 The original save tree is
@@ -474,6 +474,34 @@ def _replace_index(root: Path, card_fd: int, recovery: Path, recovery_fd: int,
         raise
 
 
+def _interrupted_index_pair(recovery: Path, journal: dict, original: bytes | None,
+                            updated: bytes | None, archive_exists: bool) -> str | None:
+    """Identify one unambiguous in-flight replacement, retaining both files."""
+    if (journal["version"] != 2 or not archive_exists or original is None
+            or updated is None or original == updated):
+        return None
+    if journal["status"] == "prepared":
+        displaced_bytes, staged_bytes = original, updated
+    elif journal["status"] == "restoring":
+        displaced_bytes, staged_bytes = updated, original
+    else:
+        return None
+    names = [entry.name for entry in os.scandir(recovery)
+             if entry.name.startswith(("index-displaced-", "index-staged-"))]
+    displaced = [name for name in names if name.startswith("index-displaced-")]
+    staged = [name for name in names if name.startswith("index-staged-")]
+    if len(displaced) != 1 or len(staged) != 1:
+        return None
+    token = displaced[0].removeprefix("index-displaced-")
+    if (not re.fullmatch(r"[0-9a-f]{24}", token)
+            or staged[0] != f"index-staged-{token}"):
+        return None
+    if (_read_index(recovery / displaced[0]) != displaced_bytes
+            or _read_index(recovery / staged[0]) != staged_bytes):
+        return None
+    return displaced[0]
+
+
 def _write_journal(directory_fd: int, journal: dict) -> None:
     raw = json.dumps(journal, sort_keys=True, separators=(",", ":")).encode("utf-8")
     if len(raw) > _MAX_JOURNAL_SIZE:
@@ -819,7 +847,11 @@ def restore_folder_save(recovery_directory) -> str:
             allowed.append(original_index)
         if not archive_exists:
             allowed = [original_index]
-        if index_now not in allowed:
+        if (index_now not in allowed and not (
+            index_now is None and _interrupted_index_pair(
+                recovery, journal, original_index, updated_index, archive_exists
+            )
+        )):
             raise FolderMemoryCardWriteError("Root index changed externally; restore was refused.")
     parent_fd = card_fd = recovery_fd = None
     try:
@@ -841,7 +873,24 @@ def restore_folder_save(recovery_directory) -> str:
             if not archive_exists:
                 allowed = [original_index]
             if index_now not in allowed:
-                raise FolderMemoryCardWriteError("Root index changed externally; restore was refused.")
+                displaced = (
+                    _interrupted_index_pair(
+                        recovery, journal, original_index, updated_index, archive_exists
+                    ) if index_now is None else None
+                )
+                if displaced is None:
+                    raise FolderMemoryCardWriteError("Root index changed externally; restore was refused.")
+                expected_displaced = (
+                    original_index if journal["status"] == "prepared" else updated_index
+                )
+                _rename_noreplace(recovery_fd, displaced, card_fd, _INDEX)
+                _sync_directory(recovery_fd)
+                _sync_directory(card_fd)
+                index_now = _read_index(root / _INDEX)
+                if index_now != expected_displaced:
+                    raise FolderMemoryCardWriteError(
+                        "Recovered root index failed verification; restore was refused."
+                    )
         if journal["status"] == "restored":
             return str(restored)
         if journal["status"] != "restoring":

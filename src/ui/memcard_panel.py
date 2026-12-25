@@ -1379,6 +1379,10 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             QMessageBox.information(self, "No Selection", "Select a save folder to export.")
             return
 
+        if self._folder_card:
+            self._export_single_folder_card_save()
+            return
+
         card = self._current_card
         save_name = save.dir_name
         self._export_busy = True

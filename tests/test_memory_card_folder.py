@@ -211,7 +211,7 @@ class FolderMemoryCardTests(unittest.TestCase):
 
         inspection = inspect_folder_memory_card(self.card)
 
-        self.assertIn("ordering metadata is not interpreted", inspection.diagnostics[0])
+        self.assertIn("index timestamps are not interpreted", inspection.diagnostics[0])
         indexed_file, = inspection.saves[0].files
         self.assertIsNone(indexed_file.modified_at)
         exported = Path(export_folder_save_directory(
@@ -228,6 +228,166 @@ class FolderMemoryCardTests(unittest.TestCase):
         with (oversized / "LARGE.BIN").open("wb") as stream:
             stream.truncate(8 * 1024 * 1024)
         with self.assertRaisesRegex(FolderMemoryCardError, "exceed the declared virtual capacity"):
+            inspect_folder_memory_card(self.card)
+
+    def test_native_index_orders_files_by_host_name_at_each_directory_level(self):
+        save = self.card / "SAVE"
+        save.mkdir()
+        for name in ("A.BIN", "B.BIN", "C.BIN"):
+            (save / name).write_bytes(name.encode())
+        (save / "_pcsx2_meta").mkdir()
+        (save / "_pcsx2_meta" / "B.BIN").write_bytes(
+            _entry("GUEST.BIN", mode=0x8497, length=5)
+        )
+        nested = save / "ZDIR"
+        nested.mkdir()
+        for name in ("A.DAT", "B.DAT"):
+            (nested / name).write_bytes(b"x")
+        (save / "_pcsx2_index").write_bytes(
+            b"# native subset\r\n$ROOT:\r\n  timeCreated: 1\r\n"
+            b"A.BIN:\r\n  order: 20\r\nB.BIN:\r\n  order: 1\r\n"
+            b"C.BIN:\r\n  order: 4 # comment\r\nSTALE:\r\n  order: 7\r\n"
+        )
+        (nested / "_pcsx2_index").write_text(
+            "$ROOT:\n  timeModified: 1\nA.DAT:\n  order: 9\nB.DAT:\n  order: 2\n"
+        )
+        before = (save / "_pcsx2_index").read_bytes()
+
+        result = inspect_folder_memory_card(self.card)
+
+        self.assertEqual(
+            [entry.relative_path for entry in result.saves[0].files],
+            ["ZDIR/B.DAT", "ZDIR/A.DAT", "GUEST.BIN", "C.BIN", "A.BIN"],
+        )
+        self.assertEqual((save / "_pcsx2_index").read_bytes(), before)
+        self.assertEqual(len(result.diagnostics), 1)
+
+    def test_unsupported_incomplete_or_ambiguous_index_falls_back_atomically(self):
+        save = self.card / "SAVE"
+        save.mkdir()
+        for name in ("A", "B"):
+            (save / name).write_bytes(b"x")
+        index = save / "_pcsx2_index"
+        cases = (
+            b"A:\n  order: 2\nB:\n  order: 1\nA:\n  order: 3\n",
+            b"A:\n  order: 2\n  order: 3\nB:\n  order: 1\n",
+            b"A:\n  order: 2\nB:\n  order: 2\n",
+            b"A:\n  order: 2\nB:\n  timeCreated: 1\n",
+            b"A:\n  order: 2\n",
+            b"A: {order: 2}\nB:\n  order: 1\n",
+            b"'A':\n  order: 2\nB:\n  order: 1\n",
+            b"A:\n  order: 02\nB:\n  order: 1\n",
+            b"A:\n  order: -1\nB:\n  order: 1\n",
+            b"A:\n  order: 4294967296\nB:\n  order: 1\n",
+            b"A:\n  order: 2\nB:\n  order: 1\n  extra: 1\n",
+            b"A:\n  order: 2\nB:\n  order: *alias\n",
+            b"---\nA:\n  order: 2\nB:\n  order: 1\n",
+            b"A:\n  order: 2\nB:\n\torder: 1\n",
+            b"A:\n  order: 2\nB:\n  order: 1\n\xff",
+        )
+        for raw in cases:
+            with self.subTest(raw=raw):
+                index.write_bytes(raw)
+                result = inspect_folder_memory_card(self.card)
+                self.assertEqual([entry.name for entry in result.saves[0].files], ["A", "B"])
+                self.assertTrue(any("host-name order" in d and "'SAVE'" in d for d in result.diagnostics))
+                self.assertEqual(index.read_bytes(), raw)
+
+    def test_root_index_does_not_order_directories_and_reports_bad_yaml(self):
+        for name in ("A", "B"):
+            (self.card / name).mkdir()
+        index = self.card / "_pcsx2_index"
+        index.write_text("A:\n  order: 9\nB:\n  order: 1\n")
+        result = inspect_folder_memory_card(self.card)
+        self.assertEqual([save.name for save in result.saves], ["A", "B"])
+        self.assertEqual(len(result.diagnostics), 1)
+
+        index.write_text("A: [malformed\n")
+        result = inspect_folder_memory_card(self.card)
+        self.assertEqual([save.name for save in result.saves], ["A", "B"])
+        self.assertTrue(any("'.'" in item and "host-name order" in item for item in result.diagnostics))
+
+    def test_numeric_and_non_ascii_index_keys_fall_back_without_rejecting_files(self):
+        save = self.card / "SAVE"
+        save.mkdir()
+        (save / "Z").write_bytes(b"z")
+        for name in ("123", "CAFÉ"):
+            with self.subTest(name=name):
+                path = save / name
+                path.write_bytes(b"x")
+                raw = f"{name}:\n  order: 2\nZ:\n  order: 1\n".encode("utf-8")
+                index = save / "_pcsx2_index"
+                index.write_bytes(raw)
+                result = inspect_folder_memory_card(self.card)
+                self.assertEqual([item.name for item in result.saves[0].files], [name, "Z"])
+                self.assertTrue(any("'SAVE'" in d and "host-name order" in d for d in result.diagnostics))
+                self.assertEqual(index.read_bytes(), raw)
+                path.unlink()
+
+    def test_index_presence_withholds_host_times_but_not_binary_metadata_times(self):
+        save = self.card / "SAVE"
+        save.mkdir()
+        (save / "A").write_bytes(b"a")
+        (save / "B").write_bytes(b"b")
+        (save / "_pcsx2_meta").mkdir()
+        (save / "_pcsx2_meta" / "A").write_bytes(_entry("A", mode=0x8497, length=1))
+        root_index = self.card / "_pcsx2_index"
+        index = save / "_pcsx2_index"
+        no_index = inspect_folder_memory_card(self.card)
+        self.assertIsNotNone(no_index.saves[0].modified_at)
+        self.assertIsNotNone(no_index.saves[0].files[1].modified_at)
+
+        for raw in (
+            b"A:\n  order: 1\nB:\n  order: 2\n",
+            b"A:\n  order: 1\n",
+            b"A: {order: 1}\n",
+        ):
+            with self.subTest(raw=raw):
+                root_index.write_bytes(raw)
+                index.write_bytes(raw)
+                result = inspect_folder_memory_card(self.card)
+                item = result.saves[0]
+                files = {entry.name: entry for entry in item.files}
+                self.assertIsNone(item.created_at)
+                self.assertIsNone(item.modified_at)
+                self.assertIsNone(files["B"].created_at)
+                self.assertIsNone(files["B"].modified_at)
+                self.assertEqual(files["A"].created_at.year, 2020)
+                self.assertEqual(files["A"].modified_at.year, 2021)
+                self.assertIn("including unsupported or incomplete indexes", result.diagnostics[0])
+
+    def test_index_order_does_not_bypass_orphan_file_metadata_rejection(self):
+        save = self.card / "SAVE"
+        save.mkdir()
+        (save / "A").write_bytes(b"a")
+        (save / "_pcsx2_meta").mkdir()
+        (save / "_pcsx2_meta" / "MISSING").write_bytes(
+            _entry("MISSING", mode=0x8497, length=1)
+        )
+        index = save / "_pcsx2_index"
+        for raw in (None, b"A:\n  order: 1\n", b"A: {order: 1}\n"):
+            with self.subTest(raw=raw):
+                if raw is not None:
+                    index.write_bytes(raw)
+                with self.assertRaisesRegex(FolderMemoryCardError, "metadata with no corresponding"):
+                    inspect_folder_memory_card(self.card)
+
+    def test_index_symlink_and_oversized_index_remain_rejected(self):
+        save = self.card / "SAVE"
+        save.mkdir()
+        index = save / "_pcsx2_index"
+        outside = self.root / "outside-index"
+        outside.write_text("A:\n  order: 1\n")
+        try:
+            index.symlink_to(outside)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are unavailable")
+        with self.assertRaisesRegex(FolderMemoryCardError, "linked"):
+            inspect_folder_memory_card(self.card)
+        index.unlink()
+        with index.open("wb") as stream:
+            stream.truncate(1024 * 1024 + 1)
+        with self.assertRaisesRegex(FolderMemoryCardError, "too large"):
             inspect_folder_memory_card(self.card)
 
 

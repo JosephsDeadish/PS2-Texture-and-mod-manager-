@@ -358,6 +358,149 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
         self.assertTrue(displaced.is_file())
         self.assertTrue(Path(result.raw_save_backup).is_dir())
 
+    def _interrupt_index_swap(self, during):
+        class SimulatedCrash(BaseException):
+            pass
+
+        real_rename = writer._rename_noreplace
+
+        def crash_after_displacement(src_fd, src, dst_fd, dst):
+            real_rename(src_fd, src, dst_fd, dst)
+            if src == "_pcsx2_index" and dst.startswith("index-displaced-"):
+                raise SimulatedCrash()
+
+        if during == "delete":
+            previous = set(self.parent.glob(".folder-card-folder-card-recovery-*"))
+            identity = folder_save_identity(self.card, "BESLES-TEST00001")
+            with mock.patch.object(writer, "_rename_noreplace", side_effect=crash_after_displacement):
+                with self.assertRaises(SimulatedCrash):
+                    delete_folder_save(self.card, "BESLES-TEST00001", expected_identity=identity)
+            recovery, = set(self.parent.glob(".folder-card-folder-card-recovery-*")) - previous
+        else:
+            result = delete_folder_save(
+                self.card, "BESLES-TEST00001",
+                expected_identity=folder_save_identity(self.card, "BESLES-TEST00001"),
+            )
+            recovery = Path(result.recovery_directory)
+            with mock.patch.object(writer, "_rename_noreplace", side_effect=crash_after_displacement):
+                with self.assertRaises(SimulatedCrash):
+                    restore_folder_save(recovery)
+        return recovery
+
+    def test_recovers_verified_missing_index_during_delete_and_restore(self):
+        index = self.card / "_pcsx2_index"
+        original = index.read_bytes()
+        for during in ("delete", "restore"):
+            with self.subTest(during=during):
+                recovery = self._interrupt_index_swap(during)
+                self.assertFalse(index.exists())
+                self.assertEqual(restore_folder_save(recovery), str(self.save))
+                self.assertEqual(index.read_bytes(), original)
+                self.assertEqual(restore_folder_save(recovery), str(self.save))
+                self.assertTrue(next(recovery.glob("index-staged-*")).is_file())
+
+    def test_missing_index_recovery_rejects_ambiguous_or_tampered_pair(self):
+        recovery = self._interrupt_index_swap("restore")
+        displaced = next(recovery.glob("index-displaced-*"))
+        staged = next(recovery.glob("index-staged-*"))
+        original_displaced = displaced.read_bytes()
+        original_staged = staged.read_bytes()
+        index = self.card / "_pcsx2_index"
+        journal_path = recovery / "journal.json"
+        journal = json.loads(journal_path.read_text())
+        cases = ("displaced", "staged", "extra", "name", "status", "linked")
+        for case in cases:
+            with self.subTest(case=case):
+                extra = recovery / "index-staged-extra"
+                renamed = recovery / "index-staged-000000000000000000000000"
+                if case == "displaced":
+                    displaced.write_bytes(b"external")
+                elif case == "staged":
+                    staged.write_bytes(b"external")
+                elif case == "extra":
+                    extra.write_bytes(original_staged)
+                elif case == "name":
+                    staged.rename(renamed)
+                elif case == "status":
+                    journal["status"] = "deleted"
+                    journal_path.write_text(json.dumps(journal))
+                else:
+                    displaced.unlink()
+                    displaced.symlink_to(staged)
+                with self.assertRaises(FolderMemoryCardWriteError):
+                    restore_folder_save(recovery)
+                self.assertFalse(index.exists())
+                self.assertTrue((recovery / "save").is_dir())
+                if displaced.is_symlink():
+                    displaced.unlink()
+                displaced.write_bytes(original_displaced)
+                if renamed.exists():
+                    renamed.rename(staged)
+                staged.write_bytes(original_staged)
+                if extra.exists():
+                    extra.unlink()
+                journal["status"] = "restoring"
+                journal_path.write_text(json.dumps(journal))
+        self.assertEqual(restore_folder_save(recovery), str(self.save))
+
+    def test_missing_index_recovery_does_not_overwrite_new_index(self):
+        recovery = self._interrupt_index_swap("restore")
+        index = self.card / "_pcsx2_index"
+        external = b"OTHER:\n  order: 777\n"
+        real_rename = writer._rename_noreplace
+
+        def create_before_install(src_fd, src, dst_fd, dst):
+            if src.startswith("index-displaced-") and dst == "_pcsx2_index":
+                index.write_bytes(external)
+            return real_rename(src_fd, src, dst_fd, dst)
+
+        with mock.patch.object(writer, "_rename_noreplace", side_effect=create_before_install):
+            with self.assertRaises(FolderMemoryCardWriteError):
+                restore_folder_save(recovery)
+        self.assertEqual(index.read_bytes(), external)
+        self.assertTrue(next(recovery.glob("index-displaced-*")).is_file())
+        self.assertTrue((recovery / "save").is_dir())
+        index.unlink()
+        self.assertEqual(restore_folder_save(recovery), str(self.save))
+
+    def test_missing_index_recovery_checks_save_and_backup_first(self):
+        recovery = self._interrupt_index_swap("restore")
+        backup = recovery / "root-index.backup"
+        original_backup = backup.read_bytes()
+        backup.write_bytes(b"tampered")
+        with self.assertRaisesRegex(FolderMemoryCardWriteError, "backup failed verification"):
+            restore_folder_save(recovery)
+        backup.write_bytes(original_backup)
+        save_file = recovery / "save" / "DATA.BIN"
+        save_file.write_bytes(b"tampered")
+        with self.assertRaisesRegex(FolderMemoryCardWriteError, "failed verification"):
+            restore_folder_save(recovery)
+        self.assertFalse((self.card / "_pcsx2_index").exists())
+        self.assertTrue(next(recovery.glob("index-displaced-*")).is_file())
+        self.assertFalse(self.save.exists())
+
+    def test_missing_index_recovery_can_resume_after_displaced_move(self):
+        class SimulatedCrash(BaseException):
+            pass
+
+        index = self.card / "_pcsx2_index"
+        original = index.read_bytes()
+        for during in ("delete", "restore"):
+            with self.subTest(during=during):
+                recovery = self._interrupt_index_swap(during)
+                real_rename = writer._rename_noreplace
+
+                def crash_after_install(src_fd, src, dst_fd, dst):
+                    real_rename(src_fd, src, dst_fd, dst)
+                    if src.startswith("index-displaced-") and dst == "_pcsx2_index":
+                        raise SimulatedCrash()
+
+                with mock.patch.object(writer, "_rename_noreplace", side_effect=crash_after_install):
+                    with self.assertRaises(SimulatedCrash):
+                        restore_folder_save(recovery)
+                self.assertEqual(restore_folder_save(recovery), str(self.save))
+                self.assertEqual(index.read_bytes(), original)
+
     def test_interrupted_after_save_move_checks_index_and_save_identity(self):
         class SimulatedCrash(BaseException):
             pass

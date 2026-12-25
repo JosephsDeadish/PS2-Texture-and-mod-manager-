@@ -3,17 +3,19 @@
 import os
 from copy import deepcopy
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QThread, QTimer, Qt
 from PyQt6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
 
 from src.core.memory_card import create_formatted_memcard, discover_memcards
 from src.models.mod import AppConfig
+from src.ui import memcard_batch_existing as batch
 from tests.test_memcard_psu_ui import _load_real_memcard_panel
 from tests.test_memory_card_folder import _superblock
 
@@ -95,6 +97,8 @@ class FolderWorkspaceUiTests(unittest.TestCase):
         self.card = _folder_card(self.root)
         self.destination = self.root / "exports"
         self.destination.mkdir()
+        self.results = []
+        self.panel._show_batch_export_result = lambda card, dest, items: self.results.extend(items)
         self.select(self.card)
 
     def select(self, card):
@@ -128,9 +132,9 @@ class FolderWorkspaceUiTests(unittest.TestCase):
 
     def test_real_single_and_batch_folder_exports_no_overwrite(self):
         original = (self.card / "SAVE" / "DATA").read_bytes()
-        with patch.object(QFileDialog, "getExistingDirectory", return_value=str(self.destination)), \
-                patch.object(QMessageBox, "information"):
+        with patch.object(QFileDialog, "getExistingDirectory", return_value=str(self.destination)):
             self.panel._export_save_folder()
+        self.assertEqual(self.results[-1][1], "Exported")
         output = self.destination / "SAVE"
         self.assertEqual((output / "DATA").read_bytes(), original)
         self.assertTrue((output / ".ps2mm-save-metadata.json").is_file())
@@ -156,20 +160,126 @@ class FolderWorkspaceUiTests(unittest.TestCase):
             return str(self.destination)
 
         with patch.object(QFileDialog, "getExistingDirectory", side_effect=choose), \
-                patch.object(self.module, "export_folder_save_directory") as exporter, \
-                patch.object(QMessageBox, "warning") as warning:
+                patch.object(batch, "export_folder_save_directory") as exporter:
             self.panel._export_save_folder()
         exporter.assert_not_called()
-        warning.assert_called_once()
+        self.assertEqual(self.results[-1][1], "Stopped")
         self.assertEqual(list(self.destination.iterdir()), [])
 
     def test_destination_inside_source_card_is_rejected(self):
-        with patch.object(QFileDialog, "getExistingDirectory", return_value=str(self.card)), \
-                patch.object(QMessageBox, "warning") as warning:
+        with patch.object(QFileDialog, "getExistingDirectory", return_value=str(self.card)):
             self.panel._export_save_folder()
-        warning.assert_called_once()
-        self.assertIn("inside the source", warning.call_args.args[2])
+        self.assertEqual(self.results[-1][1], "Failed")
+        self.assertIn("inside the source", self.results[-1][2])
         self.assertFalse((self.card / "SAVE" / "SAVE").exists())
+
+    def test_single_export_button_runs_off_gui_thread_and_exports_only_selected_save(self):
+        second = self.card / "SECOND"
+        second.mkdir()
+        (second / "DATA").write_bytes(b"second")
+        self.select(self.card)
+        current = self.panel._selected_save().dir_name
+        entered, release = threading.Event(), threading.Event()
+        threads = []
+        original = batch.export_folder_save_directory
+
+        def export(*args):
+            threads.append(QThread.currentThread() == self.app.thread())
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("GUI did not respond during export")
+            return original(*args)
+
+        timer = QTimer()
+        timer.setInterval(1)
+
+        def tick():
+            if entered.is_set():
+                timer.stop()
+                release.set()
+
+        timer.timeout.connect(tick)
+        timer.start()
+        try:
+            with patch.object(QFileDialog, "getExistingDirectory", return_value=str(self.destination)), \
+                    patch.object(batch, "export_folder_save_directory", side_effect=export):
+                self.panel._export_folder_btn.click()
+        finally:
+            timer.stop()
+            release.set()
+        self.assertEqual(threads, [False])
+        self.assertEqual([(name, status) for name, status, _ in self.results],
+                         [(current, "Exported")])
+        self.assertEqual({path.name for path in self.destination.iterdir()}, {current})
+        self.assertFalse(self.panel._export_busy)
+
+    def test_single_export_selection_change_in_chooser_stops_export(self):
+        second = self.card / "SECOND"
+        second.mkdir()
+        (second / "DATA").write_bytes(b"second")
+        self.select(self.card)
+
+        def choose(*args):
+            self.panel._saves_list.setCurrentRow(1)
+            return str(self.destination)
+
+        with patch.object(QFileDialog, "getExistingDirectory", side_effect=choose), \
+                patch.object(batch, "export_folder_save_directory") as exporter:
+            self.panel._export_folder_btn.click()
+        exporter.assert_not_called()
+        self.assertEqual(self.results[-1][1], "Stopped")
+        self.assertEqual(list(self.destination.iterdir()), [])
+        self.assertFalse(self.panel._export_busy)
+
+    def test_cancel_single_export_during_source_check_never_opens_chooser(self):
+        entered, release = threading.Event(), threading.Event()
+        original = batch._export_identity
+
+        def identity(*args):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("GUI did not respond during inspection")
+            return original(*args)
+
+        timer = QTimer()
+        timer.setInterval(1)
+
+        def cancel():
+            if entered.is_set():
+                timer.stop()
+                self.app._memcard_existing_batches[id(self.panel)].cancel()
+                release.set()
+
+        timer.timeout.connect(cancel)
+        timer.start()
+        try:
+            with patch.object(batch, "_export_identity", side_effect=identity), \
+                    patch.object(QFileDialog, "getExistingDirectory") as chooser, \
+                    patch.object(batch, "export_folder_save_directory") as exporter:
+                self.panel._export_folder_btn.click()
+        finally:
+            timer.stop()
+            release.set()
+        chooser.assert_not_called()
+        exporter.assert_not_called()
+        self.assertEqual(self.results, [])
+        self.assertFalse(self.panel._export_busy)
+        self.assertEqual(self.app._memcard_existing_batches, {})
+        self.assertEqual((self.card / "SAVE" / "DATA").read_bytes(), b"folder save data")
+
+    def test_single_export_marks_output_if_source_changes_during_export(self):
+        original = batch.export_folder_save_directory
+
+        def export(*args):
+            result = original(*args)
+            (self.card / "SAVE" / "DATA").write_bytes(b"changed")
+            return result
+
+        with patch.object(QFileDialog, "getExistingDirectory", return_value=str(self.destination)), \
+                patch.object(batch, "export_folder_save_directory", side_effect=export):
+            self.panel._export_folder_btn.click()
+        self.assertEqual(self.results[-1][1], "Needs verification")
+        self.assertEqual((self.destination / "SAVE" / "DATA").read_bytes(), b"folder save data")
 
     def test_malformed_and_empty_folder_cards_are_safe(self):
         (self.card / "_pcsx2_superblock").write_bytes(b"bad")
