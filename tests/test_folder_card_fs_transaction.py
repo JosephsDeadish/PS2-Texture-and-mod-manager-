@@ -86,10 +86,24 @@ class FolderCardFilesystemTransactionTests(unittest.TestCase):
         ):
             self.transaction.recover()
         self.assertEqual(
-            self.transaction.recover(allow_subsequent_index_state=True),
+            self.transaction.recover(
+                allowed_subsequent_index_hashes={
+                    hashlib.sha256(b"$ROOT:\n  timeCreated: 2\n").hexdigest()
+                }
+            ),
             "already completed",
         )
         self.assertEqual(self.index.read_bytes(), b"$ROOT:\n  timeCreated: 2\n")
+        self.index.write_bytes(b"unknown external index")
+        with self.assertRaisesRegex(
+            FolderCardTransactionError, "Completed transaction artifacts",
+        ):
+            self.transaction.recover(
+                allowed_subsequent_index_hashes={
+                    hashlib.sha256(b"$ROOT:\n  timeCreated: 2\n").hexdigest()
+                }
+            )
+        self.assertEqual(self.index.read_bytes(), b"unknown external index")
 
     def test_destination_collision_never_replaces_existing_file(self):
         backend = self._backend()

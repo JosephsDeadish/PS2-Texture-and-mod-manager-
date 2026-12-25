@@ -800,7 +800,7 @@ class FolderCardIndexTransaction:
                 self.backend.flush_directory(recovery)
                 return self.recovery_path / displaced
 
-    def recover(self, *, allow_subsequent_index_state=False):
+    def recover(self, *, allowed_subsequent_index_hashes=None):
         with _backend_lock:
             with self.backend.open_directory(self.card_path) as card, \
                     self.backend.open_directory(self.recovery_path) as recovery:
@@ -887,13 +887,21 @@ class FolderCardIndexTransaction:
                     completed_index = self._maybe_read(card, "_pcsx2_index")
                     completed_backup = self._maybe_read(recovery, displaced)
                     completed_stage = self._maybe_read(recovery, staged)
+                    completed_index_hash = (
+                        self._digest(completed_index)
+                        if completed_index is not None else None
+                    )
                     if (
                         completed_backup is not None
                         and self._digest(completed_backup) == old_hash
                         and completed_stage is None
                     ):
                         if (
-                            allow_subsequent_index_state
+                            (
+                                allowed_subsequent_index_hashes is not None
+                                and completed_index_hash
+                                in allowed_subsequent_index_hashes
+                            )
                             or (
                                 completed_index is not None
                                 and self._digest(completed_index) == new_hash
