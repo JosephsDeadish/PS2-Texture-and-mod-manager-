@@ -9955,6 +9955,11 @@ class TestScraperDialogClassifier(unittest.TestCase):
             (),
             {"fromData": staticmethod(lambda *args, **kwargs: types.SimpleNamespace(isNull=lambda: True))},
         )
+        qtgui.QPalette = type(
+            "QPalette",
+            (),
+            {"ColorRole": types.SimpleNamespace(Window=object())},
+        )
 
         with patch.dict(
             sys.modules,

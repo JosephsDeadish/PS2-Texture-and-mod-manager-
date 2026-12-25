@@ -589,7 +589,8 @@ class CatalogueCard(QFrame):
                 if serial else ""
             )
             game_lbl = QLabel(
-                f"<span style='color:#80b0ff;'>🎮 {self.entry['game']}</span>"
+                f"<span style='color:{self._theme_text_color('#80b0ff', '#315b9a')};'>"
+                f"🎮 {self.entry['game']}</span>"
                 + serial_part
             )
             game_lbl.setStyleSheet("font-size: 11px;")
@@ -622,7 +623,9 @@ class CatalogueCard(QFrame):
             if has_named_author:
                 # Specific person: show their name with a generic linked-page button.
                 author_lbl = QLabel(f"👤 {author_name}")
-                author_lbl.setStyleSheet("color: #7070a0; font-size: 11px;")
+                author_lbl.setStyleSheet(
+                    f"color: {self._theme_text_color('#a0a0c0', '#4b5364')}; font-size: 11px;"
+                )
             else:
                 # Placeholder/unknown author: treat the linked page as the source entry.
                 author_lbl = QLabel("🔍 Source page" if self.entry.get("author_url") else f"👤 {author_name or 'Unknown'}")
@@ -3362,11 +3365,7 @@ class _CatalogueTabContent(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        cols = calculate_catalogue_columns(
-            self._scroll.viewport().width(), getattr(self, "_card_size", 274),
-        )
-        if cols != self._current_columns:
-            self._reflow_cards()
+        QTimer.singleShot(0, self._reflow_cards)
 
     def _load_more(self):
         """Append the next page of catalogue cards."""
