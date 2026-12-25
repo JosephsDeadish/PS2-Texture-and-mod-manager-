@@ -157,14 +157,15 @@ def discover_memcards(config, custom_directories=()) -> MemoryCardDiscovery:
             return
         try:
             directory = Path(path).expanduser()
-            key = os.path.normcase(os.path.abspath(directory))
+            absolute = os.path.abspath(directory)
+            key = os.path.normcase(absolute)
         except (OSError, TypeError, ValueError):
             return
         for existing, sources in candidates:
-            if existing == key:
+            if os.path.normcase(existing) == key:
                 sources.append(source)
                 return
-        candidates.append((key, [source]))
+        candidates.append((absolute, [source]))
 
     def add_installation(root, source, *, report_missing):
         try:

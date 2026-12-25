@@ -1414,7 +1414,10 @@ def _win_backup_folder_card(source, destination, *, expected_snapshot, progress,
                 card_identity[0], int.from_bytes(card_identity[1], "big")
             ),
         )
-        current_source, source_bytes = _win_walk(source_path, cancel=cancel)
+        current_source, source_bytes = _win_walk(
+            source_path, cancel=cancel,
+            parent=parent_handle if source_path.parent == parent_path else None,
+        )
         current_data, current_total = _win_manifest(current_source)
         if (
             current_data != manifest_data

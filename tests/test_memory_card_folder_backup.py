@@ -446,6 +446,11 @@ class WindowsFolderCardBackupTests(unittest.TestCase):
                 self.assertEqual(backend.identity(stage), stage.identity)
                 self.assertEqual(backend.identity(parent), parent.identity)
 
+            # Only the moveable stage pin prevented reopening the parent.
+            reopened_records, reopened_size = backup_module._win_walk(card)
+            self.assertEqual(reopened_size, len(self.payload))
+            self.assertEqual(reopened_records[0]["identity"], records[1]["identity"])
+
     def test_restore_copy_keeps_a_nondelete_stage_pin(self):
         expected_records, expected_bytes = backup_module._win_walk(self.card)
         expected_manifest, _ = backup_module._win_manifest(expected_records)
