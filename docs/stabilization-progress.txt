@@ -3361,3 +3361,100 @@ PCSX2 verification is claimed.
 All prior memory-card, package-format, texture-conflict, Settings, Recovery
 Center, Game Library, LOD, application polish and release-verification
 roadmap requirements remain mandatory.
+
+Folder-card filesystem transaction proof of concept
+----------------------------------------------------
+
+Started from commit d3877ca. Added
+`src/core/folder_card_fs_transaction.py`, a focused, not-yet-integrated
+filesystem transaction proof of concept. Its Linux backend uses directory
+handles and `renameat2(RENAME_NOREPLACE)`; the Windows backend uses open
+directory handles, file IDs from `GetFileInformationByHandleEx`, reparse-point
+checks, `NtCreateFile` relative to a directory handle for exclusive file
+creation, and `SetFileInformationByHandle(FileRenameInfo)` with replacement
+disabled for handle-relative no-overwrite moves. It retains the original
+`_pcsx2_index`, writes newline-delimited recovery events, and can conservatively
+roll an interrupted replacement back without replacing an unexpected index.
+This is a proof-of-concept adapter, not a refactor of the existing Linux-only
+folder writer and not yet wired to memory-card UI operations.
+
+Windows semantics and limitations assessed for this milestone:
+
+* `CreateFile` sharing modes can prevent conflicting write/delete opens while
+  a source handle is held; incompatible existing handles cause the open to
+  fail. The component requests read sharing only while verifying/moving a
+  source, so an actively written source is refused rather than forcibly
+  displaced. A live handle's volume serial and 128-bit file ID are checked;
+  IDs are not treated as permanent identifiers after a handle closes. The
+  journal records the card and recovery directory identities and checks them
+  again before recovery, so replacing either directory after interruption is
+  refused.
+* `FILE_FLAG_OPEN_REPARSE_POINT` opens the final reparse-point entry itself,
+  allowing the component to reject that entry; it does not by itself prove
+  that every ancestor in an initially supplied absolute path is not a
+  junction or symlink. Transaction moves use the already-open destination
+  directory handle, and relative `NtCreateFile` prevents the final held parent
+  from being substituted during staged-file creation. Ancestor path resolution
+  still needs a full production audit.
+* `FILE_RENAME_INFO.RootDirectory` supports a destination path relative to a
+  directory handle, and `ReplaceIfExists = FALSE` requests no replacement.
+  This is not equivalent to every behavior or durability property of Linux
+  `renameat2`; the component performs a two-step, journaled index swap, so the
+  index can be temporarily absent. Collisions fail closed and keep recovery
+  files. It does not use `MoveFileEx(REPLACE_EXISTING)` or `ReplaceFile` as a
+  substitute for a handle-relative, no-overwrite move.
+* `FlushFileBuffers` is used for transaction file contents and journal
+  records. The component attempts to flush directory handles but does not
+  claim portable directory-entry durability: Microsoft documents flushing
+  file handles and volume handles, not a cross-filesystem guarantee that a
+  directory-handle flush persists rename/create metadata. `MOVEFILE_WRITE_THROUGH`
+  is not treated as a general handle-relative rename guarantee. Therefore the
+  test suite includes process interruption and recovery, but has only been run
+  on Linux so far. It does not verify Windows recovery after power loss,
+  controller caches, network filesystems or all third-party filesystem
+  drivers. This durability limitation blocks production integration until a
+  safe, tested recovery protocol or supported durability guarantee is
+  established.
+* `NtCreateFile` is a native API documented by Microsoft with a
+  `RootDirectory`-relative name, but it is not a high-level Win32 file API.
+  Its declarations/behavior and filesystem support must be verified on the
+  hosted Windows runner; unsupported calls fail rather than falling back to
+  an unsafe path-based write. Cross-volume moves are refused by the underlying
+  rename operation; there is no copy/delete fallback.
+
+The new disposable tests cover existing-name collisions, exclusive creation,
+source identity/content changes, reparse points, parent-directory
+substitution, interrupted index swaps (including child-process termination),
+failed index installation, partial journal tails, external index changes and
+preservation of recovery data. A focused test step now runs before dependency
+installation in the CI matrix, including `windows-latest`. Linux validation
+reported 16 proof-of-concept tests and 37 existing folder-card inspection/write
+tests passing. This is not Windows verification. The hosted workflow must
+complete successfully before any Windows claim or phase-3 integration.
+
+No memory-card UI actions were exposed, and existing Linux folder-card code
+was not redirected through the proof-of-concept backend. Actual Qt actions,
+PCSX2 runtime interoperability, power-loss durability, folder-card deletion or
+restoration on Windows, and broad regression remain unverified. The existing
+guarded Linux implementation and PS2 Texture Database integration are
+preserved.
+
+The remaining roadmap is unchanged: native folder-card create/import/copy/
+move/delete/restore/backup and image/folder conversions; PS1 cards and save
+formats; MAX export and PSV/PWS; card resizing, migration, merging and
+archives; PCSX2 assignments and Game Library save integration; persistent
+texture metadata imports; entity-grouped and bulk conflict decisions;
+large-catalog pagination and performance; automatic LOD relationships;
+Settings, Recovery Center and final UI improvements; Windows packaging and
+PCSX2 runtime acceptance.
+
+Windows API references:
+
+* [SetFileInformationByHandle](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle)
+* [FILE_RENAME_INFO](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info)
+* [NtCreateFile (Win32)](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntcreatefile)
+* [CreateFile sharing and reparse-point behavior](https://learn.microsoft.com/en-us/windows/win32/fileio/creating-and-opening-files)
+* [GetFileInformationByHandleEx](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfileinformationbyhandleex)
+* [FlushFileBuffers](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers)
+* [MoveFileEx](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexa)
+* [ReplaceFile](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilea)

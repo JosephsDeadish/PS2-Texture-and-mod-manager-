@@ -1,6 +1,9 @@
 import hashlib
+import multiprocessing
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -17,6 +20,27 @@ class SimulatedInterruption(BaseException):
     pass
 
 
+def _terminate_after_first_index_move(card_directory, recovery_directory):
+    transaction = FolderCardIndexTransaction(card_directory, recovery_directory)
+    move = transaction.backend.move_noreplace
+    calls = 0
+
+    def move_then_terminate(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        result = move(*args, **kwargs)
+        if calls == 1:
+            os._exit(87)
+        return result
+
+    transaction.backend.move_noreplace = move_then_terminate
+    transaction.replace_index(b"replacement")
+
+
+@unittest.skipUnless(
+    os.name == "nt" or sys.platform.startswith("linux"),
+    "The proof-of-concept backend supports Linux and Windows only.",
+)
 class FolderCardFilesystemTransactionTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(
@@ -163,6 +187,44 @@ class FolderCardFilesystemTransactionTests(unittest.TestCase):
         self.assertEqual(self.transaction.recover(), "rolled back")
         self.assertEqual(self.index.read_bytes(), self.original)
 
+    def test_process_termination_after_displacement_recovers(self):
+        process = multiprocessing.get_context("spawn").Process(
+            target=_terminate_after_first_index_move,
+            args=(str(self.card), str(self.recovery)),
+        )
+        process.start()
+        process.join(20)
+        if process.is_alive():
+            process.terminate()
+            process.join(5)
+            self.fail("Interrupted transaction child did not terminate.")
+        self.assertEqual(process.exitcode, 87)
+        self.assertFalse(self.index.exists())
+        self.assertEqual(self.transaction.recover(), "rolled back")
+        self.assertEqual(self.index.read_bytes(), self.original)
+
+    def test_recovery_rejects_substituted_card_directory(self):
+        process = multiprocessing.get_context("spawn").Process(
+            target=_terminate_after_first_index_move,
+            args=(str(self.card), str(self.recovery)),
+        )
+        process.start()
+        process.join(20)
+        if process.is_alive():
+            process.terminate()
+            process.join(5)
+            self.fail("Interrupted transaction child did not terminate.")
+        self.assertEqual(process.exitcode, 87)
+        displaced_card = self.root / "card-original"
+        self.card.rename(displaced_card)
+        self.card.mkdir()
+        with self.assertRaisesRegex(FolderCardTransactionError, "directory identity changed"):
+            self.transaction.recover()
+        self.assertFalse((self.card / "_pcsx2_index").exists())
+        self.assertEqual(
+            next(self.recovery.glob("index-displaced-*")).read_bytes(), self.original
+        )
+
     def test_failed_index_install_preserves_original_and_staged_replacement(self):
         with self.assertRaisesRegex(FolderCardTransactionError, "Injected"):
             self.transaction.replace_index(self.replacement, fail_install=True)
@@ -171,6 +233,23 @@ class FolderCardFilesystemTransactionTests(unittest.TestCase):
         self.assertEqual(self.index.read_bytes(), self.original)
         staged = next(self.recovery.glob("index-staged-*"))
         self.assertEqual(staged.read_bytes(), self.replacement)
+
+    def test_failed_no_replace_index_move_recovers_original(self):
+        move = self.transaction.backend.move_noreplace
+
+        def fail_staged_install(source, destination, name, *args, **kwargs):
+            if Path(source).name.startswith("index-staged-") and name == "_pcsx2_index":
+                raise OSError("injected no-replace index move failure")
+            return move(source, destination, name, *args, **kwargs)
+
+        with mock.patch.object(
+            self.transaction.backend, "move_noreplace", side_effect=fail_staged_install
+        ):
+            with self.assertRaisesRegex(OSError, "injected no-replace"):
+                self.transaction.replace_index(self.replacement)
+        self.assertFalse(self.index.exists())
+        self.assertEqual(self.transaction.recover(), "rolled back")
+        self.assertEqual(self.index.read_bytes(), self.original)
 
     def test_interruption_after_install_can_be_rolled_back(self):
         append = self.transaction._append
@@ -210,10 +289,19 @@ class FolderCardFilesystemTransactionTests(unittest.TestCase):
 
     def test_linked_card_directory_is_rejected(self):
         link = self.root / "card-link"
-        try:
-            link.symlink_to(self.card, target_is_directory=True)
-        except (OSError, NotImplementedError):
-            self.skipTest("Creating a symlink is not permitted on this runner.")
+        if os.name == "nt":
+            result = subprocess.run(
+                ["cmd.exe", "/c", "mklink", "/J", str(link), str(self.card)],
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode:
+                self.skipTest("Creating a junction is not permitted on this runner.")
+        else:
+            try:
+                link.symlink_to(self.card, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("Creating a symlink is not permitted on this runner.")
         backend = self._backend()
         with self.assertRaises(OSError):
             backend.open_directory(link)

@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import stat
+import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,10 +57,6 @@ class _LinuxHandle:
 
     def __exit__(self, *_exc):
         self.close()
-
-
-def _handle_value(handle):
-    return handle.value
 
 
 class _LinuxBackend:
@@ -163,12 +160,47 @@ class _LinuxBackend:
                 ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint
             ]
             renameat2.restype = ctypes.c_int
-            if renameat2(
-                source_directory.value, os.fsencode(source.name),
-                destination_directory.value, os.fsencode(destination_name), 1,
-            ):
-                error = ctypes.get_errno()
-                raise OSError(error, os.strerror(error), str(source))
+            def rename_noreplace(source_dir, source_name, destination_dir, destination_name):
+                if renameat2(
+                    source_dir, os.fsencode(source_name),
+                    destination_dir, os.fsencode(destination_name), 1,
+                ):
+                    error = ctypes.get_errno()
+                    raise OSError(error, os.strerror(error), source_name)
+
+            rename_noreplace(
+                source_directory.value, source.name,
+                destination_directory.value, destination_name,
+            )
+            moved = os.stat(
+                destination_name, dir_fd=destination_directory.value, follow_symlinks=False
+            )
+            moved_identity = moved.st_dev, moved.st_ino
+            valid = moved_identity == identity and (
+                stat.S_ISDIR(moved.st_mode) if stat.S_ISDIR(source_info.st_mode)
+                else stat.S_ISREG(moved.st_mode)
+            )
+            if valid and expected_sha256 is not None:
+                moved_fd = self._open_child(
+                    destination_directory.value, destination_name, os.O_RDONLY
+                )
+                try:
+                    valid = _sha256_fd(moved_fd) == expected_sha256
+                finally:
+                    os.close(moved_fd)
+            if not valid:
+                try:
+                    rename_noreplace(
+                        destination_directory.value, destination_name,
+                        source_directory.value, source.name,
+                    )
+                except OSError as rollback_error:
+                    raise FolderCardTransactionError(
+                        "Source changed during move; unexpected entry retained in recovery."
+                    ) from rollback_error
+                raise FolderCardTransactionError(
+                    "Source changed during move; the entry was returned without replacement."
+                )
             return identity
         finally:
             source_directory.close()
@@ -194,7 +226,9 @@ class _WindowsBackend:
         )
         try:
             identity, attributes = _windows.identity(handle)
-            if not attributes & _windows.FILE_ATTRIBUTE_DIRECTORY:
+            if not attributes & _windows.FILE_ATTRIBUTE_DIRECTORY or (
+                attributes & _windows.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
                 raise FolderCardTransactionError("Transaction parent is not a directory.")
             return _WindowsHandle(handle, identity, Path(path))
         except BaseException:
@@ -521,6 +555,16 @@ def _validate_name(name):
         or "/" in name or "\\" in name or "\x00" in name or ":" in name
     ):
         raise FolderCardTransactionError("Transaction entry name must be one plain component.")
+    if os.name == "nt" and (
+        any(char in name for char in '<>"|?*')
+        or name.endswith((".", " "))
+        or name.split(".", 1)[0].upper() in {
+            "CON", "PRN", "AUX", "NUL",
+            *(f"COM{number}" for number in range(1, 10)),
+            *(f"LPT{number}" for number in range(1, 10)),
+        }
+    ):
+        raise FolderCardTransactionError("Transaction entry name is not a safe Windows name.")
 
 
 def _write_all(descriptor, data):
@@ -548,11 +592,20 @@ class FolderCardIndexTransaction:
     def __init__(self, card_directory, recovery_directory):
         self.card_path = Path(card_directory)
         self.recovery_path = Path(recovery_directory)
-        self.backend = _LinuxBackend() if os.name == "posix" else _WindowsBackend()
+        if os.name == "nt":
+            self.backend = _WindowsBackend()
+        elif sys.platform.startswith("linux"):
+            self.backend = _LinuxBackend()
+        else:
+            raise FolderCardTransactionError("No verified folder-card transaction backend exists.")
 
     @staticmethod
     def _digest(data):
         return hashlib.sha256(data).hexdigest()
+
+    @staticmethod
+    def _identity_record(identity):
+        return [item.hex() if isinstance(item, bytes) else int(item) for item in identity]
 
     def _append(self, recovery, event):
         self.backend.append_record(
@@ -565,6 +618,12 @@ class FolderCardIndexTransaction:
         with _backend_lock:
             with self.backend.open_directory(self.card_path) as card, \
                     self.backend.open_directory(self.recovery_path) as recovery:
+                card_identity = self.backend.identity(card)
+                recovery_identity = self.backend.identity(recovery)
+                if card_identity[0] != recovery_identity[0]:
+                    raise FolderCardTransactionError(
+                        "Card and recovery directory must be on the same filesystem."
+                    )
                 original = self.backend.read_file(card, "_pcsx2_index")
                 original_hash = self._digest(original)
                 replacement_hash = self._digest(replacement)
@@ -576,6 +635,8 @@ class FolderCardIndexTransaction:
                     "staged": staged, "displaced": displaced,
                     "original_sha256": original_hash,
                     "replacement_sha256": replacement_hash,
+                    "card_identity": self._identity_record(card_identity),
+                    "recovery_identity": self._identity_record(recovery_identity),
                 }
                 self.backend.create_exclusive(recovery, "transaction.jsonl", b"")
                 self.backend.flush_directory(recovery)
@@ -623,16 +684,77 @@ class FolderCardIndexTransaction:
                 required = {
                     "version", "status", "staged", "displaced",
                     "original_sha256", "replacement_sha256",
+                    "card_identity", "recovery_identity",
                 }
                 if initial.get("version") != 1 or set(initial) != required:
                     raise FolderCardTransactionError("Transaction journal is invalid.")
+                if (
+                    initial["card_identity"] != self._identity_record(
+                        self.backend.identity(card)
+                    )
+                    or initial["recovery_identity"] != self._identity_record(
+                        self.backend.identity(recovery)
+                    )
+                ):
+                    raise FolderCardTransactionError(
+                        "Card or recovery directory identity changed; recovery was refused."
+                    )
                 staged, displaced = initial["staged"], initial["displaced"]
                 _validate_name(staged)
                 _validate_name(displaced)
+                if (
+                    initial.get("status") != "prepared"
+                    or not staged.startswith("index-staged-")
+                    or not displaced.startswith("index-displaced-")
+                    or staged.removeprefix("index-staged-")
+                    != displaced.removeprefix("index-displaced-")
+                    or len(staged.removeprefix("index-staged-")) != 24
+                    or any(
+                        char not in "0123456789abcdef"
+                        for char in staged.removeprefix("index-staged-")
+                    )
+                ):
+                    raise FolderCardTransactionError("Transaction journal names are invalid.")
                 old_hash = initial["original_sha256"]
                 new_hash = initial["replacement_sha256"]
+                for digest in (old_hash, new_hash):
+                    if (
+                        not isinstance(digest, str) or len(digest) != 64
+                        or any(char not in "0123456789abcdef" for char in digest)
+                    ):
+                        raise FolderCardTransactionError("Transaction journal digest is invalid.")
+                status = "prepared"
+                for record in records[1:]:
+                    if set(record) != {"status"} or record["status"] not in {
+                        "displaced", "installed", "completed", "rolled_back"
+                    }:
+                        raise FolderCardTransactionError("Transaction journal transition is invalid.")
+                    next_status = record["status"]
+                    permitted = {
+                        "prepared": {"displaced"},
+                        "displaced": {"installed", "rolled_back"},
+                        "installed": {"completed", "rolled_back"},
+                        "completed": set(),
+                        "rolled_back": set(),
+                    }
+                    if next_status not in permitted[status]:
+                        raise FolderCardTransactionError(
+                            "Transaction journal transitions are invalid."
+                        )
+                    status = next_status
                 if records[-1].get("status") == "completed":
                     return "already completed"
+                if records[-1].get("status") == "rolled_back":
+                    rolled_back_index = self._maybe_read(card, "_pcsx2_index")
+                    if (
+                        rolled_back_index is not None
+                        and self._digest(rolled_back_index) == old_hash
+                        and self._maybe_read(recovery, displaced) is None
+                    ):
+                        return "already rolled back"
+                    raise FolderCardTransactionError(
+                        "Rolled-back journal no longer matches the installed index."
+                    )
                 current = self._maybe_read(card, "_pcsx2_index")
                 old_copy = self._maybe_read(recovery, displaced)
                 new_copy = self._maybe_read(recovery, staged)
@@ -667,7 +789,7 @@ class FolderCardIndexTransaction:
                     return "rolled back"
 
     def _file_identity(self, directory, name):
-        if os.name == "posix":
+        if sys.platform.startswith("linux"):
             info = os.stat(name, dir_fd=directory.value, follow_symlinks=False)
             if not stat.S_ISREG(info.st_mode):
                 raise FolderCardTransactionError("Transaction entry is not a regular file.")
@@ -698,4 +820,8 @@ class FolderCardIndexTransaction:
 
 
 def folder_card_backend_name():
-    return "linux-renameat2" if os.name == "posix" else "windows-handle-relative"
+    if os.name == "nt":
+        return "windows-handle-relative"
+    if sys.platform.startswith("linux"):
+        return "linux-renameat2"
+    return "unsupported"

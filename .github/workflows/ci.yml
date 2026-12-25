@@ -65,6 +65,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
+      - name: Run focused folder-card filesystem transaction tests
+        if: runner.os != 'macOS'
+        run: python -m unittest tests.test_folder_card_fs_transaction -v
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
