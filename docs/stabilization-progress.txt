@@ -2433,3 +2433,18 @@ metadata-aware texture identification and intelligent conflict management;
 final visual polish; live artwork/source checks; Windows and emulator
 acceptance; and release preparation. Earlier progress notes describe their
 own checkpoints and are not rewritten as evidence for this phase.
+
+Focused regression results for this checkpoint: Discover workspace 5 tests
+(1 screenshot test skipped when no output directory was configured; the
+screenshot case was also run separately and passed); installation policy and
+multipart Qt tests 4 passed; Browse persistence 55 passed; navigation/download
+history UI 11 passed; queue/install/installed-discovery regression group 63
+passed; Recovery Center 16 passed in isolation. Full unittest discovery was
+attempted but did not complete: 4,419 tests reported `ok` and 10 skips before
+the Python process exited with segmentation fault while running
+`test_recovery_center.RecoveryCenterQtTests.test_busy_rollback_prevents_closing_until_worker_finishes`.
+No assertion failure was reported before the crash; the same Recovery Center
+module passes in isolation. Do not treat this as a full-suite pass; the
+shared-process Qt crash remains unexplained and full-suite completion is
+outstanding. CodeQL reported zero Python/actions alerts, and the changed text
+and screenshot files had no detected secrets.
