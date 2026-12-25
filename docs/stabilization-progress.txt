@@ -2326,7 +2326,9 @@ malformed archives, and rejection of multipart installation. The Qt test
 automated the review dialog and used a test database; it was not the full
 Game Library-to-uninstall acceptance workflow or a separate-process restart.
 The full regression suite passed 4,767 tests, 5 skipped, and 9,751 subtests;
-two expected duplicate-ZIP-entry warnings were reported.
+two expected duplicate-ZIP-entry warnings were reported. Secret scanning found
+no secrets, and a fresh CodeQL check on this checkpoint reported no alerts for
+Python or Actions.
 
 Inspected local-HTTP paused queue screenshot (default Qt theme, no mod
 database, so installation status is unknown):
