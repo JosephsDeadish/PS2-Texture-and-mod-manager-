@@ -1244,9 +1244,29 @@ def _win_preview_restore(backup, *, progress=None, cancel=None):
     return snapshot
 
 
-def _win_robocopy(source, destination, *, progress=None, cancel=None, total=0):
+def _win_robocopy(
+    source, destination, *, progress=None, cancel=None, total=0,
+    destination_identity=None,
+):
     if os.path.lexists(destination):
-        raise FolderCardBackupError(f"Staging card path already exists: {destination}")
+        if destination_identity is None:
+            raise FolderCardBackupError(f"Staging card path already exists: {destination}")
+        info = os.stat(destination, follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & _WIN_FILE_ATTRIBUTE_REPARSE_POINT
+            or _win_identity(destination) != destination_identity
+        ):
+            raise FolderCardBackupError(
+                f"Staging card directory identity changed: {destination}"
+            )
+        with os.scandir(destination) as entries:
+            if next(entries, None) is not None:
+                raise FolderCardBackupError(
+                    f"Staging card directory is not empty: {destination}"
+                )
+    elif destination_identity is not None:
+        raise FolderCardBackupError(f"Staging card directory disappeared: {destination}")
     system_root = os.environ.get("SystemRoot")
     if not system_root:
         raise FolderCardBackupError("Windows SystemRoot is unavailable; safe copy cannot start.")
@@ -1287,6 +1307,13 @@ def _win_robocopy(source, destination, *, progress=None, cancel=None, total=0):
         raise FolderCardBackupError(
             f"Robocopy failed with exit code {process.returncode}; "
             f"staging was retained at {destination.parent}."
+        )
+    if (
+        destination_identity is not None
+        and _win_identity(destination) != destination_identity
+    ):
+        raise FolderCardBackupError(
+            f"Staging card directory identity changed during copy: {destination}"
         )
     _notify(progress, total, total, "Verified copy staged")
 
@@ -1348,10 +1375,20 @@ def _win_backup_folder_card(source, destination, *, expected_snapshot, progress,
         parent_path, final_path.name
     )
     published = False
+    stage_handle = None
+    card_handle = None
     try:
+        stage_handle = backend.open_directory(stage_path)
+        if backend.identity(stage_handle) != stage_identity:
+            raise FolderCardBackupError("Backup staging identity changed before copy.")
+        card_handle = backend.create_directory_exclusive(stage_handle, _CARD_NAME)
+        card_identity = backend.identity(card_handle)
         _win_robocopy(
-            source_path, stage_path / _CARD_NAME,
-            progress=progress, cancel=cancel, total=total,
+            source_path, stage_path / _CARD_NAME, progress=progress, cancel=cancel,
+            total=total,
+            destination_identity=(
+                card_identity[0], int.from_bytes(card_identity[1], "big")
+            ),
         )
         current_source, source_bytes = _win_walk(source_path, cancel=cancel)
         current_data, current_total = _win_manifest(current_source)
@@ -1388,6 +1425,10 @@ def _win_backup_folder_card(source, destination, *, expected_snapshot, progress,
             stage_path = final_path
             published = True
 
+        card_handle.close()
+        card_handle = None
+        stage_handle.close()
+        stage_handle = None
         _win_publish(
             stage_path, final_path, backend, parent_handle,
             parent_identity, stage_identity, cancel=cancel,
@@ -1419,6 +1460,10 @@ def _win_backup_folder_card(source, destination, *, expected_snapshot, progress,
         )
         raise FolderCardBackupError(f"Folder-card backup failed: {exc}. {location}") from exc
     finally:
+        if card_handle is not None:
+            card_handle.close()
+        if stage_handle is not None:
+            stage_handle.close()
         parent_handle.close()
 
 
@@ -1444,13 +1489,20 @@ def _win_restore_folder_card(backup, destination, *, expected_snapshot, progress
         parent_path, final_path.name
     )
     published = False
+    stage_handle = None
     try:
+        stage_handle = backend.open_directory(stage_path)
+        if backend.identity(stage_handle) != stage_identity:
+            raise FolderCardBackupError("Restore staging identity changed before copy.")
         _win_robocopy(
-            bundle_path / _CARD_NAME, stage_path / _CARD_NAME,
-            progress=progress, cancel=cancel, total=total,
+            bundle_path / _CARD_NAME, stage_path, progress=progress, cancel=cancel,
+            total=total,
+            destination_identity=(
+                stage_identity[0], int.from_bytes(stage_identity[1], "big")
+            ),
         )
         restored_records, restored_bytes = _win_walk(
-            stage_path / _CARD_NAME, cancel=cancel
+            stage_path, cancel=cancel
         )
         if (_win_manifest(restored_records)[0] != expected_manifest
                 or restored_bytes != total):
@@ -1467,6 +1519,8 @@ def _win_restore_folder_card(backup, destination, *, expected_snapshot, progress
             stage_path = final_path
             published = True
 
+        stage_handle.close()
+        stage_handle = None
         _win_publish(
             stage_path, final_path, backend, parent_handle,
             parent_identity, stage_identity, cancel=cancel,
@@ -1497,6 +1551,8 @@ def _win_restore_folder_card(backup, destination, *, expected_snapshot, progress
         )
         raise FolderCardBackupError(f"Folder-card restore failed: {exc}. {location}") from exc
     finally:
+        if stage_handle is not None:
+            stage_handle.close()
         parent_handle.close()
 
 

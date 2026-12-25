@@ -1,0 +1,21 @@
+{
+  "format": "ps2mm-extracted-save",
+  "version": 1,
+  "save_directory": "BESLES-RESTORE01",
+  "attributes": 0,
+  "mode": 33831,
+  "created_at": "2026-12-25T18:34:06+00:00",
+  "modified_at": "2026-12-25T18:34:06+00:00",
+  "directories": [],
+  "files": [
+    {
+      "path": "DATA",
+      "size_bytes": 22,
+      "attributes": 0,
+      "mode": 33943,
+      "created_at": "2026-12-25T18:34:06+00:00",
+      "modified_at": "2026-12-25T18:34:06+00:00",
+      "sha256": "63e9af05c6a5c2dc9470fac27fdd1894858e5f4725ea9a6580b8a29b2b4a58e2"
+    }
+  ]
+}
