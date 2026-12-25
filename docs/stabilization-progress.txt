@@ -3809,6 +3809,10 @@ in 0.148 seconds. The coupled memory-card fixture group passed 85 tests, and
 the final representative shard passed 1,294 tests. Python syntax, workflow
 YAML parsing, secret scanning and exactly-once shard assignment passed. Hosted
 Windows/Linux workflow validation and post-commit CodeQL remain outstanding.
+The push-triggered run 51819677751 failed before creating jobs: GitHub rejected
+`matrix.shard` in a job-level `if` condition. The workflow now uses valid
+step-level conditions so focused dispatches prepare only shard 0. No tests ran
+in that failed workflow; hosted rerun remains outstanding.
 
 The complete roadmap above remains open, including save import/export/copy/
 move and batch operations, folder/image conversion, PS1/MAX/PSV/PWS and other
