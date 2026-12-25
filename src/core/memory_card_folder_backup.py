@@ -14,18 +14,24 @@ coordinated edits to both payload and manifest are not detectable.
 from __future__ import annotations
 
 import base64
+import ctypes
 import hashlib
 import json
 import os
 import secrets
 import stat
+import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from .folder_card_fs_transaction import (
     FolderCardTransactionError,
     _LinuxBackend,
+    _WindowsBackend,
+    _validate_name,
+    _windows,
     folder_card_write_support,
 )
 
@@ -758,6 +764,620 @@ def _validate_destination(source_resolved, destination_path):
     return parent_resolved, final_path
 
 
+_WIN_READ_CONTROL = 0x00020000
+_WIN_WRITE_DAC = 0x00040000
+_WIN_DACL_SECURITY_INFORMATION = 0x00000004
+_WIN_FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+_WIN_BACKUP_API = None
+
+
+def _win_identity(path):
+    volume, file_id = _windows.path_identity(path)
+    return volume, int.from_bytes(file_id, "big")
+
+
+def _win_open(path, *, directory=False, access=None):
+    flags = _windows.FILE_FLAG_OPEN_REPARSE_POINT
+    if directory:
+        flags |= _windows.FILE_FLAG_BACKUP_SEMANTICS
+    handle = _windows.open_path(
+        path,
+        access=access or (_windows.GENERIC_READ | _WIN_READ_CONTROL
+                          | _windows.FILE_READ_ATTRIBUTES),
+        share=_windows.FILE_SHARE_READ,
+        flags=flags,
+    )
+    try:
+        identity, attributes = _windows.identity(handle)
+        if attributes & _WIN_FILE_ATTRIBUTE_REPARSE_POINT:
+            raise FolderCardBackupError(
+                f"Reparse points are not supported: {path}"
+            )
+        if bool(attributes & _windows.FILE_ATTRIBUTE_DIRECTORY) != directory:
+            raise FolderCardBackupError(f"Unexpected file type: {path}")
+        return handle, identity, attributes
+    except BaseException:
+        _windows.kernel32.CloseHandle(handle)
+        raise
+
+
+def _win_read_hash(handle):
+    digest = hashlib.sha256()
+    total = 0
+    while True:
+        buffer = ctypes.create_string_buffer(_CHUNK_SIZE)
+        count = ctypes.c_uint32()
+        if not _windows.kernel32.ReadFile(
+            handle, buffer, len(buffer), ctypes.byref(count), None
+        ):
+            _windows._raise_last_error()
+        if not count.value:
+            break
+        digest.update(buffer.raw[:count.value])
+        total += count.value
+    return digest.hexdigest(), total
+
+
+def _win_backup_api():
+    global _WIN_BACKUP_API
+    if _WIN_BACKUP_API is None:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        backup_read = kernel32.BackupRead
+        backup_read.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32), ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        backup_read.restype = ctypes.c_int
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        get_security_info = advapi32.GetSecurityInfo
+        get_security_info.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+        ]
+        get_security_info.restype = ctypes.c_uint32
+        get_security_descriptor_length = advapi32.GetSecurityDescriptorLength
+        get_security_descriptor_length.argtypes = [ctypes.c_void_p]
+        get_security_descriptor_length.restype = ctypes.c_uint32
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+        _WIN_BACKUP_API = (
+            kernel32, backup_read, get_security_info,
+            get_security_descriptor_length,
+        )
+    return _WIN_BACKUP_API
+
+
+def _win_stream_digest(path, *, directory):
+    handle, _identity, _attributes = _win_open(path, directory=directory)
+    try:
+        _kernel32, backup_read, _get_security_info, _get_length = _win_backup_api()
+        context = ctypes.c_void_p()
+        digest = hashlib.sha256()
+        try:
+            while True:
+                buffer = ctypes.create_string_buffer(_CHUNK_SIZE)
+                count = ctypes.c_uint32()
+                if not backup_read(
+                    handle, buffer, len(buffer), ctypes.byref(count),
+                    False, False, ctypes.byref(context),
+                ):
+                    _windows._raise_last_error()
+                if not count.value:
+                    break
+                digest.update(buffer.raw[:count.value])
+        finally:
+            count = ctypes.c_uint32()
+            if context.value:
+                backup_read(
+                    handle, None, 0, ctypes.byref(count),
+                    True, False, ctypes.byref(context),
+                )
+        return digest.hexdigest()
+    finally:
+        _windows.kernel32.CloseHandle(handle)
+
+
+def _win_dacl_digest(path, *, directory):
+    handle, _identity, _attributes = _win_open(path, directory=directory)
+    try:
+        kernel32, _backup_read, get_security_info, get_length = _win_backup_api()
+        descriptor = ctypes.c_void_p()
+        status = get_security_info(
+            handle, 1, _WIN_DACL_SECURITY_INFORMATION,
+            None, None, None, None, ctypes.byref(descriptor),
+        )
+        if status:
+            raise OSError(status, "Could not read the NTFS DACL.")
+        try:
+            length = get_length(descriptor)
+            if not length or length > _MAX_MANIFEST_BYTES:
+                raise FolderCardBackupError("The NTFS DACL has an unsafe descriptor size.")
+            data = ctypes.string_at(descriptor, length)
+            return hashlib.sha256(data).hexdigest()
+        finally:
+            kernel32.LocalFree(descriptor)
+    finally:
+        _windows.kernel32.CloseHandle(handle)
+
+
+def _win_stat_identity(info):
+    return (
+        info.st_dev, info.st_ino, info.st_mode, info.st_size,
+        info.st_mtime_ns, info.st_ctime_ns, info.st_nlink,
+    )
+
+
+def _win_read_small_file(path, limit):
+    handle, _identity, _attributes = _win_open(path, directory=False)
+    try:
+        data = bytearray()
+        while len(data) <= limit:
+            buffer = ctypes.create_string_buffer(min(_CHUNK_SIZE, limit + 1 - len(data)))
+            count = ctypes.c_uint32()
+            if not _windows.kernel32.ReadFile(
+                handle, buffer, len(buffer), ctypes.byref(count), None
+            ):
+                _windows._raise_last_error()
+            if not count.value:
+                break
+            data.extend(buffer.raw[:count.value])
+        if len(data) > limit:
+            raise FolderCardBackupError(f"File exceeds the safe limit: {path}")
+        return bytes(data)
+    finally:
+        _windows.kernel32.CloseHandle(handle)
+
+
+def _win_validate_card(path):
+    marker = Path(path) / "_pcsx2_superblock"
+    try:
+        marker_info = os.stat(marker, follow_symlinks=False)
+    except OSError as exc:
+        raise FolderCardBackupError(
+            "The source is not a recognized PCSX2 folder card."
+        ) from exc
+    if (not stat.S_ISREG(marker_info.st_mode)
+            or marker_info.st_nlink != 1
+            or getattr(marker_info, "st_file_attributes", 0)
+            & _WIN_FILE_ATTRIBUTE_REPARSE_POINT):
+        raise FolderCardBackupError("The PCSX2 superblock is not a plain file.")
+    data = _win_read_small_file(marker, 8192)
+    if not data:
+        names = sorted(entry.name for entry in os.scandir(path))
+        if names != ["_pcsx2_superblock"]:
+            raise FolderCardBackupError(
+                "Only PCSX2's marker-only empty folder is accepted as unformatted."
+            )
+        return
+    try:
+        from .memory_card_folder import _superblock_geometry
+
+        _superblock_geometry(data)
+    except Exception as exc:
+        raise FolderCardBackupError(
+            f"The source does not contain a valid PCSX2 folder-card superblock: {exc}"
+        ) from exc
+
+
+def _win_walk(path, *, cancel=None, progress=None, completed=0, total=0):
+    records = []
+    root_path = Path(path)
+
+    def visit(current, parts):
+        nonlocal completed
+        _cancelled(cancel)
+        try:
+            before = os.stat(current, follow_symlinks=False)
+        except OSError as exc:
+            raise FolderCardBackupError(f"Could not inspect source entry {current}: {exc}") from exc
+        is_directory = stat.S_ISDIR(before.st_mode)
+        if not (is_directory or stat.S_ISREG(before.st_mode)):
+            raise FolderCardBackupError(f"Unsupported source entry: {current}")
+        if (getattr(before, "st_file_attributes", 0) & _WIN_FILE_ATTRIBUTE_REPARSE_POINT):
+            raise FolderCardBackupError(f"Reparse points are not supported: {current}")
+        if not is_directory and before.st_nlink != 1:
+            raise FolderCardBackupError(f"Hard-linked files are not supported: {current}")
+        if parts:
+            try:
+                _validate_name(parts[-1])
+            except FolderCardTransactionError as exc:
+                raise FolderCardBackupError(
+                    f"Unsafe Windows filename is not supported: {current}"
+                ) from exc
+        if len(records) >= _MAX_ENTRIES or len(parts) > _MAX_DEPTH:
+            raise FolderCardBackupError("The folder-card tree exceeds a safe size limit.")
+        relative = _path_bytes(parts)
+        if len(relative) > _MAX_RELATIVE_PATH_BYTES:
+            raise FolderCardBackupError("A source path exceeds the safe manifest limit.")
+        handle, native_identity, attributes = _win_open(current, directory=is_directory)
+        try:
+            if is_directory:
+                content_digest = None
+                size = 0
+            else:
+                content_digest, size = _win_read_hash(handle)
+                if size != before.st_size:
+                    raise FolderCardBackupError(f"File size changed while hashing: {current}")
+            stream_digest = _win_stream_digest(current, directory=is_directory)
+            dacl_digest = _win_dacl_digest(current, directory=is_directory)
+        finally:
+            _windows.kernel32.CloseHandle(handle)
+        records.append({
+            "parts": parts,
+            "kind": "directory" if is_directory else "file",
+            "info": before,
+            "identity": native_identity,
+            "attributes": attributes,
+            "content_sha256": content_digest,
+            "stream_sha256": stream_digest,
+            "dacl_sha256": dacl_digest,
+        })
+        if not is_directory:
+            completed += size
+            _notify(progress, completed, total, os.fsdecode(relative))
+        else:
+            try:
+                with os.scandir(current) as entries:
+                    children = sorted(
+                        (entry.name for entry in entries), key=os.fsencode
+                    )
+            except OSError as exc:
+                raise FolderCardBackupError(
+                    f"Could not enumerate directory {current}: {exc}"
+                ) from exc
+            for name in children:
+                if name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
+                    raise FolderCardBackupError("The source contains an invalid path component.")
+                visit(current / name, parts + (name,))
+        after = os.stat(current, follow_symlinks=False)
+        if _win_stat_identity(before) != _win_stat_identity(after):
+            raise FolderCardBackupError(f"Source entry changed while being verified: {current}")
+        if _win_identity(current) != (
+            native_identity[0], int.from_bytes(native_identity[1], "big")
+        ):
+            raise FolderCardBackupError(f"Source path identity changed: {current}")
+
+    visit(root_path, ())
+    return records, completed
+
+
+def _win_manifest(records):
+    entries = []
+    total_bytes = 0
+    for record in records:
+        info = record["info"]
+        item = {
+            "path": _manifest_path(record["parts"]),
+            "type": record["kind"],
+            "mode": _mode(info),
+            "mtime_ns": info.st_mtime_ns,
+            "native_stream_sha256": record["stream_sha256"],
+            "dacl_sha256": record["dacl_sha256"],
+            "file_attributes": record["attributes"],
+        }
+        if record["kind"] == "file":
+            item["size"] = info.st_size
+            item["sha256"] = record["content_sha256"]
+            total_bytes += info.st_size
+        entries.append(item)
+    entries.sort(key=lambda item: base64.b64decode(item["path"]))
+    data = json.dumps(
+        {"format": "ps2-folder-card-backup", "version": 1, "entries": entries},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    ).encode("ascii")
+    if len(data) > _MAX_MANIFEST_BYTES:
+        raise FolderCardBackupError("The backup manifest exceeds the safe size limit.")
+    return data, total_bytes
+
+
+def _win_identity_fingerprint(records):
+    values = []
+    for record in records:
+        values.append({
+            "path": _manifest_path(record["parts"]),
+            "type": record["kind"],
+            "identity": list(_win_stat_identity(record["info"])),
+            "file_id": [
+                record["identity"][0], record["identity"][1].hex(),
+            ],
+            "native_stream_sha256": record["stream_sha256"],
+            "dacl_sha256": record["dacl_sha256"],
+        })
+    values.sort(key=lambda item: base64.b64decode(item["path"]))
+    payload = json.dumps(values, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _win_snapshot(path, kind, records, manifest_data, total_bytes, *,
+                  payload_path=None, manifest_path=None):
+    payload_identity = _win_identity(payload_path) if payload_path is not None else None
+    manifest_identity = None
+    if manifest_path is not None:
+        info = os.stat(manifest_path, follow_symlinks=False)
+        manifest_identity = _win_stat_identity(info)
+    return FolderCardBackupSnapshot(
+        source_path=str(path),
+        source_kind=kind,
+        root_identity=_win_identity(path),
+        payload_identity=payload_identity,
+        manifest_identity=manifest_identity,
+        manifest_sha256=hashlib.sha256(manifest_data).hexdigest(),
+        entry_identity_sha256=_win_identity_fingerprint(records),
+        entry_count=len(records),
+        total_bytes=total_bytes,
+    )
+
+
+def _win_preview_card(source, *, progress=None, cancel=None):
+    source_path = _check_plain_ancestors(source)
+    _check_backend(source_path, source_path.parent)
+    _win_validate_card(source_path)
+    records, completed = _win_walk(source_path, progress=progress, cancel=cancel)
+    data, total = _win_manifest(records)
+    if completed != total:
+        raise FolderCardBackupError("Source byte count changed during preview.")
+    return _win_snapshot(source_path, "folder-card", records, data, total)
+
+
+def _win_read_manifest(bundle_path):
+    manifest_path = bundle_path / _MANIFEST_NAME
+    try:
+        info = os.stat(manifest_path, follow_symlinks=False)
+    except OSError as exc:
+        raise FolderCardBackupError(f"Could not inspect backup manifest: {exc}") from exc
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, "st_file_attributes", 0) & _WIN_FILE_ATTRIBUTE_REPARSE_POINT):
+        raise FolderCardBackupError("The backup manifest is not a plain file.")
+    data = _win_read_small_file(manifest_path, _MAX_MANIFEST_BYTES)
+    if _win_stat_identity(os.stat(manifest_path, follow_symlinks=False)) != _win_stat_identity(info):
+        raise FolderCardBackupError("The backup manifest changed while being read.")
+    try:
+        manifest = json.loads(data.decode("ascii"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise FolderCardBackupError("The backup manifest is malformed.") from exc
+    if (not isinstance(manifest, dict)
+            or manifest.get("format") != "ps2-folder-card-backup"
+            or manifest.get("version") != 1):
+        raise FolderCardBackupError("The backup manifest format is unsupported.")
+    return data, _win_stat_identity(info)
+
+
+def _win_preview_restore(backup, *, progress=None, cancel=None):
+    bundle_path = _check_plain_ancestors(backup)
+    _check_backend(bundle_path, bundle_path.parent)
+    card_path = bundle_path / _CARD_NAME
+    try:
+        with os.scandir(bundle_path) as entries:
+            names = sorted(entry.name for entry in entries)
+    except OSError as exc:
+        raise FolderCardBackupError(f"Could not enumerate the backup bundle: {exc}") from exc
+    if names != [_CARD_NAME, _MANIFEST_NAME]:
+        raise FolderCardBackupError("The backup bundle has unexpected or missing entries.")
+    data, manifest_identity = _win_read_manifest(bundle_path)
+    _win_validate_card(card_path)
+    records, completed = _win_walk(card_path, progress=progress, cancel=cancel)
+    actual, total = _win_manifest(records)
+    if actual != data or completed != total:
+        raise FolderCardBackupError(
+            "The backup payload does not match its native metadata manifest."
+        )
+    snapshot = _win_snapshot(
+        bundle_path, "backup-bundle", records, data, total,
+        payload_path=card_path, manifest_path=bundle_path / _MANIFEST_NAME,
+    )
+    if snapshot.manifest_identity != manifest_identity:
+        raise FolderCardBackupError("The backup manifest identity changed during preview.")
+    return snapshot
+
+
+def _win_robocopy(source, destination, *, progress=None, cancel=None, total=0):
+    if os.path.lexists(destination):
+        raise FolderCardBackupError(f"Staging card path already exists: {destination}")
+    command = [
+        "robocopy", os.fspath(source), os.fspath(destination),
+        "/E", "/COPY:DATS", "/DCOPY:DATS", "/XJ", "/SL", "/R:0", "/W:0",
+        "/NFL", "/NDL", "/NJH", "/NJS", "/NP",
+    ]
+    try:
+        process = subprocess.Popen(
+            command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        raise FolderCardBackupError(f"Could not start Windows Robocopy: {exc}") from exc
+    while process.poll() is None:
+        if cancel is not None and cancel():
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            raise FolderCardBackupCancelled(
+                f"Folder-card operation cancelled; staging was retained at {destination.parent}."
+            )
+        time.sleep(0.05)
+    if process.returncode >= 8:
+        raise FolderCardBackupError(
+            f"Robocopy failed with exit code {process.returncode}; "
+            f"staging was retained at {destination.parent}."
+        )
+    _notify(progress, total, total, "Verified copy staged")
+
+
+def _win_stage(parent, destination_name):
+    backend = _WindowsBackend()
+    parent_handle = backend.open_directory(parent)
+    try:
+        parent_identity = backend.identity(parent_handle)
+        name = f".{destination_name}.staging-{secrets.token_hex(12)}"
+        stage_handle = backend.create_directory_exclusive(parent_handle, name)
+        stage_identity = backend.identity(stage_handle)
+        stage_handle.close()
+        return backend, parent_handle, parent_identity, parent / name, stage_identity
+    except BaseException:
+        parent_handle.close()
+        raise
+
+
+def _win_publish(stage_path, final_path, backend, parent_handle,
+                 parent_identity, stage_identity, *, cancel=None):
+    if backend.identity(parent_handle) != parent_identity:
+        raise FolderCardBackupError("Destination parent changed before publication.")
+    if _win_identity(final_path.parent) != (
+        parent_identity[0], int.from_bytes(parent_identity[1], "big")
+    ):
+        raise FolderCardBackupError("Destination parent path identity changed.")
+    _cancelled(cancel)
+    backend.move_noreplace(
+        stage_path, parent_handle, final_path.name, stage_identity
+    )
+    if not backend.flush_directory(parent_handle):
+        raise FolderCardBackupError(
+            f"Output may be published but Windows directory durability is uncertain: {final_path}"
+        )
+
+
+def _win_backup_folder_card(source, destination, *, expected_snapshot, progress, cancel):
+    source_path = _check_plain_ancestors(source)
+    destination_path = Path(destination)
+    parent_path, final_path = _validate_destination(source_path, destination_path)
+    _check_backend(source_path, parent_path)
+    snapshot = _win_preview_card(source_path, cancel=cancel)
+    if snapshot != expected_snapshot:
+        raise FolderCardBackupError(
+            "Folder card changed since preview; review it again before backup."
+        )
+    source_records, completed = _win_walk(source_path, cancel=cancel)
+    manifest_data, total = _win_manifest(source_records)
+    if completed != total or hashlib.sha256(manifest_data).hexdigest() != snapshot.manifest_sha256:
+        raise FolderCardBackupError("Folder card changed before staging began.")
+
+    backend, parent_handle, parent_identity, stage_path, stage_identity = _win_stage(
+        parent_path, final_path.name
+    )
+    published = False
+    try:
+        _win_robocopy(
+            source_path, stage_path / _CARD_NAME,
+            progress=progress, cancel=cancel, total=total,
+        )
+        current_source, source_bytes = _win_walk(source_path, cancel=cancel)
+        if _win_manifest(current_source)[0] != manifest_data or source_bytes != total:
+            raise FolderCardBackupError(
+                f"Source changed during backup; staging was retained at {stage_path}."
+            )
+        copied_records, copied_bytes = _win_walk(
+            stage_path / _CARD_NAME, cancel=cancel
+        )
+        if _win_manifest(copied_records)[0] != manifest_data or copied_bytes != total:
+            raise FolderCardBackupError(
+                f"Staged backup failed NTFS metadata or content verification: {stage_path}"
+            )
+        manifest_path = stage_path / _MANIFEST_NAME
+        with open(manifest_path, "xb") as stream:
+            stream.write(manifest_data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if _win_identity(stage_path) != (
+            stage_identity[0], int.from_bytes(stage_identity[1], "big")
+        ):
+            raise FolderCardBackupError("Backup staging identity changed before publication.")
+        _cancelled(cancel)
+        _win_publish(
+            stage_path, final_path, backend, parent_handle,
+            parent_identity, stage_identity, cancel=cancel,
+        )
+        published = True
+        verified = _win_preview_restore(final_path, cancel=cancel)
+        if verified.manifest_sha256 != snapshot.manifest_sha256:
+            raise FolderCardBackupError(
+                f"Published backup is uncertain; preserve it for review: {final_path}"
+            )
+        return FolderCardBackupResult(
+            bundle_path=str(final_path),
+            card_path=str(final_path / _CARD_NAME),
+            manifest_path=str(final_path / _MANIFEST_NAME),
+            entry_count=len(source_records),
+            total_bytes=total,
+            manifest_sha256=snapshot.manifest_sha256,
+        )
+    except BaseException as exc:
+        if not isinstance(exc, Exception):
+            raise
+        location = (
+            f"Published output may require inspection at {final_path}."
+            if published else f"Staging was retained at {stage_path}."
+        )
+        raise FolderCardBackupError(f"Folder-card backup failed: {exc}. {location}") from exc
+    finally:
+        parent_handle.close()
+
+
+def _win_restore_folder_card(backup, destination, *, expected_snapshot, progress, cancel):
+    bundle_path = _check_plain_ancestors(backup)
+    destination_path = Path(destination)
+    parent_path, final_path = _validate_destination(bundle_path, destination_path)
+    _check_backend(bundle_path, parent_path)
+    snapshot = _win_preview_restore(bundle_path, cancel=cancel)
+    if snapshot != expected_snapshot:
+        raise FolderCardBackupError(
+            "Backup changed since preview; review it again before restore."
+        )
+    expected_records, total = _win_walk(bundle_path / _CARD_NAME, cancel=cancel)
+    expected_manifest, _ = _win_manifest(expected_records)
+    backend, parent_handle, parent_identity, stage_path, stage_identity = _win_stage(
+        parent_path, final_path.name
+    )
+    published = False
+    try:
+        _win_robocopy(
+            bundle_path / _CARD_NAME, stage_path / _CARD_NAME,
+            progress=progress, cancel=cancel, total=total,
+        )
+        restored_records, restored_bytes = _win_walk(
+            stage_path / _CARD_NAME, cancel=cancel
+        )
+        if (_win_manifest(restored_records)[0] != expected_manifest
+                or restored_bytes != total):
+            raise FolderCardBackupError(
+                f"Restored staging failed NTFS metadata or content verification: {stage_path}"
+            )
+        if _win_preview_restore(bundle_path, cancel=cancel) != snapshot:
+            raise FolderCardBackupError(
+                f"Backup changed during restore; staging was retained at {stage_path}."
+            )
+        _cancelled(cancel)
+        _win_publish(
+            stage_path, final_path, backend, parent_handle,
+            parent_identity, stage_identity, cancel=cancel,
+        )
+        published = True
+        final_records, final_bytes = _win_walk(final_path, cancel=cancel)
+        if (_win_manifest(final_records)[0] != expected_manifest
+                or final_bytes != total):
+            raise FolderCardBackupError(
+                f"Restored card is uncertain; preserve it for review: {final_path}"
+            )
+        return FolderCardRestoreResult(
+            destination_path=str(final_path),
+            entry_count=len(final_records),
+            total_bytes=total,
+            manifest_sha256=snapshot.manifest_sha256,
+        )
+    except BaseException as exc:
+        if not isinstance(exc, Exception):
+            raise
+        location = (
+            f"Published card may require inspection at {final_path}."
+            if published else f"Staging was retained at {stage_path}."
+        )
+        raise FolderCardBackupError(f"Folder-card restore failed: {exc}. {location}") from exc
+    finally:
+        parent_handle.close()
+
+
 def _check_backend(source, parent):
     supported, reason = folder_card_write_support(source)
     if not supported:
@@ -766,10 +1386,7 @@ def _check_backend(source, parent):
     if not supported:
         raise FolderCardBackupError(f"Backup destination is unavailable: {reason}")
     if os.name == "nt":
-        raise FolderCardBackupError(
-            "Windows local NTFS is detected, but ACL and alternate-stream inspection and "
-            "preservation are not verified by this backup-only milestone."
-        )
+        return
     if not sys.platform.startswith("linux"):
         raise FolderCardBackupError("No verified whole-folder backup backend exists for this platform.")
 

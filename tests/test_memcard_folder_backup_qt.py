@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import time
@@ -20,6 +21,10 @@ from tests.test_memcard_psu_ui import _load_real_memcard_panel
 from tests.test_memory_card_folder_backup import _formatted_superblock
 
 
+@unittest.skipUnless(
+    sys.platform.startswith("linux") or os.name == "nt",
+    "Folder-card backup is not supported on this platform.",
+)
 class FolderCardBackupQtTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
