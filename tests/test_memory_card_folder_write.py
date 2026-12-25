@@ -119,7 +119,16 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
             inspect_folder_memory_card(self.card).saves,
             (),
         )
-        self.assertIn('"status":"deleted"', Path(result.journal_path).read_text())
+        if os.name == "nt":
+            states = [
+                json.loads(line)["status"]
+                for line in (Path(result.recovery_directory) / "states.jsonl")
+                .read_text()
+                .splitlines()
+            ]
+            self.assertEqual(states[-1], "deleted")
+        else:
+            self.assertIn('"status":"deleted"', Path(result.journal_path).read_text())
 
         restored = Path(restore_folder_save(result.recovery_directory))
 
@@ -673,7 +682,11 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
         self.assertEqual(Path(restored), self.save)
         self.assertEqual((self.card / "_pcsx2_index").read_bytes(), original_index)
         self.assertEqual(writer._tree_digest(self.save), identity.tree_sha256)
-        self.assertTrue((recovery / "save").is_dir())
+        self.assertFalse((recovery / "save").exists())
+        self.assertTrue(
+            (recovery / "shared-save" / "BESLES-TEST00001"
+             / ".ps2mm-save-metadata.json").is_file()
+        )
         self.assertEqual(
             restore_folder_save(recovery, expected_save_name="BESLES-TEST00001"),
             str(self.save),

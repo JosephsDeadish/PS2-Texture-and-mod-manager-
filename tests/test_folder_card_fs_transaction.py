@@ -105,6 +105,14 @@ class FolderCardFilesystemTransactionTests(unittest.TestCase):
             )
         self.assertEqual(self.index.read_bytes(), b"unknown external index")
 
+    def test_completed_recovery_rejects_invalid_allowed_index_hashes(self):
+        self.transaction.replace_index(self.replacement)
+        with self.assertRaisesRegex(FolderCardTransactionError, "hashes are invalid"):
+            self.transaction.recover(
+                allowed_subsequent_index_hashes={"not-a-sha256-digest"}
+            )
+        self.assertEqual(self.index.read_bytes(), self.replacement)
+
     def test_destination_collision_never_replaces_existing_file(self):
         backend = self._backend()
         source = self.root / "source.bin"

@@ -801,6 +801,19 @@ class FolderCardIndexTransaction:
                 return self.recovery_path / displaced
 
     def recover(self, *, allowed_subsequent_index_hashes=None):
+        if allowed_subsequent_index_hashes is not None:
+            if not isinstance(allowed_subsequent_index_hashes, (set, frozenset)) or any(
+                digest is not None
+                and (
+                    not isinstance(digest, str)
+                    or len(digest) != 64
+                    or any(char not in "0123456789abcdef" for char in digest)
+                )
+                for digest in allowed_subsequent_index_hashes
+            ):
+                raise FolderCardTransactionError(
+                    "Allowed subsequent index hashes are invalid."
+                )
         with _backend_lock:
             with self.backend.open_directory(self.card_path) as card, \
                     self.backend.open_directory(self.recovery_path) as recovery:

@@ -4,6 +4,7 @@ import os
 from copy import deepcopy
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -11,6 +12,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QThread, QTimer, Qt
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
 
 from src.core.memory_card import create_formatted_memcard, discover_memcards
@@ -140,6 +142,10 @@ class FolderWorkspaceUiTests(unittest.TestCase):
                              outcomes.append((args[0], args[1], kwargs))):
             self.panel._delete_save_btn.click()
             recovery = next(self.root.glob(".folder-card-folder-card-recovery-*"))
+            deadline = time.monotonic() + 10
+            while not outcomes and time.monotonic() < deadline:
+                QTest.qWait(10)
+            self.assertTrue(outcomes, "Folder-card deletion did not finish.")
             self.assertFalse((self.card / "SAVE").exists())
             self.assertTrue((recovery / "shared-save" / "SAVE").is_dir())
             self.assertEqual(
@@ -151,6 +157,10 @@ class FolderWorkspaceUiTests(unittest.TestCase):
                 QFileDialog, "getExistingDirectory", return_value=str(recovery),
             ):
                 self.panel._restore_save_btn.click()
+            deadline = time.monotonic() + 10
+            while len(outcomes) < 2 and time.monotonic() < deadline:
+                QTest.qWait(10)
+            self.assertEqual(len(outcomes), 2, "Folder-card restore did not finish.")
         self.assertTrue((self.card / "SAVE").is_dir())
         self.assertEqual([save.dir_name for save in self.panel._all_saves], ["SAVE"])
         self.assertEqual(
