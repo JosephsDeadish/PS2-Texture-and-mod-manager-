@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
 import struct
@@ -194,6 +195,24 @@ class FolderMemoryCardTests(unittest.TestCase):
                 self.card, "BESLES-TEST00001", output_root,
             )
         self.assertEqual(sentinel.read_text(), "do not replace")
+
+    def test_export_preserves_file_timestamp_on_supported_handle(self):
+        self._add_save()
+        modified = datetime(2021, 6, 7, 8, 9, 10, tzinfo=timezone.utc)
+        timestamp = modified.timestamp()
+
+        output = Path(export_folder_save_directory(
+            self.card, "BESLES-TEST00001", self.root / "timestamp-export",
+        ))
+
+        exported = output / "DATA.BIN"
+        self.assertLessEqual(
+            abs(exported.stat().st_mtime_ns - timestamp * 1_000_000_000),
+            1_000_000_000,
+        )
+        from src.core.memory_card import _read_extracted_save
+        plan = _read_extracted_save(output)
+        self.assertEqual(plan.files[0].modified_at, modified)
 
     def test_export_refuses_destination_inside_source_card(self):
         self._add_save()

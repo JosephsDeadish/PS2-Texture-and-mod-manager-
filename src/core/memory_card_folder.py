@@ -597,6 +597,37 @@ def _host_time(value: float) -> datetime | None:
         return None
 
 
+def _set_file_times_no_follow(path: Path, descriptor: int, timestamp: float) -> None:
+    nanoseconds = int(timestamp * 1_000_000_000)
+    if os.utime in getattr(os, "supports_fd", set()):
+        os.utime(descriptor, ns=(nanoseconds, nanoseconds))
+        return
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+
+        class FileTime(ctypes.Structure):
+            _fields_ = [("low", ctypes.c_uint32), ("high", ctypes.c_uint32)]
+
+        ticks = int(timestamp * 10_000_000) + 116_444_736_000_000_000
+        file_time = FileTime(ticks & 0xFFFFFFFF, ticks >> 32)
+        set_file_time = ctypes.WinDLL("kernel32", use_last_error=True).SetFileTime
+        set_file_time.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(FileTime),
+            ctypes.POINTER(FileTime),
+            ctypes.POINTER(FileTime),
+        ]
+        set_file_time.restype = ctypes.c_int
+        handle = msvcrt.get_osfhandle(descriptor)
+        if not set_file_time(
+            handle, None, ctypes.byref(file_time), ctypes.byref(file_time)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return
+    os.utime(path, ns=(nanoseconds, nanoseconds), follow_symlinks=False)
+
+
 def _host_created_time(info: os.stat_result) -> datetime | None:
     birthtime = getattr(info, "st_birthtime", None)
     return _host_time(birthtime) if birthtime is not None else None
@@ -928,6 +959,11 @@ def export_folder_save_directory(folder_path, save_name: str, dest_dir) -> str:
                         digest.update(chunk)
                         target_stream.write(chunk)
                     target_stream.flush()
+                    if item.modified_at is not None:
+                        _set_file_times_no_follow(
+                            target, target_stream.fileno(), item.modified_at.timestamp(),
+                        )
+                        target_stream.flush()
                     os.fsync(target_stream.fileno())
                 final = os.fstat(source_stream.fileno())
                 final_identity = (
@@ -942,9 +978,6 @@ def export_folder_save_directory(folder_path, save_name: str, dest_dir) -> str:
                 ):
                     raise FolderMemoryCardError("Save file changed during export.")
                 source_snapshots.append((source, identity))
-            if item.modified_at is not None:
-                timestamp = item.modified_at.timestamp()
-                os.utime(target, (timestamp, timestamp), follow_symlinks=False)
             exported_files.append({
                 "path": "/".join(parts),
                 "size_bytes": count,
