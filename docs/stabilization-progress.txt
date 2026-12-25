@@ -3266,3 +3266,39 @@ export, PSV/PWS, additional compatible formats, resizing/merging, archives,
 PCSX2 assignments, Game Library integration, Settings and Recovery Center,
 PS2 Texture Database interoperability, advanced texture conflicts and LOD
 grouping, final UI polish, Windows release and PCSX2 runtime verification.
+
+Windows folder-card deletion and restoration attempt
+----------------------------------------------------
+
+The attempt began at clean commit c0dc4952680b522c5f84ccce65b0563bce85ae1d.
+No Windows write implementation or folder-write UI was added. The existing
+writer depends on Linux `renameat2(RENAME_NOREPLACE)`, directory file
+descriptors and Python `dir_fd` operations, directory fsync, and `fchmod`.
+Those primitives cannot simply be substituted with ordinary Windows path-based
+operations without losing the existing no-overwrite, identity and recovery
+guarantees. The path-based tree verification must also be assessed against
+Windows reparse-point and path-replacement races.
+
+A safe port requires Windows handle-relative traversal with reparse-point
+protection and stable identity checks, no-overwrite handle-based moves, and
+documented and tested file and directory durability or an equivalent recovery
+protocol. Possible Windows APIs include `NtCreateFile`,
+`NtSetInformationFile`, and `FlushFileBuffers`; their availability, precise
+semantics and filesystem durability guarantees must be established through
+implementation and hosted Windows tests, not assumed. Existing restoration
+does not accept an independently confirmed recovery identity, and deletion
+has no cancellation callback before its final move after preparation; these
+constraints also need to be addressed for the requested UI workflow. Concurrent
+PCSX2 activity cannot currently be excluded by the existing writer.
+
+Linux `python -m unittest tests.test_memory_card_folder
+tests.test_memory_card_folder_write -q` reported 37 tests passing on the
+unchanged implementation. A Windows-hosted CI run for commit c0dc495 was
+started at https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/actions/runs/51767802295
+and was still running when this checkpoint was recorded. It tests the existing
+branch, not a new Windows implementation; no Windows write or GUI
+interoperability is claimed. The application configuration SHA-256 remained
+53f61b5d85442426608d0355ad22d1a05f11fce815d4cf573cab36c59c8f7c62.
+The existing Linux-only backend remains experimental and is not exposed as a
+folder-card write workflow in the workspace. All prior roadmap items remain
+mandatory.
