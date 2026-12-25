@@ -179,6 +179,30 @@ def _read_regular_file(path: Path, expected: os.stat_result, max_size: int) -> b
     _check_plain_entry(path, expected, directory=False)
     if expected.st_size > max_size:
         raise FolderMemoryCardError(f"Card metadata file is too large: {path.name!r}.")
+    try:
+        current = path.lstat()
+    except OSError as exc:
+        raise FolderMemoryCardError(f"Could not inspect card metadata: {exc}") from exc
+    _check_plain_entry(path, current, directory=False)
+    differences = [
+        field for field in ("st_size", "st_mtime_ns")
+        if getattr(current, field) != getattr(expected, field)
+    ]
+    # Windows DirEntry.stat() does not provide file IDs. Refresh identity from
+    # the path, then bind the opened handle to that identity below.
+    if expected.st_ino and (
+        current.st_dev != expected.st_dev or current.st_ino != expected.st_ino
+    ):
+        differences.extend(("st_dev", "st_ino"))
+    if differences:
+        raise FolderMemoryCardError(
+            "Card changed while it was being inspected "
+            f"(directory entry differs in: {', '.join(differences)})."
+        )
+    if not current.st_ino:
+        raise FolderMemoryCardError(
+            "Filesystem does not provide a stable identity for card metadata."
+        )
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         descriptor = os.open(path, flags)
@@ -186,7 +210,7 @@ def _read_regular_file(path: Path, expected: os.stat_result, max_size: int) -> b
             opened = os.fstat(stream.fileno())
             differences = [
                 field for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns")
-                if getattr(opened, field) != getattr(expected, field)
+                if getattr(opened, field) != getattr(current, field)
             ]
             if not stat.S_ISREG(opened.st_mode):
                 differences.append("file_type")
@@ -196,7 +220,7 @@ def _read_regular_file(path: Path, expected: os.stat_result, max_size: int) -> b
                     f"(opened file differs in: {', '.join(differences)})."
                 )
             content = stream.read(max_size + 1)
-            if len(content) != expected.st_size or len(content) > max_size:
+            if len(content) != current.st_size or len(content) > max_size:
                 raise FolderMemoryCardError("Card metadata file changed while being read.")
             current = path.lstat()
             final = os.fstat(stream.fileno())
