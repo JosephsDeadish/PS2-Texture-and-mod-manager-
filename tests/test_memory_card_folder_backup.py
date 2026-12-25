@@ -414,6 +414,28 @@ class WindowsFolderCardBackupTests(unittest.TestCase):
         (nested / "DATA.BIN").write_bytes(self.payload)
         (self.card / "opaque-native-file").write_bytes(b"native data")
 
+    def test_walk_borrows_staging_root_while_parent_has_delete_access(self):
+        backend = backup_module._WindowsBackend()
+        with backend.open_directory(self.root) as parent, backend.create_directory_exclusive(
+            parent, "stage", moveable=True, readable=True
+        ) as stage:
+            with self.assertRaises(PermissionError) as conflict:
+                with backend.open_directory(stage.path):
+                    self.fail("Reopening the DELETE-pinned parent unexpectedly succeeded")
+            self.assertEqual(conflict.exception.winerror, 32)
+            def check_walk(root):
+                records, size = backup_module._win_walk(root.path, staged_root=root)
+                self.assertEqual(size, len(self.payload))
+                self.assertEqual(records[0]["identity"], root.identity)
+                self.assertEqual(backend.identity(root), root.identity)
+
+            with backend.create_directory_exclusive(stage, "card", readable=True) as card:
+                (card.path / "data").write_bytes(self.payload)
+                check_walk(card)
+                with self.assertRaisesRegex(FolderCardBackupError, "identity changed"):
+                    backup_module._win_walk(self.card, staged_root=card)
+            check_walk(stage)
+
     def test_backup_restore_and_existing_destination_collision(self):
         bundle = self.root / "backup.bundle"
         backup = backup_folder_card(
