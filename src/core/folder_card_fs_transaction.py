@@ -676,11 +676,15 @@ def _validate_name(name):
         raise FolderCardTransactionError("Transaction entry name must be one plain component.")
     if os.name == "nt" and (
         any(char in name for char in '<>"|?*')
+        or any(ord(char) < 32 for char in name)
         or name.endswith((".", " "))
         or name.split(".", 1)[0].upper() in {
             "CON", "PRN", "AUX", "NUL",
+            "CONIN$", "CONOUT$",
             *(f"COM{number}" for number in range(1, 10)),
             *(f"LPT{number}" for number in range(1, 10)),
+            *(f"COM{number}" for number in "¹²³"),
+            *(f"LPT{number}" for number in "¹²³"),
         }
     ):
         raise FolderCardTransactionError("Transaction entry name is not a safe Windows name.")

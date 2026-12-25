@@ -3820,3 +3820,39 @@ verified formats, capacity resizing/merging/archive support, PCSX2 assignments,
 Game Library integration, persistent texture metadata imports, grouped bulk
 conflict decisions, LOD relationships, remaining Settings/Recovery Center
 work, final UI polish and Windows release verification.
+
+Windows folder-card backup hardening and bounded CI diagnostics
+---------------------------------------------------------------
+
+The cancelled run 51811237209 showed no continued test progress: Ubuntu
+Python 3.11/3.12 and Windows logs stopped at
+`test_folder_card_batch_delete_revalidates_selection_after_confirmation`;
+the macOS log stopped at
+`test_backup_and_restore_to_new_path_through_workspace`. The run used a
+pre-fix commit. The workspace test's modal-success path and the unsupported
+macOS Qt path were corrected in the current branch; both affected Qt modules
+now complete promptly in local offscreen runs. This does not establish that
+the cancelled jobs passed.
+
+The class-balanced four-shard suite and per-test timing output remain intact.
+The CI runner now emits repeat stack diagnostics every 120 seconds for a
+long-running test, bounds isolated modules at 300 seconds, applies those
+timeouts to the focused folder-card phase too, and caps a job at 20 minutes.
+No tests are removed or filtered. Local focused validation passed 113
+transaction, folder-card, backup, and real-Qt tests with 10 expected
+platform-specific skips.
+
+Windows backup preflight now refuses control-character/device-name aliases,
+case-insensitive sibling collisions, reparse points, and hard links rather
+than letting Robocopy merge or omit source data. Windows tests compare
+contents, NTFS DACLs, data streams, file attributes and modification times
+across backup/restore, exercise junction rejection, and retain existing
+destination-collision checks. Restore-result messages now describe the active
+platform's actual metadata limits.
+
+The documented Windows scope remains local NTFS only. Owner, auditing, and
+creation/access timestamps are not preserved; cross-platform bundle
+portability is not supported; directory-entry durability is best-effort and any
+uncertain published output must be retained for review. The focused hosted
+Windows run and its actual Qt/backend results are pending. No unrelated
+application roadmap item above is closed or removed.

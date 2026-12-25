@@ -937,6 +937,17 @@ def _win_stat_identity(info):
     )
 
 
+def _win_check_case_collisions(names):
+    seen = set()
+    for name in names:
+        folded = name.casefold()
+        if folded in seen:
+            raise FolderCardBackupError(
+                "Case-insensitive Windows filename collision is unsupported."
+            )
+        seen.add(folded)
+
+
 def _win_read_small_file(path, limit):
     parent = _WindowsBackend().open_directory(Path(path).parent)
     try:
@@ -1070,6 +1081,7 @@ def _win_walk(path, *, cancel=None, progress=None, completed=0, total=0):
                     raise FolderCardBackupError(
                         f"Could not enumerate directory {current}: {exc}"
                     ) from exc
+                _win_check_case_collisions(children)
                 for child_name in children:
                     if (child_name in (".", "..") or "/" in child_name
                             or "\\" in child_name or "\x00" in child_name):

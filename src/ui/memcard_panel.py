@@ -1842,15 +1842,17 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
     def _folder_backup_limitations():
         if os.name == "nt":
             return (
-                "Experimental Windows support requires local NTFS. DACLs, alternate data "
-                "streams, file attributes and modification times are verified. Reparse points, "
-                "hard links and unsafe Windows names are rejected. Owner, auditing, creation/"
-                "access times and other host-specific metadata are not preserved."
+                "Experimental Windows support requires local NTFS; bundles are backend-specific "
+                "and must be restored on Windows. DACLs, alternate data streams, file attributes "
+                "and modification times are verified. Reparse points, hard links, unsafe Windows "
+                "names and case-insensitive path collisions are rejected. Owner, auditing, "
+                "creation/access times and other host-specific metadata are not preserved."
             )
         return (
-            "Linux only. Extended attributes/ACLs and filesystem flags are rejected rather than "
-            "preserved; alternate-stream preservation is not claimed. Ownership, birth/access "
-            "times and other host-specific metadata are not preserved."
+            "Linux only; bundles are backend-specific and must be restored on Linux. Extended "
+            "attributes/ACLs and filesystem flags are rejected rather than preserved; "
+            "alternate-stream preservation is not claimed. Ownership, birth/access times and "
+            "other host-specific metadata are not preserved."
         )
 
     @staticmethod
@@ -2095,9 +2097,7 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
                 f"Entries: {result.entry_count:,}; file bytes: {result.total_bytes:,}\n"
                 f"Manifest SHA-256: {result.manifest_sha256}\n\n"
                 "The source bundle was not modified. The restore created a new path only. "
-                "Ownership, birth/access times and other host-specific metadata are not preserved. "
-                "Extended attributes/ACL metadata and filesystem flags are rejected rather than "
-                "preserved; alternate-stream preservation is not claimed. This experimental format "
+                f"{self._folder_backup_limitations()} This experimental format "
                 "has not been independently validated in an emulator.",
             )
         except (FolderCardBackupCancelled, FolderCardBackupError, OSError, RuntimeError) as exc:

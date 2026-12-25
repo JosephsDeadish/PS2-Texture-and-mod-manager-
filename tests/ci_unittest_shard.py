@@ -42,8 +42,8 @@ _STRICT_ISOLATED_MODULES = {
     "tests.test_installed_scanner_lightweight",
     "tests.test_navigation_focus_ui",
 }
-_TEST_TIMEOUT_SECONDS = 120
-_ISOLATED_MODULE_TIMEOUT_SECONDS = 600
+_TEST_DIAGNOSTIC_INTERVAL_SECONDS = 120
+_ISOLATED_MODULE_TIMEOUT_SECONDS = 300
 
 
 def _flatten(suite):
@@ -75,7 +75,7 @@ class _TimedResult(unittest.TextTestResult):
         super().startTest(test)
         self._started[test] = time.monotonic()
         faulthandler.dump_traceback_later(
-            _TEST_TIMEOUT_SECONDS, file=sys.stderr, repeat=False,
+            _TEST_DIAGNOSTIC_INTERVAL_SECONDS, file=sys.stderr, repeat=True,
         )
 
     def stopTest(self, test):
@@ -139,6 +139,29 @@ def _run_memcard_restore_coupled():
     return _run(suite, "Coupled memory-card UI tests")
 
 
+def _run_subprocess(command, label):
+    print(f"Starting {label}", flush=True)
+    try:
+        completed = subprocess.run(
+            command, check=False, timeout=_ISOLATED_MODULE_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        print(
+            f"{label} exceeded {_ISOLATED_MODULE_TIMEOUT_SECONDS}s",
+            file=sys.stderr, flush=True,
+        )
+        return False
+    return completed.returncode == 0
+
+
+def _run_timed_module(module):
+    command = [
+        sys.executable, "-m", "tests.ci_unittest_shard",
+        "--isolated-module", module,
+    ]
+    return _run_subprocess(command, f"Isolated test module {module}")
+
+
 def _run_shard(shard_index, shard_count):
     if shard_count < 1 or not 0 <= shard_index < shard_count:
         raise ValueError("shard index must be in range [0, shard count)")
@@ -179,24 +202,7 @@ def _run_shard(shard_index, shard_count):
         key[1] for key in assigned if key[0] == "module"
     )
     for module in isolated_modules:
-        command = [
-            sys.executable, "-m", "tests.ci_unittest_shard",
-            "--isolated-module", module,
-        ]
-        print(f"Starting isolated test module: {module}", flush=True)
-        try:
-            completed = subprocess.run(
-                command, check=False, timeout=_ISOLATED_MODULE_TIMEOUT_SECONDS,
-            )
-        except subprocess.TimeoutExpired:
-            print(
-                f"Isolated test module exceeded "
-                f"{_ISOLATED_MODULE_TIMEOUT_SECONDS}s: {module}",
-                file=sys.stderr, flush=True,
-            )
-            successful = False
-        else:
-            successful = successful and completed.returncode == 0
+        successful = _run_timed_module(module) and successful
     core_classes = sorted(
         key[2] for key in assigned
         if key[0] == "class" and key[1] == "tests.test_core"
@@ -207,42 +213,15 @@ def _run_shard(shard_index, shard_count):
             "--isolated-classes",
             *(f"tests.test_core.{name}" for name in core_classes),
         ]
-        print(
-            f"Starting isolated tests.test_core classes: {len(core_classes)}",
-            flush=True,
-        )
-        try:
-            completed = subprocess.run(
-                command, check=False, timeout=_ISOLATED_MODULE_TIMEOUT_SECONDS,
-            )
-        except subprocess.TimeoutExpired:
-            print(
-                f"Isolated test-core classes exceeded "
-                f"{_ISOLATED_MODULE_TIMEOUT_SECONDS}s",
-                file=sys.stderr, flush=True,
-            )
-            successful = False
-        else:
-            successful = successful and completed.returncode == 0
+        successful = _run_subprocess(
+            command, f"Isolated tests.test_core classes: {len(core_classes)}"
+        ) and successful
     if ("memcard-restore-coupled",) in assigned:
         command = [
             sys.executable, "-m", "tests.ci_unittest_shard",
             "--memcard-restore-coupled",
         ]
-        print("Starting coupled memory-card UI tests", flush=True)
-        try:
-            completed = subprocess.run(
-                command, check=False, timeout=_ISOLATED_MODULE_TIMEOUT_SECONDS,
-            )
-        except subprocess.TimeoutExpired:
-            print(
-                f"Coupled memory-card UI tests exceeded "
-                f"{_ISOLATED_MODULE_TIMEOUT_SECONDS}s",
-                file=sys.stderr, flush=True,
-            )
-            successful = False
-        else:
-            successful = successful and completed.returncode == 0
+        successful = _run_subprocess(command, "Coupled memory-card UI tests") and successful
     return successful
 
 
@@ -251,6 +230,7 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--shard-index", type=int)
     mode.add_argument("--isolated-module")
+    mode.add_argument("--timed-module")
     mode.add_argument("--isolated-classes", nargs="+")
     mode.add_argument("--memcard-restore-coupled", action="store_true")
     parser.add_argument("--shard-count", type=int)
@@ -258,6 +238,8 @@ def main():
 
     if args.isolated_module:
         successful = _run_module(args.isolated_module)
+    elif args.timed_module:
+        successful = _run_timed_module(args.timed_module)
     elif args.isolated_classes:
         successful = _run_classes(args.isolated_classes)
     elif args.memcard_restore_coupled:

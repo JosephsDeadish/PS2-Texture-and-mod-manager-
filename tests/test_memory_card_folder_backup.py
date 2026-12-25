@@ -2,7 +2,9 @@ import errno
 import json
 import os
 from pathlib import Path
+import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -389,6 +391,10 @@ class FolderCardBackupTests(unittest.TestCase):
         with self.assertRaises(FolderCardBackupError):
             preview_folder_card_restore(result.bundle_path)
 
+    def test_case_insensitive_sibling_collisions_are_rejected(self):
+        with self.assertRaisesRegex(FolderCardBackupError, "Case-insensitive"):
+            backup_module._win_check_case_collisions(("Save", "save"))
+
 
 @unittest.skipUnless(os.name == "nt", "Windows local-NTFS backup tests")
 class WindowsFolderCardBackupTests(unittest.TestCase):
@@ -476,6 +482,53 @@ class WindowsFolderCardBackupTests(unittest.TestCase):
             stream_payload,
         )
 
+    def test_ntfs_permissions_attributes_and_modification_times_are_verified(self):
+        source_file = self.card / "opaque-native-file"
+        timestamp_ns = 1_600_000_000_123_456_700
+        os.utime(source_file, ns=(timestamp_ns, timestamp_ns))
+        os.chmod(source_file, stat.S_IREAD)
+        self.addCleanup(os.chmod, source_file, stat.S_IWRITE)
+        source_info = os.stat(source_file)
+
+        bundle = self.root / "metadata-backup"
+        backup = backup_folder_card(
+            self.card, bundle,
+            expected_snapshot=preview_folder_card_backup(self.card),
+        )
+        restored = self.root / "metadata-restored"
+        restore_folder_card_backup(
+            bundle, restored,
+            expected_snapshot=preview_folder_card_restore(bundle),
+        )
+
+        def metadata_by_path(root):
+            records, _total = backup_module._win_walk(root)
+            return {
+                record["parts"]: (
+                    record["stream_sha256"], record["dacl_sha256"],
+                    record["attributes"], record["info"].st_mtime_ns,
+                )
+                for record in records
+            }
+
+        source_metadata = metadata_by_path(self.card)
+        self.assertEqual(metadata_by_path(Path(backup.card_path)), source_metadata)
+        self.assertEqual(metadata_by_path(restored), source_metadata)
+        restored_info = os.stat(restored / "opaque-native-file")
+        self.assertEqual(restored_info.st_file_attributes, source_info.st_file_attributes)
+        self.assertEqual(restored_info.st_mtime_ns, source_info.st_mtime_ns)
+
+    def test_reparse_points_are_rejected_in_the_card_tree(self):
+        target = self.card / "save"
+        junction = self.card / "linked-save"
+        result = subprocess.run(
+            ["cmd.exe", "/c", "mklink", "/J", str(junction), str(target)],
+            capture_output=True, text=True,
+        )
+        if result.returncode:
+            self.skipTest("Creating a junction is not permitted on this runner.")
+        with self.assertRaisesRegex(FolderCardBackupError, "Reparse points"):
+            preview_folder_card_backup(self.card)
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ from src.core.folder_card_fs_transaction import (
     FolderCardTransactionError,
     _LinuxBackend,
     _WindowsBackend,
+    _validate_name,
 )
 
 
@@ -33,6 +34,16 @@ class WindowsDriveGateTests(unittest.TestCase):
                         with self.assertRaisesRegex(FolderCardTransactionError, "local NTFS"):
                             _WindowsBackend().open_directory(root)
                         filesystem.assert_not_called()
+
+class WindowsEntryNameValidationTests(unittest.TestCase):
+    def test_unsafe_windows_entry_names_are_rejected(self):
+        with mock.patch.object(os, "name", "nt"):
+            for name in (
+                "CON", "CONIN$", "CONOUT$", "COM1.txt", "LPT³.log",
+                "unsafe:name", "trailing.", "control\x1f",
+            ):
+                with self.subTest(name=name), self.assertRaises(FolderCardTransactionError):
+                    _validate_name(name)
 
 
 def _terminate_after_first_index_move(card_directory, recovery_directory):

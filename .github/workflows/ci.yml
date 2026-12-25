@@ -24,7 +24,7 @@ jobs:
   test:
     name: Tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 20
 
     strategy:
       fail-fast: false
@@ -82,7 +82,7 @@ jobs:
 
       - name: Run focused folder-card filesystem transaction tests
         if: runner.os != 'macOS' && matrix.shard == 0
-        run: python -m unittest tests.test_folder_card_fs_transaction -v
+        run: python -m tests.ci_unittest_shard --timed-module tests.test_folder_card_fs_transaction
 
       - name: Install dependencies
         if: inputs.test_scope != 'folder-card-focused' || matrix.shard == 0
@@ -107,22 +107,12 @@ jobs:
         if: runner.os != 'macOS' && matrix.shard == 0
         shell: bash
         run: |
-          python -m unittest -v tests.test_memory_card_folder_write
-          python -m unittest -v tests.test_memory_card_folder_create
-          python -m unittest -v tests.test_memcard_folder_create_qt
-          if [ "$RUNNER_OS" = Linux ]; then
-            python -m unittest -v tests.test_memory_card_folder_backup
-          else
-            python -m unittest -v \
-              tests.test_memory_card_folder_backup.WindowsFolderCardBackupTests
-          fi
-          python -m unittest -v tests.test_memcard_folder_backup_qt
-          python -m unittest -v \
-            tests.test_memcard_folder_workspace_ui.FolderWorkspaceUiTests.test_browsing_disables_image_operations_with_explanations \
-            tests.test_memcard_folder_workspace_ui.FolderWorkspaceUiTests.test_folder_card_delete_and_individual_recovery_restore_use_worker \
-            tests.test_memcard_folder_workspace_ui.FolderWorkspaceUiTests.test_selected_folder_card_batch_delete_keeps_verified_recovery_for_each_save \
-            tests.test_memcard_folder_workspace_ui.FolderWorkspaceUiTests.test_folder_card_batch_delete_revalidates_selection_after_confirmation \
-            tests.test_memcard_folder_workspace_ui.FolderWorkspaceUiTests.test_folder_card_batch_delete_stops_after_uncertain_item_and_keeps_prior_backup
+          python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_folder_write
+          python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_folder_create
+          python -m tests.ci_unittest_shard --timed-module tests.test_memcard_folder_create_qt
+          python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_folder_backup
+          python -m tests.ci_unittest_shard --timed-module tests.test_memcard_folder_backup_qt
+          python -m tests.ci_unittest_shard --timed-module tests.test_memcard_folder_workspace_ui
 
       - name: Run full test suite
         if: inputs.test_scope != 'folder-card-focused'
