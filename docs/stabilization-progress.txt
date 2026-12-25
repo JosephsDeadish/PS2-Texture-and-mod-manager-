@@ -3980,8 +3980,24 @@ batch imports/transfers, and image/folder conversion remain outstanding.
 Local validation: 58 focused import, filesystem transaction, and folder-save
 backend tests passed with 5 expected platform skips. Actual offscreen Qt
 workspace validation passed 24 tests, including extracted-folder and PSU
-package imports. These local Linux results do not validate Windows behavior.
-Hosted Windows and Linux verification for this milestone is pending.
+package imports.
+
+Hosted focused run 51851460867 passed the folder-card backend and actual Qt
+workspace test step on Windows Python 3.11 and Ubuntu Python 3.11/3.12 at
+commit d43dfab. Earlier Windows runs exposed two portability issues before
+they were corrected: Windows does not support `os.utime` with its no-follow
+option, and its transaction file IDs use a byte-valued representation while
+backup snapshots store the same identity as an integer.
+Imports now restore timestamps through the existing open-file-handle helper
+and normalize Windows identities before comparing against the preview. The
+focused pass is not a full-suite, power-loss-durability, or independent PCSX2
+interoperability result. Windows directory-entry durability remains
+best-effort.
+
+Secret scanning reported no secrets in the final code changes. CodeQL found
+zero Python alerts on the earlier timestamp-fix commit; the follow-up request
+timed out, and the tool prohibited another attempt, so the final Windows
+identity-normalization change has no fresh CodeQL result.
 
 The complete application roadmap remains mandatory: conversions and remaining
 memory-card formats, independent PCSX2 interoperability, texture database
