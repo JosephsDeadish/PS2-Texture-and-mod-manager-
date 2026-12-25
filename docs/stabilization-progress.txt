@@ -2955,6 +2955,8 @@ Individual-save backup and restore update
   this combined checkpoint. The earlier Recovery Center segmentation fault
   and queued-download abort did not recur in the previous checkpoint; their
   underlying causes are not established.
+* The post-commit CodeQL request timed out; no final CodeQL result is available
+  for this combined checkpoint. Secret scanning reported no secrets.
 * Synthetic offscreen screenshots are in `.artifacts/save-restore-ui/`.
   The compact panel clips save details, and the screenshot fixture populates
   the save list without selecting the card in the combo box; it must not be
