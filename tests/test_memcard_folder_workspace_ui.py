@@ -146,13 +146,13 @@ class FolderWorkspaceUiTests(unittest.TestCase):
             while not outcomes and time.monotonic() < deadline:
                 QTest.qWait(10)
             self.assertTrue(outcomes, "Folder-card deletion did not finish.")
+            self.assertFalse(outcomes[0][2].get("failed", False), outcomes[0][1])
             self.assertFalse((self.card / "SAVE").exists())
             self.assertTrue((recovery / "shared-save" / "SAVE").is_dir())
             self.assertEqual(
                 [title for title, _text, _kwargs in outcomes],
                 ["Folder-Card Save Deleted — Experimental"],
             )
-            self.assertFalse(outcomes[0][2].get("failed", False))
             with patch.object(
                 QFileDialog, "getExistingDirectory", return_value=str(recovery),
             ):
