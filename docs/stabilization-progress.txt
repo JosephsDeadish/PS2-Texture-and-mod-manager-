@@ -3694,3 +3694,30 @@ PSV/PWS and other verified save formats, resizing, merging, archives, PCSX2
 assignments, Game Library integration, persistent texture metadata imports,
 grouped bulk conflict decisions, LOD relationships, remaining Settings and
 Recovery Center work, final UI polish, and Windows release verification.
+
+Native folder-card creation checkpoint
+--------------------------------------
+
+The New Card dialog now offers experimental native folder-card creation.
+The new directory contains the empty `_pcsx2_superblock` used by the pinned
+PCSX2 source for an unformatted card. PCSX2 must format the card before this
+application can inspect it. No capacity, index, or formatted metadata is
+fabricated. Creation stages and publishes without overwriting existing paths;
+uncertain failures retain paths for inspection. Windows operations remain
+experimental; the local-NTFS gate also rejects mapped remote drive types.
+
+Local validation reported by the implementation agent: 11 creation backend
+tests and 2 actual offscreen Qt dialog tests passed; an earlier regression
+run passed 72 tests with 4 skipped. A combined workspace Qt run hung and was
+stopped. The filesystem transaction suite passed locally: 21 tests, 1
+Windows-only skip. The two memory-card UI regressions identified in run
+51802066635 also passed locally with real offscreen Qt. Updated stale
+downloader and metadata fixture assumptions passed 95 core, 12
+lifecycle/workspace and 5 Qt metadata tests according to their implementing
+agent. No full regression suite was rerun.
+
+No independent PCSX2 installation was available; creation and reopening in
+PCSX2 remain unverified. Hosted validation of the new changes is pending.
+Run 51808898861 requires approval:
+https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/actions/runs/51808898861
+Prior full-suite failures and the complete roadmap above remain open.
