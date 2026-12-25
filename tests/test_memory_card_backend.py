@@ -1,7 +1,9 @@
 import hashlib
+import importlib
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from mymc_py.builder import build_card
 
@@ -51,7 +53,31 @@ class MemoryCardBackendTests(unittest.TestCase):
         self.card.write_bytes(self.card.read_bytes()[:-512])
 
         with self.assertRaisesRegex(
-            MemoryCardBackendError, "length does not match",
+            MemoryCardBackendError, "not a standard",
+        ):
+            inspect_memory_card(self.card)
+
+    def test_rejects_allocation_geometry_before_filesystem_scan(self):
+        ps2mc_module = importlib.import_module("mymc_py.ps2mc")
+        original_factory = ps2mc_module.ps2mc
+
+        def malformed_card(*args, **kwargs):
+            card = original_factory(*args, **kwargs)
+            card.allocatable_cluster_end = 0xFFFFFFFF
+            return card
+
+        with patch("mymc_py.ps2mc.ps2mc", side_effect=malformed_card):
+            with self.assertRaisesRegex(
+                MemoryCardBackendError, "allocation geometry",
+            ):
+                inspect_memory_card(self.card)
+
+    def test_rejects_nonstandard_image_length_before_filesystem_scan(self):
+        with self.card.open("ab") as stream:
+            stream.write(b"\0")
+
+        with self.assertRaisesRegex(
+            MemoryCardBackendError, "not a standard",
         ):
             inspect_memory_card(self.card)
 

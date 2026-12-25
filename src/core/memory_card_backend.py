@@ -151,6 +151,16 @@ def inspect_memory_card(path) -> MemoryCardInspection:
         if not card_path.is_file():
             raise MemoryCardBackendError("Memory card image does not exist.")
         file_size = card_path.stat().st_size
+        standard_sizes = {8 * 1024 * 1024, 16 * 1024 * 1024}
+        possible_sizes = set()
+        for capacity in standard_sizes:
+            pages = capacity // 512
+            possible_sizes.add(capacity)
+            possible_sizes.add(capacity + pages * 16)
+        if file_size not in possible_sizes:
+            raise MemoryCardBackendError(
+                "Image length is not a standard 8/16 MiB PS2 card layout."
+            )
         with card_path.open("rb") as stream:
             try:
                 mc = ps2mc(stream, ignore_ecc=False)
@@ -169,6 +179,45 @@ def inspect_memory_card(path) -> MemoryCardInspection:
                     raise MemoryCardBackendError(
                         "Unsupported PS2 card geometry; only standard 8/16 MiB "
                         "512-byte-page layouts are inspected."
+                    )
+
+                erase_blocks = (
+                    mc.clusters_per_card * mc.pages_per_cluster
+                    // mc.pages_per_erase_block
+                )
+                if (
+                    not 0 <= mc.good_block1 < erase_blocks
+                    or not 0 <= mc.good_block2 < erase_blocks
+                    or mc.good_block1 == mc.good_block2
+                    or not 0 <= mc.allocatable_cluster_offset < mc.clusters_per_card
+                    or not 1 <= mc.allocatable_cluster_end <= mc.clusters_per_card
+                    or mc.allocatable_cluster_offset + mc.allocatable_cluster_end
+                    > mc.clusters_per_card
+                    or not 0 <= mc.rootdir_fat_cluster < mc.allocatable_cluster_end
+                    or not 1 <= mc.allocatable_cluster_limit
+                    or mc.allocatable_cluster_end > mc.allocatable_cluster_limit
+                ):
+                    raise MemoryCardBackendError(
+                        "Filesystem allocation geometry is outside the declared card."
+                    )
+
+                fat_entries_per_cluster = mc.entries_per_cluster
+                required_indirect_fats = (
+                    (mc.allocatable_cluster_end - 1)
+                    // (fat_entries_per_cluster * fat_entries_per_cluster)
+                    + 1
+                )
+                if (
+                    required_indirect_fats > len(mc.indirect_fat_cluster_list)
+                    or any(
+                        not 0 <= cluster < mc.clusters_per_card
+                        for cluster in mc.indirect_fat_cluster_list[
+                            :required_indirect_fats
+                        ]
+                    )
+                ):
+                    raise MemoryCardBackendError(
+                        "Filesystem allocation table points outside the card."
                     )
 
                 pages = mc.clusters_per_card * mc.pages_per_cluster
