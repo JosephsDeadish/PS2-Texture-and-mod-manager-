@@ -3554,3 +3554,42 @@ README now consistently target Python 3.11 and newer. The hosted full-suite
 run on Python 3.11 also has unrelated existing errors in conflict review and
 legacy memory-card state tests plus downloader logging failures; these are
 not fixed or represented as passing.
+
+Hosted folder-card follow-up (2026-12-25)
+-----------------------------------------
+
+This follow-up supersedes the earlier statements above that Windows folder-card
+deletion/restoration and actual Qt workspace interactions remained unverified.
+It does not supersede the power-loss, external-writer, or PCSX2 interoperability
+limitations.
+
+* Hosted CI run 51802066635, commit
+  `b55047165689c3dce7613f81344dd96cd209ef76`: focused transaction tests,
+  dependency/Pillow/Qt runtime checks, configuration-isolation checks, and
+  folder-card write plus real Qt workspace test steps passed on Windows
+  (Python 3.11) and Ubuntu (Python 3.12). The same workflow's Python 3.11
+  Ubuntu focused transaction and Qt test steps also passed. macOS is not a
+  native folder-card transaction target; its general Qt steps passed.
+* In the hosted Windows job, the folder-card write and real workspace step
+  completed successfully after fixing Windows timestamp application to use an
+  already-open file handle. That step exercises synthetic disposable cards and
+  actual Qt actions; it is not PCSX2-generated-card interoperability testing.
+* Local focused Linux validation after the final code change ran 81 tests:
+  77 passed and 4 Windows-only tests were skipped. This covered transaction,
+  folder-card write/recovery, metadata/export timestamps, and real Qt workspace
+  suites. `pip check`, `compileall`, and `git diff --check` also passed.
+* The complete cross-platform CI jobs were still running at the time this
+  entry was prepared; no full-suite outcome is inferred from the focused steps.
+  Earlier full-suite failures recorded above remain separate historical
+  failures and were not repaired by this folder-card follow-up.
+* Python 3.11+ remains the documented minimum; Pillow 13 and the CI matrix are
+  consistent with that target. This follow-up required no dependency change.
+
+Remaining acceptance limits: the transaction is experimental and local-NTFS
+only on Windows. File and recovery-record contents are flushed, while portable
+durability of directory-entry changes is not established. Process termination
+and application-crash recovery are covered; OS crashes and power loss may leave
+an ambiguous namespace, and recovery then refuses to guess while preserving
+available copies. External concurrent writers and hardware/filesystem failures
+are not covered. PCSX2-generated cards and emulator interoperability have not
+been verified; current card fixtures are synthetic.
