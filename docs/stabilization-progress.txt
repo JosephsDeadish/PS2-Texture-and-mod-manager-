@@ -3578,10 +3578,16 @@ limitations.
   77 passed and 4 Windows-only tests were skipped. This covered transaction,
   folder-card write/recovery, metadata/export timestamps, and real Qt workspace
   suites. `pip check`, `compileall`, and `git diff --check` also passed.
-* The complete cross-platform CI jobs were still running at the time this
-  entry was prepared; no full-suite outcome is inferred from the focused steps.
-  Earlier full-suite failures recorded above remain separate historical
-  failures and were not repaired by this folder-card follow-up.
+* The full-suite part of run 51802066635 later failed on Ubuntu Python 3.11
+  and 3.12 (5,133 tests on each: 4 failures, 14 errors, 10 skipped). The
+  failures include existing conflict-review/widget fixtures, memory-card
+  panel-state fixtures, downloader logging assertions and a workspace capacity
+  fixture; the 3.11 run also reports a Qt lifecycle subprocess failure.
+  macOS failed its full suite (5,133 tests: 41 failures, 50 errors, 32 skipped),
+  including image-card atomic-exchange cases unsupported on that platform.
+  The Windows job's focused folder-card steps passed, but GitHub continued to
+  report its full-suite job as in progress and the job-log endpoint returned
+  404, so no Windows full-suite result is claimed.
 * Python 3.11+ remains the documented minimum; Pillow 13 and the CI matrix are
   consistent with that target. This follow-up required no dependency change.
 
@@ -3593,3 +3599,36 @@ an ambiguous namespace, and recovery then refuses to guess while preserving
 available copies. External concurrent writers and hardware/filesystem failures
 are not covered. PCSX2-generated cards and emulator interoperability have not
 been verified; current card fixtures are synthetic.
+
+Selected folder-card batch deletion follow-up
+---------------------------------------------
+
+The Memory Cards save-selection context menu now offers experimental batch
+deletion for a folder card only when the existing platform/filesystem gate
+passes. It freezes and revalidates each selected save and index state, requires
+default-No confirmation, processes each save as a separate existing reversible
+transaction, and retains one raw save, extracted save, prior index and recovery
+record per completed save. The operation is deliberately non-atomic; cancel
+stops between saves and any uncertain item stops the remainder. The result
+dialog lists each outcome and recovery path. An authorized post-delete index
+digest chains expected root-index state across the batch; external index
+changes stop subsequent operations.
+
+The focused hosted validation for this added batch path is running as CI
+51804419955 on the Windows and Ubuntu runners. The test suite now exercises
+indexed batch deletion, unsafe filesystem gating, changes after confirmation,
+and uncertain/interrupted partial batches through the actual Qt workspace.
+Results are pending and must be added before treating this milestone as
+verified. The local environment lacks PyQt6, so it cannot run these real Qt
+workspace tests; local compilation and 27 core writer tests passed (4
+Windows-only tests skipped).
+
+This is only a batch-delete milestone, not complete native folder-card
+management. Native creation, whole-card backup/restore, save import/copy/move,
+batch restoration/import/export/copy/move and image/folder conversion remain
+unimplemented or unsupported. PCSX2-generated card interoperability remains
+unverified. Preserve the outstanding roadmap above, including PS1, MAX,
+PSV/PWS and other verified formats, resizing, merging, archives, PCSX2
+assignments, Game Library integration, persistent texture metadata, grouped
+bulk conflict decisions, LOD relationships, Settings, Recovery Center, UI
+polish and Windows release validation.
