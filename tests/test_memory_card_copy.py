@@ -17,6 +17,24 @@ from src.core.memory_card_copy import (
     copy_single_save,
     prepare_single_save_copy,
 )
+from src.core.memory_card_folder import inspect_folder_memory_card
+from src.core.memory_card_folder_backup import preview_folder_card_backup
+from src.core.memory_card_folder_import import FolderSaveImportResult
+from tests.test_memory_card_folder_import import _folder_card
+from tests.test_memory_card_folder_write import _directory_entry
+
+
+def _add_folder_card_file(card, save_name, name, data, order):
+    save = card / save_name
+    (save / name).write_bytes(data)
+    metadata = bytearray(_directory_entry(name))
+    from struct import pack_into
+    pack_into("<I", metadata, 0, 0x8497)
+    pack_into("<I", metadata, 4, len(data))
+    pack_into("<I", metadata, 32, 7)
+    (save / "_pcsx2_meta" / name).write_bytes(metadata)
+    index = save / "_pcsx2_index"
+    index.write_bytes(index.read_bytes() + f"{name}:\n  order: {order}\n".encode("ascii"))
 
 
 class MemoryCardCopyTests(unittest.TestCase):
@@ -126,4 +144,109 @@ class MemoryCardCopyTests(unittest.TestCase):
             preview = self._prepare()
             with self.assertRaisesRegex(MemoryCardCopyError, "not have enough free space"):
                 copy_single_save(preview)
+
+    def test_image_to_folder_copy_keeps_image_source_unchanged(self):
+        destination = _folder_card(
+            self.root, "folder-destination", {"OLDSAVE": b"existing"},
+        )
+        source_before = hashlib.sha256(self.source.read_bytes()).digest()
+        existing_before = (destination / "OLDSAVE" / "DATA.BIN").read_bytes()
+
+        preview = prepare_single_save_copy(
+            str(self.source), "BESLES-COPY00001", str(destination), str(self.staging),
+        )
+        self.assertEqual(preview.source_kind, "image")
+        self.assertEqual(preview.destination_kind, "folder")
+        result = copy_single_save(preview)
+
+        self.assertIsInstance(result, FolderSaveImportResult)
+        self.assertEqual(hashlib.sha256(self.source.read_bytes()).digest(), source_before)
+        self.assertEqual(
+            (destination / "OLDSAVE" / "DATA.BIN").read_bytes(), existing_before,
+        )
+        copied = next(
+            item for item in inspect_folder_memory_card(destination).saves
+            if item.name == "BESLES-COPY00001"
+        )
+        self.assertEqual(
+            (destination / copied.source_relative_path / "SAVE.BIN").read_bytes(),
+            b"save contents" * 300,
+        )
+
+    def test_folder_to_image_copy_preserves_source_and_save_metadata(self):
+        source = _folder_card(
+            self.root, "folder-source", {"SAVE": b"folder save"},
+        )
+        _add_folder_card_file(source, "SAVE", "ICON.SYS", b"icon", 1)
+        destination = self.root / "folder-to-image.ps2"
+        create_formatted_memcard(str(destination), 8)
+        source_before = preview_folder_card_backup(source)
+
+        preview = prepare_single_save_copy(
+            str(source), "SAVE", str(destination), str(self.staging),
+        )
+        self.assertEqual(preview.source_kind, "folder")
+        self.assertEqual(preview.destination_kind, "image")
+        backup = Path(copy_single_save(preview))
+
+        copied = next(
+            item for item in inspect_memory_card(destination).saves
+            if item.dir_name == "SAVE"
+        )
+        self.assertEqual({item.name for item in copied.files}, {"DATA.BIN", "ICON.SYS"})
+        self.assertNotEqual(
+            hashlib.sha256(destination.read_bytes()).digest(),
+            hashlib.sha256(backup.read_bytes()).digest(),
+        )
+        self.assertEqual(preview_folder_card_backup(source), source_before)
+        self.assertEqual(
+            (source / "SAVE" / "DATA.BIN").read_bytes(), b"folder save",
+        )
+
+    def test_folder_to_folder_copy_preserves_file_index_order(self):
+        source = _folder_card(
+            self.root, "folder-source-order", {"SAVE": b"first"},
+        )
+        _add_folder_card_file(source, "SAVE", "ZFILE", b"z", 8)
+        _add_folder_card_file(source, "SAVE", "AFILE", b"a", 0)
+        destination = _folder_card(
+            self.root, "folder-destination-order", {"OLDSAVE": b"keep"},
+        )
+        source_before = preview_folder_card_backup(source)
+
+        preview = prepare_single_save_copy(
+            str(source), "SAVE", str(destination), str(self.staging),
+        )
+        result = copy_single_save(preview)
+
+        self.assertIsInstance(result, FolderSaveImportResult)
+        copied = next(
+            item for item in inspect_folder_memory_card(destination).saves
+            if item.name == "SAVE"
+        )
+        self.assertEqual(
+            [item.name for item in sorted(copied.files, key=lambda item: item.order)],
+            ["AFILE", "DATA.BIN", "ZFILE"],
+        )
+        self.assertEqual(preview_folder_card_backup(source), source_before)
+
+    def test_folder_destination_conflict_is_previewed_and_never_overwritten(self):
+        destination = _folder_card(
+            self.root, "folder-conflict", {"BESLES-COPY00001": b"keep this"},
+        )
+        original = (destination / "BESLES-COPY00001" / "DATA.BIN").read_bytes()
+
+        preview = prepare_single_save_copy(
+            str(self.source),
+            "BESLES-COPY00001",
+            str(destination),
+            str(self.staging),
+        )
+        self.assertTrue(preview.conflicts)
+        with self.assertRaisesRegex(MemoryCardCopyError, "never overwrite"):
+            copy_single_save(preview)
+        self.assertEqual(
+            (destination / "BESLES-COPY00001" / "DATA.BIN").read_bytes(),
+            original,
+        )
 

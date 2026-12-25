@@ -114,8 +114,10 @@ class FolderSaveImportTests(unittest.TestCase):
         _folder_card(self.root, "collision-card", {"NEWSAVE": b"original"})
         collision = self.root / "collision-card"
         before = (collision / "NEWSAVE" / "DATA.BIN").read_bytes()
+        preview = preview_folder_save_import(self.source, collision)
+        self.assertTrue(preview.conflicts)
         with self.assertRaisesRegex(FolderMemoryCardWriteError, "never overwrite"):
-            preview_folder_save_import(self.source, collision)
+            import_folder_save(preview)
         self.assertEqual((collision / "NEWSAVE" / "DATA.BIN").read_bytes(), before)
 
     def test_destination_change_after_preview_aborts_without_import(self):

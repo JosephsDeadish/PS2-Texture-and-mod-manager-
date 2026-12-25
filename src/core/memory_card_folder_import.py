@@ -609,10 +609,10 @@ def preview_folder_save_import(source_path, card_path, *, progress=None, cancel=
             inspection = inspect_folder_memory_card(card)
             save = _build_candidate(plan)
             existing_names = {item.name.casefold() for item in inspection.saves}
-            if save.name.casefold() in existing_names:
-                raise FolderMemoryCardWriteError(
-                    f"Save {save.name!r} already exists; folder-card imports never overwrite."
-                )
+            conflicts = (
+                (f"Save {save.name!r} already exists; folder-card imports never overwrite.",)
+                if save.name.casefold() in existing_names else ()
+            )
             if _INDEX_KEY.fullmatch(save.name) is None:
                 raise FolderMemoryCardWriteError(
                     "Save directory ID cannot be represented safely in the PCSX2 index."
@@ -630,7 +630,8 @@ def preview_folder_save_import(source_path, card_path, *, progress=None, cancel=
                     raise FolderMemoryCardWriteError(
                         "Root ordering index is unsupported or ambiguous; import was refused."
                     )
-            _add_root_index_entry(root_index, save.name)
+            if not conflicts:
+                _add_root_index_entry(root_index, save.name)
             for current in inspection.saves:
                 current_id = current.source_relative_path
                 if root_index is not None and not _validate_index_key_set(
@@ -644,8 +645,10 @@ def preview_folder_save_import(source_path, card_path, *, progress=None, cancel=
                 - (inspection.clusters_per_card // 0x100 + 9)
             )
             used_clusters = _validate_allocated_contents(inspection.saves, alloc_end)
-            required_clusters = _validate_allocated_contents(
-                (*inspection.saves, save), alloc_end,
+            required_clusters = (
+                used_clusters if conflicts else _validate_allocated_contents(
+                    (*inspection.saves, save), alloc_end,
+                )
             )
             available_clusters = (alloc_end // 1000) * 1000 - 2
             _progress(progress, 1, 1, "Validated destination capacity and conflicts")
@@ -672,6 +675,7 @@ def preview_folder_save_import(source_path, card_path, *, progress=None, cancel=
             plan_signature=signature,
             protected_saves=protected,
             metadata_warnings=warnings,
+            conflicts=conflicts,
         )
     except (FolderMemoryCardWriteError, FolderMemoryCardError, MemoryCardError):
         raise
@@ -689,6 +693,8 @@ def import_folder_save(
         raise TypeError("progress must be callable or None.")
     if not callable(cancel) and cancel is not None:
         raise TypeError("cancel must be callable or None.")
+    if preview.conflicts:
+        raise FolderMemoryCardWriteError("; ".join(preview.conflicts))
     card = Path(preview.destination_path)
     source = preview.source_path
     if _cancelled(cancel):

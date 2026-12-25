@@ -1,9 +1,4 @@
-"""Experimental, non-destructive single-save copy between PS2 cards.
-
-The two-step API is designed for dialogs: prepare a preview before asking the
-user to confirm, then pass that exact preview to ``copy_single_save``. It uses
-the extracted-save export/import path and never implements a move.
-"""
+"""Experimental, non-destructive single-save copies between PS2 cards."""
 
 import hashlib
 import os
@@ -11,6 +6,7 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
+from src.core.folder_card_fs_transaction import folder_card_write_support
 from src.core.memory_card import (
     SaveImportPreview,
     card_file_identity,
@@ -18,36 +14,79 @@ from src.core.memory_card import (
     import_extracted_save_directory,
     preview_extracted_save_import,
 )
+from src.core.memory_card_folder import (
+    FolderMemoryCardError,
+    export_folder_save_directory,
+    inspect_folder_memory_card,
+)
+from src.core.memory_card_folder_backup import (
+    FolderCardBackupError,
+    FolderCardBackupSnapshot,
+    preview_folder_card_backup,
+)
+from src.core.memory_card_folder_import import (
+    FolderSaveImportCancelled,
+    FolderSaveImportPreview,
+    FolderSaveImportResult,
+    import_folder_save,
+    preview_folder_save_import,
+)
+from src.core.memory_card_folder_write import FolderMemoryCardWriteError
 
 
 class MemoryCardCopyError(Exception):
     """A single-save copy could not safely proceed."""
 
 
+class MemoryCardCopyCancelled(MemoryCardCopyError):
+    """A single-save copy was cancelled before destination publication."""
+
+
 @dataclass(frozen=True)
 class SingleSaveCopyPreview:
-    """Frozen copy inputs and the target conflict/capacity preview."""
+    """Frozen source, destination, and shared-save transfer preview."""
 
     source_card_path: str
     destination_card_path: str
     save_name: str
     exported_directory: str
-    source_identity: tuple
-    destination_identity: tuple
+    source_identity: object
+    destination_identity: object
     export_identity: tuple
-    import_preview: SaveImportPreview
+    import_preview: object
+    source_kind: str
+    destination_kind: str
+
+    @property
+    def conflicts(self):
+        return tuple(getattr(self.import_preview, "conflicts", ()))
+
+    @property
+    def replaces_existing(self):
+        return bool(getattr(self.import_preview, "replaces_existing", False))
 
 
-def _resolve_card(path):
+def _resolve_card(path, *, destination=False):
     card = Path(path).expanduser()
     try:
         info = card.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            if stat.S_ISLNK(info.st_mode) or _is_reparse_point(info):
+                raise MemoryCardCopyError("Folder card must not be a link or reparse point.")
+            resolved = card.resolve(strict=True)
+            snapshot = preview_folder_card_backup(resolved)
+            inspect_folder_memory_card(resolved)
+            if destination:
+                supported, reason = folder_card_write_support(resolved)
+                if not supported:
+                    raise MemoryCardCopyError(reason)
+            return resolved, "folder", snapshot
         if (
             not stat.S_ISREG(info.st_mode)
             or stat.S_ISLNK(info.st_mode)
             or _is_reparse_point(info)
         ):
-            raise MemoryCardCopyError("Card must be a regular, non-linked file.")
+            raise MemoryCardCopyError("Card must be a regular, non-linked file or folder card.")
         resolved = card.resolve(strict=True)
         identity = card_file_identity(str(resolved))
         after = resolved.lstat()
@@ -57,10 +96,10 @@ def _resolve_card(path):
             or _is_reparse_point(after)
         ):
             raise MemoryCardCopyError("Card path changed while its identity was captured.")
-        return resolved, identity
+        return resolved, "image", identity
     except MemoryCardCopyError:
         raise
-    except (OSError, ValueError) as exc:
+    except (FolderCardBackupError, FolderMemoryCardError, OSError, ValueError) as exc:
         raise MemoryCardCopyError(f"Could not identify card {card}: {exc}") from exc
 
 
@@ -82,7 +121,11 @@ def _is_reparse_point(info):
     )
 
 
-def _same_card(source_identity, destination_identity):
+def _same_card(source_kind, source_identity, destination_kind, destination_identity):
+    if source_kind != destination_kind:
+        return False
+    if source_kind == "folder":
+        return source_identity.root_identity == destination_identity.root_identity
     return source_identity[:2] == destination_identity[:2]
 
 
@@ -138,49 +181,87 @@ def _export_identity(root):
     return tuple(entries)
 
 
+def _assert_card_unchanged(path, kind, expected, *, destination=False):
+    _resolved, current_kind, current_identity = _resolve_card(
+        path, destination=destination,
+    )
+    if current_kind != kind or current_identity != expected:
+        raise MemoryCardCopyError("A card changed after the copy preview.")
+
+
+def _copy_progress(progress, done, total, message):
+    if progress is not None:
+        progress(done, total, message)
+
+
+def _copy_cancelled(cancel):
+    return bool(cancel is not None and cancel())
+
+
 def prepare_single_save_copy(
     source_card_path: str,
     save_name: str,
     destination_card_path: str,
     staging_directory: str,
+    *,
+    progress=None,
+    cancel=None,
 ) -> SingleSaveCopyPreview:
-    """Export one save and preview target conflict/capacity without writing cards.
-
-    ``staging_directory`` must be an existing directory chosen by the caller.
-    The export does not overwrite: use a unique staging directory per preview
-    or remove a previous export before reusing the same directory and save ID.
-    The exported save remains there across the confirmation dialog; the caller
-    is responsible for cleanup when it is no longer needed.
-    """
-    source, source_identity = _resolve_card(source_card_path)
-    destination, destination_identity = _resolve_card(destination_card_path)
-    if _same_card(source_identity, destination_identity):
+    """Export one save and preview target conflict/capacity without writing cards."""
+    source, source_kind, source_identity = _resolve_card(source_card_path)
+    destination, destination_kind, destination_identity = _resolve_card(
+        destination_card_path, destination=True,
+    )
+    if _same_card(source_kind, source_identity, destination_kind, destination_identity):
         raise MemoryCardCopyError("Source and destination are the same card.")
+    if _copy_cancelled(cancel):
+        raise MemoryCardCopyCancelled("Copy preview cancelled before save export.")
 
-    exported = Path(export_save_directory(
-        str(source), save_name, staging_directory,
-    )).resolve(strict=True)
-    if card_file_identity(str(source)) != source_identity:
-        raise MemoryCardCopyError("Source card changed during save export.")
-    if card_file_identity(str(destination)) != destination_identity:
-        raise MemoryCardCopyError("Destination card changed during save preview.")
+    _copy_progress(progress, 0, 3, "Exporting save to the shared representation")
+    if source_kind == "folder":
+        exported = export_folder_save_directory(
+            str(source), save_name, staging_directory, progress=progress, cancel=cancel,
+        )
+    else:
+        exported = export_save_directory(
+            str(source), save_name, staging_directory, progress=progress, cancel=cancel,
+        )
+    exported = str(Path(exported).resolve(strict=True))
+    _assert_card_unchanged(source, source_kind, source_identity)
+    _assert_card_unchanged(destination, destination_kind, destination_identity, destination=True)
+    if _copy_cancelled(cancel):
+        raise MemoryCardCopyCancelled("Copy preview cancelled after save export.")
 
-    import_preview = preview_extracted_save_import(str(exported), str(destination))
+    _copy_progress(progress, 1, 3, "Validating destination conflict and capacity")
+    try:
+        if destination_kind == "folder":
+            import_preview = preview_folder_save_import(
+                exported, str(destination), progress=lambda done, total, message: _copy_progress(
+                    progress, 1 + min(1, done / max(1, total)), 3, message,
+                ), cancel=cancel,
+            )
+        else:
+            import_preview = preview_extracted_save_import(exported, str(destination))
+    except (FolderMemoryCardWriteError, FolderMemoryCardError, MemoryCardCopyError):
+        raise
+    except Exception as exc:
+        raise MemoryCardCopyError(f"Could not preview save destination: {exc}") from exc
+
     export_identity = _export_identity(exported)
-    if (
-        card_file_identity(str(source)) != source_identity
-        or card_file_identity(str(destination)) != destination_identity
-    ):
-        raise MemoryCardCopyError("A card changed while the copy preview was prepared.")
+    _assert_card_unchanged(source, source_kind, source_identity)
+    _assert_card_unchanged(destination, destination_kind, destination_identity, destination=True)
+    _copy_progress(progress, 3, 3, "Copy preview ready")
     return SingleSaveCopyPreview(
         source_card_path=str(source),
         destination_card_path=str(destination),
         save_name=save_name,
-        exported_directory=str(exported),
+        exported_directory=exported,
         source_identity=source_identity,
         destination_identity=destination_identity,
         export_identity=export_identity,
         import_preview=import_preview,
+        source_kind=source_kind,
+        destination_kind=destination_kind,
     )
 
 
@@ -188,49 +269,84 @@ def copy_single_save(
     preview: SingleSaveCopyPreview,
     *,
     replace_existing: bool = False,
-) -> str:
-    """Copy the previewed save; replacement requires explicit confirmation.
-
-    Returns the verified full-card backup path made by the underlying import
-    operation. The source card is never used as a write target.
-    """
+    progress=None,
+    cancel=None,
+):
+    """Copy the previewed save without modifying its source card."""
     if not isinstance(preview, SingleSaveCopyPreview):
         raise TypeError("preview must be a SingleSaveCopyPreview.")
-    source, source_identity = _resolve_card(preview.source_card_path)
-    destination, destination_identity = _resolve_card(preview.destination_card_path)
-    if _same_card(source_identity, destination_identity):
+    if _copy_cancelled(cancel):
+        raise MemoryCardCopyCancelled("Copy cancelled before destination staging.")
+    source, source_kind, source_identity = _resolve_card(preview.source_card_path)
+    destination, destination_kind, destination_identity = _resolve_card(
+        preview.destination_card_path, destination=True,
+    )
+    if _same_card(source_kind, source_identity, destination_kind, destination_identity):
         raise MemoryCardCopyError("Source and destination are the same card.")
     if (
-        source_identity != preview.source_identity
+        source_kind != preview.source_kind
+        or destination_kind != preview.destination_kind
+        or source_identity != preview.source_identity
         or destination_identity != preview.destination_identity
     ):
         raise MemoryCardCopyError("A card changed after the copy preview.")
     if _export_identity(preview.exported_directory) != preview.export_identity:
         raise MemoryCardCopyError("Exported save changed after the copy preview.")
 
-    current_preview = preview_extracted_save_import(
-        preview.exported_directory, str(destination),
-    )
+    _copy_progress(progress, 0, 3, "Revalidating copy preview")
+    if destination_kind == "folder":
+        current_preview = preview_folder_save_import(
+            preview.exported_directory, str(destination),
+            progress=lambda done, total, message: _copy_progress(
+                progress, min(1, done / max(1, total)), 3, message,
+            ), cancel=cancel,
+        )
+    else:
+        current_preview = preview_extracted_save_import(
+            preview.exported_directory, str(destination),
+        )
     if current_preview != preview.import_preview:
         raise MemoryCardCopyError("Conflict or capacity state changed after the copy preview.")
-    if current_preview.replaces_existing and not replace_existing:
+    conflicts = tuple(getattr(current_preview, "conflicts", ()))
+    if conflicts:
+        raise MemoryCardCopyError("; ".join(conflicts))
+    replaces_existing = bool(getattr(current_preview, "replaces_existing", False))
+    if replaces_existing and not replace_existing:
         raise MemoryCardCopyError(
             f"Save {current_preview.directory_id} already exists; explicitly confirm replacement."
         )
     if (
-        not current_preview.replaces_existing
+        not replaces_existing
         and current_preview.estimated_size_bytes > current_preview.free_bytes
     ):
         raise MemoryCardCopyError("Destination card does not have enough free space.")
-
-    backup_path = import_extracted_save_directory(
-        preview.exported_directory,
-        str(destination),
-        replace_existing=replace_existing,
-        expected_destination_identity=preview.destination_identity,
+    _assert_card_unchanged(source, source_kind, preview.source_identity)
+    _assert_card_unchanged(
+        destination, destination_kind, preview.destination_identity, destination=True,
     )
-    if card_file_identity(str(source)) != preview.source_identity:
-        raise MemoryCardCopyError(
-            f"Source card changed during copy; destination backup is available at {backup_path}."
+    if _copy_cancelled(cancel):
+        raise MemoryCardCopyCancelled("Copy cancelled before destination publication.")
+
+    _copy_progress(progress, 1, 3, "Copying save into destination card")
+    if destination_kind == "folder":
+        result = import_folder_save(
+            current_preview,
+            progress=lambda done, total, message: _copy_progress(
+                progress, 1 + min(1, done / max(1, total)), 3, message,
+            ),
+            cancel=cancel,
         )
-    return backup_path
+    else:
+        result = import_extracted_save_directory(
+            preview.exported_directory,
+            str(destination),
+            replace_existing=replace_existing,
+            expected_destination_identity=preview.destination_identity,
+            progress=lambda done, total, message: _copy_progress(
+                progress, 1 + min(1, done / max(1, total)), 3, message,
+            ),
+            cancel=cancel,
+        )
+    _assert_card_unchanged(source, source_kind, preview.source_identity)
+    _copy_progress(progress, 3, 3, "Destination save verified")
+    return result

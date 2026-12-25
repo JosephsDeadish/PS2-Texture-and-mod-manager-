@@ -485,7 +485,7 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             self._batch_convert_btn.setEnabled(not busy)
         image_only = (
             "_export_btn", "_export_psu_btn", "_export_xps_btn", "_export_cbs_btn",
-            "_copy_btn", "_copy_filesystem_btn", "_move_filesystem_btn", "_delete_save_btn",
+            "_copy_btn", "_move_filesystem_btn", "_delete_save_btn",
             "_restore_save_btn", "_import_btn", "_import_psu_btn",
             "_export_all_btn", "_export_shown_btn", "_backup_btn",
             "_restore_card_btn", "_batch_import_btn", "_batch_restore_btn",
@@ -948,7 +948,8 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
 
         self._copy_filesystem_btn = QPushButton("Copy Complete Save to Card… (Experimental)")
         self._copy_filesystem_btn.setToolTip(
-            "Copy a complete save through a staged filesystem import with a verified destination-card backup."
+            "Copy a complete save between image and PCSX2 folder cards using validated staging, "
+            "destination backups, conflict review, and content verification."
         )
         self._copy_filesystem_btn.clicked.connect(self._copy_filesystem_save)
         right_layout.addWidget(self._copy_filesystem_btn)
@@ -3637,6 +3638,8 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             )
             if cancelled or self._workspace_guard.closed:
                 return
+            if preview.conflicts:
+                raise FolderMemoryCardError("; ".join(preview.conflicts))
             if (
                 self._current_card != card or not self._card_valid
                 or not getattr(self, "_folder_card", False)
@@ -3909,8 +3912,8 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             self._update_save_actions()
 
     def _copy_filesystem_save(self):
-        if getattr(self, "_folder_card", False):
-            return
+        from src.core.memory_card_folder_import import FolderSaveImportResult
+
         if self._write_busy or self._export_busy or not self._card_valid or not self._current_card:
             return
         save = self._selected_save()
@@ -3918,39 +3921,87 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             QMessageBox.information(self, "No Selection", "Please select a save to copy.")
             return
         source, save_name = self._current_card, save.dir_name
-        backup = ""
         self._write_busy = True
         self._update_save_actions()
         try:
-            source_identity = card_file_identity(source)
-            destination, _ = QFileDialog.getOpenFileName(
-                self, "Select Destination Memory Card",
-                self._last_paths_bucket().get("memcard_copy_card_dir", self.config.memcards_path or ""),
-                "Memory Cards (*.ps2 *.mcd *.mc2 *.bin);;All Files (*)",
+            destination_kind, accepted = QInputDialog.getItem(
+                self,
+                "Choose Destination Card Type",
+                "Copy this save to:",
+                ("Image memory card", "PCSX2 folder card"),
+                0,
+                False,
             )
+            if not accepted:
+                return
+            last_path = self._last_paths_bucket().get(
+                "memcard_copy_card_dir", self.config.memcards_path or "",
+            )
+            if destination_kind == "PCSX2 folder card":
+                destination = QFileDialog.getExistingDirectory(
+                    self, "Select Destination PCSX2 Folder Card", last_path,
+                )
+            else:
+                destination, _ = QFileDialog.getOpenFileName(
+                    self, "Select Destination Image Memory Card", last_path,
+                    "Memory Cards (*.ps2 *.mcd *.mc2 *.bin);;All Files (*)",
+                )
             if not destination:
                 return
             selected = self._selected_save()
             if (self._current_card != source or not self._card_valid or selected is None
-                    or selected.dir_name != save_name or card_file_identity(source) != source_identity):
-                raise MemoryCardCopyError("Source card or selection changed; no copy was attempted.")
-            self._remember_last_path("memcard_copy_card_dir", str(Path(destination).parent))
-            destination_identity = card_file_identity(destination)
-            with tempfile.TemporaryDirectory(
-                prefix=".ps2mm-save-copy-", dir=str(Path(destination).absolute().parent),
-            ) as staging:
-                preview = prepare_single_save_copy(source, save_name, destination, staging)
-                if (preview.source_identity != source_identity
-                        or preview.destination_identity != destination_identity):
-                    raise MemoryCardCopyError("A card changed during preview; no copy was attempted.")
+                    or selected.dir_name != save_name):
+                raise MemoryCardCopyError(
+                    "Source card or selection changed; no copy was attempted."
+                )
+            self._remember_last_path(
+                "memcard_copy_card_dir",
+                str(Path(destination).parent if destination_kind == "image memory card" else destination),
+            )
+            with tempfile.TemporaryDirectory(prefix=".ps2mm-save-copy-") as staging:
+                def adapt_progress(callback):
+                    def report(done, total, message):
+                        value = min(1000, int(done * 1000 / max(1, total)))
+                        item = SimpleNamespace(directory_id=message)
+                        callback(SimpleNamespace(item=item, status=message), value, 1000)
+                    return report
+
+                preview, cancelled = self._run_workspace_phase(
+                    "Preview Complete Save Copy",
+                    1000,
+                    lambda cancel, progress: prepare_single_save_copy(
+                        source, save_name, destination, staging,
+                        progress=adapt_progress(progress), cancel=cancel,
+                    ),
+                )
+                if cancelled or self._workspace_guard.closed:
+                    return
+                selected = self._selected_save()
+                if (self._current_card != source or not self._card_valid or selected is None
+                        or selected.dir_name != save_name):
+                    raise MemoryCardCopyError(
+                        "Source card or selection changed during preview; no copy was attempted."
+                    )
                 details = preview.import_preview
+                warnings = tuple(getattr(details, "metadata_warnings", ()))
+                warning_text = (
+                    "\n\nMetadata warnings:\n• " + "\n• ".join(warnings)
+                    if warnings else ""
+                )
+                if preview.conflicts:
+                    conflict_text = "\n".join(preview.conflicts)
+                    if preview.destination_kind == "folder":
+                        self._show_card_result(
+                            "Save Copy Conflict",
+                            f"Save {save_name} already exists on the destination folder card; "
+                            "folder-card copies never replace saves.\n\n"
+                            f"Destination: {destination}\n{conflict_text}",
+                            failed=True,
+                        )
+                        return
                 conflict = (
                     f"\n\nCONFLICT: Existing save {details.directory_id} will be replaced."
-                    if details.replaces_existing else ""
-                )
-                warnings = (
-                    "\n\nMetadata warnings:\n• " + "\n• ".join(details.metadata_warnings)
-                    if details.metadata_warnings else ""
+                    if preview.replaces_existing else ""
                 )
                 question = QMessageBox(self)
                 question.setWindowTitle("Copy Complete Save — Experimental")
@@ -3961,38 +4012,58 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
                     f"Files: {details.file_count} · data: {details.total_size_bytes:,} bytes\n"
                     f"Destination card: {destination}\nAvailable: {details.free_bytes:,} bytes\n"
                     f"Estimated allocation: at least {details.estimated_size_bytes:,} bytes"
-                    f"{conflict}{warnings}\n\n"
-                    "A verified full destination-card backup is required. The import is staged "
-                    "and validated. The source is not modified. Close PCSX2 first; verify the "
-                    "copied save in PCSX2 before relying on it.\n\n"
-                    + ("Replace the existing save?" if details.replaces_existing else "Copy this save?")
+                    f"{conflict}{warning_text}\n\n"
+                    "The source is read-only. A verified destination backup is required and "
+                    "the save is staged and verified before publication. Close PCSX2 first. "
+                    "Verify the copied save in PCSX2 before relying on it.\n\n"
+                    + ("Replace the existing image-card save?" if preview.replaces_existing
+                       else "Copy this save?")
                 )
-                question.setStandardButtons(QMessageBox.StandardButton(
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-                ))
+                question.setStandardButtons(
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
                 question.setDefaultButton(QMessageBox.StandardButton.No)
                 if question.exec() != QMessageBox.StandardButton.Yes:
                     return
                 selected = self._selected_save()
                 if (self._current_card != source or not self._card_valid or selected is None
-                        or selected.dir_name != save_name
-                        or card_file_identity(source) != source_identity
-                        or card_file_identity(destination) != destination_identity):
-                    raise MemoryCardCopyError("Card or selection changed after preview; no copy was attempted.")
-                backup = copy_single_save(preview, replace_existing=details.replaces_existing)
+                        or selected.dir_name != save_name):
+                    raise MemoryCardCopyError(
+                        "Source card or selection changed after preview; no copy was attempted."
+                    )
+                result, cancelled = self._run_workspace_phase(
+                    "Copy Complete Save",
+                    1000,
+                    lambda cancel, progress: copy_single_save(
+                        preview,
+                        replace_existing=preview.replaces_existing,
+                        progress=adapt_progress(progress),
+                        cancel=cancel,
+                    ),
+                )
+            if isinstance(result, FolderSaveImportResult):
+                recovery_details = (
+                    f"Verified destination backup:\n{result.verified_backup}\n\n"
+                    f"Recovery journal:\n{result.journal_path}\n"
+                    f"Recovery directory retained:\n{result.recovery_directory}"
+                )
+            else:
+                recovery_details = f"Verified pre-copy full-card backup:\n{result}"
             self._show_card_result(
                 "Experimental Save Copy Finished",
                 f"Copied {save_name} to:\n{destination}\n\n"
-                f"Verified pre-copy full-card backup:\n{backup}\n\n"
-                "Verify the copied save in PCSX2 before relying on it.",
+                f"{recovery_details}\n\n"
+                + ("The cancellation request arrived after publication completed. "
+                   if cancelled else "")
+                + "Verify the copied save in PCSX2 before relying on it.",
             )
-            self.emit_status(f"Experimental save copy finished; backup: {backup}")
-        except (MemoryCardCopyError, MemoryCardError, MemoryCardBackendError, OSError, RuntimeError) as exc:
+            self.emit_status(f"Experimental save copy finished: {destination}")
+        except (
+            MemoryCardCopyError, MemoryCardError, MemoryCardBackendError,
+            FolderMemoryCardError, OSError, RuntimeError,
+        ) as exc:
             logger.warning("Complete save copy failed: %s", exc)
-            message = str(exc)
-            if backup:
-                message += f"\n\nVerified pre-copy full-card backup:\n{backup}"
-            self._show_card_result("Save Copy Failed", message, failed=True)
+            self._show_card_result("Save Copy Failed", str(exc), failed=True)
         finally:
             self._write_busy = False
             self._update_save_actions()

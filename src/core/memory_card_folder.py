@@ -776,7 +776,9 @@ def inspect_folder_memory_card(path) -> FolderMemoryCardInspection:
         raise FolderMemoryCardError(f"Could not inspect folder memory card: {exc}") from exc
 
 
-def export_folder_save_directory(folder_path, save_name: str, dest_dir) -> str:
+def export_folder_save_directory(
+    folder_path, save_name: str, dest_dir, *, progress=None, cancel=None,
+) -> str:
     """Export one validated save to the shared ``ps2mm-extracted-save`` format.
 
     Card files are opened read-only. The destination save directory and all
@@ -786,7 +788,7 @@ def export_folder_save_directory(folder_path, save_name: str, dest_dir) -> str:
     reconstructed from PCSX2's documented defaults. Host timestamps are used
     only when there is no relevant ``_pcsx2_index``; timestamps affected by an
     index are left unknown because this backend does not interpret its timestamps.
-    Entry ordering is also not represented by the extracted-save format.
+    Per-file ordering is carried when the inspected PCSX2 index represents it.
     """
     from .memory_card import (
         MemoryCardError,
@@ -810,6 +812,8 @@ def export_folder_save_directory(folder_path, save_name: str, dest_dir) -> str:
             "Save does not exist exactly or its directory ID is ambiguous."
         )
     save = selected[0]
+    if cancel is not None and cancel():
+        raise FolderMemoryCardError("Save export cancelled before copying.")
     if (
         save.size_bytes > 64 * 1024 * 1024
         or len(save.files) > 10_000
@@ -921,6 +925,7 @@ def export_folder_save_directory(folder_path, save_name: str, dest_dir) -> str:
         _check_plain_entry(source_root, source_root_info, directory=True)
         source_snapshots = []
         exported_files = []
+        copied_bytes = 0
         for parts, item in sorted(file_records.values(), key=lambda value: value[0]):
             source_relative = item.source_relative_path
             source_parts = tuple(_safe_component(part) for part in source_relative.split("/"))
@@ -963,6 +968,10 @@ def export_folder_save_directory(folder_path, save_name: str, dest_dir) -> str:
                 remember_created(target, False)
                 with os.fdopen(output_fd, "wb") as target_stream:
                     while True:
+                        if cancel is not None and cancel():
+                            raise FolderMemoryCardError(
+                                "Save export cancelled during safe staging."
+                            )
                         chunk = source_stream.read(64 * 1024)
                         if not chunk:
                             break
@@ -971,6 +980,12 @@ def export_folder_save_directory(folder_path, save_name: str, dest_dir) -> str:
                             raise FolderMemoryCardError("Save file exceeded its inspected size.")
                         digest.update(chunk)
                         target_stream.write(chunk)
+                        copied_bytes += len(chunk)
+                        if progress is not None:
+                            progress(
+                                copied_bytes, max(1, save.size_bytes),
+                                f"Exporting {item.relative_path}",
+                            )
                     target_stream.flush()
                     if item.modified_at is not None:
                         _set_file_times_no_follow(

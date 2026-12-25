@@ -490,7 +490,14 @@ def _safe_export_component(component: str) -> str:
     return component
 
 
-def export_save_directory(memcard_path: str, save_name: str, dest_dir: str) -> str:
+def export_save_directory(
+    memcard_path: str,
+    save_name: str,
+    dest_dir: str,
+    *,
+    progress=None,
+    cancel=None,
+) -> str:
     """Extract one validated PS2 save as files plus a metadata sidecar.
 
     The source is never modified. The destination save directory is created
@@ -514,6 +521,8 @@ def export_save_directory(memcard_path: str, save_name: str, dest_dir: str) -> s
         )
         if save is None:
             raise MemoryCardError(f"Save {save_name!r} is not present on the validated card.")
+        if cancel is not None and cancel():
+            raise MemoryCardError("Save export cancelled before copying.")
 
         destination_root = Path(dest_dir)
         destination_root.mkdir(parents=True, exist_ok=True)
@@ -606,6 +615,8 @@ def export_save_directory(memcard_path: str, save_name: str, dest_dir: str) -> s
             from mymc_py.ps2mc import ps2mc
 
             exported_files = []
+            copied_bytes = 0
+            from .memory_card_folder import _set_file_times_no_follow
             with Path(memcard_path).open("rb") as source:
                 mc = ps2mc(source, ignore_ecc=False)
                 try:
@@ -623,6 +634,10 @@ def export_save_directory(memcard_path: str, save_name: str, dest_dir: str) -> s
                                 info = os.fstat(exported.fileno())
                                 created[target] = (info.st_dev, info.st_ino, False)
                                 while True:
+                                    if cancel is not None and cancel():
+                                        raise MemoryCardError(
+                                            "Save export cancelled during safe staging."
+                                        )
                                     chunk = card_file.read(64 * 1024)
                                     if not chunk:
                                         break
@@ -633,6 +648,18 @@ def export_save_directory(memcard_path: str, save_name: str, dest_dir: str) -> s
                                         )
                                     digest.update(chunk)
                                     exported.write(chunk)
+                                    copied_bytes += len(chunk)
+                                    if progress is not None:
+                                        progress(
+                                            copied_bytes, max(1, save.size_bytes),
+                                            f"Exporting {item.relative_path}",
+                                        )
+                                if item.modified_at is not None:
+                                    _set_file_times_no_follow(
+                                        target, exported.fileno(),
+                                        item.modified_at.timestamp(),
+                                    )
+                                    exported.flush()
                                 exported.flush()
                                 os.fsync(exported.fileno())
                         finally:
@@ -641,9 +668,6 @@ def export_save_directory(memcard_path: str, save_name: str, dest_dir: str) -> s
                             raise MemoryCardError(
                                 f"Save file {item.relative_path!r} changed or was truncated during export."
                             )
-                        if item.modified_at is not None:
-                            timestamp = item.modified_at.timestamp()
-                            os.utime(target, (timestamp, timestamp), follow_symlinks=False)
                         exported_files.append({
                             "path": "/".join(components),
                             "size_bytes": count,
@@ -744,7 +768,7 @@ def export_save_directory(memcard_path: str, save_name: str, dest_dir: str) -> s
                 if digest.hexdigest() != item["sha256"]:
                     raise MemoryCardError(f"Exported file {item['path']!r} failed hash validation.")
 
-            if save.modified_at is not None:
+            if save.modified_at is not None and os.name != "nt":
                 timestamp = save.modified_at.timestamp()
                 os.utime(output, (timestamp, timestamp), follow_symlinks=False)
             if card_file_identity(memcard_path) != source_identity:
@@ -1259,6 +1283,8 @@ def import_extracted_save_directory(
     expected_destination_identity: tuple | None = None,
     expected_source_identity=None,
     expected_save_id: str | None = None,
+    progress=None,
+    cancel=None,
 ) -> str:
     """Import one validated extracted save through a staged mymc filesystem write.
 
@@ -1275,7 +1301,13 @@ def import_extracted_save_directory(
     from mymc_py.ps2mc import ps2mc
     from mymc_py.ps2mc_dir import DF_EXISTS, mode_is_dir, mode_is_file
 
+    if not callable(progress) and progress is not None:
+        raise TypeError("progress must be callable or None.")
+    if not callable(cancel) and cancel is not None:
+        raise TypeError("cancel must be callable or None.")
     plan = _read_extracted_save(source_directory)
+    if cancel is not None and cancel():
+        raise MemoryCardError("Save import cancelled before staging.")
     if expected_source_identity is not None and plan != expected_source_identity:
         raise MemoryCardError("Extracted save changed after preview; no import was attempted.")
     if expected_save_id is not None and plan.directory_id != expected_save_id:
@@ -1374,6 +1406,7 @@ def import_extracted_save_directory(
                     )
                 root_path = b"/" + plan.directory_id.encode("latin-1")
                 mc.mkdir(root_path)
+                staged_bytes = 0
                 for directory in sorted(
                     plan.directories,
                     key=lambda item: (item.relative_path.count("/"), item.relative_path),
@@ -1401,6 +1434,10 @@ def import_extracted_save_directory(
                         output = mc.open(card_file_path, "wb")
                         try:
                             for chunk in iter(lambda: source.read(64 * 1024), b""):
+                                if cancel is not None and cancel():
+                                    raise MemoryCardError(
+                                        "Save import cancelled during safe staging."
+                                    )
                                 count += len(chunk)
                                 if count > item.size_bytes:
                                     raise MemoryCardError(
@@ -1408,6 +1445,13 @@ def import_extracted_save_directory(
                                     )
                                 digest.update(chunk)
                                 output.write(chunk)
+                                staged_bytes += len(chunk)
+                                if progress is not None:
+                                    progress(
+                                        staged_bytes,
+                                        max(1, plan.total_size_bytes),
+                                        f"Staging {item.relative_path}",
+                                    )
                         finally:
                             output.close()
                         if (
@@ -1535,6 +1579,10 @@ def import_extracted_save_directory(
             )
         ):
             raise MemoryCardError("Extracted save source changed while the card was staged.")
+        if cancel is not None and cancel():
+            raise MemoryCardError(
+                "Save import cancelled after staging; the destination card was not replaced."
+            )
         backup_path = backup_memcard(
             str(destination), str(destination.parent / "backups"),
         )
@@ -1548,6 +1596,10 @@ def import_extracted_save_directory(
             )
         if card_file_identity(str(destination)) != destination_identity:
             raise MemoryCardError("Destination card changed before import commit.")
+        if cancel is not None and cancel():
+            raise MemoryCardError(
+                f"Save import cancelled before publication; verified backup remains at {backup_path}."
+            )
         staged_image_identity = card_file_identity(str(staged_path))
         exchanged = _exchange_card_paths(staged_path, destination)
         if exchanged:
@@ -1723,6 +1775,10 @@ def export_save(
         )
     ):
         raise MemoryCardError("Save directory ID is not a safe export filename")
+    if not callable(progress) and progress is not None:
+        raise TypeError("progress must be callable or None.")
+    if not callable(cancel) and cancel is not None:
+        raise TypeError("cancel must be callable or None.")
     dest = Path(dest_dir)
     try:
         dest.mkdir(parents=True, exist_ok=True)

@@ -9,12 +9,14 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QTimer
-from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PyQt6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
 from mymc_py.builder import build_card
 
 from src.core.memory_card import create_formatted_memcard
 from src.core.memory_card_backend import inspect_memory_card
+from src.core.memory_card_folder import inspect_folder_memory_card
 from src.models.mod import AppConfig
+from tests.test_memory_card_folder_import import _folder_card
 from tests.test_memcard_psu_ui import _load_real_memcard_panel
 
 
@@ -57,11 +59,15 @@ class SaveCopyUiTests(unittest.TestCase):
         def respond(answer):
             def callback():
                 box = self.app.activeModalWidget()
+                if not isinstance(box, QMessageBox):
+                    QTimer.singleShot(0, callback)
+                    return
                 prompts.append((box.text(), box.standardButton(box.defaultButton())))
                 box.done(answer)
             QTimer.singleShot(0, callback)
 
-        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(destination), "")):
+        with patch.object(QInputDialog, "getItem", return_value=("Image memory card", True)), \
+                patch.object(QFileDialog, "getOpenFileName", return_value=(str(destination), "")):
             respond(QMessageBox.StandardButton.Yes)
             self.panel._copy_filesystem_btn.click()
         self.assertIn("Copy this save?", prompts[-1][0])
@@ -76,7 +82,8 @@ class SaveCopyUiTests(unittest.TestCase):
                          ["BESLES-COPY00001"])
         copied_destination = destination.read_bytes()
 
-        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(destination), "")), \
+        with patch.object(QInputDialog, "getItem", return_value=("Image memory card", True)), \
+                patch.object(QFileDialog, "getOpenFileName", return_value=(str(destination), "")), \
                 patch.object(self.module, "copy_single_save") as copier:
             respond(QMessageBox.StandardButton.No)
             self.panel._copy_filesystem_btn.click()
@@ -107,7 +114,8 @@ class SaveCopyUiTests(unittest.TestCase):
                 stream.write(b"changed")
             box.done(QMessageBox.StandardButton.Yes)
 
-        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(destination), "")), \
+        with patch.object(QInputDialog, "getItem", return_value=("Image memory card", True)), \
+                patch.object(QFileDialog, "getOpenFileName", return_value=(str(destination), "")), \
                 patch.object(self.module, "copy_single_save") as copier:
             QTimer.singleShot(0, mutate_and_accept)
             self.panel._copy_filesystem_btn.click()
@@ -116,6 +124,98 @@ class SaveCopyUiTests(unittest.TestCase):
         self.assertIn("changed after preview", self.results[-1][0][1])
         self.assertFalse((self.root / "backups").exists())
         self.assertEqual(list(self.root.glob(".ps2mm-save-copy-*")), [])
+
+    def _accept_copy_confirmation(self, answer=QMessageBox.StandardButton.Yes):
+        prompts = []
+
+        def callback():
+            box = self.app.activeModalWidget()
+            if not isinstance(box, QMessageBox):
+                QTimer.singleShot(0, callback)
+                return
+            prompts.append((box.text(), box.standardButton(box.defaultButton())))
+            box.done(answer)
+
+        QTimer.singleShot(0, callback)
+        return prompts
+
+    def _select_source_save(self, source):
+        self.panel._current_card = str(source)
+        self.panel._load_saves()
+        self.panel._saves_list.setCurrentRow(0)
+        self.assertTrue(self.panel._copy_filesystem_btn.isEnabled())
+
+    def test_image_to_folder_copy_uses_real_workspace_ui(self):
+        save = self.root / "saves" / "BESLES-COPY00001"
+        save.mkdir(parents=True)
+        (save / "DATA.BIN").write_bytes(b"copy from image")
+        source = self.root / "image-source.ps2"
+        build_card(str(save.parent), str(source), size_mb=8)
+        destination = _folder_card(self.root, "folder-destination", {"OLD": b"keep"})
+        self._select_source_save(source)
+        source_before = source.read_bytes()
+
+        with patch.object(
+            QInputDialog, "getItem", return_value=("PCSX2 folder card", True),
+        ), patch.object(
+            QFileDialog, "getExistingDirectory", return_value=str(destination),
+        ):
+            prompts = self._accept_copy_confirmation()
+            self.panel._copy_filesystem_btn.click()
+
+        self.assertEqual(prompts[0][1], QMessageBox.StandardButton.No)
+        self.assertEqual(self.results[-1][0][0], "Experimental Save Copy Finished")
+        self.assertEqual(source.read_bytes(), source_before)
+        self.assertEqual(
+            [item.name for item in inspect_folder_memory_card(destination).saves],
+            ["BESLES-COPY00001", "OLD"],
+        )
+
+    def test_folder_to_image_copy_uses_real_workspace_ui(self):
+        source = _folder_card(self.root, "folder-source", {"SAVE": b"copy from folder"})
+        destination = self.root / "image-destination.ps2"
+        create_formatted_memcard(str(destination), 8)
+        self._select_source_save(source)
+        source_file_before = (source / "SAVE" / "DATA.BIN").read_bytes()
+
+        with patch.object(
+            QInputDialog, "getItem", return_value=("Image memory card", True),
+        ), patch.object(
+            QFileDialog, "getOpenFileName", return_value=(str(destination), ""),
+        ):
+            prompts = self._accept_copy_confirmation()
+            self.panel._copy_filesystem_btn.click()
+
+        self.assertEqual(prompts[0][1], QMessageBox.StandardButton.No)
+        self.assertEqual(self.results[-1][0][0], "Experimental Save Copy Finished")
+        self.assertEqual((source / "SAVE" / "DATA.BIN").read_bytes(), source_file_before)
+        self.assertEqual(
+            [item.dir_name for item in inspect_memory_card(destination).saves], ["SAVE"],
+        )
+
+    def test_folder_to_folder_copy_uses_real_workspace_ui(self):
+        source = _folder_card(self.root, "folder-source", {"SAVE": b"copy from folder"})
+        destination = _folder_card(
+            self.root, "folder-destination", {"EXISTING": b"keep"},
+        )
+        self._select_source_save(source)
+        source_file_before = (source / "SAVE" / "DATA.BIN").read_bytes()
+
+        with patch.object(
+            QInputDialog, "getItem", return_value=("PCSX2 folder card", True),
+        ), patch.object(
+            QFileDialog, "getExistingDirectory", return_value=str(destination),
+        ):
+            prompts = self._accept_copy_confirmation()
+            self.panel._copy_filesystem_btn.click()
+
+        self.assertEqual(prompts[0][1], QMessageBox.StandardButton.No)
+        self.assertEqual(self.results[-1][0][0], "Experimental Save Copy Finished")
+        self.assertEqual((source / "SAVE" / "DATA.BIN").read_bytes(), source_file_before)
+        self.assertEqual(
+            [item.name for item in inspect_folder_memory_card(destination).saves],
+            ["EXISTING", "SAVE"],
+        )
 
 
 if __name__ == "__main__":
