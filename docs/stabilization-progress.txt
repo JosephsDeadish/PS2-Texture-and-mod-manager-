@@ -2783,3 +2783,35 @@ Extracted-save import milestone (2026-12-25)
 * Automated `unittest` imports now direct `config_manager.CONFIG_FILE` to a
   temporary test-only file. The application default config path is unchanged;
   tests no longer mutate the repository's application `config.json`.
+
+Follow-up verification (2026-12-25)
+-----------------------------------
+
+* Installed the already-declared Pillow dependency in the test environment
+  (Pillow 13.0.0); no dependency declaration was changed for this milestone.
+  The repository's `config.json` SHA-256 remained
+  `53f61b5d85442426608d0355ad22d1a05f11fce815d4cf573cab36c59c8f7c62`.
+* Full discovery completed: 4,740 tests, 6 skipped, 33 errors, and no test
+  failures (4,701 passed). All 33 errors are Qt imports blocked by the
+  environment's missing `libEGL.so.1`; the GUI interaction and screenshot
+  acceptance checks therefore could not run. Earlier stub-fixture errors in
+  dashboard, navigation, browse-search and confirmation tests were corrected
+  and the 35 affected tests pass separately.
+* Focused validation passed: 59 restore/import/backend tests; 15 existing
+  memory-card write tests; 30 creation/configuration-isolation tests; and
+  `TestScraperDialogClassifier`, `TestDashboardWorkflows`,
+  `TestMainWindowNavigationState`, and `TestBackupBrowser` (35 tests).
+  The initial full run exposed a backup mtime regression; flushing file data
+  before applying preserved metadata fixed it and the focused backup tests pass.
+* `config.json` remained untouched; syntax and whitespace checks passed.
+  Secret scanning found no secrets. CodeQL reported zero Python alerts;
+  Actions analysis was skipped because no workflow files changed.
+* The earlier Recovery Center SIGSEGV and queued-download SIGABRT causes remain
+  unknown; non-recurrence is not proof they are resolved. All independent
+  memory-card/save-package interoperability remains unverified. The import
+  remains experimental; no PSU/MAX/CBS/XPS/SPS/PSV/PWS adapter, production
+  write backend, copy/move/delete/restore-save operation, or conversion
+  workspace is claimed.
+* Commits for this milestone: `75c5ea7` (test configuration isolation),
+  `ef7d8e5` (staged extracted-save import), and `7fb6857` (backup metadata
+  preservation and regression-fixture corrections).
