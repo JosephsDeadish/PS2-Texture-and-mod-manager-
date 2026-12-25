@@ -3396,8 +3396,10 @@ Windows semantics and limitations assessed for this milestone:
   directory handle, and relative `NtCreateFile` prevents the final held parent
   from being substituted during staged-file creation. Ancestor path resolution
   still needs a full production audit.
-* `FILE_RENAME_INFO_EX.RootDirectory` supports a destination path relative to a
-  directory handle; zero flags omit `FILE_RENAME_FLAG_REPLACE_IF_EXISTS`.
+* `FILE_RENAME_INFORMATION.RootDirectory` is used with
+  `NtSetInformationFile(FileRenameInformation)` for a destination name relative
+  to an open directory handle; `ReplaceIfExists = FALSE` requests no
+  replacement. This is a native API path, not a high-level Win32 operation.
   This is not equivalent to every behavior or durability property of Linux
   `renameat2`; the component performs a two-step, journaled index swap, so the
   index can be temporarily absent. Collisions fail closed and keep recovery
@@ -3438,8 +3440,10 @@ failed at the focused test step on a `UNICODE_STRING.Buffer` ctypes conversion;
 the pointer conversion was fixed. The next run
 (https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/actions/runs/51772943457)
 ran the 16 tests on Windows but failed the handle-relative rename call with
-`WinError 87` (`ERROR_INVALID_PARAMETER`). The move now uses
-`FileRenameInfoEx` with zero flags, but that change has not yet run on Windows.
+`WinError 87` (`ERROR_INVALID_PARAMETER`) through `SetFileInformationByHandle`
+for both rename information classes tried. The move now uses
+`NtSetInformationFile(FileRenameInformation)` with the documented
+handle-relative native structure; that change has not yet run on Windows.
 The same workflow's Python 3.10 job also stopped during dependency installation:
 the declared `Pillow>=13.0.0` requires Python 3.11; this unrelated environment/
 dependency compatibility issue was not changed here.
@@ -3465,6 +3469,7 @@ Windows API references:
 * [SetFileInformationByHandle](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle)
 * [FILE_RENAME_INFO](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info)
 * [NtCreateFile (Win32)](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntcreatefile)
+* [NtSetInformationFile](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetinformationfile)
 * [CreateFile sharing and reparse-point behavior](https://learn.microsoft.com/en-us/windows/win32/fileio/creating-and-opening-files)
 * [GetFileInformationByHandleEx](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfileinformationbyhandleex)
 * [FlushFileBuffers](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers)

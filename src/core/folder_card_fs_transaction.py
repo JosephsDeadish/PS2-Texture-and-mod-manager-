@@ -1,8 +1,8 @@
 """Small handle-oriented filesystem transaction proof of concept for folder cards.
 
-Windows moves use SetFileInformationByHandle(FileRenameInfoEx) with a
-destination directory handle and replacement flags disabled. Windows file creation is
-relative to an open directory handle via NtCreateFile. Directory-entry
+Windows moves use NtSetInformationFile(FileRenameInformation) with a
+destination directory handle and replacement disabled. Windows file creation
+is relative to an open directory handle via NtCreateFile. Directory-entry
 durability is not claimed on Windows: FlushFileBuffers on a directory handle
 is best-effort and filesystem/driver dependent. This module is not yet a
 replacement for the Linux-only folder-card writer.
@@ -364,7 +364,7 @@ class _WindowsApi:
     FILE_OPEN_REPARSE_POINT = 0x00200000
     FILE_ATTRIBUTE_TAG_INFO_CLASS = 9
     FILE_ID_INFO_CLASS = 18
-    FILE_RENAME_INFO_EX_CLASS = 22
+    FILE_RENAME_INFORMATION_CLASS = 10
 
     def __init__(self):
         self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -407,6 +407,11 @@ class _WindowsApi:
             ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
         ]
         self.ntdll.NtCreateFile.restype = ctypes.c_long
+        self.ntdll.NtSetInformationFile.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_int,
+        ]
+        self.ntdll.NtSetInformationFile.restype = ctypes.c_long
 
     def open_path(self, path, *, access, share, flags):
         handle = self.kernel32.CreateFileW(
@@ -527,23 +532,33 @@ class _WindowsApi:
         encoded = name.encode("utf-16-le")
         class RenameInfo(ctypes.Structure):
             _fields_ = [
-                ("Flags", ctypes.c_uint32),
+                ("ReplaceIfExists", ctypes.c_ubyte),
                 ("RootDirectory", ctypes.c_void_p),
                 ("FileNameLength", ctypes.c_uint32),
                 ("FileName", ctypes.c_wchar * 1),
             ]
 
+        class IoStatusBlock(ctypes.Structure):
+            _fields_ = [("Status", ctypes.c_void_p), ("Information", ctypes.c_size_t)]
+
         offset = RenameInfo.FileName.offset
         storage = ctypes.create_string_buffer(offset + len(encoded))
         info = ctypes.cast(storage, ctypes.POINTER(RenameInfo)).contents
-        info.Flags = 0
+        info.ReplaceIfExists = 0
         info.RootDirectory = destination_directory
         info.FileNameLength = len(encoded)
         ctypes.memmove(ctypes.addressof(storage) + offset, encoded, len(encoded))
-        if not self.kernel32.SetFileInformationByHandle(
-            source_handle, self.FILE_RENAME_INFO_EX_CLASS, storage, len(storage)
-        ):
-            self._raise_last_error()
+        io_status = IoStatusBlock()
+        status = self.ntdll.NtSetInformationFile(
+            source_handle, ctypes.byref(io_status), storage, len(storage),
+            self.FILE_RENAME_INFORMATION_CLASS,
+        )
+        status = ctypes.c_long(status).value
+        if status < 0:
+            convert = self.ntdll.RtlNtStatusToDosError
+            convert.argtypes = [ctypes.c_long]
+            convert.restype = ctypes.c_ulong
+            raise ctypes.WinError(convert(status))
 
 
 _windows = _WindowsApi() if os.name == "nt" else None
