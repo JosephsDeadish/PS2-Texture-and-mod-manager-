@@ -87,7 +87,7 @@ jobs:
         if: runner.os != 'macOS'
         run: |
           python -m unittest -v tests.test_memory_card_folder_write
-          python -m unittest -v tests.test_memcard_folder_workspace_ui.FolderWorkspaceUiTests.test_folder_card_delete_and_individual_recovery_restore_use_worker
+          python -m unittest -v tests.test_memcard_folder_workspace_ui.FolderWorkspaceUiTests
 
       # Some other tests install Qt stubs in sys.modules. Keep real-widget
       # suites in fresh interpreters and fail if any of them are skipped.

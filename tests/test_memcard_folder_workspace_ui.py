@@ -126,6 +126,11 @@ class FolderWorkspaceUiTests(unittest.TestCase):
             button = getattr(self.panel, name)
             self.assertFalse(button.isEnabled(), name)
             self.assertIn("read-only folder cards", button.toolTip())
+        with patch.object(self.module, "folder_card_write_support", return_value=(False, "unsupported")):
+            self.assertEqual(
+                [label for label, _callback in self.panel._batch_save_menu_actions(2)],
+                ["Back Up Selected Save Folders… (2)"],
+            )
         self.assertTrue(self.panel._delete_save_btn.isEnabled())
         self.assertTrue(self.panel._restore_save_btn.isEnabled())
         with patch.object(QFileDialog, "getExistingDirectory") as chooser, \
@@ -216,7 +221,7 @@ class FolderWorkspaceUiTests(unittest.TestCase):
         self.assertEqual(len(recoveries), 3)
         for name, status, detail in results:
             self.assertEqual(status, "Deleted")
-            self.assertIn(f"Verified tree SHA-256:", detail)
+            self.assertIn("Verified tree SHA-256:", detail)
             recovery = next(
                 path for path in recoveries
                 if folder_save_recovery_preview(path)["save_name"] == name
@@ -242,6 +247,53 @@ class FolderWorkspaceUiTests(unittest.TestCase):
         self.assertEqual((self.card / "SAVE" / "DATA").read_bytes(), b"externally changed")
         self.assertTrue((self.card / "SECOND" / "DATA").is_file())
         self.assertEqual(list(self.root.glob(".folder-card-folder-card-recovery-*")), [])
+        self.assertFalse(self.panel._write_busy)
+
+    def test_folder_card_batch_delete_stops_after_uncertain_item_and_keeps_prior_backup(self):
+        for name in ("SECOND", "THIRD"):
+            save = self.card / name
+            save.mkdir()
+            (save / "DATA").write_bytes(name.encode("ascii"))
+        self.select(self.card)
+        for index in range(self.panel._saves_list.count()):
+            self.panel._saves_list.item(index).setSelected(True)
+        selected_names = self.panel._selected_save_directories()
+        self.assertGreaterEqual(len(selected_names), 3)
+        outcomes = []
+        self.panel._show_folder_batch_delete_result = lambda card, items: outcomes.extend(items)
+        original = batch.delete_folder_save
+        calls = []
+
+        def interrupt_after_first(card, name, *, expected_identity):
+            calls.append(name)
+            if len(calls) == 2:
+                raise RuntimeError("simulated interrupted transaction")
+            return original(card, name, expected_identity=expected_identity)
+
+        with patch.object(self.panel, "_confirm_batch_write", return_value=True), \
+                patch.object(
+                    batch, "delete_folder_save",
+                    side_effect=interrupt_after_first,
+                ):
+            self.panel._delete_selected_folder_saves()
+        self.assertEqual(calls, selected_names[:2])
+        self.assertEqual(
+            [(name, status) for name, status, _detail in outcomes],
+            [
+                (selected_names[0], "Deleted"),
+                (selected_names[1], "Outcome uncertain"),
+                *[(name, "Stopped") for name in selected_names[2:]],
+            ],
+        )
+        recoveries = list(self.root.glob(".folder-card-folder-card-recovery-*"))
+        self.assertEqual(len(recoveries), 1)
+        self.assertEqual(
+            folder_save_recovery_preview(recoveries[0])["save_name"],
+            selected_names[0],
+        )
+        self.assertFalse((self.card / selected_names[0]).exists())
+        self.assertTrue((self.card / selected_names[1]).is_dir())
+        self.assertTrue((self.card / selected_names[2]).is_dir())
         self.assertFalse(self.panel._write_busy)
 
     def test_real_single_and_batch_folder_exports_no_overwrite(self):
