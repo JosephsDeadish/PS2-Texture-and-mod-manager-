@@ -2868,3 +2868,46 @@ PSU package and complete-save copy milestone (2026-12-25)
   texture database, metadata identification, texture conflicts and LOD
   grouping, Recovery Center, Windows packaging and runtime/release roadmap
   remains unchanged.
+
+Independent image-reader check (2026-12-25)
+-------------------------------------------
+
+* The independently implemented ps2mcd 1.0.2 reader, MIT license, commit
+  `950d98b353c2899d5d9d20687e2fc4bb9b7599ea`
+  (https://github.com/craigshaw/ps2mcd), read synthetic saves imported by
+  this application into application-formatted 8, 16, 32 and 64 MiB image
+  cards. It also read a save copied by the application's complete-save copy
+  operation between two application-formatted 8 MiB cards. In each case the
+  reader traversed the filesystem and recovered the exact 1,283-byte file.
+* The synthetic payload was `bytes(range(256)) * 5 + b"xyz"`; its SHA-256
+  was `edc1d78b8c2b82c8721ed398030025f6105af37629bb79c963c017adea1b2316`.
+  The synthetic PSU used for import was constructed for this check, with
+  SHA-256 `fc7b8fe2022bc918584dc9bb5fcd01199b47202fcc1f09a0d2513727b360ed4b`.
+  Cards and package were temporary fixtures, not user data. The reader ran
+  with a timeout and was not bundled; its `directory.py` and `ps2mc.py`
+  source SHA-256 values were respectively
+  `fa3e45b9e6dcd3ef921f735b6bd6b39a1984f9ea5499e2804c9dd0e0ef20b011` and
+  `0564d6331f90bc4994dc14df69a073f01a3e7fdafe2a17d27bafaa7cd3955ca5`.
+* The same import and independent content check succeeded on a temporary copy
+  of the upstream mymc++ test fixture `mc02.ps2`, obtained from
+  https://github.com/Adubbz/mymcplusplus/blob/3247c9c0afac2b88b489f8d65f3e106176e0c859/test/data.tar.gz.
+  The archive SHA-256 was
+  `49b36dcee462427e3ad894857ccdcd53b85dd30c858e5c51ee0a5fb4bc27de87`,
+  and the original image SHA-256 was
+  `b6b3e6830b508943bbe5537709625a9fa110379ecb5d08d72d70b2e6f2f1e966`.
+  The fixture's original creation method and hardware origin are unknown; it
+  was not bundled or redistributed.
+* This verifies traversal and one nonempty file's contents, not a complete
+  filesystem check. ps2mcd skips rather than validates ECC. Attributes,
+  timestamps, free-space accounting, deletion, restoration, moves and
+  PCSX2/hardware behavior were not independently checked. The write paths
+  therefore remain experimental.
+* A clean Python 3.12 virtual environment installed all `requirements.txt`
+  dependencies; `pip check` passed. The CI-listed Linux Qt libraries were
+  installed and a real Qt application reported the offscreen platform. Both
+  configuration-isolation discovery modes passed two tests each; the
+  repository `config.json` SHA-256 remained
+  `53f61b5d85442426608d0355ad22d1a05f11fce815d4cf573cab36c59c8f7c62`.
+  The build requirements now include the runtime requirements rather than
+  maintaining a stale partial duplicate; installing them and `pip check`
+  also succeeded. This is not a Windows packaged-application test.
