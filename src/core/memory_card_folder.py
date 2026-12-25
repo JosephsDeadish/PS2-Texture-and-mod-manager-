@@ -184,14 +184,17 @@ def _read_regular_file(path: Path, expected: os.stat_result, max_size: int) -> b
         descriptor = os.open(path, flags)
         with os.fdopen(descriptor, "rb") as stream:
             opened = os.fstat(stream.fileno())
-            if (
-                opened.st_dev != expected.st_dev
-                or opened.st_ino != expected.st_ino
-                or not stat.S_ISREG(opened.st_mode)
-                or opened.st_size != expected.st_size
-                or opened.st_mtime_ns != expected.st_mtime_ns
-            ):
-                raise FolderMemoryCardError("Card changed while it was being inspected.")
+            differences = [
+                field for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns")
+                if getattr(opened, field) != getattr(expected, field)
+            ]
+            if not stat.S_ISREG(opened.st_mode):
+                differences.append("file_type")
+            if differences:
+                raise FolderMemoryCardError(
+                    "Card changed while it was being inspected "
+                    f"(opened file differs in: {', '.join(differences)})."
+                )
             content = stream.read(max_size + 1)
             if len(content) != expected.st_size or len(content) > max_size:
                 raise FolderMemoryCardError("Card metadata file changed while being read.")
