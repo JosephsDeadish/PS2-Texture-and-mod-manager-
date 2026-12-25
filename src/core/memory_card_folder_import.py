@@ -819,7 +819,12 @@ def import_folder_save(
                     )
                 with backend.open_directory(card) as card_handle, \
                         backend.open_directory(recovery) as operation_handle:
-                    if backend.path_identity(card) != preview.destination_snapshot.root_identity:
+                    card_identity = backend.path_identity(card)
+                    if os.name == "nt":
+                        card_identity = (
+                            card_identity[0], int.from_bytes(card_identity[1], "big"),
+                        )
+                    if card_identity != preview.destination_snapshot.root_identity:
                         raise FolderMemoryCardWriteError(
                             "Destination folder-card identity changed before publication."
                         )
