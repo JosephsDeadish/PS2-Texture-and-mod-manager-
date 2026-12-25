@@ -3447,6 +3447,16 @@ handle-relative native structure; that change has not yet run on Windows.
 The same workflow's Python 3.10 job also stopped during dependency installation:
 the declared `Pillow>=13.0.0` requires Python 3.11; this unrelated environment/
 dependency compatibility issue was not changed here.
+The subsequent hosted run
+(https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/actions/runs/51773752843)
+ran the focused transaction suite on `windows-latest` with the native
+`NtSetInformationFile(FileRenameInformation)` operation: all 16 tests passed,
+including real collision, identity/content drift, reparse-point, parent
+substitution, concurrent change, interrupted transaction, index replacement,
+and recovery cases. This validates the tested operations on the hosted Windows
+runner, but does not establish crash/power-loss durability of directory-entry
+updates, behavior across other filesystems, nor suitability as a production
+memory-card writer. No folder-card write operation was integrated or enabled.
 
 No memory-card UI actions were exposed, and existing Linux folder-card code
 was not redirected through the proof-of-concept backend. Actual Qt actions,
