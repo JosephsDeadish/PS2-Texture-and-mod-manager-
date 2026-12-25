@@ -826,8 +826,8 @@ def _win_open_relative(parent_handle, name, *, directory=False, pinned_stage=Non
     )
     share = _windows.FILE_SHARE_READ
     if pinned_stage is not None:
-        # Only the restore root has a retained write/DELETE handle. That handle
-        # still denies delete sharing, so another process cannot rename it.
+        # Only a pinned root may need compatible write/DELETE sharing. Its
+        # retained handle still denies delete sharing and prevents renames.
         share |= _windows.FILE_SHARE_WRITE | 0x00000004  # FILE_SHARE_DELETE
     handle = _windows.create_relative(
         parent_handle,
@@ -1529,27 +1529,10 @@ def _win_restore_folder_card(backup, destination, *, expected_snapshot, progress
         restored_records, restored_bytes = _win_walk(
             stage_path, cancel=cancel, parent=parent_handle, pinned_stage=stage_handle
         )
-        restored_manifest = _win_manifest(restored_records)[0]
-        if (restored_manifest != expected_manifest
+        if (_win_manifest(restored_records)[0] != expected_manifest
                 or restored_bytes != total):
-            expected_entries = json.loads(expected_manifest)["entries"]
-            restored_entries = json.loads(restored_manifest)["entries"]
-            difference = f"byte totals {restored_bytes}/{total}"
-            if len(expected_entries) != len(restored_entries):
-                difference = f"entry totals {len(restored_entries)}/{len(expected_entries)}"
-            else:
-                for expected_entry, restored_entry in zip(expected_entries, restored_entries):
-                    if expected_entry != restored_entry:
-                        difference = "; ".join(
-                            f"{key}: {restored_entry.get(key)!r} (expected {value!r})"
-                            for key, value in expected_entry.items()
-                            if restored_entry.get(key) != value
-                        )
-                        difference = f"entry {expected_entry['path']!r}: {difference}"
-                        break
             raise FolderCardBackupError(
-                f"Restored staging failed NTFS metadata or content verification: "
-                f"{stage_path} ({difference})"
+                f"Restored staging failed NTFS metadata or content verification: {stage_path}"
             )
         if _win_preview_restore(bundle_path, cancel=cancel) != snapshot:
             raise FolderCardBackupError(
