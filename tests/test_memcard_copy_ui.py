@@ -159,6 +159,34 @@ class SaveCopyUiTests(unittest.TestCase):
         QTimer.singleShot(0, respond)
         return prompts
 
+    def test_image_to_image_move_uses_real_workspace_ui(self):
+        save = self.root / "move-image-saves" / "BESLES-MOVE0002"
+        save.mkdir(parents=True)
+        (save / "DATA.BIN").write_bytes(b"move between images")
+        source = self.root / "image-source.ps2"
+        destination = self.root / "image-destination.ps2"
+        build_card(str(save.parent), str(source), size_mb=8)
+        create_formatted_memcard(str(destination), 8)
+        self._select_source_save(source)
+
+        with patch.object(
+            QInputDialog, "getItem", return_value=("Image memory card", True),
+        ), patch.object(
+            QFileDialog, "getOpenFileName", return_value=(str(destination), ""),
+        ):
+            prompts = self._accept_move_confirmation()
+            self.panel._move_filesystem_btn.click()
+
+        self.assertEqual(prompts[0][1], QMessageBox.StandardButton.No)
+        self.assertIn("Move this save?", prompts[0][0])
+        self.assertEqual(self.results[-1][0][0], "Experimental Save Move Finished")
+        self.assertEqual(inspect_memory_card(source).saves, ())
+        self.assertEqual(
+            [item.dir_name for item in inspect_memory_card(destination).saves],
+            ["BESLES-MOVE0002"],
+        )
+        self.assertIn("Source recovery record:", self.results[-1][0][1])
+
     def test_image_to_folder_copy_uses_real_workspace_ui(self):
         save = self.root / "saves" / "BESLES-COPY00001"
         save.mkdir(parents=True)
