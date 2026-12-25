@@ -348,8 +348,7 @@ class MemoryCardPanel(BasePanel):
         self._selected_save_info.setText(
             (
                 (f"User label: {label}\n" if label else "")
-                +
-                f"Game title: unavailable\nInternal save ID: {save.dir_name}\n"
+                + f"Game title: unavailable\nInternal save ID: {save.dir_name}\n"
                 f"Save data size: {save.size_bytes:,} bytes\n"
                 f"Modified: {self._format_save_date(getattr(save, 'modified_at', None))}\n"
                 f"Files: {self._format_save_files(getattr(save, 'files', ()))}"
@@ -475,8 +474,10 @@ class MemoryCardPanel(BasePanel):
                     modified = self._format_save_date(
                         getattr(save, "modified_at", None)
                     )
+                    label = labels.get(save.dir_name)
+                    display_name = f"{label} (user label)" if label else "Unknown game"
                     item = QListWidgetItem(
-                        f"💾  {labels.get(save.dir_name, 'Unknown game')} · {save.dir_name}\n"
+                        f"💾  {display_name} · {save.dir_name}\n"
                         f"{save.size_bytes:,} bytes · Modified {modified}"
                     )
                     item.setData(Qt.ItemDataRole.UserRole, save.dir_name)

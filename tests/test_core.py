@@ -14745,7 +14745,7 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
             with patch.object(module.QInputDialog, "getText", return_value=(" My game ", True), create=True):
                 panel._edit_save_label()
             self.assertEqual(panel._save_labels(), {"SAVE-ID": "My game"})
-            self.assertIn("My game · SAVE-ID", panel._saves_list.items[0].text)
+            self.assertIn("My game (user label) · SAVE-ID", panel._saves_list.items[0].text)
             self.assertEqual(panel._all_saves[0].dir_name, "SAVE-ID")
             panel._search_edit.text.return_value = "my game save-id"
             panel._apply_save_filters()
