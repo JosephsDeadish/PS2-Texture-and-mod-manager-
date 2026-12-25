@@ -296,11 +296,14 @@ class MainWindow(QMainWindow):
         self._browse_panel = BrowsePanel(self.config)
         self._browse_panel.set_db(self.db)
         self._browse_panel.mod_installed.connect(self._on_mod_installed)
-        self._browse_panel.catalogue_download_requested.connect(
-            self._queue_catalogue_download
-        )
-        self._browse_panel.view_download_requested.connect(self._open_download_entry)
-        self._browse_panel.view_mod_requested.connect(self._open_installed_mod)
+        for signal_name, handler in (
+            ("catalogue_download_requested", self._queue_catalogue_download),
+            ("view_download_requested", self._open_download_entry),
+            ("view_mod_requested", self._open_installed_mod),
+        ):
+            signal = getattr(self._browse_panel, signal_name, None)
+            if signal is not None:
+                signal.connect(handler)
         self._stack.addWidget(self._browse_panel)       # index 1
 
         self._library_panel = LibraryPanel(self.db, self.config)
@@ -310,10 +313,17 @@ class MainWindow(QMainWindow):
 
         self._downloads_panel = DownloadsPanel(self.config, db=self.db)
         self._downloads_panel.mod_installed.connect(self._on_mod_installed)
-        self._downloads_panel._queue_ready.connect(self._browse_panel.set_download_queue)
-        self._downloads_panel.queue_state_changed.connect(
-            self._browse_panel._refresh_catalogue_status
-        )
+        queue_ready = getattr(self._downloads_panel, "_queue_ready", None)
+        if queue_ready is not None:
+            queue_ready.connect(self._browse_panel.set_download_queue)
+        queue_state_changed = getattr(self._downloads_panel, "queue_state_changed", None)
+        if queue_state_changed is not None:
+            queue_state_changed.connect(self._browse_panel._refresh_catalogue_status)
+        initial_queue = getattr(self._downloads_panel, "_download_queue", None)
+        if initial_queue is not None:
+            self._browse_panel.set_download_queue(
+                initial_queue
+            )
         self._stack.addWidget(self._downloads_panel)    # index 3
 
         self._texture_panel = ModPanel(ModType.TEXTURE_PACK, self.db, self.config)

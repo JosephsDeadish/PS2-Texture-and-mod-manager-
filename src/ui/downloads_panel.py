@@ -93,8 +93,16 @@ class _QueueInstallResult(QObject):
                             raise ValueError(
                                 "The archive conflicts with existing installed mod ownership; review is required."
                             )
-                    if any(m.download_queue_id == self._queue_id and m.installed
-                           for m in self._db.all()):
+                    if any(
+                        m.installed and (
+                            m.download_queue_id == self._queue_id
+                            or (
+                                mod.catalogue_id
+                                and getattr(m, "catalogue_id", "") == mod.catalogue_id
+                            )
+                        )
+                        for m in self._db.all()
+                    ):
                         raise ValueError("This download is already registered in the mod library.")
                     mod.enabled = False
                     self._db.add(mod)
@@ -1483,6 +1491,24 @@ class DownloadsPanel(BasePanel):
                 else:
                     self._download_queue.set_installation_state(entry["id"], "installed")
                 continue
+            catalogue_id = entry.get("install_metadata", {}).get("catalogue_id", "")
+            if catalogue_id and any(
+                mod.installed and getattr(mod, "catalogue_id", "") == catalogue_id
+                for mod in self._db.all()
+            ):
+                problem = (
+                    "A mod with this exact catalogue provenance is already installed. "
+                    "Review the downloaded update instead of installing it automatically."
+                )
+                if group_id:
+                    self._download_queue.set_group_installation_state(
+                        group_id, "awaiting_review", problem,
+                    )
+                else:
+                    self._download_queue.set_installation_state(
+                        entry["id"], "awaiting_review", problem,
+                    )
+                continue
             with _queue_install_lock:
                 if install_key in _queue_install_inflight:
                     continue
@@ -1668,6 +1694,15 @@ class DownloadsPanel(BasePanel):
             return
         if any(m.download_queue_id == install_key and m.installed for m in self._db.all()):
             self._notify_status("This download is already installed in the mod library.")
+            return
+        catalogue_id = entry.get("install_metadata", {}).get("catalogue_id", "")
+        if catalogue_id and any(
+            mod.installed and getattr(mod, "catalogue_id", "") == catalogue_id
+            for mod in self._db.all()
+        ):
+            self._notify_status(
+                "This catalogue entry already has an installed mod; review or remove it before installing another copy."
+            )
             return
         kinds = (
             ("Texture pack", ModType.TEXTURE_PACK),

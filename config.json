@@ -17,6 +17,7 @@
   "show_paid": false,
   "show_account_required": false,
   "show_incomplete": true,
+  "download_install_mode": "download_only",
   "browse_query": "gta",
   "browse_source_filter": "GBAtemp",
   "browse_author_filter": "Curse_Arms",

@@ -23,10 +23,9 @@ from pathlib import Path
 from typing import List, Optional
 from urllib.parse import unquote, urlparse
 
-from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QImage, QPixmap, QAction
+from PyQt6.QtCore import QAbstractTableModel, QObject, Qt, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QImage, QPixmap, QAction, QPalette
 from PyQt6.QtWidgets import (
-    QAbstractTableModel,
     QComboBox,
     QFrame,
     QGridLayout,
@@ -199,6 +198,11 @@ def _comparable_version(value: str):
         return tuple(int(part) for part in value.strip().split("."))
     except ValueError:
         return None
+
+
+def _display_catalogue_serial(serial: str) -> str:
+    value = str(serial or "").strip().upper()
+    return re.sub(r"^([A-Z]{4})(\d{5})$", r"\1-\2", value)
 
 
 def _entry_copy_url(entry: dict) -> str:
@@ -564,7 +568,8 @@ class CatalogueCard(QFrame):
 
         # Title
         title = QLabel(self.entry["name"])
-        title.setStyleSheet("font-weight: bold; font-size: 13px; color: #ffffff;")
+        title_color = self._theme_text_color("#ffffff", "#182033")
+        title.setStyleSheet(f"font-weight: bold; font-size: 13px; color: {title_color};")
         title.setWordWrap(True)
         details = "\n\n".join(
             text for text in (
@@ -688,7 +693,9 @@ class CatalogueCard(QFrame):
 
         # Description
         desc = QLabel(self.entry["description"])
-        desc.setStyleSheet("color: #9090b0; font-size: 12px;")
+        desc.setStyleSheet(
+            f"color: {self._theme_text_color('#c0c6d8', '#555f73')}; font-size: 12px;"
+        )
         desc.setWordWrap(True)
         desc.setMaximumHeight(60)
         layout.addWidget(desc)
@@ -837,6 +844,11 @@ class CatalogueCard(QFrame):
             action_row.addWidget(dl_btn, 1)
 
         layout.addLayout(action_row)
+
+    def _theme_text_color(self, dark_theme_color, light_theme_color):
+        palette = self.palette()
+        light = palette.color(QPalette.ColorRole.Window).lightness() > 160
+        return light_theme_color if light else dark_theme_color
 
     def set_compact(self, compact: bool) -> None:
         """Change card density without restarting thumbnail downloads."""
@@ -1592,6 +1604,14 @@ class _DownloadInstallResult(QObject):
                 try:
                     if not Path(mod.path).is_dir():
                         raise FileNotFoundError(f"The prepared folder is missing: {mod.path}")
+                    if mod.catalogue_id and any(
+                        existing.installed
+                        and getattr(existing, "catalogue_id", "") == mod.catalogue_id
+                        for existing in self._db.all()
+                    ):
+                        raise ValueError(
+                            "This exact catalogue entry is already installed; review it in the Mod Manager."
+                        )
                     self._db.add(mod)
                 except Exception as exc:
                     logger.warning("Could not register downloaded mod %s: %s", mod.name, exc)
@@ -1686,8 +1706,10 @@ def _run_direct_download(result, request_id, state, mod_type, config, url=None):
         mod = ModManager.prepare_install(
             source_path=dest, mod_type=mod_type, dest_base=config.mods_storage_path,
             name=state["name"] or Path(fname).stem, author=state["author"],
+            version=state.get("catalogue_version", ""),
             game_id=state["game"], description=state["description"], source_url=source_url,
         )
+        mod.catalogue_id = state.get("catalogue_id", "")
         try:
             installed_size = Path(dest).stat().st_size
         except OSError as exc:
@@ -2020,6 +2042,8 @@ class DownloadInstallDialog(QDialog):
             return
         state = self._dialog_state()
         state["url"] = raw_url
+        state["catalogue_id"] = self.__dict__.get("_catalogue_id", "")
+        state["catalogue_version"] = self.__dict__.get("_catalogue_version", "")
         config = deepcopy(self.config)
         self._save_state("starting direct download")
         self._request_id = request_id = uuid.uuid4().hex
@@ -2912,7 +2936,7 @@ class _CatalogueTableModel(QAbstractTableModel):
     def columnCount(self, _parent=None):
         return len(self._columns)
 
-    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+    def headerData(self, section, orientation, role=None):
         if role != Qt.ItemDataRole.DisplayRole:
             return None
         if orientation == Qt.Orientation.Horizontal and 0 <= section < len(self._columns):
@@ -2921,7 +2945,7 @@ class _CatalogueTableModel(QAbstractTableModel):
             return str(section + 1)
         return None
 
-    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+    def data(self, index, role=None):
         if not index.isValid() or not (0 <= index.row() < len(self._entries)):
             return None
         entry = self._entries[index.row()]
@@ -2931,7 +2955,10 @@ class _CatalogueTableModel(QAbstractTableModel):
             return None
         key = self._columns[index.column()]
         if key == "serial":
-            return ", ".join(sorted(catalogue_entry_serials(entry)))
+            return ", ".join(
+                _display_catalogue_serial(value)
+                for value in sorted(catalogue_entry_serials(entry))
+            )
         if key == "creator":
             return entry.get("author", "") or "Unknown"
         if key == "type":
@@ -2970,9 +2997,11 @@ class _CatalogueTableModel(QAbstractTableModel):
     def entry_at(self, row):
         return self._entries[row] if 0 <= row < len(self._entries) else None
 
-    def sort(self, column, order=Qt.SortOrder.AscendingOrder):
+    def sort(self, column, order=None):
         if not (0 <= column < len(self._columns)):
             return
+        if order is None:
+            order = Qt.SortOrder.AscendingOrder
         self.layoutAboutToBeChanged.emit()
         self._sort_column = column
         self._sort_order = order
@@ -2989,7 +3018,10 @@ class _CatalogueTableModel(QAbstractTableModel):
                 self._status_provider(entry) if self._status_provider else "Unknown"
             ).casefold()
         elif key == "serial":
-            value = lambda entry: ", ".join(sorted(catalogue_entry_serials(entry))).casefold()
+            value = lambda entry: ", ".join(
+                _display_catalogue_serial(serial)
+                for serial in sorted(catalogue_entry_serials(entry))
+            ).casefold()
         elif key == "creator":
             value = lambda entry: str(entry.get("author", "")).casefold()
         elif key == "type":
@@ -3027,7 +3059,10 @@ class _CatalogueTabContent(QWidget):
         self._last_filter_key = None
         self._compact = bool(ui_state_bucket(config, "browse_panel").get("compact_cards", False))
         browse_state = ui_state_bucket(config, "browse_panel")
-        self._card_size = max(200, min(420, int(browse_state.get("card_size", 300))))
+        try:
+            self._card_size = max(200, min(420, int(browse_state.get("card_size", 300))))
+        except (TypeError, ValueError):
+            self._card_size = 300
         self._view_mode = browse_state.get("view_mode", "gallery")
         self._table_columns = browse_state.get(
             "table_columns", [key for key, _label in _CATALOGUE_COLUMNS]
@@ -3211,7 +3246,9 @@ class _CatalogueTabContent(QWidget):
                 item.widget().deleteLater()
 
         self._all_filtered = entries
-        self._table_model.set_entries(entries)
+        table_model = getattr(self, "_table_model", None)
+        if table_model is not None:
+            table_model.set_entries(entries)
         self._shown_count = 0
         self._load_more_btn = None
         self._cards = []
@@ -3291,7 +3328,7 @@ class _CatalogueTabContent(QWidget):
                 widget.deleteLater()
         self._load_more_btn = None
         cols = calculate_catalogue_columns(
-            self._scroll.viewport().width(), self._card_size,
+            self._scroll.viewport().width(), getattr(self, "_card_size", 274),
         )
         self._current_columns = cols
         if self._empty_widget is not None:
@@ -3326,7 +3363,7 @@ class _CatalogueTabContent(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         cols = calculate_catalogue_columns(
-            self._scroll.viewport().width(), self._card_size,
+            self._scroll.viewport().width(), getattr(self, "_card_size", 274),
         )
         if cols != self._current_columns:
             self._reflow_cards()
@@ -3533,7 +3570,10 @@ class BrowsePanel(BasePanel):
         self._details_title.setText(title)
         status, mod, queued = self._entry_state(entry)
         self._details_status.setText(f"Status: {status}")
-        serials = sorted(catalogue_entry_serials(entry))
+        serials = [
+            _display_catalogue_serial(serial)
+            for serial in sorted(catalogue_entry_serials(entry))
+        ]
         serials_text = ", ".join(serials) if serials else "Game serial not specified"
         game = entry.get("game", "") or "Unknown game"
         regions = entry.get("regions", [])
@@ -3562,9 +3602,12 @@ class BrowsePanel(BasePanel):
         self._selected_queue_id = queued.get("id", "") if queued else ""
         self._details_mod.setVisible(bool(mod))
         self._details_existing.setVisible(bool(queued))
-        if mod:
+        if mod and status == "Update available":
+            self._details_action.setText("Download update")
+            self._details_action.setEnabled(True)
+        elif mod:
             self._details_action.setText("View installed mod")
-            self._details_action.setEnabled(False)
+            self._details_action.setEnabled(True)
         elif queued and queued.get("status") == "completed":
             self._details_action.setText("Install completed download")
             self._details_action.setEnabled(True)
@@ -3595,7 +3638,8 @@ class BrowsePanel(BasePanel):
             self._open_url(self._selected_entry.get("url", ""))
 
     def _activate_selected_catalogue_item(self):
-        if self._selected_mod_id:
+        status, _mod, _queued = self._entry_state(self._selected_entry) if self._selected_entry else ("", None, None)
+        if self._selected_mod_id and status != "Update available":
             self.view_mod_requested.emit(self._selected_mod_id)
         elif self._selected_queue_id:
             self.view_download_requested.emit(self._selected_queue_id)
@@ -3847,12 +3891,19 @@ class BrowsePanel(BasePanel):
         self._card_size_slider = QSlider(Qt.Orientation.Horizontal)
         self._card_size_slider.setRange(220, 380)
         self._card_size_slider.setFixedWidth(100)
-        saved_card_size = max(
-            220, min(380, int(ui_state_bucket(self.config, "browse_panel").get("card_size", 300)))
-        )
+        try:
+            saved_card_size = max(
+                220, min(380, int(ui_state_bucket(self.config, "browse_panel").get("card_size", 300)))
+            )
+        except (TypeError, ValueError):
+            saved_card_size = 300
         self._card_size_slider.setValue(saved_card_size)
         self._card_size_slider.valueChanged.connect(self._on_card_size_changed)
         tools_row.addWidget(self._card_size_slider)
+        self._card_size_save_timer = QTimer(self)
+        self._card_size_save_timer.setSingleShot(True)
+        self._card_size_save_timer.setInterval(350)
+        self._card_size_save_timer.timeout.connect(self._persist_card_size)
         self._columns_button = QToolButton()
         self._columns_button.setText("Columns ▾")
         self._columns_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -4070,6 +4121,10 @@ class BrowsePanel(BasePanel):
         else:
             self._workspace_splitter.setSizes([760, 320])
         self._workspace_splitter.splitterMoved.connect(self._save_inspector_splitter)
+        self._inspector_save_timer = QTimer(self)
+        self._inspector_save_timer.setSingleShot(True)
+        self._inspector_save_timer.setInterval(350)
+        self._inspector_save_timer.timeout.connect(self._persist_inspector_splitter)
         self._details_inspector.setVisible(self._inspector_toggle.isChecked())
         content.addWidget(self._workspace_splitter, 1)
 
@@ -4143,9 +4198,12 @@ class BrowsePanel(BasePanel):
 
     def _on_card_size_changed(self, size):
         ui_state_bucket(self.config, "browse_panel")["card_size"] = int(size)
-        _save_browse_config(self.config, "changing catalogue card size")
         for tab in self._tab_contents:
             tab.set_card_size(size)
+        self._card_size_save_timer.start()
+
+    def _persist_card_size(self):
+        _save_browse_config(self.config, "changing catalogue card size")
 
     def _on_table_column_toggled(self, *_):
         columns = [
@@ -4174,6 +4232,9 @@ class BrowsePanel(BasePanel):
         ui_state_bucket(self.config, "browse_panel")["splitter_sizes"] = (
             self._workspace_splitter.sizes()
         )
+        self._inspector_save_timer.start()
+
+    def _persist_inspector_splitter(self):
         _save_browse_config(self.config, "resizing catalogue details inspector")
 
     def _apply_filters(self):
@@ -4376,6 +4437,10 @@ class BrowsePanel(BasePanel):
         direct_url = entry.get("direct_download_url", "")
         source_url = entry.get("url", "")
 
+        if direct_url and not download_action:
+            self.catalogue_download_requested.emit(dict(entry))
+            return
+
         # MEGA entries: show MEGA instructions
         if download_action == "manual_mega":
             if direct_url and ("mega.nz" in direct_url or "mega.co.nz" in direct_url):
@@ -4440,6 +4505,8 @@ class BrowsePanel(BasePanel):
 
     def _prefill_dialog(self, dlg, entry: dict):
         """Prefill a DownloadInstallDialog with metadata from a catalogue entry."""
+        dlg._catalogue_id = _catalogue_identity(entry)
+        dlg._catalogue_version = str(entry.get("version", "") or "")
         dlg._name_edit.setText(entry.get("name", ""))
         dlg._author_edit.setText(entry.get("author", ""))
         dlg._game_edit.setText(entry.get("game", ""))

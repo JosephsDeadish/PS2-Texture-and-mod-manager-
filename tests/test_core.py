@@ -10180,6 +10180,7 @@ class TestScraperDialogClassifier(unittest.TestCase):
         qtcore = types.ModuleType("PyQt6.QtCore")
         qtcore.Qt = types.SimpleNamespace()
         qtcore.QTimer = type("QTimer", (), {})
+        qtcore.QAbstractTableModel = type("QAbstractTableModel", (), {})
         qtcore.QObject = type("QObject", (), {})
         qtcore.pyqtSlot = lambda *args: lambda func: func
         qtcore.pyqtSignal = lambda *args, **kwargs: type("Signal", (), {})()
@@ -10189,10 +10190,12 @@ class TestScraperDialogClassifier(unittest.TestCase):
             "QHBoxLayout", "QLabel", "QLineEdit", "QListWidget",
             "QListWidgetItem", "QMessageBox", "QPushButton", "QScrollArea",
             "QSplitter", "QTabWidget", "QVBoxLayout", "QWidget",
-            "QProgressBar", "QSizePolicy",
+            "QProgressBar", "QSizePolicy", "QHeaderView", "QSlider",
+            "QStackedWidget", "QTableView", "QToolButton", "QMenu",
         ):
             setattr(qtwidgets, name, type(name, (), {}))
         qtgui = types.ModuleType("PyQt6.QtGui")
+        qtgui.QAction = type("QAction", (), {})
         qtgui.QPixmap = type("QPixmap", (), {})
         qtgui.QImage = type(
             "QImage",
@@ -10691,6 +10694,7 @@ class TestBrowsePanelStatePersistence(unittest.TestCase):
         qtcore = types.ModuleType("PyQt6.QtCore")
         qtcore.Qt = types.SimpleNamespace()
         qtcore.QTimer = type("QTimer", (), {})
+        qtcore.QAbstractTableModel = type("QAbstractTableModel", (), {})
         qtcore.QObject = type("QObject", (), {})
         qtcore.pyqtSlot = lambda *args: lambda func: func
         qtcore.pyqtSignal = lambda *args, **kwargs: type("Signal", (), {})()
@@ -10700,10 +10704,12 @@ class TestBrowsePanelStatePersistence(unittest.TestCase):
             "QHBoxLayout", "QLabel", "QLineEdit", "QListWidget",
             "QListWidgetItem", "QMessageBox", "QPushButton", "QScrollArea",
             "QSplitter", "QTabWidget", "QVBoxLayout", "QWidget",
-            "QProgressBar", "QSizePolicy",
+            "QProgressBar", "QSizePolicy", "QHeaderView", "QSlider",
+            "QStackedWidget", "QTableView", "QToolButton", "QMenu",
         ):
             setattr(qtwidgets, name, type(name, (), {}))
         qtgui = types.ModuleType("PyQt6.QtGui")
+        qtgui.QAction = type("QAction", (), {})
         qtgui.QPixmap = type("QPixmap", (), {})
         qtgui.QImage = type(
             "QImage",
