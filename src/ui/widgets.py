@@ -4,6 +4,7 @@ import logging
 from copy import deepcopy
 from html import escape
 import os
+import re
 import textwrap
 import threading
 from pathlib import Path
@@ -1477,6 +1478,131 @@ class TextureFilePickerDialog(QDialog):
 # Conflict Resolution Dialog
 # ---------------------------------------------------------------------------
 
+_metadata_workers = set()
+_metadata_texture_path = re.compile(
+    r"^([A-Za-z]{2,5}-[0-9]{5})/replacements/"
+    r"(?:[^/]+/)*(([0-9a-f]{8}-[0-9a-f]{16}-[0-9a-f]{8})\.(?:png|dds|bmp|tga|jpg|jpeg))$",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _metadata_path_identity(path):
+    """Return the serial, canonical PCSX2 filename, and its identifier."""
+    if not isinstance(path, str):
+        return None
+    if os.name == "nt":
+        path = path.replace("\\", "/")
+    elif "\\" in path:
+        return None
+    parts = path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    match = _metadata_texture_path.fullmatch(path)
+    return match.groups() if match else None
+
+
+def _metadata_text(value):
+    from collections.abc import Mapping
+
+    if isinstance(value, Mapping):
+        return ", ".join(f"{key}: {_metadata_text(item)}" for key, item in value.items())
+    if isinstance(value, (tuple, list)):
+        return ", ".join(_metadata_text(item) for item in value)
+    return str(value) if value is not None else ""
+
+
+class _ConflictMetadataWorker(QThread):
+    result = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, path, pairs):
+        super().__init__()
+        self.path = path
+        self.pairs = pairs
+
+    def run(self):
+        try:
+            from src.core.portable_manifest import PortableManifest
+
+            manifest = PortableManifest.load(self.path)
+            catalog = getattr(manifest, "source_catalog_id", "") or "not specified"
+            sections = manifest.collections
+            entities = {str(item.get("id")): item for item in sections.get("entities", ())}
+            roles = {str(item.get("id")): item for item in sections.get("roles", ())}
+            categories = {str(item.get("id")): item for item in sections.get("categories", ())}
+            textures = {str(item.get("id")): item for item in sections.get("textures", ())}
+            associations = {}
+            for item in sections.get("texture_entity_associations", ()):
+                associations.setdefault(str(item.get("texture_id", "")), []).append(item)
+            texture_categories = {}
+            for item in sections.get("texture_categories", ()):
+                texture_categories.setdefault(str(item.get("texture_id", "")), []).append(item)
+
+            cache = {}
+            output = {}
+            for key, paths in self.pairs.items():
+                lines, searchable = [], []
+                unknown = 0
+                for path in sorted(paths):
+                    identity = _metadata_path_identity(path)
+                    if not identity:
+                        unknown += 1
+                        continue
+                    serial, filename, identifier = identity
+                    if identity not in cache:
+                        cache[identity] = manifest.lookup(serial, identifier)
+                    result = cache[identity]
+                    compatible = [
+                        match for match in result.matches
+                        if isinstance(match.texture.get("file_name"), str)
+                        and match.texture["file_name"].isascii()
+                        and match.texture["file_name"].lower() == filename.lower()
+                    ]
+                    if not compatible:
+                        unknown += 1
+                        if result.matches:
+                            lines.append(f"{path} — unknown: identifier claims have no exact filename match"
+                                         + ("; multiple claims are ambiguous" if result.ambiguous else ""))
+                        continue
+                    lines.append(f"{path} — {'AMBIGUOUS: multiple claims' if result.ambiguous else 'one unverified claim'}")
+                    if len(compatible) != len(result.matches):
+                        lines.append("  Other identifier claims have different or missing filenames; not attributed.")
+                    for match in compatible:
+                        record = match.texture
+                        fields = []
+                        for field, value in record.items():
+                            text = _metadata_text(value)
+                            if text:
+                                fields.append(f"{field}: {text}")
+                        for link in associations.get(str(record.get("id", "")), ()):
+                            fields.append("association: " + _metadata_text(link))
+                            for field, index in (("entity_id", entities), ("role_id", roles)):
+                                linked = index.get(str(link.get(field, "")))
+                                if linked:
+                                    fields.append(f"{field[:-3]}: {_metadata_text(linked)}")
+                        for link in texture_categories.get(str(record.get("id", "")), ()):
+                            fields.append("texture category: " + _metadata_text(link))
+                            linked = categories.get(str(link.get("category_id", "")))
+                            if linked:
+                                fields.append("category: " + _metadata_text(linked))
+                        for link in record.get("related", ()):
+                            if isinstance(link, dict) or hasattr(link, "get"):
+                                linked = textures.get(str(link.get("id", "")))
+                                if (linked and str(linked.get("game_serial", "")).lower()
+                                        == serial.lower()):
+                                    fields.append("related texture: " + _metadata_text(linked))
+                        searchable.extend(fields)
+                        lines.extend("  " + field for field in fields)
+                display = "\n".join(lines)
+                if len(display) > 30000:
+                    display = display[:30000] + "\n… Additional metadata omitted from display."
+                output[key] = (display, "\n".join(searchable), unknown)
+            self.result.emit((catalog, output))
+        except Exception as exc:
+            logger.warning("Could not import offline texture metadata: %s", exc)
+            self.failed.emit(str(exc))
+
+
 class ConflictDialog(QDialog):
     """Review managed-mod overlaps and apply whole-mod changes."""
 
@@ -1488,6 +1614,9 @@ class ConflictDialog(QDialog):
         self.manager = manager if manager is not None else ModManager(db)
         self.config = config
         self._busy = False
+        self._metadata = {}
+        self._metadata_source = ""
+        self._metadata_worker = None
         self._pairs = self._group_conflicts(conflicts, pnach_conflicts or [])
         self._visible_pairs = []
         self._selected_pair = None
@@ -1529,7 +1658,7 @@ class ConflictDialog(QDialog):
         layout.addWidget(header)
         filters = QHBoxLayout()
         self._search = QLineEdit()
-        self._search.setPlaceholderText("Search mods, files, CRCs, or addresses…")
+        self._search.setPlaceholderText("Search mods, files, CRCs, addresses, or loaded metadata…")
         self._search.setAccessibleName("Search managed conflicts")
         self._search.setClearButtonEnabled(True)
         from PyQt6.QtCore import QTimer
@@ -1546,6 +1675,22 @@ class ConflictDialog(QDialog):
         self._kind.currentIndexChanged.connect(self._apply_filters)
         filters.addWidget(self._kind)
         layout.addLayout(filters)
+        if self._texture_conflicts:
+            metadata_row = QHBoxLayout()
+            self._metadata_load = QPushButton("Load Offline Metadata…")
+            self._metadata_load.setAccessibleName("Load local texture metadata manifest")
+            self._metadata_load.setToolTip(
+                "Load a local Portable Manifest. Matching requires a serial/replacements path "
+                "with a canonical PCSX2 hash filename, an exact explicit identifier, and an "
+                "exact manifest filename including its extension; other paths remain unknown."
+            )
+            self._metadata_load.clicked.connect(self._choose_metadata_manifest)
+            metadata_row.addWidget(self._metadata_load)
+            self._metadata_status = QLabel("No offline metadata loaded.")
+            self._metadata_status.setWordWrap(True)
+            self._metadata_status.setAccessibleName("Texture metadata import status")
+            metadata_row.addWidget(self._metadata_status, 1)
+            layout.addLayout(metadata_row)
         clear = QPushButton("Clear Filters")
         clear.clicked.connect(self._clear_filters)
         layout.addWidget(clear)
@@ -1623,6 +1768,8 @@ class ConflictDialog(QDialog):
             ] + list(pair["files"])
             values += [str(entry.get(field, "")) for entry in pair["addresses"]
                        for field in ("game_crc", "processor", "address", "value_a", "value_b")]
+            if terms and key in self._metadata:
+                values.append(self._metadata[key][1])
             text = "\n".join(values).casefold()
             compact = ["".join(ch for ch in value.casefold() if ch.isalnum()) for value in values]
             if all(term in text or (
@@ -1703,7 +1850,56 @@ class ConflictDialog(QDialog):
                 f"CRC {entry.get('game_crc', '?')} • {entry.get('processor', 'EE')} "
                 f"0x{entry.get('address', '?')} • A: {entry.get('value_a', '?')} • B: {entry.get('value_b', '?')}"
             )
+        if key in self._metadata:
+            claims, _, unknown = self._metadata[key]
+            lines.extend(("", f"Offline metadata source: {self._metadata_source}",
+                          "Attributed claims, not verified identifications:"))
+            if claims:
+                lines.append(claims)
+            lines.append(f"Unknown or unsupported paths: {unknown}")
+            lines.append("Release/region/revision is not established by this conflict path.")
         self._details.setPlainText("\n".join(lines))
+
+    def _choose_metadata_manifest(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load local texture metadata manifest", "", "JSON manifests (*.json);;All files (*)"
+        )
+        if path:
+            self._load_metadata_manifest(path)
+
+    def _load_metadata_manifest(self, path):
+        if self._metadata_worker is not None:
+            return
+        pairs = {
+            key: tuple(pair["files"]) for key, pair in self._pairs.items()
+            if all(self.db.get(mid) and self.db.get(mid).mod_type == ModType.TEXTURE_PACK for mid in key)
+        }
+        worker = _ConflictMetadataWorker(path, pairs)
+        self._metadata_worker = worker
+        _metadata_workers.add(worker)
+        worker.result.connect(self._metadata_loaded)
+        worker.failed.connect(self._metadata_failed)
+        worker.finished.connect(self._metadata_finished)
+        worker.finished.connect(lambda: _metadata_workers.discard(worker))
+        self._metadata_load.setEnabled(False)
+        self._metadata_status.setText("Loading local metadata…")
+        worker.start()
+
+    def _metadata_loaded(self, result):
+        catalog, self._metadata = result
+        self._metadata_source = catalog
+        self._metadata_status.setText(
+            f"Offline metadata source: {catalog}. Claims may be ambiguous across releases."
+        )
+        self._apply_filters()
+
+    def _metadata_failed(self, error):
+        retained = f" Previous source remains active: {self._metadata_source}." if self._metadata_source else ""
+        self._metadata_status.setText(f"Metadata import failed: {error}.{retained}")
+
+    def _metadata_finished(self):
+        self._metadata_worker = None
+        self._metadata_load.setEnabled(True)
 
     def _apply_action(self, index, action):
         key = self._current_pair()
