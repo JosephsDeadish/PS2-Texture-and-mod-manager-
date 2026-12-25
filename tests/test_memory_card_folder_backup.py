@@ -414,27 +414,30 @@ class WindowsFolderCardBackupTests(unittest.TestCase):
         (nested / "DATA.BIN").write_bytes(self.payload)
         (self.card / "opaque-native-file").write_bytes(b"native data")
 
-    def test_walk_borrows_staging_root_while_parent_has_delete_access(self):
+    def test_walk_borrows_stage_when_reopening_parent_would_violate_sharing(self):
         backend = backup_module._WindowsBackend()
-        with backend.open_directory(self.root) as parent, backend.create_directory_exclusive(
-            parent, "stage", moveable=True, readable=True
-        ) as stage:
-            with self.assertRaises(PermissionError) as conflict:
-                with backend.open_directory(stage.path):
-                    self.fail("Reopening the DELETE-pinned parent unexpectedly succeeded")
-            self.assertEqual(conflict.exception.winerror, 32)
-            def check_walk(root):
-                records, size = backup_module._win_walk(root.path, staged_root=root)
-                self.assertEqual(size, len(self.payload))
-                self.assertEqual(records[0]["identity"], root.identity)
-                self.assertEqual(backend.identity(root), root.identity)
+        with backend.open_directory(self.root) as parent:
+            with backend.create_directory_exclusive(parent, "stage", moveable=True) as stage:
+                card = stage.path / "card"
+                card.mkdir()
+                (card / "data").write_bytes(self.payload)
+                with self.assertRaises(PermissionError) as conflict:
+                    with backend.open_directory(stage.path):
+                        pass
+                self.assertEqual(conflict.exception.winerror, 32)
 
-            with backend.create_directory_exclusive(stage, "card", readable=True) as card:
-                (card.path / "data").write_bytes(self.payload)
-                check_walk(card)
+                records, size = backup_module._win_walk(card, parent=stage)
+                self.assertEqual(size, len(self.payload))
+                self.assertEqual(records[1]["parts"], ("data",))
+                self.assertEqual(backend.identity(stage), stage.identity)
+                records, size = backup_module._win_walk(
+                    stage.path, parent=parent, pinned_stage=stage
+                )
+                self.assertEqual(records[0]["identity"], stage.identity)
+                self.assertEqual(size, len(self.payload))
                 with self.assertRaisesRegex(FolderCardBackupError, "identity changed"):
-                    backup_module._win_walk(self.card, staged_root=card)
-            check_walk(stage)
+                    backup_module._win_walk(self.card, parent=parent, pinned_stage=stage)
+                self.assertEqual(backend.identity(stage), stage.identity)
 
     def test_backup_restore_and_existing_destination_collision(self):
         bundle = self.root / "backup.bundle"

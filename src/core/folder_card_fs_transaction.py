@@ -312,7 +312,7 @@ class _WindowsBackend:
         finally:
             _windows.kernel32.CloseHandle(handle)
 
-    def create_directory_exclusive(self, directory, name, *, moveable=False, readable=False):
+    def create_directory_exclusive(self, directory, name, *, moveable=False):
         _validate_name(name)
         access = (
             _windows.FILE_LIST_DIRECTORY | _windows.FILE_READ_ATTRIBUTES
@@ -320,8 +320,6 @@ class _WindowsBackend:
         )
         if moveable:
             access |= _windows.DELETE
-        if readable:
-            access |= _windows.GENERIC_READ
         handle = _windows.create_relative(
             directory.value, name, access,
             _windows.FILE_SHARE_READ | _windows.FILE_SHARE_WRITE,

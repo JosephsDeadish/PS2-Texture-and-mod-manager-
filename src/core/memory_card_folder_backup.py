@@ -813,7 +813,7 @@ def _win_open(path, *, directory=False, access=None):
         raise
 
 
-def _win_open_relative(parent_handle, name, *, directory=False):
+def _win_open_relative(parent_handle, name, *, directory=False, pinned_stage=None):
     try:
         _validate_name(name)
     except FolderCardTransactionError as exc:
@@ -824,16 +824,23 @@ def _win_open_relative(parent_handle, name, *, directory=False):
         | _windows.FILE_OPEN_FOR_BACKUP_INTENT
         | (_windows.FILE_DIRECTORY_FILE if directory else _windows.FILE_NON_DIRECTORY_FILE)
     )
+    share = _windows.FILE_SHARE_READ
+    if pinned_stage is not None:
+        # Only the restore root has a retained write/DELETE handle. That handle
+        # still denies delete sharing, so another process cannot rename it.
+        share |= _windows.FILE_SHARE_WRITE | 0x00000004  # FILE_SHARE_DELETE
     handle = _windows.create_relative(
         parent_handle,
         name,
         _windows.GENERIC_READ | _WIN_READ_CONTROL | _windows.FILE_READ_ATTRIBUTES,
-        _windows.FILE_SHARE_READ,
+        share,
         _windows.FILE_OPEN,
         options,
     )
     try:
         identity, attributes = _windows.identity(handle)
+        if pinned_stage is not None and identity != _WindowsBackend.identity(pinned_stage):
+            raise FolderCardBackupError("Restore staging identity changed during traversal.")
         if attributes & _WIN_FILE_ATTRIBUTE_REPARSE_POINT:
             raise FolderCardBackupError(f"Reparse points are not supported: {name}")
         if bool(attributes & _windows.FILE_ATTRIBUTE_DIRECTORY) != directory:
@@ -1016,7 +1023,7 @@ def _win_validate_card(path):
 
 
 def _win_walk(path, *, cancel=None, progress=None, completed=0, total=0,
-              staged_root=None):
+              parent=None, pinned_stage=None):
     records = []
     root_path = Path(path)
 
@@ -1039,22 +1046,13 @@ def _win_walk(path, *, cancel=None, progress=None, completed=0, total=0,
         relative = _path_bytes(parts)
         if len(relative) > _MAX_RELATIVE_PATH_BYTES:
             raise FolderCardBackupError("A source path exceeds the safe manifest limit.")
-        borrowed = not parts and staged_root is not None
-        if borrowed:
-            # Reopening the stage or its parent can conflict with our own DELETE
-            # and write access. Keep the original no-delete-sharing pin instead.
-            handle = staged_root.value
-            native_identity, attributes = _windows.identity(handle)
-            expected = (native_identity[0], int.from_bytes(native_identity[1], "big"))
-            if (not is_directory or not attributes & _windows.FILE_ATTRIBUTE_DIRECTORY
-                    or attributes & _WIN_FILE_ATTRIBUTE_REPARSE_POINT
-                    or native_identity != staged_root.identity
-                    or _win_identity(current) != expected):
-                raise FolderCardBackupError(f"Staging root identity changed: {current}")
-        else:
-            handle, native_identity, attributes = _win_open_relative(
-                parent_handle, name, directory=is_directory
+        def open_entry():
+            return _win_open_relative(
+                parent_handle, name, directory=is_directory,
+                pinned_stage=None if parts else pinned_stage,
             )
+
+        handle, native_identity, attributes = open_entry()
         try:
             if is_directory:
                 content_digest = None
@@ -1063,18 +1061,20 @@ def _win_walk(path, *, cancel=None, progress=None, completed=0, total=0,
                 content_digest, size = _win_read_hash(handle, cancel=cancel)
                 if size != before.st_size:
                     raise FolderCardBackupError(f"File size changed while hashing: {current}")
-            if is_directory:
-                stream_digest = _win_stream_digest(handle, cancel=cancel)
-            else:
-                # File hashing advanced the file pointer; BackupRead needs a fresh one.
-                stream_handle, stream_identity, _ = _win_open_relative(parent_handle, name)
-                try:
-                    if stream_identity != native_identity:
-                        raise FolderCardBackupError(f"Source identity changed: {current}")
-                    stream_digest = _win_stream_digest(stream_handle, cancel=cancel)
-                finally:
-                    _windows.kernel32.CloseHandle(stream_handle)
-            dacl_digest = _win_dacl_digest(handle)
+            stream_handle, stream_identity, _stream_attributes = open_entry()
+            try:
+                if stream_identity != native_identity:
+                    raise FolderCardBackupError(f"Source identity changed: {current}")
+                stream_digest = _win_stream_digest(stream_handle, cancel=cancel)
+            finally:
+                _windows.kernel32.CloseHandle(stream_handle)
+            dacl_handle, dacl_identity, _dacl_attributes = open_entry()
+            try:
+                if dacl_identity != native_identity:
+                    raise FolderCardBackupError(f"Source identity changed: {current}")
+                dacl_digest = _win_dacl_digest(dacl_handle)
+            finally:
+                _windows.kernel32.CloseHandle(dacl_handle)
             records.append({
                 "parts": parts,
                 "kind": "directory" if is_directory else "file",
@@ -1108,20 +1108,23 @@ def _win_walk(path, *, cancel=None, progress=None, completed=0, total=0,
                     visit(handle, child_name, current / child_name, parts + (child_name,))
             after = os.stat(current, follow_symlinks=False)
             if (_win_stat_identity(before) != _win_stat_identity(after)
-                    or (borrowed and _win_identity(current) != expected)
                     or _windows.identity(handle) != (native_identity, attributes)):
                 raise FolderCardBackupError(
                     f"Source entry changed while being verified: {current}"
                 )
         finally:
-            if not borrowed:
-                _windows.kernel32.CloseHandle(handle)
+            _windows.kernel32.CloseHandle(handle)
 
-    if staged_root is not None:
-        visit(None, root_path.name, root_path, ())
+    if parent is None:
+        with _WindowsBackend().open_directory(root_path.parent) as opened:
+            visit(opened.value, root_path.name, root_path, ())
     else:
-        with _WindowsBackend().open_directory(root_path.parent) as parent:
-            visit(parent.value, root_path.name, root_path, ())
+        if (parent.path != root_path.parent or _WindowsBackend.identity(parent) != parent.identity
+                or _win_identity(root_path.parent) != (
+                    parent.identity[0], int.from_bytes(parent.identity[1], "big")
+                )):
+            raise FolderCardBackupError("Traversal parent identity changed.")
+        visit(parent.value, root_path.name, root_path, ())
     return records, completed
 
 
@@ -1336,7 +1339,7 @@ def _win_stage(parent, destination_name):
         parent_identity = backend.identity(parent_handle)
         name = f".{destination_name}.staging-{secrets.token_hex(12)}"
         stage_handle = backend.create_directory_exclusive(
-            parent_handle, name, moveable=True, readable=True
+            parent_handle, name, moveable=True
         )
         stage_identity = backend.identity(stage_handle)
         return (
@@ -1402,7 +1405,7 @@ def _win_backup_folder_card(source, destination, *, expected_snapshot, progress,
     try:
         if backend.identity(stage_handle) != stage_identity:
             raise FolderCardBackupError("Backup staging identity changed before copy.")
-        card_handle = backend.create_directory_exclusive(stage_handle, _CARD_NAME, readable=True)
+        card_handle = backend.create_directory_exclusive(stage_handle, _CARD_NAME)
         card_identity = backend.identity(card_handle)
         _win_robocopy(
             source_path, stage_path / _CARD_NAME, progress=progress, cancel=cancel,
@@ -1424,9 +1427,13 @@ def _win_backup_folder_card(source, destination, *, expected_snapshot, progress,
             raise FolderCardBackupError(
                 f"Source changed during backup; staging was retained at {stage_path}."
             )
+        card_handle.close()
+        card_handle = None
         copied_records, copied_bytes = _win_walk(
-            stage_path / _CARD_NAME, cancel=cancel, staged_root=card_handle
+            stage_path / _CARD_NAME, cancel=cancel, parent=stage_handle
         )
+        if copied_records[0]["identity"] != card_identity:
+            raise FolderCardBackupError("Staged card identity changed before verification.")
         if _win_manifest(copied_records)[0] != manifest_data or copied_bytes != total:
             raise FolderCardBackupError(
                 f"Staged backup failed NTFS metadata or content verification: {stage_path}"
@@ -1446,8 +1453,6 @@ def _win_backup_folder_card(source, destination, *, expected_snapshot, progress,
             stage_path = final_path
             published = True
 
-        card_handle.close()
-        card_handle = None
         _win_publish(
             stage_path, final_path, backend, parent_handle,
             parent_identity, stage_identity, cancel=cancel,
@@ -1522,7 +1527,7 @@ def _win_restore_folder_card(backup, destination, *, expected_snapshot, progress
             ),
         )
         restored_records, restored_bytes = _win_walk(
-            stage_path, cancel=cancel, staged_root=stage_handle
+            stage_path, cancel=cancel, parent=parent_handle, pinned_stage=stage_handle
         )
         if (_win_manifest(restored_records)[0] != expected_manifest
                 or restored_bytes != total):
@@ -1544,7 +1549,9 @@ def _win_restore_folder_card(backup, destination, *, expected_snapshot, progress
             parent_identity, stage_identity, cancel=cancel,
             on_published=mark_published, source_handle=stage_handle,
         )
-        final_records, final_bytes = _win_walk(final_path, cancel=cancel, staged_root=stage_handle)
+        final_records, final_bytes = _win_walk(
+            final_path, cancel=cancel, parent=parent_handle, pinned_stage=stage_handle
+        )
         if (_win_manifest(final_records)[0] != expected_manifest
                 or final_bytes != total):
             raise FolderCardBackupError(
