@@ -3742,3 +3742,12 @@ Windows-only skip. The backup UI agent reports 20 focused API tests and
 Hosted results for these changes remain pending.
 No independent PCSX2 reopening or production readiness is claimed. Save
 imports/transfers/batches, conversions and the full roadmap above remain open.
+
+Focused hosted run 51811467706 was dispatched for commit 183675f and was
+queued at handoff:
+https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/actions/runs/51811467706
+The PR-triggered run for that commit requires approval:
+https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/actions/runs/51811237209
+The backend agent's CodeQL request timed out; the final post-commit request
+could not start because the CodeQL budget was exhausted. Security scanning
+therefore remains outstanding.
