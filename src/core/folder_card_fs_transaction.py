@@ -686,11 +686,16 @@ class FolderCardIndexTransaction:
                     self.backend.open_directory(self.recovery_path) as recovery:
                 raw = self.backend.read_file(recovery, "transaction.jsonl")
                 records = []
-                for line in raw.splitlines():
+                lines = raw.splitlines(keepends=True)
+                if lines and not lines[-1].endswith(b"\n"):
+                    lines.pop()
+                for line in lines:
                     try:
                         item = json.loads(line)
-                    except (UnicodeDecodeError, ValueError):
-                        break
+                    except (UnicodeDecodeError, ValueError) as exc:
+                        raise FolderCardTransactionError(
+                            "A complete transaction journal record is malformed."
+                        ) from exc
                     if not isinstance(item, dict):
                         raise FolderCardTransactionError("Transaction journal record is invalid.")
                     records.append(item)
@@ -759,7 +764,20 @@ class FolderCardIndexTransaction:
                         )
                     status = next_status
                 if records[-1].get("status") == "completed":
-                    return "already completed"
+                    completed_index = self._maybe_read(card, "_pcsx2_index")
+                    completed_backup = self._maybe_read(recovery, displaced)
+                    completed_stage = self._maybe_read(recovery, staged)
+                    if (
+                        completed_index is not None
+                        and self._digest(completed_index) == new_hash
+                        and completed_backup is not None
+                        and self._digest(completed_backup) == old_hash
+                        and completed_stage is None
+                    ):
+                        return "already completed"
+                    raise FolderCardTransactionError(
+                        "Completed transaction artifacts changed; all available data was preserved."
+                    )
                 if records[-1].get("status") == "rolled_back":
                     rolled_back_index = self._maybe_read(card, "_pcsx2_index")
                     if (

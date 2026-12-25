@@ -22,7 +22,7 @@ from src.core.mod_manager import ModDatabase, ModManager
 
 
 def _enter_context(test_case: unittest.TestCase, context_manager):
-    """Enter a context manager and register cleanup; compatible with Python 3.10."""
+    """Enter a context manager and register its exit as test cleanup."""
     result = context_manager.__enter__()
     test_case.addCleanup(context_manager.__exit__, None, None, None)
     return result

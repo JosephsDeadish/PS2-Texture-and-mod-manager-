@@ -14,7 +14,7 @@
     <img src="https://img.shields.io/badge/Support-Patreon-f96854?logo=patreon&logoColor=white" alt="Support on Patreon"/>
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-blue" alt="Platform"/>
-  <img src="https://img.shields.io/badge/Python-3.10%2B-brightgreen" alt="Python 3.10+"/>
+  <img src="https://img.shields.io/badge/Python-3.11%2B-brightgreen" alt="Python 3.11+"/>
   <img src="https://img.shields.io/badge/UI-PyQt6-41cd52" alt="PyQt6"/>
 </p>
 
@@ -287,17 +287,19 @@
 
 | Package | Version |
 |---------|---------|
-| Python | 3.10 + |
+| Python | 3.11 + |
 | PyQt6 | ≥ 6.6.0 |
 | requests | ≥ 2.31.0 |
 | Pillow | ≥ 13.0.0 |
 | py7zr | ≥ 0.20.0 |
 | rarfile | ≥ 4.0 |
 
-The declared Python minimum is 3.10. The CI configuration targets Ubuntu
-with Python 3.10, 3.11, and 3.12, plus Windows and macOS with Python 3.11.
-Check the workflow results for actual platform status; configuring a job does
-not establish compatibility. Packaged builds are Windows-only.
+The declared Python minimum is 3.11 because the required Pillow 13 release
+requires Python 3.11 or newer; older Pillow releases have known security
+advisories. CI targets Ubuntu with Python 3.11 and 3.12, plus Windows and macOS
+with Python 3.11. Check the workflow results for actual platform status;
+configuring a job does not establish compatibility. Packaged builds are
+Windows-only.
 
 Install all runtime dependencies:
 
@@ -426,7 +428,7 @@ failed-import placeholders. This explains why counts can change when Qt is
 unavailable, but does not establish an exact reconciliation of earlier 4,814
 and 4,740 test runs made under different conditions and revisions.
 
-CI targets Python 3.10, 3.11, and 3.12 with Qt's offscreen platform.
+CI targets Python 3.11 and 3.12 with Qt's offscreen platform.
 Unit tests covering core logic, catalogue integrity, multi-part archive detection,
 texture structure normalization, PNACH merging, memory card operations, and more.
 

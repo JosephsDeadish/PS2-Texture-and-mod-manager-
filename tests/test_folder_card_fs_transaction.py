@@ -278,6 +278,28 @@ class FolderCardFilesystemTransactionTests(unittest.TestCase):
             next(self.recovery.glob("index-displaced-*")).read_bytes(), self.original
         )
 
+    def test_completed_recovery_verifies_index_and_retained_backup(self):
+        backup = self.transaction.replace_index(self.replacement)
+        self.index.write_bytes(b"external index")
+        with self.assertRaisesRegex(FolderCardTransactionError, "Completed transaction artifacts"):
+            self.transaction.recover()
+        self.assertEqual(self.index.read_bytes(), b"external index")
+        self.assertEqual(backup.read_bytes(), self.original)
+
+    def test_recovery_rejects_corrupt_complete_journal_record(self):
+        with self.assertRaisesRegex(FolderCardTransactionError, "Injected"):
+            self.transaction.replace_index(self.replacement, fail_install=True)
+        journal = self.recovery / "transaction.jsonl"
+        lines = journal.read_bytes().splitlines(keepends=True)
+        lines[1] = b"{invalid}\n"
+        journal.write_bytes(b"".join(lines))
+        with self.assertRaisesRegex(FolderCardTransactionError, "malformed"):
+            self.transaction.recover()
+        self.assertFalse(self.index.exists())
+        self.assertEqual(
+            next(self.recovery.glob("index-displaced-*")).read_bytes(), self.original
+        )
+
     def test_recovery_ignores_only_an_incomplete_final_journal_record(self):
         with self.assertRaisesRegex(FolderCardTransactionError, "Injected"):
             self.transaction.replace_index(self.replacement, fail_install=True)
