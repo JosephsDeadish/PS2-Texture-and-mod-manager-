@@ -3918,3 +3918,30 @@ retain their prior access and sharing behavior. The affected local transaction,
 folder-write, backup and real-Qt modules pass 78 tests with 10 expected
 platform skips. The hosted rerun is required; the failed dispatch stopped
 before Windows backup/restore and workspace tests.
+
+Verified baseline and next transfer work
+----------------------------------------
+
+Focused hosted run 51841832029 passed at commit 1157579. Its Windows 3.11
+and Ubuntu 3.11/3.12 focused jobs passed the filesystem transaction,
+folder-card backend, backup/restore and real offscreen Qt workspace tests.
+This validates those focused cases, not the full suite, power-loss durability,
+or independent PCSX2 interoperability.
+
+A fresh focused dispatch for the same commit was queued as run 51845856190:
+https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/actions/runs/51845856190
+It does not validate any subsequent changes.
+
+Native folder-card save imports, copies and moves are not implemented.
+They must retain verified backups, no-overwrite publication, conflict
+previews, capacity checks, external-change detection, recoverable journals,
+metadata and index ordering, and game filtering. Moves must verify the
+destination before source deletion. Folder/image transfers, multi-selection,
+background progress, cancellation and workspace result reporting remain
+required. Existing filesystem transaction and path/handle safety must not be
+weakened.
+
+The entire application roadmap above remains outstanding, including card
+conversions and remaining memory-card formats, PCSX2 interoperability, texture
+database integration, advanced conflict resolution, LOD grouping, UI polish
+and final release testing.
