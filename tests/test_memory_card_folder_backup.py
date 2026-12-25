@@ -425,6 +425,9 @@ class WindowsFolderCardBackupTests(unittest.TestCase):
                     with backend.open_directory(stage.path):
                         pass
                 self.assertEqual(conflict.exception.winerror, 32)
+                with self.assertRaises(PermissionError) as traversal_conflict:
+                    backup_module._win_walk(card)
+                self.assertEqual(traversal_conflict.exception.winerror, 32)
 
                 records, size = backup_module._win_walk(card, parent=stage)
                 self.assertEqual(size, len(self.payload))
@@ -438,6 +441,10 @@ class WindowsFolderCardBackupTests(unittest.TestCase):
                 with self.assertRaisesRegex(FolderCardBackupError, "identity changed"):
                     backup_module._win_walk(self.card, parent=parent, pinned_stage=stage)
                 self.assertEqual(backend.identity(stage), stage.identity)
+                with self.assertRaises(FolderCardBackupCancelled):
+                    backup_module._win_walk(card, parent=stage, cancel=lambda: True)
+                self.assertEqual(backend.identity(stage), stage.identity)
+                self.assertEqual(backend.identity(parent), parent.identity)
 
     def test_backup_restore_and_existing_destination_collision(self):
         bundle = self.root / "backup.bundle"
