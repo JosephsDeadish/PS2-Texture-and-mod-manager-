@@ -33,8 +33,10 @@ from src.core.memory_card import (
     discover_memcards,
     export_save,
     export_save_directory,
+    import_extracted_save_directory,
     import_raw_save,
     is_valid_memcard,
+    preview_extracted_save_import,
     restore_memcard,
     validate_card_restore,
 )
@@ -338,6 +340,8 @@ class MemoryCardPanel(BasePanel):
         if hasattr(self, "_label_btn"):
             self._label_btn.setEnabled(self._card_valid and selected)
         self._import_btn.setEnabled(self._card_valid and not busy)
+        if hasattr(self, "_import_folder_btn"):
+            self._import_folder_btn.setEnabled(self._card_valid and not busy)
         self._export_all_btn.setEnabled(self._card_valid and bool(self._all_saves) and not busy)
         self._export_shown_btn.setEnabled(self._card_valid and bool(self._shown_saves) and not busy)
         self._export_shown_btn.setText(
@@ -697,6 +701,15 @@ class MemoryCardPanel(BasePanel):
         import_btn.setObjectName("primary_btn")
         import_btn.clicked.connect(self._import_save)
         right_layout.addWidget(import_btn)
+
+        import_folder_btn = QPushButton("Import Extracted Save Folder… (Experimental)")
+        import_folder_btn.setToolTip(
+            "Validate an exported save folder, preview conflicts and capacity, then write "
+            "to a staged card image with a verified full-card backup."
+        )
+        import_folder_btn.clicked.connect(self._import_save_folder)
+        self._import_folder_btn = import_folder_btn
+        right_layout.addWidget(import_folder_btn)
 
         splitter.addWidget(right_widget)
         splitter.setSizes([240, 460])
@@ -1262,6 +1275,89 @@ class MemoryCardPanel(BasePanel):
     # ------------------------------------------------------------------
     # Import save into card
     # ------------------------------------------------------------------
+
+    def _import_save_folder(self):
+        """Import a validated extracted save folder as an experimental staged write."""
+        if self._write_busy or self._export_busy or not self._card_valid or not self._current_card:
+            return
+        card = self._current_card
+        self._write_busy = True
+        self._update_save_actions()
+        try:
+            source = QFileDialog.getExistingDirectory(
+                self,
+                "Select Extracted Save Folder",
+                self._last_paths_bucket().get(
+                    "memcard_import_folder_dir", self.config.memcards_path or "",
+                ),
+            )
+            if not source:
+                return
+            self._remember_last_path("memcard_import_folder_dir", str(Path(source).parent))
+            identity = card_file_identity(card)
+            preview = preview_extracted_save_import(source, card)
+            conflict = (
+                f"\n\nExisting save {preview.directory_id} will be replaced on the staged image."
+                if preview.replaces_existing else ""
+            )
+            metadata_warning = (
+                "\n\nMetadata loss warning:\n• " + "\n• ".join(preview.metadata_warnings)
+                if preview.metadata_warnings else ""
+            )
+            question = QMessageBox(self)
+            question.setWindowTitle("Import Extracted Save — Experimental")
+            question.setTextFormat(Qt.TextFormat.PlainText)
+            question.setIcon(QMessageBox.Icon.Warning)
+            question.setText(
+                f"Source folder: {source}\nDirectory ID: {preview.directory_id}\n"
+                f"Files: {preview.file_count} · data: {preview.total_size_bytes:,} bytes\n"
+                f"Destination card: {card}\nAvailable before import: {preview.free_bytes:,} bytes\n"
+                f"Estimated allocation: at least {preview.estimated_size_bytes:,} bytes"
+                f"{conflict}{metadata_warning}\n\n"
+                "A verified full-card backup is required. The write is staged and the original "
+                "card is replaced only after filesystem and ECC validation. Close PCSX2 first. "
+                "Independent interoperability has not been established; this operation is "
+                "experimental. Verify the save in PCSX2 before relying on it.\n\nImport this save?"
+            )
+            question.setStandardButtons(
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            question.setDefaultButton(QMessageBox.StandardButton.No)
+            if question.exec() != QMessageBox.StandardButton.Yes:
+                return
+            if (
+                self._current_card != card
+                or card_file_identity(card) != identity
+            ):
+                raise MemoryCardError("Destination card changed after preview; no import was attempted.")
+            backup = import_extracted_save_directory(
+                source,
+                card,
+                replace_existing=preview.replaces_existing,
+                expected_destination_identity=identity,
+            )
+            self._show_card_result(
+                "Experimental Save Import Finished",
+                f"Imported {preview.directory_id} to:\n{card}\n\n"
+                f"Verified pre-import full-card backup:\n{backup}\n\n"
+                + (
+                    "Metadata loss warning:\n• "
+                    + "\n• ".join(preview.metadata_warnings)
+                    + "\n\n"
+                    if preview.metadata_warnings else ""
+                )
+                + "Filesystem and applicable ECC checks passed on the staged image. "
+                "Independent interoperability is unverified; test the card in PCSX2.",
+            )
+            self.emit_status(f"Experimental save import finished; backup: {backup}")
+        except (MemoryCardError, MemoryCardBackendError, OSError, RuntimeError) as exc:
+            logger.warning("Extracted save import failed: %s", exc)
+            self._show_card_result("Save Import Failed", str(exc), failed=True)
+        finally:
+            self._write_busy = False
+            self._update_save_actions()
+            if not self._write_busy and self._card_valid and self._current_card == card:
+                self._load_saves()
 
     def _import_save(self):
         """Import a .bin save dump into the current memory card."""

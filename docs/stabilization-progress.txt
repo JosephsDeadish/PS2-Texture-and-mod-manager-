@@ -2668,31 +2668,35 @@ not inferred compatibility. A filename extension alone never selects a codec.
 
 Format/type | Detection / validation / inspection | Create / import / export / modify / convert | Independent / Windows / PCSX2
 --- | --- | --- | ---
-PS2 image, 8 MiB | Header, declared geometry, exact size, filesystem chains and all present ECC checked; inspection/capacity/save enumeration supported | Formatted ECC card creation and selected-save extracted-directory export implemented; no package import or validated existing-card modification; raw-page operations remain experimental; no conversion | Synthetic mymc-py fixtures only / not run / not run
-PS2 image, 16 MiB | Same checks; supported | Formatted ECC card creation and extracted-directory export; no package import or validated existing-card modification | Synthetic fixture coverage exists / not run / not run
-PS2 image, 32 and 64 MiB | Same geometry and data-only/raw-spare structures accepted; tests use synthetic cards formatted by pinned mymc-py | Formatted ECC card creation and extracted-directory export; no package import or validated existing-card modification/conversion | Synthetic same-implementation fixtures only / not run / not run
+PS2 image, 8 MiB | Header, declared geometry, exact size, filesystem chains and all present ECC checked; inspection/capacity/save enumeration supported | Formatted ECC card creation and extracted-directory export; experimental staged extracted-save import with backup and post-write filesystem/ECC checks; no production-validated writes, packages or conversion; raw-page operations remain experimental | Synthetic mymc-py fixtures only / not run / not run
+PS2 image, 16 MiB | Same checks; supported | Same experimental staged extracted-save import; no production-validated writes, packages or conversion | Synthetic fixtures only / not run / not run
+PS2 image, 32 and 64 MiB | Same geometry and data-only/raw-spare structures accepted; tests use synthetic cards formatted by pinned mymc-py | Same experimental staged extracted-save import; no production-validated writes, packages or conversion | Synthetic same-implementation fixtures only / not run / not run
 Legacy/alternate PS2 image names (`.mcd`, `.mc2`, `.bin`) | Discovery accepts these extensions; actual PS2 filesystem/size/ECC validation, not extension, determines accepted image cards | Operations follow validated PS2 image row; `.mc2` tool-specific variants not structurally identified beyond supported PS2 image layout | No independent tool fixture / not run / not run
 PS2 folder card | Not implemented; candidate directories are reported unsupported. Requires PCSX2 `_pcsx2_superblock` and associated metadata validation | No create, import/export, modification, backup conversion or restore operations | Not run / not run / not run
 PS1 native PCSX2 `.mcr` 128 KiB | Not implemented; no PS1 signature/block-chain parser | No operations | Not run / not run / not run
 PS1 MCR/MCD whole-card interchange | Distinct from PS2 images; not implemented. `.mcd` is ambiguous and requires internal parsing | No operations or conversions | Not run / not run / not run
 PS1 MCS individual save; GME/DexDrive, VGS, MEM, VMP and other tool/device variants | Format-specific signatures/wrappers and variants not implemented or independently verified | No operations or conversions | Not run / not run / not run
 PS2 PSU, MAX, CBS, XPS, SPS, PSV, PWS individual packages | No package validation/parser implemented. Pinned mymc-py package methods raise `NotImplementedError` without the unbundled `ps2save` module | No supported package import/export/conversion; preserve raw-page operations as experimental only | No independent package fixture / not run / not run
-Extracted PS2 save directory | Produced by this app only after validated card inspection and full file reads; hidden JSON sidecar records hashes, modes, attributes, and timestamps | Single-save export implemented, no overwrite; import/rebuild is not implemented | Not independently consumed by PCSX2 or an external tool / not run / not run
+Extracted PS2 save directory | Produced by this app after validated card inspection and full file reads; import validates the versioned manifest, exact host tree, safe regular files, and SHA-256 contents | Single-save export is non-overwriting; experimental single-save import stages a filesystem rebuild, verifies metadata/content/ECC, makes a verified full-card backup, and atomically replaces only after review; no conversion | Synthetic same-backend tests only; no independent consumer fixture / not run / not run
 Archived card/save packages (ZIP/7z/RAR) | Generic archive member parsing is not memory-card/package validation; no save/card adapter | No semantic import/export or conversion | Not run / not run / not run
 
 The app's prior 8/16-only limit is expanded to all PCSX2-documented 8/16/32/64
 MiB image capacities for inspection, ECC-formatted new-card creation, and
-extracted-save export. Tests create empty 32/64 MiB images with the pinned
-mymc-py formatter and run the same parser/ECC checks; this is synthetic
-coverage, not independent evidence that these images or exported folders
-interoperate with PCSX2 or hardware.
-No new third-party dependencies or fixture files were added.
+extracted-save export. Tests exercise extracted-save imports on all four
+formatted capacities and on a data-only 8 MiB image, using the pinned mymc-py
+filesystem implementation. These are synthetic same-implementation checks,
+not independent evidence that these images or imported folders interoperate
+with PCSX2 or hardware. No new third-party dependencies or external fixtures
+were added.
 
 The backend remains a single PS2 image adapter with common inspection/save
 records; PS1 image, PCSX2 folder-card, and package adapters are not implemented.
-These are mandatory follow-on adapters, not removed from the roadmap. Keep
-format-specific metadata in the common representation/sidecar, and require
-explicit review whenever a future conversion cannot preserve it.
+These are mandatory follow-on adapters, not removed from the roadmap. The
+extracted-folder importer uses that sidecar representation; missing legacy
+timestamps/permissions are surfaced as warnings rather than silently inferred.
+Unknown sidecar versions or fields are rejected. Keep format-specific metadata
+in the common representation/sidecar, and require explicit review whenever a
+future conversion cannot preserve it.
 
 Functional milestone in this increment:
 
@@ -2709,10 +2713,10 @@ Functional milestone in this increment:
   reflect PCSX2's sizes and warn that 32/64 MiB cards may have compatibility
   issues. A durability failure preserves the created image and asks the user
   to inspect it before retry. This is not a PCSX2 runtime acceptance result.
-* The Memory Cards panel exposes this complete extracted-folder export
-  separately from legacy raw-page dumps and formatted-card creation. No
-  individual package format, modification of existing cards, import, copy,
-  move, or delete is thereby claimed as supported.
+* The Memory Cards panel exposes extracted-folder import separately from legacy
+  raw-page import. The new import is explicitly experimental pending independent
+  interoperability; no production-validated existing-card write, package
+  format, copy, move, or delete support is claimed.
 
 Queued Qt failure investigation:
 
@@ -2746,3 +2750,36 @@ Full diagnostic regression update (2026-12-25):
   suppressed or changed in this focused crash investigation.
 * The earlier Recovery Center SIGSEGV cause is still unknown. Its absence in
   this run and the passing focused tests are not evidence that it is fixed.
+
+Extracted-save import milestone (2026-12-25)
+-------------------------------------------
+
+* Added a validated import path for this application's extracted-save folder
+  format. The version-1 sidecar and complete file/directory tree are checked
+  for duplicate JSON keys, malformed or unsafe paths, links/reparse points,
+  unsupported host files, path collisions, manifest mismatches, size limits,
+  and SHA-256 mismatches before card staging.
+* Save IDs, nested structure, file contents, PS2 modes/attributes, and
+  available creation/modification timestamps are rebuilt through the pinned
+  mymc-py filesystem writer. The writer recalculates page ECC for ECC-backed
+  layouts. Legacy sidecars missing timestamps/permissions generate explicit
+  preview/result warnings; unsupported manifest versions/fields are rejected.
+* Existing-save replacement requires an explicit UI confirmation. A card image
+  is copied to a sibling staging file, mutated there, and reopened for
+  filesystem, allocation, ECC, metadata, and content-hash validation. A
+  non-blocking OS advisory lock is held, the original card's full identity is
+  rechecked, and a byte-verified full-card backup is required before atomic
+  replacement. Failed validation, backup, or pre-commit replacement leaves
+  the destination unchanged. The panel instructs users to close PCSX2.
+* The panel labels this operation experimental. Tests use generated fixtures
+  and the same mymc-py filesystem implementation; there is no independent
+  memory-card implementation, external save-manager, PCSX2 runtime, Windows
+  package, or hardware interoperability result. This is not production
+  interoperability evidence and does not validate raw-page import/copy.
+* PSU, MAX, CBS, XPS, SPS, PSV, PWS, PS1 card/save formats, folder cards,
+  conversion, multi-card operations, copy/move/delete, and the unified
+  conversion workspace remain roadmap items. They are not permanently
+  deferred.
+* Automated `unittest` imports now direct `config_manager.CONFIG_FILE` to a
+  temporary test-only file. The application default config path is unchanged;
+  tests no longer mutate the repository's application `config.json`.

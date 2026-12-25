@@ -6,7 +6,8 @@ The PS2 memory card format has a well-documented layout:
   - Each card is 8 MB = 8388608 bytes for a standard card
 
 This module provides:
-  - Read-only filesystem inspection through the pinned mymc-py backend
+  - Validated filesystem inspection and extracted-save export
+  - Staged extracted-save import with verified backup and filesystem/ECC checks
   - Legacy experimental raw-page export and import operations
 
 References:
@@ -15,14 +16,17 @@ References:
 """
 
 import errno
+import ctypes
 import hashlib
 import json
 import logging
 import os
 import shutil
 import stat
+import sys
 import tempfile
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
 
@@ -51,6 +55,56 @@ class SaveEntry:
     size_bytes: int
     files: List[str] = field(default_factory=list)
     icon_data: bytes = b""
+
+
+@dataclass(frozen=True)
+class SaveImportPreview:
+    directory_id: str
+    file_count: int
+    total_size_bytes: int
+    estimated_size_bytes: int
+    free_bytes: int
+    replaces_existing: bool
+    metadata_warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class _SaveImportFile:
+    relative_path: str
+    source_path: Path
+    size_bytes: int
+    attributes: int | None
+    mode: int | None
+    created_at: datetime | None
+    modified_at: datetime | None
+    sha256: str
+    identity: tuple
+
+
+@dataclass(frozen=True)
+class _SaveImportDirectory:
+    relative_path: str
+    attributes: int | None
+    mode: int | None
+    created_at: datetime | None
+    modified_at: datetime | None
+    identity: tuple
+
+
+@dataclass(frozen=True)
+class _SaveImportPlan:
+    root: Path
+    root_identity: tuple
+    metadata_identity: tuple
+    directory_id: str
+    attributes: int | None
+    mode: int | None
+    created_at: datetime | None
+    modified_at: datetime | None
+    files: tuple[_SaveImportFile, ...]
+    directories: tuple[_SaveImportDirectory, ...]
+    total_size_bytes: int
+    estimated_size_bytes: int
 
 
 @dataclass(frozen=True)
@@ -202,6 +256,69 @@ def _require_created_regular_path(path: Path, identity: tuple) -> None:
         raise OSError("Memory card path changed during exclusive creation")
 
 
+def _ensure_backup_directory(path: Path):
+    """Create and snapshot every directory component without accepting links."""
+    absolute = Path(os.path.abspath(path))
+    chain = list(reversed(absolute.parents)) + [absolute]
+    identities = []
+    for directory in chain:
+        created = False
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            try:
+                directory.mkdir()
+                created = True
+            except FileExistsError:
+                pass
+            info = directory.lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or _is_reparse_point(info)
+        ):
+            raise MemoryCardError(
+                f"Backup directory contains a linked or non-directory path: {directory}"
+            )
+        identities.append((directory, (info.st_dev, info.st_ino), created))
+    _verify_backup_directory(identities)
+    return identities
+
+
+def _verify_backup_directory(identities):
+    for directory, identity, _created in identities:
+        info = directory.lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or _is_reparse_point(info)
+            or (info.st_dev, info.st_ino) != identity
+        ):
+            raise MemoryCardError(f"Backup directory changed during the operation: {directory}")
+
+
+def _backup_directory_fd(path: Path, identities):
+    if os.name != "posix" or os.open not in getattr(os, "supports_dir_fd", set()):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    info = os.fstat(descriptor)
+    if (info.st_dev, info.st_ino) != identities[-1][1]:
+        os.close(descriptor)
+        raise MemoryCardError(f"Backup directory changed while being opened: {path}")
+    return descriptor
+
+
+def _verify_created_backup(path, name, directory_fd, directory_identities, identity):
+    _verify_backup_directory(directory_identities)
+    if directory_fd is not None:
+        info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(info.st_mode) or _is_reparse_point(info)
+            or (info.st_dev, info.st_ino) != identity
+        ):
+            raise MemoryCardError(f"Verified backup path changed during writing: {path}")
+    _require_created_regular_path(path, identity)
+
+
 def _sync_directory(path: Path) -> None:
     """Persist directory entries where POSIX directory fsync is supported."""
     if os.name != "posix":
@@ -221,6 +338,62 @@ def _sync_directory(path: Path) -> None:
         if exc.errno not in unsupported:
             raise
         logger.warning("Directory sync is not supported for %s: %s", path, exc)
+
+
+def _sync_directory_fd(fd: int, path: Path) -> None:
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        unsupported = {
+            errno.EINVAL,
+            getattr(errno, "ENOTSUP", errno.EINVAL),
+            getattr(errno, "ENOSYS", errno.EINVAL),
+        }
+        if exc.errno not in unsupported:
+            raise
+        logger.warning("Directory sync is not supported for %s: %s", path, exc)
+
+
+def _stable_card_identity(identity):
+    return identity[:4] + (identity[5],)
+
+
+def _exchange_card_paths(first: Path, second: Path) -> bool:
+    """Atomically exchange Linux directory entries when renameat2 is available."""
+    if not sys.platform.startswith("linux") or first.parent != second.parent:
+        return False
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = getattr(libc, "renameat2", None)
+    if renameat2 is None:
+        return False
+    renameat2.argtypes = (
+        ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
+    )
+    renameat2.restype = ctypes.c_int
+    before = first.parent.lstat()
+    if not stat.S_ISDIR(before.st_mode) or stat.S_ISLNK(before.st_mode) or _is_reparse_point(before):
+        raise MemoryCardError("Memory-card directory changed before staged replacement.")
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    parent_fd = os.open(first.parent, flags)
+    try:
+        opened = os.fstat(parent_fd)
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise MemoryCardError("Memory-card directory changed while being opened.")
+        result = renameat2(
+            parent_fd, os.fsencode(first.name),
+            parent_fd, os.fsencode(second.name),
+            2,  # RENAME_EXCHANGE
+        )
+        if result == 0:
+            return True
+        error = ctypes.get_errno()
+        if error in (
+            errno.ENOSYS, errno.EINVAL, getattr(errno, "EOPNOTSUPP", errno.EINVAL),
+        ):
+            return False
+        raise OSError(error, os.strerror(error))
+    finally:
+        os.close(parent_fd)
 
 
 def is_valid_memcard(path: str) -> bool:
@@ -439,6 +612,8 @@ def export_save_directory(memcard_path: str, save_name: str, dest_dir: str) -> s
                             "size_bytes": count,
                             "attributes": item.attributes,
                             "mode": item.mode,
+                            "created_at": item.created_at.isoformat()
+                            if item.created_at else None,
                             "modified_at": item.modified_at.isoformat()
                             if item.modified_at else None,
                             "sha256": digest.hexdigest(),
@@ -452,12 +627,15 @@ def export_save_directory(memcard_path: str, save_name: str, dest_dir: str) -> s
                 "save_directory": save.dir_name,
                 "attributes": save.attributes,
                 "mode": save.mode,
+                "created_at": save.created_at.isoformat() if save.created_at else None,
                 "modified_at": save.modified_at.isoformat() if save.modified_at else None,
                 "directories": [
                     {
                         "path": "/".join(components),
                         "attributes": entry.attributes if entry else None,
                         "mode": entry.mode if entry else None,
+                        "created_at": entry.created_at.isoformat()
+                        if entry and entry.created_at else None,
                         "modified_at": entry.modified_at.isoformat()
                         if entry and entry.modified_at else None,
                     }
@@ -558,6 +736,900 @@ def export_save_directory(memcard_path: str, save_name: str, dest_dir: str) -> s
             save_name, memcard_path, dest_dir, exc,
         )
         raise MemoryCardError(f"Save extraction failed: {exc}") from exc
+
+
+_EXTRACTED_SAVE_METADATA = ".ps2mm-save-metadata.json"
+_EXTRACTED_SAVE_MANIFEST_LIMIT = 1024 * 1024
+_EXTRACTED_SAVE_ENTRY_LIMIT = 10000
+_PS2_TIMEZONE = timezone(timedelta(hours=9))
+
+
+def _path_identity(info):
+    return (
+        info.st_dev, info.st_ino, info.st_mode, info.st_size,
+        info.st_mtime_ns, info.st_ctime_ns,
+    )
+
+
+def _is_reparse_point(info):
+    return bool(
+        getattr(info, "st_file_attributes", 0)
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    )
+
+
+def _manifest_datetime(value, field_name):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise MemoryCardError(f"Save metadata has an invalid {field_name} timestamp.")
+    try:
+        result = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise MemoryCardError(f"Save metadata has an invalid {field_name} timestamp.") from exc
+    if result.tzinfo is None or result.utcoffset() is None:
+        raise MemoryCardError(f"Save metadata has a timezone-free {field_name} timestamp.")
+    return result.astimezone(timezone.utc)
+
+
+def _manifest_component(value):
+    if not isinstance(value, str):
+        raise MemoryCardError("Save metadata contains a non-text path component.")
+    component = _safe_export_component(value)
+    try:
+        encoded = component.encode("latin-1")
+    except UnicodeEncodeError as exc:
+        raise MemoryCardError(
+            f"Save path component {component!r} cannot be represented on a PS2 card."
+        ) from exc
+    if len(encoded) > 32:
+        raise MemoryCardError(f"Save path component {component!r} exceeds 32 card bytes.")
+    return component
+
+
+def _manifest_relative_path(value):
+    if (
+        not isinstance(value, str) or not value or value.startswith("/")
+        or "\\" in value or "\x00" in value
+    ):
+        raise MemoryCardError("Save metadata contains an unsafe relative path.")
+    parts = value.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise MemoryCardError("Save metadata contains an unsafe relative path.")
+    components = tuple(_manifest_component(part) for part in parts)
+    return components
+
+
+def _manifest_int(value, name, *, maximum=0xFFFFFFFF):
+    if type(value) is not int or not 0 <= value <= maximum:
+        raise MemoryCardError(f"Save metadata contains an invalid {name}.")
+    return value
+
+
+def _read_extracted_save(source_directory):
+    """Validate and snapshot an extracted-save folder without following links."""
+    root = Path(source_directory).expanduser()
+    try:
+        root_info = root.lstat()
+        if (
+            not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode)
+            or _is_reparse_point(root_info)
+        ):
+            raise MemoryCardError("Extracted save source must be a regular, non-linked directory.")
+        root = root.resolve(strict=True)
+        metadata_path = root / _EXTRACTED_SAVE_METADATA
+        metadata_info = metadata_path.lstat()
+        if (
+            not stat.S_ISREG(metadata_info.st_mode) or stat.S_ISLNK(metadata_info.st_mode)
+            or _is_reparse_point(metadata_info)
+            or metadata_info.st_size > _EXTRACTED_SAVE_MANIFEST_LIMIT
+        ):
+            raise MemoryCardError("Save metadata is missing, linked, or too large.")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(metadata_path, flags)
+        with os.fdopen(descriptor, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or _path_identity(opened) != _path_identity(metadata_info)
+            ):
+                raise MemoryCardError("Save metadata changed while being opened.")
+            raw_manifest = stream.read(_EXTRACTED_SAVE_MANIFEST_LIMIT + 1)
+            if len(raw_manifest) > _EXTRACTED_SAVE_MANIFEST_LIMIT:
+                raise MemoryCardError("Save metadata exceeds the safe import limit.")
+            if _path_identity(os.fstat(stream.fileno())) != _path_identity(metadata_info):
+                raise MemoryCardError("Save metadata changed while being read.")
+
+        def unique_keys(items):
+            result = {}
+            for key, value in items:
+                if key in result:
+                    raise MemoryCardError("Save metadata contains duplicate object keys.")
+                result[key] = value
+            return result
+
+        try:
+            manifest = json.loads(
+                raw_manifest.decode("utf-8"), object_pairs_hook=unique_keys,
+            )
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
+            raise MemoryCardError(f"Save metadata is malformed: {exc}") from exc
+        required_fields = {
+            "format", "version", "save_directory", "attributes", "mode",
+            "modified_at", "directories", "files",
+        }
+        allowed_fields = required_fields | {"created_at"}
+        if (
+            not isinstance(manifest, dict)
+            or not required_fields.issubset(manifest)
+            or not set(manifest).issubset(allowed_fields)
+            or manifest["format"] != "ps2mm-extracted-save"
+            or type(manifest["version"]) is not int
+            or manifest["version"] != 1
+        ):
+            raise MemoryCardError("Save metadata format or version is unsupported.")
+        directory_id = _manifest_component(manifest["save_directory"])
+        root_attributes = _manifest_int(manifest["attributes"], "directory attributes")
+        root_mode = _manifest_int(manifest["mode"], "directory mode", maximum=0xFFFF)
+        root_created = _manifest_datetime(manifest.get("created_at"), "creation")
+        root_modified = _manifest_datetime(manifest["modified_at"], "modification")
+        file_records = manifest["files"]
+        directory_records = manifest["directories"]
+        if (
+            not isinstance(file_records, list) or not isinstance(directory_records, list)
+            or len(file_records) > _EXTRACTED_SAVE_ENTRY_LIMIT
+            or len(directory_records) > _EXTRACTED_SAVE_ENTRY_LIMIT
+        ):
+            raise MemoryCardError("Save metadata has too many or invalid entries.")
+
+        files_by_key = {}
+        total_size = 0
+        for record in file_records:
+            fields = {
+                "path", "size_bytes", "attributes", "mode",
+                "modified_at", "sha256",
+            }
+            if (
+                not isinstance(record, dict) or not fields.issubset(record)
+                or not set(record).issubset(fields | {"created_at"})
+            ):
+                raise MemoryCardError("Save metadata contains an invalid file record.")
+            components = _manifest_relative_path(record["path"])
+            key = "/".join(components).casefold()
+            if key == _EXTRACTED_SAVE_METADATA.casefold() or key in files_by_key:
+                raise MemoryCardError("Save metadata contains duplicate or reserved file paths.")
+            digest = record["sha256"]
+            if (
+                not isinstance(digest, str) or len(digest) != 64
+                or any(char not in "0123456789abcdefABCDEF" for char in digest)
+            ):
+                raise MemoryCardError("Save metadata contains an invalid file digest.")
+            size = _manifest_int(record["size_bytes"], "file size", maximum=64 * 1024 * 1024)
+            total_size += size
+            if total_size > 64 * 1024 * 1024:
+                raise MemoryCardError("Save exceeds the maximum supported card capacity.")
+            files_by_key[key] = (
+                components, size,
+                _manifest_int(record["attributes"], "file attributes"),
+                _manifest_int(record["mode"], "file mode", maximum=0xFFFF),
+                _manifest_datetime(record.get("created_at"), "creation"),
+                _manifest_datetime(record["modified_at"], "modification"),
+                digest.lower(),
+            )
+
+        directories_by_key = {}
+        for record in directory_records:
+            fields = {"path", "attributes", "mode", "modified_at"}
+            if (
+                not isinstance(record, dict) or not fields.issubset(record)
+                or not set(record).issubset(fields | {"created_at"})
+            ):
+                raise MemoryCardError("Save metadata contains an invalid directory record.")
+            components = _manifest_relative_path(record["path"])
+            key = "/".join(components).casefold()
+            if key in directories_by_key or key in files_by_key:
+                raise MemoryCardError("Save metadata contains duplicate or conflicting paths.")
+            attributes = record["attributes"]
+            mode = record["mode"]
+            if attributes is not None:
+                attributes = _manifest_int(attributes, "directory attributes")
+            if mode is not None:
+                mode = _manifest_int(mode, "directory mode", maximum=0xFFFF)
+            directories_by_key[key] = (
+                components, attributes, mode,
+                _manifest_datetime(record.get("created_at"), "creation"),
+                _manifest_datetime(record["modified_at"], "modification"),
+            )
+
+        for components, *_ in files_by_key.values():
+            for index in range(1, len(components)):
+                parent_key = "/".join(components[:index]).casefold()
+                if parent_key not in directories_by_key:
+                    raise MemoryCardError("Save metadata omits a parent directory.")
+        for components, *_ in directories_by_key.values():
+            for index in range(1, len(components)):
+                parent_key = "/".join(components[:index]).casefold()
+                if parent_key not in directories_by_key:
+                    raise MemoryCardError("Save metadata omits a parent directory.")
+
+        actual_files = {}
+        actual_directories = {}
+        def walk_error(exc):
+            raise exc
+
+        for current, dirnames, filenames in os.walk(
+            root, topdown=True, followlinks=False, onerror=walk_error,
+        ):
+            current_path = Path(current)
+            dirnames.sort()
+            filenames.sort()
+            for name in tuple(dirnames):
+                path = current_path / name
+                info = path.lstat()
+                if (
+                    not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                    or _is_reparse_point(info)
+                ):
+                    raise MemoryCardError("Extracted save contains a linked or special directory.")
+                relative = path.relative_to(root).as_posix()
+                components = _manifest_relative_path(relative)
+                key = "/".join(components).casefold()
+                if key in actual_directories or key in actual_files:
+                    raise MemoryCardError("Extracted save contains case-colliding paths.")
+                actual_directories[key] = (relative, path, _path_identity(info))
+                if len(actual_directories) > _EXTRACTED_SAVE_ENTRY_LIMIT:
+                    raise MemoryCardError("Extracted save contains too many directories.")
+            for name in filenames:
+                path = current_path / name
+                info = path.lstat()
+                if (
+                    not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                    or _is_reparse_point(info)
+                ):
+                    raise MemoryCardError("Extracted save contains a linked or special file.")
+                relative = path.relative_to(root).as_posix()
+                if relative == _EXTRACTED_SAVE_METADATA:
+                    continue
+                components = _manifest_relative_path(relative)
+                key = "/".join(components).casefold()
+                if key in actual_files or key in actual_directories:
+                    raise MemoryCardError("Extracted save contains case-colliding paths.")
+                actual_files[key] = (relative, path, info)
+                if len(actual_files) > _EXTRACTED_SAVE_ENTRY_LIMIT:
+                    raise MemoryCardError("Extracted save contains too many files.")
+
+        if (
+            set(actual_files) != set(files_by_key)
+            or set(actual_directories) != set(directories_by_key)
+        ):
+            raise MemoryCardError("Extracted save contents do not match the metadata manifest.")
+
+        import_files = []
+        for key, (components, size, attributes, mode, created, modified, expected_hash) in files_by_key.items():
+            relative, path, info = actual_files[key]
+            if relative != "/".join(components) or info.st_size != size:
+                raise MemoryCardError(f"Save file {relative!r} does not match its manifest.")
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            descriptor = os.open(path, flags)
+            digest = hashlib.sha256()
+            count = 0
+            with os.fdopen(descriptor, "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if (
+                    not stat.S_ISREG(opened.st_mode)
+                    or _path_identity(opened) != _path_identity(info)
+                ):
+                    raise MemoryCardError(f"Save file {relative!r} changed while opening.")
+                for chunk in iter(lambda: stream.read(64 * 1024), b""):
+                    count += len(chunk)
+                    if count > size:
+                        raise MemoryCardError(f"Save file {relative!r} exceeds its manifest size.")
+                    digest.update(chunk)
+                if _path_identity(os.fstat(stream.fileno())) != _path_identity(info):
+                    raise MemoryCardError(f"Save file {relative!r} changed while validating.")
+            if count != size or digest.hexdigest() != expected_hash:
+                raise MemoryCardError(f"Save file {relative!r} failed size or hash validation.")
+            import_files.append(_SaveImportFile(
+                relative_path="/".join(components),
+                source_path=path,
+                size_bytes=size,
+                attributes=attributes,
+                mode=mode,
+                created_at=created,
+                modified_at=modified,
+                sha256=expected_hash,
+                identity=_path_identity(info),
+            ))
+
+        import_directories = []
+        for key, (components, attributes, mode, created, modified) in directories_by_key.items():
+            relative, path, identity = actual_directories[key]
+            if relative != "/".join(components):
+                raise MemoryCardError("Save directory structure does not match its manifest.")
+            import_directories.append(_SaveImportDirectory(
+                relative_path=relative,
+                attributes=attributes,
+                mode=mode,
+                created_at=created,
+                modified_at=modified,
+                identity=identity,
+            ))
+
+        # One minimum allocation cluster per imported directory/file chain.
+        estimated_size = sum(
+            ((item.size_bytes + 1023) // 1024) * 1024
+            for item in import_files if item.size_bytes
+        ) + (len(import_directories) + 1) * 1024
+        metadata_info_after = metadata_path.lstat()
+        root_info_after = root.lstat()
+        if (
+            _path_identity(metadata_info_after) != _path_identity(metadata_info)
+            or _path_identity(root_info_after) != _path_identity(root_info)
+        ):
+            raise MemoryCardError("Extracted save changed during validation.")
+        return _SaveImportPlan(
+            root=root,
+            root_identity=_path_identity(root_info),
+            metadata_identity=_path_identity(metadata_info),
+            directory_id=directory_id,
+            attributes=root_attributes,
+            mode=root_mode,
+            created_at=root_created,
+            modified_at=root_modified,
+            files=tuple(import_files),
+            directories=tuple(import_directories),
+            total_size_bytes=total_size,
+            estimated_size_bytes=estimated_size,
+        )
+    except MemoryCardError:
+        raise
+    except (OSError, ValueError, TypeError, OverflowError) as exc:
+        raise MemoryCardError(f"Could not validate extracted save: {exc}") from exc
+
+
+def preview_extracted_save_import(source_directory: str, memcard_path: str) -> SaveImportPreview:
+    """Return a validated save summary and target-card capacity/conflict state."""
+    from src.core.memory_card_backend import inspect_memory_card
+
+    plan = _read_extracted_save(source_directory)
+    inspection = inspect_memory_card(memcard_path)
+    case_matches = [
+        save for save in inspection.saves
+        if save.dir_name.casefold() == plan.directory_id.casefold()
+    ]
+    if len(case_matches) > 1:
+        raise MemoryCardError("Target card contains ambiguous save directory IDs.")
+    warnings = []
+    missing_created = int(plan.created_at is None) + sum(
+        item.created_at is None for item in (*plan.files, *plan.directories)
+    )
+    missing_modified = int(plan.modified_at is None) + sum(
+        item.modified_at is None for item in (*plan.files, *plan.directories)
+    )
+    missing_modes = sum(
+        item.mode is None or item.attributes is None
+        for item in plan.directories
+    )
+    if missing_created:
+        warnings.append(
+            f"Creation timestamps are unavailable for {missing_created} item(s); "
+            "the card assigns new times."
+        )
+    if missing_modified:
+        warnings.append(
+            f"Modification timestamps are unavailable for {missing_modified} item(s); "
+            "the card assigns new times."
+        )
+    if missing_modes:
+        warnings.append(
+            f"Permissions or attributes are unavailable for {missing_modes} directory(ies)."
+        )
+    return SaveImportPreview(
+        directory_id=plan.directory_id,
+        file_count=len(plan.files),
+        total_size_bytes=plan.total_size_bytes,
+        estimated_size_bytes=plan.estimated_size_bytes,
+        free_bytes=inspection.free_bytes,
+        replaces_existing=bool(case_matches),
+        metadata_warnings=tuple(warnings),
+    )
+
+
+def _ps2_timestamp(value):
+    if value is None:
+        return None
+    local = value.astimezone(_PS2_TIMEZONE)
+    return [local.second, local.minute, local.hour, local.day, local.month, local.year]
+
+
+def _set_imported_entry_metadata(mc, path, *, mode, attributes, created_at, modified_at):
+    entry = mc.get_dirent(path)
+    updates = [None] * len(entry)
+    if mode is not None:
+        updates[0] = mode
+    if created_at is not None:
+        updates[3] = _ps2_timestamp(created_at)
+    if modified_at is not None:
+        updates[6] = _ps2_timestamp(modified_at)
+    if attributes is not None:
+        updates[7] = attributes
+    mc.set_dirent(path, updates)
+
+
+def _open_exclusive_card_access(path):
+    """Obtain a non-blocking OS lock and verify the opened path is the card."""
+    flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = None
+    try:
+        descriptor = os.open(path, flags)
+        opened = os.fstat(descriptor)
+        named = Path(path).lstat()
+        if (
+            not stat.S_ISREG(opened.st_mode) or stat.S_ISLNK(named.st_mode)
+            or _is_reparse_point(named)
+            or _path_identity(opened) != _path_identity(named)
+        ):
+            raise MemoryCardError("Memory card path changed or is not a regular file.")
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return descriptor
+    except BaseException as exc:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        if not isinstance(exc, OSError):
+            raise
+        raise MemoryCardError(
+            "Could not obtain exclusive access to the card. Close PCSX2 and retry."
+        ) from exc
+
+
+def _close_exclusive_card_access(descriptor):
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
+
+
+def import_extracted_save_directory(
+    source_directory: str,
+    memcard_path: str,
+    *,
+    replace_existing: bool = False,
+    expected_destination_identity: tuple | None = None,
+) -> str:
+    """Import one validated extracted save through a staged mymc filesystem write.
+
+    The original card is not modified during staging. A verified full-card
+    backup is required before the staged, filesystem/ECC-checked image is
+    atomically installed. This operation remains unverified for independent
+    interoperability and must not be presented as production-validated.
+    """
+    from src.core.memory_card_backend import inspect_memory_card
+    from mymc_py.ps2mc import ps2mc
+    from mymc_py.ps2mc_dir import DF_EXISTS, mode_is_dir, mode_is_file
+
+    plan = _read_extracted_save(source_directory)
+    destination = Path(memcard_path).expanduser()
+    try:
+        initial_info = destination.lstat()
+        if (
+            not stat.S_ISREG(initial_info.st_mode) or stat.S_ISLNK(initial_info.st_mode)
+            or _is_reparse_point(initial_info)
+        ):
+            raise MemoryCardError("Destination card must be a regular, non-linked file.")
+        destination = destination.resolve(strict=True)
+        destination_identity = card_file_identity(str(destination))
+        if (
+            expected_destination_identity is not None
+            and destination_identity != expected_destination_identity
+        ):
+            raise MemoryCardError("Destination card changed after the import preview.")
+        descriptor = _open_exclusive_card_access(destination)
+    except MemoryCardError:
+        raise
+    except OSError as exc:
+        raise MemoryCardError(f"Could not access destination card: {exc}") from exc
+
+    staged_path = None
+    staged_path_file_identity = None
+    backup_path = ""
+    try:
+        inspection = inspect_memory_card(destination)
+        matches = [
+            save for save in inspection.saves
+            if save.dir_name.casefold() == plan.directory_id.casefold()
+        ]
+        if len(matches) > 1:
+            raise MemoryCardError("Destination card has ambiguous save directory IDs.")
+        if matches and matches[0].dir_name != plan.directory_id:
+            raise MemoryCardError(
+                "Destination contains a case-colliding save ID; import is unsafe."
+            )
+        if matches and not replace_existing:
+            raise MemoryCardError(
+                f"Save {plan.directory_id} already exists; review the replacement before continuing."
+            )
+        if not matches and plan.estimated_size_bytes > inspection.free_bytes:
+            raise MemoryCardError("Destination card does not have enough free space for this save.")
+        if card_file_identity(str(destination)) != destination_identity:
+            raise MemoryCardError("Destination card changed during import validation.")
+
+        fd, staged_name = tempfile.mkstemp(
+            dir=str(destination.parent),
+            prefix=f".{destination.name}.save-import-",
+            suffix=".tmp",
+        )
+        staged_path = Path(staged_name)
+        staged_info = os.fstat(fd)
+        staged_path_file_identity = (staged_info.st_dev, staged_info.st_ino)
+        with os.fdopen(fd, "wb") as staged, destination.open("rb") as original:
+            if card_file_identity(str(destination)) != destination_identity:
+                raise MemoryCardError("Destination card changed before staging.")
+            shutil.copyfileobj(original, staged, length=1024 * 1024)
+            staged.flush()
+            os.fsync(staged.fileno())
+        shutil.copystat(destination, staged_path)
+        if card_file_identity(str(destination)) != destination_identity:
+            raise MemoryCardError("Destination card changed while staging; no write was attempted.")
+
+        with staged_path.open("r+b") as stream:
+            mc = ps2mc(stream, ignore_ecc=False)
+            try:
+                if matches:
+                    def remove_tree(path):
+                        directory = mc.dir_open(path)
+                        children = []
+                        try:
+                            for index in range(2, len(directory)):
+                                entry = directory[index]
+                                if entry[0] & DF_EXISTS:
+                                    children.append((entry[8], mode_is_dir(entry[0])))
+                        finally:
+                            directory.close()
+                        for name, is_directory in children:
+                            child_path = path.rstrip(b"/") + b"/" + name
+                            if is_directory:
+                                remove_tree(child_path)
+                            mc.remove(child_path)
+
+                    existing_path = b"/" + plan.directory_id.encode("latin-1")
+                    remove_tree(existing_path)
+                    mc.remove(existing_path)
+                if plan.estimated_size_bytes > mc.get_free_space():
+                    raise MemoryCardError(
+                        "Destination card does not have enough free space after conflict review."
+                    )
+                root_path = b"/" + plan.directory_id.encode("latin-1")
+                mc.mkdir(root_path)
+                for directory in sorted(
+                    plan.directories,
+                    key=lambda item: (item.relative_path.count("/"), item.relative_path),
+                ):
+                    card_path = root_path + b"/" + directory.relative_path.encode("latin-1")
+                    mc.mkdir(card_path)
+                for item in plan.files:
+                    card_file_path = root_path + b"/" + item.relative_path.encode("latin-1")
+                    flags = (
+                        os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                        | getattr(os, "O_NOFOLLOW", 0)
+                    )
+                    source_fd = os.open(item.source_path, flags)
+                    digest = hashlib.sha256()
+                    count = 0
+                    with os.fdopen(source_fd, "rb") as source:
+                        info = os.fstat(source.fileno())
+                        if (
+                            not stat.S_ISREG(info.st_mode)
+                            or _path_identity(info) != item.identity
+                        ):
+                            raise MemoryCardError(
+                                f"Save file {item.relative_path!r} changed after preview."
+                            )
+                        output = mc.open(card_file_path, "wb")
+                        try:
+                            for chunk in iter(lambda: source.read(64 * 1024), b""):
+                                count += len(chunk)
+                                if count > item.size_bytes:
+                                    raise MemoryCardError(
+                                        f"Save file {item.relative_path!r} changed while importing."
+                                    )
+                                digest.update(chunk)
+                                output.write(chunk)
+                        finally:
+                            output.close()
+                        if (
+                            count != item.size_bytes
+                            or digest.hexdigest() != item.sha256
+                            or _path_identity(os.fstat(source.fileno())) != item.identity
+                        ):
+                            raise MemoryCardError(
+                                f"Save file {item.relative_path!r} failed import verification."
+                            )
+                for item in plan.files:
+                    card_file_path = root_path + b"/" + item.relative_path.encode("latin-1")
+                    _set_imported_entry_metadata(
+                        mc, card_file_path, mode=item.mode, attributes=item.attributes,
+                        created_at=item.created_at, modified_at=item.modified_at,
+                    )
+                for item in sorted(
+                    plan.directories,
+                    key=lambda value: (value.relative_path.count("/"), value.relative_path),
+                    reverse=True,
+                ):
+                    card_path = root_path + b"/" + item.relative_path.encode("latin-1")
+                    _set_imported_entry_metadata(
+                        mc, card_path, mode=item.mode, attributes=item.attributes,
+                        created_at=item.created_at, modified_at=item.modified_at,
+                    )
+                _set_imported_entry_metadata(
+                    mc, root_path, mode=plan.mode, attributes=plan.attributes,
+                    created_at=plan.created_at, modified_at=plan.modified_at,
+                )
+                mc.flush()
+            finally:
+                mc.close()
+            stream.flush()
+            os.fsync(stream.fileno())
+
+        if card_file_identity(str(destination)) != destination_identity:
+            raise MemoryCardError("Destination card changed while the save was staged.")
+        staged_inspection = inspect_memory_card(staged_path)
+        imported = next(
+            (save for save in staged_inspection.saves if save.dir_name == plan.directory_id),
+            None,
+        )
+        if imported is None:
+            raise MemoryCardError("Staged card does not contain the imported save.")
+        imported_files = {
+            item.relative_path[len(plan.directory_id) + 1:]: item
+            for item in imported.files
+        }
+        expected_files = {item.relative_path: item for item in plan.files}
+        if (
+            imported.size_bytes != plan.total_size_bytes
+            or set(imported_files) != set(expected_files)
+        ):
+            raise MemoryCardError("Staged card filesystem does not match the imported save.")
+        for relative_path, expected in expected_files.items():
+            actual = imported_files[relative_path]
+            if (
+                actual.size_bytes != expected.size_bytes
+                or (expected.mode is not None and actual.mode != expected.mode)
+                or (expected.attributes is not None and actual.attributes != expected.attributes)
+                or (expected.created_at is not None and actual.created_at != expected.created_at)
+                or (expected.modified_at is not None and actual.modified_at != expected.modified_at)
+            ):
+                raise MemoryCardError(
+                    f"Staged save file {relative_path!r} did not preserve its metadata."
+                )
+        imported_directories = {
+            item.relative_path[len(plan.directory_id) + 1:]: item
+            for item in imported.directories
+        }
+        expected_directories = {
+            item.relative_path: item for item in plan.directories
+        }
+        if set(imported_directories) != set(expected_directories):
+            raise MemoryCardError("Staged save directories do not match the import manifest.")
+        for relative_path, expected in expected_directories.items():
+            actual = imported_directories[relative_path]
+            if (
+                (expected.mode is not None and actual.mode != expected.mode)
+                or (expected.attributes is not None and actual.attributes != expected.attributes)
+                or (expected.created_at is not None and actual.created_at != expected.created_at)
+                or (expected.modified_at is not None and actual.modified_at != expected.modified_at)
+            ):
+                raise MemoryCardError(
+                    f"Staged save directory {relative_path!r} did not preserve its metadata."
+                )
+        if plan.mode is not None and imported.mode != plan.mode:
+            raise MemoryCardError("Staged save directory mode did not preserve its metadata.")
+        if plan.attributes is not None and imported.attributes != plan.attributes:
+            raise MemoryCardError("Staged save directory attributes did not preserve metadata.")
+        if plan.created_at is not None and imported.created_at != plan.created_at:
+            raise MemoryCardError("Staged save directory creation time did not preserve metadata.")
+        if plan.modified_at is not None and imported.modified_at != plan.modified_at:
+            raise MemoryCardError("Staged save directory modification time did not preserve metadata.")
+        with staged_path.open("rb") as stream:
+            mc = ps2mc(stream, ignore_ecc=False)
+            try:
+                for item in plan.files:
+                    card_file_path = (
+                        b"/" + plan.directory_id.encode("latin-1") + b"/"
+                        + item.relative_path.encode("latin-1")
+                    )
+                    imported_file = mc.open(card_file_path, "rb")
+                    digest = hashlib.sha256()
+                    try:
+                        for chunk in iter(lambda: imported_file.read(64 * 1024), b""):
+                            digest.update(chunk)
+                    finally:
+                        imported_file.close()
+                    if digest.hexdigest() != item.sha256:
+                        raise MemoryCardError(
+                            f"Staged save file {item.relative_path!r} failed hash validation."
+                        )
+            finally:
+                mc.close()
+        if (
+            _path_identity(plan.root.lstat()) != plan.root_identity
+            or _path_identity((plan.root / _EXTRACTED_SAVE_METADATA).lstat())
+            != plan.metadata_identity
+            or any(_path_identity(item.source_path.lstat()) != item.identity for item in plan.files)
+            or any(
+                _path_identity((plan.root / item.relative_path).lstat()) != item.identity
+                for item in plan.directories
+            )
+        ):
+            raise MemoryCardError("Extracted save source changed while the card was staged.")
+        backup_path = backup_memcard(
+            str(destination), str(destination.parent / "backups"),
+        )
+        if (
+            card_file_identity(str(destination)) != destination_identity
+            or not _card_copies_match(destination, Path(backup_path))
+        ):
+            raise MemoryCardError(
+                f"Destination changed or backup verification failed; card was not replaced. "
+                f"Backup: {backup_path}"
+            )
+        if card_file_identity(str(destination)) != destination_identity:
+            raise MemoryCardError("Destination card changed before import commit.")
+        staged_image_identity = card_file_identity(str(staged_path))
+        exchanged = _exchange_card_paths(staged_path, destination)
+        if exchanged:
+            staged_path_file_identity = destination_identity[:2]
+            try:
+                installed_identity = card_file_identity(str(destination))
+                displaced_identity = card_file_identity(str(staged_path))
+                if (
+                    _stable_card_identity(installed_identity)
+                    != _stable_card_identity(staged_image_identity)
+                    or _stable_card_identity(displaced_identity)
+                    != _stable_card_identity(destination_identity)
+                ):
+                    raise MemoryCardError(
+                        "Card path changed during atomic exchange; no replacement was accepted."
+                    )
+            except Exception:
+                try:
+                    if not _exchange_card_paths(destination, staged_path):
+                        raise OSError("atomic exchange rollback is unavailable")
+                    staged_path_file_identity = staged_image_identity[:2]
+                except Exception as rollback_error:
+                    raise MemoryCardError(
+                        f"Card path changed during atomic exchange and rollback failed; "
+                        f"verified original backup remains at {backup_path}: {rollback_error}"
+                    )
+                raise
+        else:
+            os.replace(staged_path, destination)
+            staged_path = None
+            staged_path_file_identity = None
+            installed_identity = card_file_identity(str(destination))
+            if (
+                _stable_card_identity(installed_identity)
+                != _stable_card_identity(staged_image_identity)
+            ):
+                raise MemoryCardError(
+                    "Destination path changed during replacement; verified original backup "
+                    f"remains at {backup_path}."
+                )
+        try:
+            _sync_directory(destination.parent)
+        except OSError as sync_error:
+            if exchanged:
+                try:
+                    installed_identity = card_file_identity(str(destination))
+                    displaced_identity = card_file_identity(str(staged_path))
+                    if (
+                        _stable_card_identity(installed_identity)
+                        != _stable_card_identity(staged_image_identity)
+                        or _stable_card_identity(displaced_identity)
+                        != _stable_card_identity(destination_identity)
+                    ):
+                        raise MemoryCardError(
+                            "Card changed after atomic exchange; original backup remains at "
+                            f"{backup_path}."
+                        )
+                    if not _exchange_card_paths(destination, staged_path):
+                        raise OSError("atomic exchange rollback is unavailable")
+                    staged_path_file_identity = staged_image_identity[:2]
+                    _sync_directory(destination.parent)
+                except Exception as rollback_error:
+                    raise MemoryCardError(
+                        f"Directory sync failed after atomic exchange ({sync_error}); "
+                        f"original-card backup remains at {backup_path}. "
+                        f"Automatic exchange rollback failed: {rollback_error}"
+                    ) from rollback_error
+                raise MemoryCardError(
+                    f"Directory sync failed after exchange; original card restored from "
+                    f"{backup_path}: {sync_error}"
+                ) from sync_error
+            rollback_path = None
+            rollback_restored = False
+            try:
+                committed_identity = card_file_identity(str(destination))
+                rollback_fd, rollback_name = tempfile.mkstemp(
+                    dir=str(destination.parent),
+                    prefix=f".{destination.name}.save-rollback-",
+                    suffix=".tmp",
+                )
+                rollback_path = Path(rollback_name)
+                with os.fdopen(rollback_fd, "wb") as rollback, Path(backup_path).open("rb") as backup:
+                    shutil.copyfileobj(backup, rollback, length=1024 * 1024)
+                    rollback.flush()
+                    os.fsync(rollback.fileno())
+                if (
+                    not _card_copies_match(Path(backup_path), rollback_path)
+                    or card_file_identity(str(destination)) != committed_identity
+                ):
+                    raise MemoryCardError("Card changed or verified backup changed during rollback.")
+                os.replace(rollback_path, destination)
+                rollback_path = None
+                rollback_restored = True
+                _sync_directory(destination.parent)
+            except Exception as rollback_error:
+                if rollback_restored:
+                    raise MemoryCardError(
+                        f"Original card was restored from {backup_path}, but its directory "
+                        f"could not be confirmed durable: {rollback_error}"
+                    ) from rollback_error
+                raise MemoryCardError(
+                    f"Directory sync failed after card replacement ({sync_error}); "
+                    f"original-card backup remains at {backup_path}. "
+                    f"Automatic rollback failed: {rollback_error}"
+                ) from rollback_error
+            finally:
+                if rollback_path is not None:
+                    try:
+                        rollback_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            raise MemoryCardError(
+                f"Directory sync failed after replacement; the original card was restored "
+                f"from verified backup {backup_path}: {sync_error}"
+            ) from sync_error
+        return backup_path
+    except MemoryCardError:
+        raise
+    except Exception as exc:
+        recovery = f" Verified original-card backup: {backup_path}" if backup_path else ""
+        raise MemoryCardError(f"Extracted save import failed: {exc}.{recovery}") from exc
+    finally:
+        _close_exclusive_card_access(descriptor)
+        if staged_path is not None:
+            try:
+                info = staged_path.lstat()
+                if (
+                    staged_path_file_identity is not None
+                    and stat.S_ISREG(info.st_mode)
+                    and not stat.S_ISLNK(info.st_mode)
+                    and not _is_reparse_point(info)
+                    and (info.st_dev, info.st_ino) == staged_path_file_identity
+                ):
+                    staged_path.unlink()
+                else:
+                    logger.warning(
+                        "Staged save import path changed; preserving %s",
+                        staged_path,
+                    )
+            except OSError as exc:
+                logger.warning("Could not remove staged save import %s: %s", staged_path, exc)
 
 
 def export_save(
@@ -661,72 +1733,158 @@ def backup_memcard(src_path: str, backup_dir: str) -> str:
     import shutil
     from datetime import datetime
 
-    src = Path(src_path)
-    dest = Path(backup_dir)
+    src = Path(src_path).expanduser()
+    dest = Path(backup_dir).expanduser()
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     backup_path = None
     created = False
     created_identity = None
+    source_fd = None
+    directory_fd = None
+    directory_identities = []
     try:
-        if not src.is_file():
+        source_info = src.lstat()
+        if (
+            not stat.S_ISREG(source_info.st_mode) or stat.S_ISLNK(source_info.st_mode)
+            or _is_reparse_point(source_info)
+        ):
             raise MemoryCardError(f"Source card not found: {src_path}")
+        source_flags = (
+            os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        )
+        source_fd = os.open(src, source_flags)
+        opened_source = os.fstat(source_fd)
+        if (
+            not stat.S_ISREG(opened_source.st_mode)
+            or (opened_source.st_dev, opened_source.st_ino)
+            != (source_info.st_dev, source_info.st_ino)
+        ):
+            raise MemoryCardError("Source card changed while opening its backup.")
         source_identity = card_file_identity(str(src))
-        missing_directories = []
-        ancestor = dest
-        while not ancestor.exists():
-            missing_directories.append(ancestor)
-            if ancestor.parent == ancestor:
-                break
-            ancestor = ancestor.parent
-        dest.mkdir(parents=True, exist_ok=True)
-        with src.open("rb") as source:
+        if (
+            source_identity[:5] != (
+                opened_source.st_dev, opened_source.st_ino, opened_source.st_size,
+                opened_source.st_mtime_ns, opened_source.st_ctime_ns,
+            )
+        ):
+            raise MemoryCardError("Source card changed while opening its backup.")
+        directory_identities = _ensure_backup_directory(dest)
+        dest = directory_identities[-1][0]
+        directory_fd = _backup_directory_fd(dest, directory_identities)
+        with os.fdopen(source_fd, "rb") as source:
+            source_fd = None
             for attempt in range(10000):
                 suffix = f"_{attempt}" if attempt else ""
                 backup_path = dest / f"{src.stem}_backup_{stamp}{suffix}{src.suffix}"
+                backup_name = backup_path.name
                 try:
+                    _verify_backup_directory(directory_identities)
                     _require_absent_path(backup_path)
-                    output = backup_path.open("xb")
+                    output_flags = (
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                        | getattr(os, "O_BINARY", 0)
+                        | getattr(os, "O_NOFOLLOW", 0)
+                    )
+                    if directory_fd is not None:
+                        output_fd = os.open(
+                            backup_name, output_flags, 0o666, dir_fd=directory_fd,
+                        )
+                    else:
+                        output_fd = os.open(backup_path, output_flags, 0o666)
                 except FileExistsError:
                     continue
                 created = True
-                with output:
+                with os.fdopen(output_fd, "wb") as output:
+                    output_fd = None
                     info = os.fstat(output.fileno())
                     created_identity = (info.st_dev, info.st_ino)
-                    _require_created_regular_path(backup_path, created_identity)
+                    _verify_created_backup(
+                        backup_path, backup_name, directory_fd,
+                        directory_identities, created_identity,
+                    )
                     shutil.copyfileobj(source, output)
+                    after_copy = os.fstat(output.fileno())
+                    if (
+                        not stat.S_ISREG(after_copy.st_mode)
+                        or (after_copy.st_dev, after_copy.st_ino) != created_identity
+                    ):
+                        raise MemoryCardError(
+                            f"Backup file changed while being written: {backup_path}"
+                        )
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(output.fileno(), stat.S_IMODE(source_info.st_mode))
+                    if os.utime in getattr(os, "supports_fd", set()):
+                        os.utime(
+                            output.fileno(),
+                            ns=(source_info.st_atime_ns, source_info.st_mtime_ns),
+                        )
                     output.flush()
                     os.fsync(output.fileno())
-                shutil.copystat(src, backup_path)
-                directories_to_sync = [dest]
-                directories_to_sync.extend(directory.parent for directory in missing_directories)
+                if directory_fd is not None:
+                    _sync_directory_fd(directory_fd, dest)
+                else:
+                    _verify_backup_directory(directory_identities)
+                    _sync_directory(dest)
+                directories_to_sync = [
+                    directory.parent
+                    for directory, _identity, was_created in directory_identities
+                    if was_created
+                ]
                 for directory in dict.fromkeys(directories_to_sync):
+                    _verify_backup_directory(directory_identities)
                     _sync_directory(directory)
+                _verify_created_backup(
+                    backup_path, backup_name, directory_fd,
+                    directory_identities, created_identity,
+                )
                 copies_match = (
                     card_file_identity(str(src)) == source_identity
                     and _card_copies_match(src, backup_path)
                 )
-                if not copies_match or card_file_identity(str(src)) != source_identity:
+                if (
+                    not copies_match
+                    or card_file_identity(str(src)) != source_identity
+                    or _path_identity(os.fstat(source.fileno()))
+                    != _path_identity(opened_source)
+                ):
                     raise MemoryCardError(
                         "Backup verification failed; unverified backup, do not rely on it: "
                         f"{backup_path}"
                     )
+                _verify_created_backup(
+                    backup_path, backup_name, directory_fd,
+                    directory_identities, created_identity,
+                )
                 return str(backup_path)
         raise MemoryCardError("Too many backup filename collisions; choose another folder")
     except OSError as exc:
         logger.warning("Failed to back up memory card %s to %s: %s", src_path, backup_dir, exc)
         if created and created_identity is not None:
             try:
-                current = backup_path.lstat()
-                if (
-                    (current.st_dev, current.st_ino) == created_identity
-                    and not backup_path.is_symlink()
-                ):
-                    backup_path.unlink()
+                if directory_fd is not None:
+                    current = os.stat(
+                        backup_path.name, dir_fd=directory_fd, follow_symlinks=False,
+                    )
+                    if (current.st_dev, current.st_ino) == created_identity:
+                        os.unlink(backup_path.name, dir_fd=directory_fd)
+                else:
+                    _verify_backup_directory(directory_identities)
+                    current = backup_path.lstat()
+                    if (
+                        (current.st_dev, current.st_ino) == created_identity
+                        and not stat.S_ISLNK(current.st_mode)
+                    ):
+                        backup_path.unlink()
             except FileNotFoundError:
                 pass
             except OSError as cleanup_exc:
                 logger.warning("Could not remove partial backup %s: %s", backup_path, cleanup_exc)
         raise MemoryCardError(f"Backup failed: {exc}") from exc
+    finally:
+        if source_fd is not None:
+            os.close(source_fd)
+        if directory_fd is not None:
+            os.close(directory_fd)
 
 
 def card_file_identity(path: str) -> tuple:
@@ -768,14 +1926,50 @@ def validate_card_restore(backup_path: str, destination_path: str) -> int:
 
 def _card_copies_match(first: Path, second: Path) -> bool:
     """Compare complete images without loading them into memory."""
-    with first.open("rb") as left, second.open("rb") as right:
-        while True:
-            left_chunk = left.read(1024 * 1024)
-            right_chunk = right.read(1024 * 1024)
-            if left_chunk != right_chunk:
+    descriptors = []
+    try:
+        opened = []
+        for path in (first, second):
+            before = path.lstat()
+            if (
+                not stat.S_ISREG(before.st_mode) or stat.S_ISLNK(before.st_mode)
+                or _is_reparse_point(before)
+            ):
                 return False
-            if not left_chunk:
-                return True
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            descriptor = os.open(path, flags)
+            descriptors.append(descriptor)
+            info = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or _path_identity(info) != _path_identity(before)
+            ):
+                return False
+            opened.append((path, _path_identity(info)))
+        with os.fdopen(descriptors[0], "rb") as left, os.fdopen(descriptors[1], "rb") as right:
+            descriptors.clear()
+            while True:
+                left_chunk = left.read(1024 * 1024)
+                right_chunk = right.read(1024 * 1024)
+                if left_chunk != right_chunk:
+                    return False
+                if not left_chunk:
+                    return all(
+                        _path_identity(path.lstat()) == identity
+                        and _path_identity(os.fstat(stream.fileno())) == identity
+                        for path, identity, stream in (
+                            (opened[0][0], opened[0][1], left),
+                            (opened[1][0], opened[1][1], right),
+                        )
+                    )
+    except OSError:
+        return False
+    finally:
+        for descriptor in descriptors:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
 
 
 def restore_memcard(backup_path: str, destination_path: str) -> str:

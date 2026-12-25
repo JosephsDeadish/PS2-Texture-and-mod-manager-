@@ -1,8 +1,8 @@
-"""Read-only PS2 memory-card filesystem inspection.
+"""PS2 memory-card filesystem inspection.
 
 The backend wraps the pinned, pure-Python mymc-py filesystem implementation.
-It deliberately exposes no write API until card mutation has independent
-interoperability coverage.
+Inspection is read-only. Experimental staged save writes are orchestrated in
+``memory_card`` and remain unverified for independent interoperability.
 """
 
 from contextlib import redirect_stdout
@@ -23,6 +23,7 @@ class MemoryCardFile:
     size_bytes: int
     attributes: int
     mode: int
+    created_at: datetime | None
     modified_at: datetime | None
 
 
@@ -31,6 +32,7 @@ class MemoryCardSave:
     name: str
     dir_name: str
     size_bytes: int
+    created_at: datetime | None
     modified_at: datetime | None
     attributes: int
     mode: int
@@ -43,6 +45,7 @@ class MemoryCardDirectoryEntry:
     relative_path: str
     attributes: int
     mode: int
+    created_at: datetime | None
     modified_at: datetime | None
 
 
@@ -118,6 +121,7 @@ def _list_directory(mc, path, save_name, *, depth=0, directories=None):
                     relative_path=child_path.decode("latin-1").lstrip("/"),
                     attributes=int(entry[7]),
                     mode=int(mode),
+                    created_at=_entry_time(entry[3]),
                     modified_at=_entry_time(entry[6]),
                 ))
                 files.extend(
@@ -135,6 +139,7 @@ def _list_directory(mc, path, save_name, *, depth=0, directories=None):
                 size_bytes=int(entry[2]),
                 attributes=int(entry[7]),
                 mode=int(mode),
+                created_at=_entry_time(entry[3]),
                 modified_at=modified,
             ))
             if len(files) > 10000:
@@ -329,6 +334,7 @@ def inspect_memory_card(path) -> MemoryCardInspection:
                             name=name,
                             dir_name=name,
                             size_bytes=sum(file.size_bytes for file in files),
+                            created_at=_entry_time(entry[3]),
                             modified_at=_entry_time(entry[6]),
                             attributes=int(entry[7]),
                             mode=int(mode),

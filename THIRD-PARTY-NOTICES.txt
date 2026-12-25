@@ -9,7 +9,9 @@ https://github.com/G4brym/mymc-py/tree/0b9380399447f722e93461b440cbc480699ea05c
 The filesystem and ECC implementation is derived from Ross Ridge's public
 domain mymc / ps2mc work. The Python 3 port and additional project code are
 licensed under the MIT License. This application currently uses the library
-only for read-only inspection.
+for validated inspection and experimental staged save writes. The write path
+has not been independently validated for interoperability and is not a
+production compatibility claim.
 
 Copyright (c) 2026 Gabriel Massadas
 

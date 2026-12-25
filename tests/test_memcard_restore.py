@@ -89,6 +89,37 @@ class MemoryCardRestoreTests(unittest.TestCase):
             with self.assertRaisesRegex(MemoryCardError, "unverified backup, do not rely on it"):
                 backup_memcard(str(self.destination), str(self.root / "backups"))
 
+    def test_backup_memcard_rejects_linked_backup_directory(self):
+        linked = self.root / "backups"
+        target = self.root / "outside"
+        target.mkdir()
+        try:
+            linked.symlink_to(target, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("Directory symlinks are unavailable")
+
+        with self.assertRaisesRegex(MemoryCardError, "linked or non-directory"):
+            backup_memcard(str(self.destination), str(linked))
+        self.assertEqual(list(target.iterdir()), [])
+        self.assertEqual(self.destination.read_bytes(), self.old)
+
+    def test_backup_memcard_rejects_replaced_backup_inode(self):
+        from src.core import memory_card
+
+        backup_directory = self.root / "backups"
+        original_copy = memory_card.shutil.copyfileobj
+
+        def replace_backup(source, output, *args, **kwargs):
+            original_copy(source, output, *args, **kwargs)
+            [path] = list(backup_directory.iterdir())
+            path.unlink()
+            path.write_bytes(self.old)
+
+        with patch.object(memory_card.shutil, "copyfileobj", side_effect=replace_backup):
+            with self.assertRaisesRegex(MemoryCardError, "Verified backup path changed"):
+                backup_memcard(str(self.destination), str(backup_directory))
+        self.assertEqual(self.destination.read_bytes(), self.old)
+
     def test_backup_fsync_failure_aborts_before_verification_and_removes_partial_copy(self):
         with patch("src.core.memory_card.os.fsync", side_effect=OSError("disk full")), \
              patch("src.core.memory_card._card_copies_match") as compare:
@@ -494,7 +525,8 @@ class MemoryCardRestoreTests(unittest.TestCase):
 
         def corrupt_staging(source, destination, *args, **kwargs):
             original_copy(source, destination, *args, **kwargs)
-            if Path(destination.name).parent == self.root:
+            name = getattr(destination, "name", None)
+            if isinstance(name, str) and Path(name).parent == self.root:
                 destination.seek(-1, 2)
                 destination.write(b"Z")
 

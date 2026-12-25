@@ -12,7 +12,13 @@ from src.core.memory_card_backend import (
     MemoryCardBackendError,
     inspect_memory_card,
 )
-from src.core.memory_card import MemoryCardError, export_save_directory
+from src.core.memory_card import (
+    MemoryCardError,
+    create_formatted_memcard,
+    export_save_directory,
+    import_extracted_save_directory,
+    preview_extracted_save_import,
+)
 
 
 class MemoryCardBackendTests(unittest.TestCase):
@@ -193,6 +199,259 @@ class MemoryCardBackendTests(unittest.TestCase):
                 str(self.card), "BESLES-TEST00001", str(output_root),
             )
         self.assertEqual(list(output_root.iterdir()), [])
+
+    def test_imports_extracted_save_transactionally_and_preserves_metadata(self):
+        nested = self.root / "exports-source"
+        with self.card.open("r+b") as stream:
+            from mymc_py.ps2mc import ps2mc
+            filesystem = ps2mc(stream, ignore_ecc=False)
+            filesystem.mkdir(b"/BESLES-TEST00001/nested")
+            target = filesystem.open(
+                b"/BESLES-TEST00001/nested/EXTRA.DAT", "wb",
+            )
+            target.write(b"nested save contents")
+            target.close()
+            filesystem.close()
+        source_inspection = inspect_memory_card(self.card)
+        exported = Path(export_save_directory(
+            str(self.card), "BESLES-TEST00001", str(nested),
+        ))
+        target_card = self.root / "import-target.ps2"
+        create_formatted_memcard(str(target_card), 8)
+        original = target_card.read_bytes()
+
+        preview = preview_extracted_save_import(str(exported), str(target_card))
+        self.assertEqual(preview.directory_id, "BESLES-TEST00001")
+        self.assertEqual(preview.file_count, 3)
+        self.assertFalse(preview.replaces_existing)
+        backup = Path(import_extracted_save_directory(str(exported), str(target_card)))
+
+        imported = inspect_memory_card(target_card)
+        source_save, = source_inspection.saves
+        imported_save, = imported.saves
+        self.assertEqual(imported_save.dir_name, source_save.dir_name)
+        self.assertEqual(imported_save.mode, source_save.mode)
+        self.assertEqual(imported_save.attributes, source_save.attributes)
+        self.assertEqual(imported_save.created_at, source_save.created_at)
+        self.assertEqual(imported_save.modified_at, source_save.modified_at)
+        self.assertEqual(
+            {
+                (item.relative_path.split("/", 1)[1], item.size_bytes, item.mode,
+                 item.attributes, item.created_at, item.modified_at)
+                for item in imported_save.files
+            },
+            {
+                (item.relative_path.split("/", 1)[1], item.size_bytes, item.mode,
+                 item.attributes, item.created_at, item.modified_at)
+                for item in source_save.files
+            },
+        )
+        self.assertEqual(
+            (exported / "nested" / "EXTRA.DAT").read_bytes(),
+            b"nested save contents",
+        )
+        self.assertTrue(imported.filesystem_valid)
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertNotEqual(target_card.read_bytes(), original)
+
+    def test_duplicate_save_requires_explicit_replacement_review(self):
+        target_card = self.root / "duplicate-target.ps2"
+        target_card.write_bytes(self.card.read_bytes())
+        output_root = self.root / "duplicate-export"
+        exported = Path(export_save_directory(
+            str(self.card), "BESLES-TEST00001", str(output_root),
+        ))
+        original = target_card.read_bytes()
+        preview = preview_extracted_save_import(str(exported), str(target_card))
+
+        self.assertTrue(preview.replaces_existing)
+        with self.assertRaisesRegex(MemoryCardError, "already exists"):
+            import_extracted_save_directory(str(exported), str(target_card))
+        self.assertEqual(target_card.read_bytes(), original)
+
+        backup = Path(import_extracted_save_directory(
+            str(exported), str(target_card), replace_existing=True,
+        ))
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(
+            [save.dir_name for save in inspect_memory_card(target_card).saves],
+            ["BESLES-TEST00001"],
+        )
+
+    def test_import_rejects_manifest_path_and_content_tampering(self):
+        target_card = self.root / "tamper-target.ps2"
+        create_formatted_memcard(str(target_card), 8)
+        original = target_card.read_bytes()
+        output_root = self.root / "tamper-export"
+        exported = Path(export_save_directory(
+            str(self.card), "BESLES-TEST00001", str(output_root),
+        ))
+        metadata = exported / ".ps2mm-save-metadata.json"
+        manifest = json.loads(metadata.read_text(encoding="utf-8"))
+        original_path = manifest["files"][0]["path"]
+        manifest["files"][0]["path"] = "../escape"
+        metadata.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(MemoryCardError, "unsafe relative path"):
+            import_extracted_save_directory(str(exported), str(target_card))
+        self.assertEqual(target_card.read_bytes(), original)
+
+        manifest["files"][0]["path"] = original_path
+        metadata.write_text(json.dumps(manifest), encoding="utf-8")
+        file_path = exported.joinpath(*original_path.split("/"))
+        file_path.write_bytes(b"x" * manifest["files"][0]["size_bytes"])
+        with self.assertRaisesRegex(MemoryCardError, "size or hash validation"):
+            import_extracted_save_directory(str(exported), str(target_card))
+        self.assertEqual(target_card.read_bytes(), original)
+
+    def test_import_refuses_an_existing_exclusive_card_lock(self):
+        from src.core.memory_card import (
+            _close_exclusive_card_access,
+            _open_exclusive_card_access,
+        )
+
+        target_card = self.root / "locked-target.ps2"
+        create_formatted_memcard(str(target_card), 8)
+        exported = Path(export_save_directory(
+            str(self.card), "BESLES-TEST00001", str(self.root / "locked-export"),
+        ))
+        original = target_card.read_bytes()
+        lock = _open_exclusive_card_access(target_card)
+        try:
+            with self.assertRaisesRegex(MemoryCardError, "exclusive access"):
+                import_extracted_save_directory(str(exported), str(target_card))
+        finally:
+            _close_exclusive_card_access(lock)
+        self.assertEqual(target_card.read_bytes(), original)
+
+    def test_import_does_not_replace_card_when_verified_backup_fails(self):
+        from src.core import memory_card
+
+        target_card = self.root / "backup-failure-target.ps2"
+        create_formatted_memcard(str(target_card), 8)
+        original = target_card.read_bytes()
+        exported = Path(export_save_directory(
+            str(self.card), "BESLES-TEST00001", str(self.root / "backup-failure-export"),
+        ))
+        with patch.object(
+            memory_card, "backup_memcard", side_effect=OSError("backup disk full"),
+        ):
+            with self.assertRaisesRegex(MemoryCardError, "backup disk full"):
+                import_extracted_save_directory(str(exported), str(target_card))
+        self.assertEqual(target_card.read_bytes(), original)
+        self.assertEqual(list(self.root.glob(".backup-failure-target.ps2.save-import-*.tmp")), [])
+
+    def test_import_does_not_replace_card_when_atomic_commit_fails(self):
+        from src.core import memory_card
+
+        target_card = self.root / "commit-failure-target.ps2"
+        create_formatted_memcard(str(target_card), 8)
+        original = target_card.read_bytes()
+        exported = Path(export_save_directory(
+            str(self.card), "BESLES-TEST00001", str(self.root / "commit-failure-export"),
+        ))
+        with patch.object(memory_card, "_exchange_card_paths", return_value=False), \
+             patch.object(memory_card.os, "replace", side_effect=OSError("commit failed")):
+            with self.assertRaisesRegex(MemoryCardError, "commit failed"):
+                import_extracted_save_directory(str(exported), str(target_card))
+        self.assertEqual(target_card.read_bytes(), original)
+        self.assertEqual(list(self.root.glob(".commit-failure-target.ps2.save-import-*.tmp")), [])
+
+    def test_import_rolls_back_atomic_exchange_when_directory_sync_fails(self):
+        from src.core import memory_card
+
+        target_card = self.root / "sync-failure-target.ps2"
+        create_formatted_memcard(str(target_card), 8)
+        original = target_card.read_bytes()
+        exported = Path(export_save_directory(
+            str(self.card), "BESLES-TEST00001", str(self.root / "sync-failure-export"),
+        ))
+        sync_directory = memory_card._sync_directory
+        sync_count = 0
+
+        def fail_commit_sync(path):
+            nonlocal sync_count
+            sync_count += 1
+            if sync_count == 2:
+                raise OSError("commit directory sync failed")
+            return sync_directory(path)
+
+        with patch.object(memory_card, "_sync_directory", side_effect=fail_commit_sync):
+            with self.assertRaisesRegex(MemoryCardError, "original card restored"):
+                import_extracted_save_directory(str(exported), str(target_card))
+
+        self.assertGreaterEqual(sync_count, 3)
+        self.assertEqual(target_card.read_bytes(), original)
+
+    def test_import_detects_card_change_after_backup_without_overwriting_it(self):
+        from src.core import memory_card
+
+        target_card = self.root / "external-change-target.ps2"
+        create_formatted_memcard(str(target_card), 8)
+        original = target_card.read_bytes()
+        changed = bytearray(original)
+        changed[1000] ^= 1
+        exported = Path(export_save_directory(
+            str(self.card), "BESLES-TEST00001", str(self.root / "external-change-export"),
+        ))
+        real_backup = memory_card.backup_memcard
+        backup_paths = []
+
+        def backup_then_modify(card, backup_dir):
+            backup_path = real_backup(card, backup_dir)
+            backup_paths.append(Path(backup_path))
+            target_card.write_bytes(changed)
+            return backup_path
+
+        with patch.object(memory_card, "backup_memcard", side_effect=backup_then_modify):
+            with self.assertRaisesRegex(MemoryCardError, "changed or backup verification failed"):
+                import_extracted_save_directory(str(exported), str(target_card))
+        self.assertEqual(target_card.read_bytes(), bytes(changed))
+        self.assertEqual(backup_paths[0].read_bytes(), original)
+        self.assertEqual(list(self.root.glob(".external-change-target.ps2.save-import-*.tmp")), [])
+
+    def test_imports_on_all_supported_ecc_card_capacities(self):
+        exported = Path(export_save_directory(
+            str(self.card), "BESLES-TEST00001", str(self.root / "capacity-export"),
+        ))
+        for size_mb in (8, 16, 32, 64):
+            with self.subTest(size_mb=size_mb):
+                target_card = self.root / f"capacity-{size_mb}.ps2"
+                create_formatted_memcard(str(target_card), size_mb)
+                import_extracted_save_directory(str(exported), str(target_card))
+                inspection = inspect_memory_card(target_card)
+                self.assertEqual(
+                    inspection.physical_capacity_bytes,
+                    size_mb * 1024 * 1024,
+                )
+                self.assertEqual(
+                    [save.dir_name for save in inspection.saves],
+                    ["BESLES-TEST00001"],
+                )
+                self.assertTrue(inspection.filesystem_valid)
+
+    def test_imports_into_supported_data_only_card_image(self):
+        from src.core.memory_card import create_formatted_memcard
+
+        ecc_card = self.root / "data-only-source.ps2"
+        create_formatted_memcard(str(ecc_card), 8)
+        raw = ecc_card.read_bytes()
+        data_only = self.root / "data-only-target.ps2"
+        data_only.write_bytes(b"".join(
+            raw[offset:offset + 512]
+            for offset in range(0, len(raw), 528)
+        ))
+        exported = Path(export_save_directory(
+            str(self.card), "BESLES-TEST00001", str(self.root / "data-only-export"),
+        ))
+
+        import_extracted_save_directory(str(exported), str(data_only))
+
+        inspection = inspect_memory_card(data_only)
+        self.assertEqual(inspection.spare_size, 0)
+        self.assertEqual(
+            [save.dir_name for save in inspection.saves],
+            ["BESLES-TEST00001"],
+        )
 
     def test_inspects_pcsx2_32_and_64_mib_cards(self):
         from mymc_py.ps2mc import ps2mc
