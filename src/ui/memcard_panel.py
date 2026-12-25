@@ -3,12 +3,13 @@
 import logging
 import os
 import stat
+import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSlot
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -22,6 +23,7 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
     QScrollArea,
     QSplitter,
@@ -112,6 +114,24 @@ else:
 logger = logging.getLogger(__name__)
 
 _SAVE_SORTS = ("Card order", "Name (A–Z)", "Largest first")
+
+
+class _FolderBackupProgress(QObject):
+    def __init__(self, dialog):
+        super().__init__(dialog)
+        self.dialog = dialog
+
+    @pyqtSlot(object, int, int)
+    def update(self, event, completed, total):
+        phase, path = event
+        self.dialog.setLabelText(
+            f"{phase}: {path or 'folder-card tree'}\n"
+            f"{completed:,} of {total:,} bytes; cancellation is checked during processing. "
+            "Any staging output is retained."
+        )
+        self.dialog.setValue(
+            min(1000, int(completed * 1000 / total)) if total else 0
+        )
 
 
 def _filter_saves(saves, query, sort, labels=None):
@@ -452,6 +472,11 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             f"Export Shown Raw Pages ({len(self._shown_saves)})"
         )
         self._backup_btn.setEnabled(self._card_exists and not busy)
+        if hasattr(self, "_folder_backup_btn"):
+            self._folder_backup_btn.setEnabled(
+                getattr(self, "_folder_card", False) and self._card_valid and not busy
+            )
+            self._folder_restore_btn.setEnabled(not busy)
         if hasattr(self, "_restore_card_btn"):
             self._restore_card_btn.setEnabled(self._card_valid and not busy)
         if hasattr(self, "_batch_import_btn"):
@@ -756,6 +781,26 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         restore_btn.setToolTip("Replace the selected card with a full card image after confirmation")
         restore_btn.clicked.connect(self._restore_card)
         info_layout.addWidget(restore_btn)
+
+        folder_backup_btn = QPushButton("Back Up Folder Card…")
+        folder_backup_btn.setObjectName("folder_card_backup_button")
+        folder_backup_btn.setToolTip(
+            "Create a verified, non-overwriting whole-tree backup of the selected PCSX2 folder card. "
+            "Linux only; failures and cancellation retain any exclusive staging output."
+        )
+        folder_backup_btn.clicked.connect(self._backup_folder_card)
+        self._folder_backup_btn = folder_backup_btn
+        info_layout.addWidget(folder_backup_btn)
+
+        folder_restore_btn = QPushButton("Restore Folder Backup to New Card…")
+        folder_restore_btn.setObjectName("folder_card_restore_button")
+        folder_restore_btn.setToolTip(
+            "Verify a folder-card backup and restore it to a new, non-existing path. "
+            "Existing cards are never replaced. Linux only."
+        )
+        folder_restore_btn.clicked.connect(self._restore_folder_card_backup)
+        self._folder_restore_btn = folder_restore_btn
+        info_layout.addWidget(folder_restore_btn)
 
         splitter.addWidget(info_frame)
 
@@ -1717,9 +1762,11 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         return True
 
     def _finish_workspace(self, card=None):
+        self._release_workspace(self._workspace_guard, card)
+
+    def _release_workspace(self, guard, card=None):
         from PyQt6 import sip
 
-        guard = self._workspace_guard
         guard.release()
         self._write_busy = False
         if sip.isdeleted(self):
@@ -1735,6 +1782,322 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             logger.warning("%s after window closed: %s", title, exc)
         else:
             self._show_card_result(title, str(exc), failed=True)
+
+    def _run_folder_backup_phase(self, title, operation):
+        from PyQt6.QtCore import QEventLoop
+        from src.ui.memcard_batch_worker import BatchWorker
+
+        guard = self._workspace_guard
+        worker = BatchWorker(operation)
+        dialog = QProgressDialog(
+            "Verifying the complete folder-card tree. Cancellation is checked during processing; "
+            "any staging output is retained.",
+            "Cancel", 0, 1000, None,
+        )
+        dialog.setWindowTitle(title)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
+        dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
+        dialog.setMinimumDuration(0)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        dialog.canceled.connect(worker.cancel_event.set)
+        receiver = _FolderBackupProgress(dialog)
+        worker.progress.connect(receiver.update, Qt.ConnectionType.QueuedConnection)
+        loop = QEventLoop()
+        worker.finished.connect(loop.quit)
+        guard.worker = worker
+        if guard.closed:
+            worker.cancel_event.set()
+        dialog.show()
+        worker.start()
+        try:
+            loop.exec()
+        finally:
+            if worker.isRunning():
+                worker.cancel_event.set()
+            worker.wait()
+            guard.worker = None
+            cancelled = worker.cancel_event.is_set()
+            dialog.canceled.disconnect(worker.cancel_event.set)
+            dialog.close()
+            dialog.deleteLater()
+            worker.deleteLater()
+        if worker.error is not None:
+            raise worker.error
+        return worker.result, cancelled, guard.closed
+
+    @staticmethod
+    def _folder_backup_linux_only():
+        if sys.platform == "linux":
+            return True
+        QMessageBox.warning(
+            None, "Folder-Card Backup Unavailable",
+            "Whole-folder backup and restore are currently supported only on Linux. "
+            "No source or destination was changed.",
+        )
+        return False
+
+    @staticmethod
+    def _folder_backup_details(snapshot):
+        return (
+            f"Source: {snapshot.source_path}\n"
+            f"Source type: {snapshot.source_kind}\n"
+            f"Entries: {snapshot.entry_count:,}\n"
+            f"Total file bytes: {snapshot.total_bytes:,}\n"
+            f"Manifest SHA-256: {snapshot.manifest_sha256}\n"
+            f"Entry identity SHA-256: {snapshot.entry_identity_sha256}"
+        )
+
+    def _backup_folder_card(self):
+        from src.core.memory_card_folder_backup import (
+            FolderCardBackupCancelled,
+            FolderCardBackupError,
+            backup_folder_card,
+            preview_folder_card_backup,
+        )
+
+        if self._write_busy or self._export_busy:
+            return
+        if not self._folder_backup_linux_only():
+            return
+        if not self._folder_card or not self._card_valid or not self._current_card:
+            QMessageBox.information(
+                self, "Select a Folder Card",
+                "Select a validated PCSX2 folder card before creating a whole-tree backup.",
+            )
+            return
+        card = self._current_card
+        if not self._begin_workspace():
+            return
+        guard = self._workspace_guard
+        try:
+            snapshot, cancelled, owner_closed = self._run_folder_backup_phase(
+                "Preview Folder-Card Backup",
+                lambda cancel, report: preview_folder_card_backup(
+                    card,
+                    progress=lambda done, total, path: report(
+                        ("Previewing", path), int(done * 1000 / total) if total else 0, 1000
+                    ),
+                    cancel=cancel,
+                ),
+            )
+            if cancelled or owner_closed or guard.closed:
+                return
+            matches = lambda: (
+                self._current_card == card and self._folder_card and self._card_valid
+            )
+            if not matches():
+                raise FolderCardBackupError(
+                    "Selected folder card changed during preview; nothing was written."
+                )
+            default_parent = (
+                self._last_paths_bucket().get("memcard_export_dir")
+                or self.config.memcards_path or str(Path(card).parent)
+            )
+            suggested = (
+                f"{Path(card).name}-backup-"
+                f"{datetime.now().astimezone().strftime('%Y%m%d-%H%M%S')}"
+            )
+            destination, _ = QFileDialog.getSaveFileName(
+                self, "Choose New Folder-Card Backup Bundle",
+                str(Path(default_parent) / suggested),
+                "Backup bundle directory (*)",
+            )
+            if not destination or guard.closed:
+                return
+            destination = Path(destination)
+            self._remember_last_path("memcard_export_dir", str(destination.parent))
+            if os.path.lexists(destination):
+                raise FolderCardBackupError(
+                    f"Backup destination already exists and will not be overwritten: {destination}"
+                )
+            if not matches():
+                raise FolderCardBackupError(
+                    "Selected folder card changed before confirmation; nothing was written."
+                )
+            confirmation = (
+                f"Create a verified whole-tree backup?\n\n"
+                f"{self._folder_backup_details(snapshot)}\n\n"
+                f"New bundle: {destination}\n\n"
+                "This copies the opaque folder-card tree without interpreting its contents. "
+                "The preview snapshot is bound to this source and is rechecked before and "
+                "during copying. Existing destinations are never replaced. Cancellation or "
+                "failure retains any exclusive staging output for manual review; it is not "
+                "automatically cleaned up. Linux only. Ownership, birth/access times and other "
+                "host-specific metadata are not preserved. Extended attributes/ACL metadata and "
+                "filesystem flags are rejected rather than preserved; alternate-stream "
+                "preservation is not claimed. No independent emulator validation is claimed."
+            )
+            if not self._workspace_confirmation(
+                "Back Up Folder Card — Experimental",
+                confirmation, self._folder_backup_details(snapshot),
+            ):
+                return
+            if guard.closed:
+                return
+            if not matches():
+                raise FolderCardBackupError(
+                    "Selected folder card changed after confirmation; nothing was written."
+                )
+            result, cancelled, owner_closed = self._run_folder_backup_phase(
+                "Back Up Folder Card",
+                lambda cancel, report: backup_folder_card(
+                    card, destination, expected_snapshot=snapshot, cancel=cancel,
+                    progress=lambda done, total, path: report(
+                        ("Backing up", path), int(done * 1000 / total) if total else 0, 1000
+                    ),
+                ),
+            )
+            if owner_closed or guard.closed:
+                if result is not None:
+                    logger.warning(
+                        "Verified folder-card backup completed after workspace close: %s",
+                        result.bundle_path,
+                    )
+                return
+            if result is None:
+                return
+            cancel_note = (
+                "Cancellation arrived after completion; the verified output is committed.\n"
+                if cancelled else ""
+            )
+            self._show_card_result(
+                "Folder-Card Backup Finished",
+                cancel_note +
+                f"Verified backup bundle:\n{result.bundle_path}\n"
+                f"Entries: {result.entry_count:,}; file bytes: {result.total_bytes:,}\n"
+                f"Manifest SHA-256: {result.manifest_sha256}\n\n"
+                "The source card was not modified. Retain the complete bundle. Ownership, "
+                "birth/access times and other host-specific metadata are not preserved. Extended "
+                "attributes/ACL metadata and filesystem flags are rejected rather than preserved; "
+                "alternate-stream preservation is not claimed. This experimental format has not "
+                "been independently validated in an emulator.",
+            )
+        except (FolderCardBackupCancelled, FolderCardBackupError, OSError, RuntimeError) as exc:
+            if guard.closed:
+                logger.warning("Folder-card backup stopped after workspace close: %s", exc)
+            else:
+                self._workspace_error("Folder-Card Backup Stopped", exc)
+        finally:
+            self._release_workspace(guard, card)
+
+    def _restore_folder_card_backup(self):
+        from src.core.memory_card_folder_backup import (
+            FolderCardBackupCancelled,
+            FolderCardBackupError,
+            preview_folder_card_restore,
+            restore_folder_card_backup,
+        )
+
+        if self._write_busy or self._export_busy:
+            return
+        if not self._folder_backup_linux_only():
+            return
+        if not self._begin_workspace():
+            return
+        guard = self._workspace_guard
+        try:
+            backup = QFileDialog.getExistingDirectory(
+                self, "Choose Folder-Card Backup Bundle",
+                self._last_paths_bucket().get("memcard_export_dir", "")
+                or self.config.memcards_path or "",
+            )
+            if not backup or guard.closed:
+                return
+            backup = str(Path(backup))
+            self._remember_last_path("memcard_export_dir", str(Path(backup).parent))
+            snapshot, cancelled, owner_closed = self._run_folder_backup_phase(
+                "Preview Folder-Card Restore",
+                lambda cancel, report: preview_folder_card_restore(
+                    backup,
+                    progress=lambda done, total, path: report(
+                        ("Verifying backup", path),
+                        int(done * 1000 / total) if total else 0, 1000,
+                    ),
+                    cancel=cancel,
+                ),
+            )
+            if cancelled or owner_closed or guard.closed:
+                return
+            suggested_parent = self.config.memcards_path or str(Path(backup).parent)
+            suggested = Path(suggested_parent) / f"{Path(backup).name}-restored"
+            destination, _ = QFileDialog.getSaveFileName(
+                self, "Restore to a New Folder Card",
+                str(suggested), "Folder card directory (*)",
+            )
+            if not destination or guard.closed:
+                return
+            destination = Path(destination)
+            if os.path.lexists(destination):
+                raise FolderCardBackupError(
+                    f"Restore destination already exists. Restore never replaces an existing card: "
+                    f"{destination}"
+                )
+            self._remember_last_path("memcard_card_dir", str(destination.parent))
+            confirmation = (
+                f"Restore this verified bundle to a NEW folder-card path?\n\n"
+                f"{self._folder_backup_details(snapshot)}\n\n"
+                f"New card path: {destination}\n\n"
+                "Existing files and cards are never overwritten. The bundle is rechecked against "
+                "this preview before restore. Cancellation or failure retains any exclusive "
+                "staging output for manual review; it is not automatically cleaned up. Linux only. "
+                "Ownership, birth/access times and other host-specific metadata are not preserved. "
+                "Extended attributes/ACL metadata and filesystem flags are rejected rather than "
+                "preserved; alternate-stream preservation is not claimed. No independent emulator "
+                "validation is claimed."
+            )
+            if not self._workspace_confirmation(
+                "Restore Folder-Card Backup — New Card Only",
+                confirmation, self._folder_backup_details(snapshot),
+            ):
+                return
+            if guard.closed:
+                return
+            if os.path.lexists(destination):
+                raise FolderCardBackupError(
+                    f"Restore destination appeared after selection; no card was replaced: {destination}"
+                )
+            result, cancelled, owner_closed = self._run_folder_backup_phase(
+                "Restore Folder Card to New Path",
+                lambda cancel, report: restore_folder_card_backup(
+                    backup, destination, expected_snapshot=snapshot, cancel=cancel,
+                    progress=lambda done, total, path: report(
+                        ("Restoring", path), int(done * 1000 / total) if total else 0, 1000
+                    ),
+                ),
+            )
+            if owner_closed or guard.closed:
+                if result is not None:
+                    logger.warning(
+                        "Folder-card restore completed after workspace close; verified new path: %s",
+                        result.destination_path,
+                    )
+                return
+            if result is None:
+                return
+            cancel_note = (
+                "Cancellation arrived after completion; the verified new card is committed.\n"
+                if cancelled else ""
+            )
+            self._show_card_result(
+                "Folder-Card Restore Finished",
+                cancel_note +
+                f"New folder card:\n{result.destination_path}\n"
+                f"Entries: {result.entry_count:,}; file bytes: {result.total_bytes:,}\n"
+                f"Manifest SHA-256: {result.manifest_sha256}\n\n"
+                "The source bundle was not modified. The restore created a new path only. "
+                "Ownership, birth/access times and other host-specific metadata are not preserved. "
+                "Extended attributes/ACL metadata and filesystem flags are rejected rather than "
+                "preserved; alternate-stream preservation is not claimed. This experimental format "
+                "has not been independently validated in an emulator.",
+            )
+        except (FolderCardBackupCancelled, FolderCardBackupError, OSError, RuntimeError) as exc:
+            if guard.closed:
+                logger.warning("Folder-card restore stopped after workspace close: %s", exc)
+            else:
+                self._workspace_error("Folder-Card Restore Stopped", exc)
+        finally:
+            self._release_workspace(guard)
 
     def _batch_import_packages(self):
         if (self._write_busy or self._export_busy or not self._card_valid

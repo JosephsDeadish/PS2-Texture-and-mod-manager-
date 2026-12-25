@@ -3721,3 +3721,24 @@ PCSX2 remain unverified. Hosted validation of the new changes is pending.
 Run 51808898861 requires approval:
 https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/actions/runs/51808898861
 Prior full-suite failures and the complete roadmap above remain open.
+
+Experimental whole-folder backup checkpoint
+-------------------------------------------
+
+The workspace provides verified whole-tree folder-card backups and restores
+to a new, non-existing path, with background preview, confirmation, progress,
+cancellation, no-overwrite publication and retained staging on failure.
+Replacing an existing folder card is not implemented. Close PCSX2 first.
+These operations currently support Linux only; Windows is refused until ACL
+and alternate-stream preservation is verified. Links, hardlinks, special
+files and unsupported metadata are refused. Native files, index contents,
+directory structure, modes and modification times are copied and checked;
+ownership, group, access and birth times are not guaranteed. The manifest
+detects inconsistencies but is not authentication against coordinated changes.
+
+The backend agent reports 41 focused backup/transaction tests passed with one
+Windows-only skip. The backup UI agent reports 20 focused API tests and
+3 real offscreen Qt workspace tests passed with the local libEGL runtime.
+Hosted results for these changes remain pending.
+No independent PCSX2 reopening or production readiness is claimed. Save
+imports/transfers/batches, conversions and the full roadmap above remain open.
