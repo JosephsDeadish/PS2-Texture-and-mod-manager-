@@ -1,11 +1,14 @@
 import hashlib
+import json
 import os
 from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest import mock
 
 from src.core.memory_card_folder import FolderMemoryCardError, inspect_folder_memory_card
+from src.core import memory_card_folder_write as writer
 from src.core.memory_card_folder_write import (
     FolderMemoryCardWriteError,
     delete_folder_save,
@@ -78,7 +81,14 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
         )
 
         self.assertFalse(self.save.exists())
-        self.assertEqual((self.card / "_pcsx2_index").read_bytes(), root_index_before)
+        self.assertEqual(
+            (self.card / "_pcsx2_index").read_bytes(),
+            b"$ROOT:\n  timeCreated: 1\n",
+        )
+        self.assertEqual(
+            (Path(result.recovery_directory) / "root-index.backup").read_bytes(),
+            root_index_before,
+        )
         self.assertTrue((Path(result.raw_save_backup) / "_pcsx2_index").is_file())
         self.assertTrue(
             (Path(result.extracted_save_backup) / "DATA.BIN").is_file()
@@ -93,6 +103,7 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
         restored = Path(restore_folder_save(result.recovery_directory))
 
         self.assertEqual(restored, self.save)
+        self.assertEqual((self.card / "_pcsx2_index").read_bytes(), root_index_before)
         self.assertEqual(
             hashlib.sha256(
                 (restored / "DATA.BIN").read_bytes()
@@ -105,8 +116,7 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
             inspect_folder_memory_card(self.card).saves[0].name,
             "BESLES-TEST00001",
         )
-        with self.assertRaisesRegex(FolderMemoryCardWriteError, "already restored"):
-            restore_folder_save(result.recovery_directory)
+        self.assertEqual(restore_folder_save(result.recovery_directory), str(restored))
 
     def test_stale_identity_and_occupied_restore_path_are_refused(self):
         identity = folder_save_identity(self.card, "BESLES-TEST00001")
@@ -136,4 +146,323 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
             folder_save_identity(self.card, "BESLES-TEST00001")
         self.assertTrue(self.save.is_dir())
         self.assertEqual(outside.read_bytes(), b"must remain untouched")
+
+    def test_removal_preserves_unrelated_bytes_comments_and_order(self):
+        index = self.card / "_pcsx2_index"
+        original = (
+            b"# leading\r\n$ROOT: # root\r\n  timeCreated: 1\r\n"
+            b"\r\nHOSTSAVE:\r\n  order: 2 # selected\r\n"
+            b"# keep this comment\r\nOTHER:\r\n  order: 3\r\n"
+        )
+        expected = (
+            b"# leading\r\n$ROOT: # root\r\n  timeCreated: 1\r\n"
+            b"\r\n# keep this comment\r\nOTHER:\r\n  order: 3\r\n"
+        )
+        index.write_bytes(original)
+        result = delete_folder_save(
+            self.card, "BESLES-TEST00001",
+            expected_identity=folder_save_identity(self.card, "BESLES-TEST00001"),
+        )
+        self.assertEqual(index.read_bytes(), expected)
+        restore_folder_save(result.recovery_directory)
+        self.assertEqual(index.read_bytes(), original)
+
+    def test_absent_index_and_missing_key_remain_unchanged(self):
+        index = self.card / "_pcsx2_index"
+        for value in (None, b"$ROOT:\n  timeCreated: 1\nOTHER:\n  order: 4\n"):
+            with self.subTest(value=value):
+                if value is None:
+                    index.unlink()
+                else:
+                    index.write_bytes(value)
+                result = delete_folder_save(
+                    self.card, "BESLES-TEST00001",
+                    expected_identity=folder_save_identity(self.card, "BESLES-TEST00001"),
+                )
+                self.assertEqual(index.read_bytes() if index.exists() else None, value)
+                restore_folder_save(result.recovery_directory)
+                self.assertEqual(index.read_bytes() if index.exists() else None, value)
+
+    def test_unsupported_or_duplicate_index_is_refused_before_move(self):
+        index = self.card / "_pcsx2_index"
+        cases = (
+            b"HOSTSAVE:\n  order: 1\nHOSTSAVE:\n  order: 2\n",
+            b"HOSTSAVE:\n  order: 1\n  order: 2\n",
+            b"HOSTSAVE: {order: 1}\n",
+            b"'HOSTSAVE':\n  order: 1\n",
+            b"HOSTSAVE:\n  order: &a 1\n",
+            b"HOSTSAVE:\n  order: nope\n",
+            b"HOSTSAVE:\n\torder: 1\n",
+            b"HOSTSAVE:#not a mapping\n",
+            b"HOSTSAVE:\n  order: 1#not a comment\n",
+            b"HOSTSAVE:\n  order: 1\nOTHER:\n  order: \xff\n",
+            b"HOSTSAVE:\n  order: 1 # \x7f\n",
+        )
+        for raw in cases:
+            with self.subTest(raw=raw):
+                index.write_bytes(raw)
+                identity = folder_save_identity(self.card, "BESLES-TEST00001")
+                with self.assertRaises(FolderMemoryCardWriteError):
+                    delete_folder_save(self.card, "BESLES-TEST00001", expected_identity=identity)
+                self.assertTrue(self.save.is_dir())
+                self.assertEqual(index.read_bytes(), raw)
+
+    def test_restore_refuses_external_index_changes(self):
+        index = self.card / "_pcsx2_index"
+        result = delete_folder_save(
+            self.card, "BESLES-TEST00001",
+            expected_identity=folder_save_identity(self.card, "BESLES-TEST00001"),
+        )
+        for external in (b"$ROOT:\n  timeCreated: 900\n", None):
+            with self.subTest(external=external):
+                if index.exists():
+                    index.unlink()
+                if external is not None:
+                    index.write_bytes(external)
+                with self.assertRaisesRegex(FolderMemoryCardWriteError, "changed externally"):
+                    restore_folder_save(result.recovery_directory)
+                self.assertEqual(index.read_bytes() if index.exists() else None, external)
+                self.assertFalse(self.save.exists())
+                self.assertTrue(Path(result.raw_save_backup).is_dir())
+
+    def test_index_install_failure_rolls_back_delete(self):
+        index = self.card / "_pcsx2_index"
+        original = index.read_bytes()
+        identity = folder_save_identity(self.card, "BESLES-TEST00001")
+        real_rename = writer._rename_noreplace
+
+        def fail_install(src_fd, src, dst_fd, dst):
+            if src.startswith("index-staged-") and dst == "_pcsx2_index":
+                raise OSError("injected index installation failure")
+            return real_rename(src_fd, src, dst_fd, dst)
+
+        with mock.patch.object(writer, "_rename_noreplace", side_effect=fail_install):
+            with self.assertRaises(FolderMemoryCardWriteError):
+                delete_folder_save(self.card, "BESLES-TEST00001", expected_identity=identity)
+        self.assertEqual(index.read_bytes(), original)
+        self.assertTrue(self.save.is_dir())
+
+    def test_restore_move_failure_is_resumable(self):
+        index = self.card / "_pcsx2_index"
+        result = delete_folder_save(
+            self.card, "BESLES-TEST00001",
+            expected_identity=folder_save_identity(self.card, "BESLES-TEST00001"),
+        )
+        original = (Path(result.recovery_directory) / "root-index.backup").read_bytes()
+        real_rename = writer._rename_noreplace
+
+        def fail_save_restore(src_fd, src, dst_fd, dst):
+            if src == "save" and dst == "HOSTSAVE":
+                raise OSError("injected restore failure")
+            return real_rename(src_fd, src, dst_fd, dst)
+
+        with mock.patch.object(writer, "_rename_noreplace", side_effect=fail_save_restore):
+            with self.assertRaises(FolderMemoryCardWriteError):
+                restore_folder_save(result.recovery_directory)
+        self.assertEqual(index.read_bytes(), original)
+        self.assertTrue(Path(result.raw_save_backup).is_dir())
+        self.assertFalse(self.save.exists())
+        restore_folder_save(result.recovery_directory)
+
+    def test_restore_resumes_after_each_durable_transition(self):
+        class SimulatedCrash(BaseException):
+            pass
+
+        for point in ("restoring-journal", "index", "save", "restored-journal"):
+            with self.subTest(point=point):
+                index = self.card / "_pcsx2_index"
+                original = index.read_bytes()
+                result = delete_folder_save(
+                    self.card, "BESLES-TEST00001",
+                    expected_identity=folder_save_identity(self.card, "BESLES-TEST00001"),
+                )
+                real_journal = writer._write_journal
+                real_replace = writer._replace_index
+                real_rename = writer._rename_noreplace
+
+                def crash_journal(fd, journal):
+                    real_journal(fd, journal)
+                    if (point == "restoring-journal" and journal["status"] == "restoring"
+                            or point == "restored-journal" and journal["status"] == "restored"):
+                        raise SimulatedCrash()
+
+                def crash_replace(*args):
+                    real_replace(*args)
+                    if point == "index":
+                        raise SimulatedCrash()
+
+                def crash_rename(src_fd, src, dst_fd, dst):
+                    real_rename(src_fd, src, dst_fd, dst)
+                    if point == "save" and src == "save" and dst == "HOSTSAVE":
+                        raise SimulatedCrash()
+
+                with (mock.patch.object(writer, "_write_journal", side_effect=crash_journal),
+                      mock.patch.object(writer, "_replace_index", side_effect=crash_replace),
+                      mock.patch.object(writer, "_rename_noreplace", side_effect=crash_rename)):
+                    with self.assertRaises(SimulatedCrash):
+                        restore_folder_save(result.recovery_directory)
+                journal = json.loads(Path(result.journal_path).read_text())
+                self.assertEqual(journal["status"], "restored" if point == "restored-journal" else "restoring")
+                self.assertEqual(restore_folder_save(result.recovery_directory), str(self.save))
+                self.assertEqual(restore_folder_save(result.recovery_directory), str(self.save))
+                self.assertEqual(index.read_bytes(), original)
+                self.assertTrue(self.save.is_dir())
+
+    def test_interrupted_restore_refuses_external_changes(self):
+        class SimulatedCrash(BaseException):
+            pass
+
+        index = self.card / "_pcsx2_index"
+        result = delete_folder_save(
+            self.card, "BESLES-TEST00001",
+            expected_identity=folder_save_identity(self.card, "BESLES-TEST00001"),
+        )
+        real_replace = writer._replace_index
+
+        def crash_after_index(*args):
+            real_replace(*args)
+            raise SimulatedCrash()
+
+        with mock.patch.object(writer, "_replace_index", side_effect=crash_after_index):
+            with self.assertRaises(SimulatedCrash):
+                restore_folder_save(result.recovery_directory)
+        external = b"OTHER:\n  order: 777\n"
+        index.write_bytes(external)
+        with self.assertRaisesRegex(FolderMemoryCardWriteError, "changed externally"):
+            restore_folder_save(result.recovery_directory)
+        self.assertEqual(index.read_bytes(), external)
+        self.assertFalse(self.save.exists())
+        self.assertTrue(Path(result.raw_save_backup).is_dir())
+
+    def test_interrupted_restore_refuses_missing_index_between_renames(self):
+        class SimulatedCrash(BaseException):
+            pass
+
+        index = self.card / "_pcsx2_index"
+        result = delete_folder_save(
+            self.card, "BESLES-TEST00001",
+            expected_identity=folder_save_identity(self.card, "BESLES-TEST00001"),
+        )
+        displaced = Path(result.recovery_directory) / "index-displaced-interrupted"
+
+        def crash_between_renames(*args):
+            index.rename(displaced)
+            raise SimulatedCrash()
+
+        with mock.patch.object(writer, "_replace_index", side_effect=crash_between_renames):
+            with self.assertRaises(SimulatedCrash):
+                restore_folder_save(result.recovery_directory)
+        with self.assertRaisesRegex(FolderMemoryCardWriteError, "changed externally"):
+            restore_folder_save(result.recovery_directory)
+        self.assertFalse(index.exists())
+        self.assertTrue(displaced.is_file())
+        self.assertTrue(Path(result.raw_save_backup).is_dir())
+
+    def test_interrupted_after_save_move_checks_index_and_save_identity(self):
+        class SimulatedCrash(BaseException):
+            pass
+
+        index = self.card / "_pcsx2_index"
+        original = index.read_bytes()
+        result = delete_folder_save(
+            self.card, "BESLES-TEST00001",
+            expected_identity=folder_save_identity(self.card, "BESLES-TEST00001"),
+        )
+        real_rename = writer._rename_noreplace
+
+        def crash_after_move(src_fd, src, dst_fd, dst):
+            real_rename(src_fd, src, dst_fd, dst)
+            if src == "save" and dst == "HOSTSAVE":
+                raise SimulatedCrash()
+
+        with mock.patch.object(writer, "_rename_noreplace", side_effect=crash_after_move):
+            with self.assertRaises(SimulatedCrash):
+                restore_folder_save(result.recovery_directory)
+        index.write_bytes(b"OTHER:\n  order: 777\n")
+        with self.assertRaisesRegex(FolderMemoryCardWriteError, "changed externally"):
+            restore_folder_save(result.recovery_directory)
+        self.assertEqual(index.read_bytes(), b"OTHER:\n  order: 777\n")
+        index.write_bytes(original)
+        (self.save / "DATA.BIN").write_bytes(b"external edit")
+        with self.assertRaisesRegex(FolderMemoryCardWriteError, "failed verification"):
+            restore_folder_save(result.recovery_directory)
+        self.assertEqual((self.save / "DATA.BIN").read_bytes(), b"external edit")
+
+    def test_deleted_journal_does_not_authorize_predelete_index(self):
+        index = self.card / "_pcsx2_index"
+        original = index.read_bytes()
+        result = delete_folder_save(
+            self.card, "BESLES-TEST00001",
+            expected_identity=folder_save_identity(self.card, "BESLES-TEST00001"),
+        )
+        index.write_bytes(original)
+        with self.assertRaisesRegex(FolderMemoryCardWriteError, "changed externally"):
+            restore_folder_save(result.recovery_directory)
+        self.assertEqual(index.read_bytes(), original)
+        self.assertTrue(Path(result.raw_save_backup).is_dir())
+
+    def test_external_creation_after_absent_index_blocks_restore(self):
+        index = self.card / "_pcsx2_index"
+        index.unlink()
+        result = delete_folder_save(
+            self.card, "BESLES-TEST00001",
+            expected_identity=folder_save_identity(self.card, "BESLES-TEST00001"),
+        )
+        index.write_bytes(b"OTHER:\n  order: 2\n")
+        with self.assertRaisesRegex(FolderMemoryCardWriteError, "changed externally"):
+            restore_folder_save(result.recovery_directory)
+        self.assertEqual(index.read_bytes(), b"OTHER:\n  order: 2\n")
+        self.assertFalse(self.save.exists())
+
+    def test_journal_failure_after_index_update_rolls_back_delete(self):
+        index = self.card / "_pcsx2_index"
+        original = index.read_bytes()
+        identity = folder_save_identity(self.card, "BESLES-TEST00001")
+        real_write = writer._write_journal
+
+        def fail_final_journal(fd, journal):
+            if journal["status"] == "deleted":
+                raise OSError("injected journal failure")
+            return real_write(fd, journal)
+
+        with mock.patch.object(writer, "_write_journal", side_effect=fail_final_journal):
+            with self.assertRaises(FolderMemoryCardWriteError):
+                delete_folder_save(self.card, "BESLES-TEST00001", expected_identity=identity)
+        self.assertEqual(index.read_bytes(), original)
+        self.assertTrue(self.save.is_dir())
+
+    def test_external_creation_during_index_swap_is_not_overwritten(self):
+        index = self.card / "_pcsx2_index"
+        original = index.read_bytes()
+        identity = folder_save_identity(self.card, "BESLES-TEST00001")
+        real_rename = writer._rename_noreplace
+        external = b"OTHER:\n  order: 777\n"
+
+        def inject_external(src_fd, src, dst_fd, dst):
+            real_rename(src_fd, src, dst_fd, dst)
+            if src == "_pcsx2_index" and dst.startswith("index-displaced-"):
+                index.write_bytes(external)
+
+        with mock.patch.object(writer, "_rename_noreplace", side_effect=inject_external):
+            with self.assertRaises(FolderMemoryCardWriteError):
+                delete_folder_save(self.card, "BESLES-TEST00001", expected_identity=identity)
+        self.assertEqual(index.read_bytes(), external)
+        self.assertTrue(self.save.is_dir())
+        recovery = next(self.parent.glob(".folder-card-folder-card-recovery-*"))
+        self.assertEqual((recovery / "root-index.backup").read_bytes(), original)
+        self.assertEqual(next(recovery.glob("index-displaced-*")).read_bytes(), original)
+
+    def test_restore_rejects_modified_backup(self):
+        result = delete_folder_save(
+            self.card, "BESLES-TEST00001",
+            expected_identity=folder_save_identity(self.card, "BESLES-TEST00001"),
+        )
+        index = self.card / "_pcsx2_index"
+        after = index.read_bytes()
+        (Path(result.recovery_directory) / "root-index.backup").write_bytes(b"tampered")
+        with self.assertRaisesRegex(FolderMemoryCardWriteError, "backup failed verification"):
+            restore_folder_save(result.recovery_directory)
+        self.assertEqual(index.read_bytes(), after)
+        self.assertTrue(Path(result.raw_save_backup).is_dir())
+        self.assertFalse(self.save.exists())
 

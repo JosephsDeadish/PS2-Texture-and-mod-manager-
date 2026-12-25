@@ -9,20 +9,24 @@ MemoryCardPanel.__init__, add::
 Alternatively call the installer immediately after constructing the panel in
 the main window. Call once on the GUI thread, before showing the panel. The
 installer is idempotent and does not refresh, persist configuration, reconnect
-operation signals, change button state/text/tooltips, or apply a stylesheet.
+operation signals, or change button state/text/tooltips.
 It requires real PyQt6 widgets; stub-based tests should leave the hook disabled.
 Only operation pages scroll at normal compact sizes; the existing outer scroll
 area remains a fallback for very small windows or enlarged accessibility fonts.
 """
 
-from PyQt6.QtCore import QObject
+import re
+
+from PyQt6.QtCore import QEvent, QObject, Qt
 from PyQt6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QLabel,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSplitter,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -101,26 +105,36 @@ class MemoryCardWorkspaceLayout(QObject):
             filters.addWidget(sort_label)
         filters.addWidget(panel._sort_combo)
         layout.addLayout(filters)
-        layout.addWidget(panel._saves_summary)
-        layout.addWidget(panel._saves_empty_state, 1)
+        self.content_splitter = QSplitter(Qt.Orientation.Vertical, right)
+        self.content_splitter.setChildrenCollapsible(False)
+        browser = QWidget()
+        browser_layout = QVBoxLayout(browser)
+        browser_layout.setContentsMargins(0, 0, 0, 0)
+        browser_layout.setSpacing(6)
+        browser_layout.addWidget(panel._saves_summary)
+        browser_layout.addWidget(panel._saves_empty_state, 1)
         panel._saves_list.setMinimumHeight(80)
         panel._saves_list.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored
         )
-        layout.addWidget(panel._saves_list, 1)
-        layout.addWidget(panel._selected_save_info)
+        browser_layout.addWidget(panel._saves_list, 1)
+        browser_layout.addWidget(panel._selected_save_info)
+        self.content_splitter.addWidget(browser)
 
-        self.selector = QComboBox(right)
+        actions = QWidget()
+        actions_layout = QVBoxLayout(actions)
+        actions_layout.setContentsMargins(0, 0, 0, 0)
+        actions_layout.setSpacing(6)
+        self.selector = QComboBox(actions)
         self.selector.setAccessibleName("Memory card operation category")
         self.selector.setToolTip(
             "Selected-save actions, transfers, exports, imports and package tools. "
             "Save selection and search are kept when changing categories."
         )
-        layout.addWidget(self.selector)
-        self.operations = QStackedWidget(right)
+        actions_layout.addWidget(self.selector)
+        self.operations = QStackedWidget(actions)
         self.operations.setMinimumWidth(0)
-        self.operations.setMinimumHeight(136)
-        self.operations.setMaximumHeight(184)
+        self.operations.setMinimumHeight(80)
         self.pages = {}
         assigned = {
             title, sort_label, panel._search_edit, panel._sort_combo,
@@ -149,7 +163,12 @@ class MemoryCardWorkspaceLayout(QObject):
         if remaining:
             self._add_page("Notes / more", remaining)
         self.selector.currentIndexChanged.connect(self.operations.setCurrentIndex)
-        layout.addWidget(self.operations)
+        actions_layout.addWidget(self.operations, 1)
+        self.content_splitter.addWidget(actions)
+        self.content_splitter.setStretchFactor(0, 1)
+        self.content_splitter.setStretchFactor(1, 0)
+        self.content_splitter.setSizes([320, 190])
+        layout.addWidget(self.content_splitter, 1)
 
         info_frame = panel._splitter.widget(0)
         info_layout = info_frame.layout()
@@ -160,8 +179,25 @@ class MemoryCardWorkspaceLayout(QObject):
         details = QWidget()
         details_layout = QVBoxLayout(details)
         details_layout.setContentsMargins(0, 0, 0, 0)
+        self.capacity_summary = QLabel()
+        self.capacity_summary.setWordWrap(True)
+        self.capacity_summary.setAccessibleName("Memory card capacity summary")
+        self.usage_bar = QProgressBar()
+        self.usage_bar.setRange(0, 1000)
+        self.usage_bar.setTextVisible(False)
+        self.usage_bar.setAccessibleName("Filesystem allocation used")
+        self.panel = panel
+        self.info_label = panel._info_lbl
         for widget in info_widgets:
             if not isinstance(widget, QPushButton):
+                if widget is self.info_label:
+                    details_layout.addWidget(self.capacity_summary)
+                    details_layout.addWidget(self.usage_bar)
+                    # Inherit the active theme's foreground instead of the
+                    # panel's low-contrast fixed purple.
+                    widget.setStyleSheet("font-size: 12px;")
+                elif widget is info_widgets[0] and isinstance(widget, QLabel):
+                    widget.setStyleSheet("font-weight: bold;")
                 details_layout.addWidget(widget)
         details_layout.addStretch()
         self.details_scroll = _scroll(details)
@@ -169,6 +205,66 @@ class MemoryCardWorkspaceLayout(QObject):
         for widget in info_widgets:
             if isinstance(widget, QPushButton):
                 info_layout.addWidget(widget)
+        self._last_info = None
+        self.info_label.installEventFilter(self)
+        details.installEventFilter(self)
+        panel._saves_list.model().modelReset.connect(
+            self._sync_capacity, Qt.ConnectionType.QueuedConnection
+        )
+        self._sync_capacity()
+
+    def eventFilter(self, watched, event):
+        if ((watched is self.info_label and event.type() in (QEvent.Type.Paint, QEvent.Type.Show))
+                or event.type() == QEvent.Type.LayoutRequest):
+            self._sync_capacity()
+        return super().eventFilter(watched, event)
+
+    def _sync_capacity(self):
+        text = self.info_label.text()
+        state = (text, self.panel._card_valid, self.panel._folder_card)
+        if state == self._last_info:
+            return
+        self._last_info = state
+        number = r"(\d{1,3}(?:,\d{3}){0,6}|\d{1,20})"
+        allocation = re.search(
+            rf"^Card geometry: {number} bytes data capacity\n"
+            rf"Filesystem allocation: {number} used / {number} bytes · {number} free\n"
+            rf"ECC pages checked: {number}\Z",
+            text, re.MULTILINE,
+        ) if self.panel._card_valid and not self.panel._folder_card else None
+        folder = re.search(
+            rf"^Declared virtual capacity: {number} bytes\n"
+            rf"Stored save files: {number} bytes\n"
+            r"Only browsing, local labels and complete save-folder exports are supported\.",
+            text, re.MULTILINE,
+        ) if self.panel._card_valid and self.panel._folder_card else None
+        self.usage_bar.hide()
+        self.usage_bar.setAccessibleDescription("")
+        if allocation:
+            capacity = int(allocation.group(1).replace(",", ""))
+            used, total, free = (
+                int(value.replace(",", "")) for value in allocation.groups()[1:4]
+            )
+            if total > 0 and used + free == total:
+                self.capacity_summary.setText(
+                    f"Data capacity: {capacity:,} bytes\n"
+                    f"Filesystem: {used:,} used · {free:,} free\n"
+                    f"Allocatable: {total:,} bytes"
+                )
+                self.usage_bar.setValue(round(1000 * used / total))
+                self.usage_bar.setAccessibleDescription(
+                    f"{used:,} of {total:,} allocatable bytes used; {free:,} bytes free"
+                )
+                self.usage_bar.show()
+                return
+        if folder:
+            capacity = int(folder.group(1).replace(",", ""))
+            self.capacity_summary.setText(
+                f"Declared virtual capacity: {capacity:,} bytes\n"
+                "Filesystem usage unavailable"
+            )
+        else:
+            self.capacity_summary.setText("Capacity and usage unavailable")
 
     def _add_page(self, label, widgets):
         page = QWidget()
@@ -213,6 +309,9 @@ def install_memcard_workspace_layout(panel):
     if (not original_widgets or not isinstance(original_widgets[0], QLabel)
             or any(getattr(panel, name) not in original_widgets for name in names)):
         raise ValueError("Unsupported memory card workspace controls")
+    if (getattr(panel, "_info_lbl", None) not in _widgets(splitter.widget(0).layout())
+            or not hasattr(panel, "_card_valid") or not hasattr(panel, "_folder_card")):
+        raise ValueError("Unsupported memory card details")
     installed = MemoryCardWorkspaceLayout(panel, right, original_widgets)
     panel._memcard_workspace_layout = installed
     return installed

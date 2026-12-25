@@ -20,8 +20,24 @@ https://github.com/PCSX2/pcsx2/blob/a06903e805d0e83612fc38d035aeb565ff3cd3e3/pcs
 https://github.com/PCSX2/pcsx2/blob/a06903e805d0e83612fc38d035aeb565ff3cd3e3/pcsx2/SIO/Memcard/MemoryCardFolder.cpp#L1935-L2070
 https://github.com/PCSX2/pcsx2/blob/a06903e805d0e83612fc38d035aeb565ff3cd3e3/pcsx2/SIO/Memcard/MemoryCardFolder.h#L67-L128
 
-This milestone only performs logical save deletion and exact restoration. It
-does not rewrite guest metadata or `_pcsx2_index`. The original save tree is
+This milestone only performs logical save deletion and exact restoration.
+The root index is edited without reserializing unrelated bytes. Supported
+indexes are ASCII block mappings with unquoted keys matching
+``[A-Za-z_$][A-Za-z0-9_.$+-]*``, two-space-indented fields with decimal
+integer values, blank lines, and comments. Mapping headers have no inline
+values; fields require whitespace after the colon. Tabs, other indentation,
+and all other YAML,
+including quoted keys, flow collections, aliases and duplicate keys, is
+refused before the save moves. An absent index is left absent. Index updates
+use Linux no-replace renames; the index can be briefly absent between renames.
+Interrupted restores can be resumed when the index matches a recorded state
+and the retained or restored save verifies. If interrupted while the index is
+absent between its two renames, automatic recovery refuses: absence cannot be
+distinguished safely from an external removal. Preserve the recovery directory
+and inspect the displaced index manually. An older ``deleted`` journal with
+an already-restored index is also ambiguous and requires manual inspection;
+only the durable ``restoring`` transition authorizes resuming that state.
+The original save tree is
 atomically moved into a fresh sibling recovery directory, retained there, and
 verified by a stable tree digest; an additional validated
 ``ps2mm-extracted-save`` export is made as a portable backup. Close PCSX2 and
@@ -36,6 +52,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import stat
 
@@ -50,6 +67,9 @@ _SUPERBLOCK = "_pcsx2_superblock"
 _JOURNAL = "journal.json"
 _SAVE_ARCHIVE = "save"
 _EXPORTED_BACKUP = "shared-save"
+_INDEX = "_pcsx2_index"
+_INDEX_BACKUP = "root-index.backup"
+_MAX_INDEX_SIZE = 8 * 1024 * 1024
 _MAX_JOURNAL_SIZE = 64 * 1024
 _MAX_TREE_ENTRIES = 20_000
 _MAX_SAVE_BYTES = 64 * 1024 * 1024
@@ -332,6 +352,128 @@ def _sync_directory(descriptor: int) -> None:
     os.fsync(descriptor)
 
 
+def _read_index(path: Path) -> bytes | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or _is_reparse_point(info) or info.st_size > _MAX_INDEX_SIZE:
+        raise FolderMemoryCardWriteError("Root index is linked, invalid, or too large.")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        raw = stream.read(_MAX_INDEX_SIZE + 1)
+        final = os.fstat(stream.fileno())
+    named = path.lstat()
+    if (
+        _identity(opened) != _identity(info)
+        or _identity(named) != _identity(info)
+        or opened.st_size != info.st_size
+        or final.st_size != info.st_size
+        or final.st_mtime_ns != info.st_mtime_ns
+        or final.st_ctime_ns != info.st_ctime_ns
+        or len(raw) != info.st_size
+    ):
+        raise FolderMemoryCardWriteError("Root index changed while reading.")
+    return raw
+
+
+def _index_without_entry(raw: bytes, selected: str) -> bytes:
+    """Accept only a small, unambiguous subset of the upstream YAML format."""
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise FolderMemoryCardWriteError("Unsupported root index YAML: non-ASCII text.") from exc
+    if any((ord(c) < 32 and c not in "\r\n") or ord(c) == 127 for c in text):
+        raise FolderMemoryCardWriteError("Unsupported root index YAML: control character.")
+    header = re.compile(r"([A-Za-z_$][A-Za-z0-9_.$+-]*):(?:[ ]+(?:#.*)?|)$")
+    field = re.compile(r"  ([A-Za-z_$][A-Za-z0-9_.$+-]*):[ ]+[-+]?[0-9]+(?:[ ]+(?:#.*)?|)$")
+    seen = set()
+    fields = set()
+    active = None
+    kept = []
+    for line in text.splitlines(keepends=True):
+        body = line.removesuffix("\n").removesuffix("\r")
+        if "\r" in body or any(ord(c) < 32 and c != "\t" for c in body):
+            raise FolderMemoryCardWriteError("Unsupported root index YAML.")
+        if not body.strip() or body.lstrip(" ").startswith("#"):
+            kept.append(line)
+            continue
+        match = header.fullmatch(body)
+        if match:
+            active = match.group(1)
+            if active in seen:
+                raise FolderMemoryCardWriteError("Duplicate root index key.")
+            seen.add(active)
+            fields = set()
+            if active != selected:
+                kept.append(line)
+            continue
+        match = field.fullmatch(body)
+        if match and active is not None:
+            key = match.group(1)
+            if key in fields:
+                raise FolderMemoryCardWriteError("Duplicate root index field.")
+            fields.add(key)
+            if active != selected:
+                kept.append(line)
+            continue
+        raise FolderMemoryCardWriteError("Unsupported or malformed root index YAML.")
+    return "".join(kept).encode("ascii")
+
+
+def _index_hash(raw: bytes | None) -> str | None:
+    return None if raw is None else hashlib.sha256(raw).hexdigest()
+
+
+def _write_index_file(directory_fd: int, name: str, raw: bytes, mode: int = 0o600) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(name, flags, mode, dir_fd=directory_fd), "wb") as stream:
+        os.fchmod(stream.fileno(), mode)
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    _sync_directory(directory_fd)
+
+
+def _replace_index(root: Path, card_fd: int, recovery: Path, recovery_fd: int,
+                   expected: bytes, replacement: bytes) -> None:
+    """Replace via no-overwrite moves, retaining any displaced file on failure."""
+    if _read_index(root / _INDEX) != expected:
+        raise FolderMemoryCardWriteError("Root index changed externally; no index update was made.")
+    token = secrets.token_hex(12)
+    staged = f"index-staged-{token}"
+    displaced = f"index-displaced-{token}"
+    mode = stat.S_IMODE((root / _INDEX).lstat().st_mode)
+    _write_index_file(recovery_fd, staged, replacement, mode)
+    if _read_index(recovery / staged) != replacement:
+        raise FolderMemoryCardWriteError("Staged root index failed verification.")
+    moved = False
+    try:
+        _rename_noreplace(card_fd, _INDEX, recovery_fd, displaced)
+        moved = True
+        _sync_directory(card_fd)
+        _sync_directory(recovery_fd)
+        if _read_index(recovery / displaced) != expected:
+            raise FolderMemoryCardWriteError("Root index changed externally during update.")
+        _rename_noreplace(recovery_fd, staged, card_fd, _INDEX)
+        _sync_directory(card_fd)
+        _sync_directory(recovery_fd)
+        if _read_index(root / _INDEX) != replacement:
+            raise FolderMemoryCardWriteError("Installed root index failed verification.")
+        os.unlink(displaced, dir_fd=recovery_fd)
+        _sync_directory(recovery_fd)
+    except BaseException:
+        if moved:
+            try:
+                _rename_noreplace(recovery_fd, displaced, card_fd, _INDEX)
+                _sync_directory(card_fd)
+                _sync_directory(recovery_fd)
+            except OSError:
+                pass
+        raise
+
+
 def _write_journal(directory_fd: int, journal: dict) -> None:
     raw = json.dumps(journal, sort_keys=True, separators=(",", ":")).encode("utf-8")
     if len(raw) > _MAX_JOURNAL_SIZE:
@@ -388,12 +530,19 @@ def delete_folder_save(
 
     Pass an identity from :func:`folder_save_identity` obtained after the user
     reviews the exact save. PCSX2 and other writers must be closed. The original
-    raw tree is retained; no index or metadata file is rewritten.
+    raw tree and a verified root-index backup are retained.
     """
     current = _check_expected(card_path, save_name, expected_identity)
     _require_linux_rename_noreplace()
     root = Path(current.card_path)
     save_name_on_host = Path(current.source_relative_path).name
+    original_index = _read_index(root / _INDEX)
+    if _index_hash(original_index) != current.card_index_sha256:
+        raise FolderMemoryCardWriteError("Root index changed after confirmation.")
+    updated_index = (
+        _index_without_entry(original_index, save_name_on_host)
+        if original_index is not None else None
+    )
     inspection = inspect_folder_memory_card(root)
     save = _select_save(inspection, save_name)
     parent = root.parent
@@ -432,7 +581,7 @@ def delete_folder_save(
 
         journal = {
             "format": "ps2mm-folder-save-recovery",
-            "version": 1,
+            "version": 2,
             "operation": "delete",
             "status": "prepared",
             "card_path": str(root),
@@ -440,6 +589,7 @@ def delete_folder_save(
             "card_inode": current.card_inode,
             "superblock_sha256": current.superblock_sha256,
             "card_index_sha256": current.card_index_sha256,
+            "post_index_sha256": _index_hash(updated_index),
             "save_name": current.save_name,
             "source_relative_path": current.source_relative_path,
             "save_device": current.save_device,
@@ -447,6 +597,10 @@ def delete_folder_save(
             "tree_sha256": current.tree_sha256,
             "operation_directory": operation_name,
         }
+        if original_index is not None:
+            _write_index_file(operation_fd, _INDEX_BACKUP, original_index)
+            if _read_index(operation_path / _INDEX_BACKUP) != original_index:
+                raise FolderMemoryCardWriteError("Root index backup failed verification.")
         _write_journal(operation_fd, journal)
         export_root = operation_path / _EXPORTED_BACKUP
         export_root.mkdir(mode=0o700)
@@ -473,6 +627,10 @@ def delete_folder_save(
             raise FolderMemoryCardWriteError(
                 f"Moved save is retained but did not verify; preserve recovery directory: {operation_path}"
             )
+        if original_index != updated_index:
+            _replace_index(root, card_fd, operation_path, operation_fd, original_index, updated_index)
+        elif _read_index(root / _INDEX) != original_index:
+            raise FolderMemoryCardWriteError("Root index changed before deletion completed.")
         journal["status"] = "deleted"
         _write_journal(operation_fd, journal)
         _sync_directory(parent_fd)
@@ -483,18 +641,28 @@ def delete_folder_save(
             journal_path=str(operation_path / _JOURNAL),
             backup_sha256=current.tree_sha256,
         )
-    except FolderMemoryCardWriteError as exc:
+    except (FolderMemoryCardWriteError, OSError, ValueError, TypeError) as exc:
+        if moved and operation_fd is not None and card_fd is not None:
+            try:
+                index_now = _read_index(root / _INDEX)
+                if original_index != updated_index and index_now == updated_index:
+                    _replace_index(root, card_fd, operation_path, operation_fd, updated_index, original_index)
+                _rename_noreplace(operation_fd, _SAVE_ARCHIVE, card_fd, save_name_on_host)
+                _sync_directory(card_fd)
+                _sync_directory(operation_fd)
+                moved = False
+            except (OSError, FolderMemoryCardWriteError):
+                pass
         if operation_created and operation_path:
             state = (
                 f" Retained recovery data and journal: {operation_path}."
                 if moved else
-                f" Original save was not moved; inspect retained preparation at {operation_path}."
+                f" Original save is in place; inspect retained preparation at {operation_path}."
             )
             raise FolderMemoryCardWriteError(f"{exc}{state}") from exc
-        raise
-    except (OSError, ValueError, TypeError) as exc:
-        suffix = f" Retained recovery workspace: {operation_path}." if operation_created else ""
-        raise FolderMemoryCardWriteError(f"Folder-card save deletion failed: {exc}.{suffix}") from exc
+        if isinstance(exc, FolderMemoryCardWriteError):
+            raise
+        raise FolderMemoryCardWriteError(f"Folder-card save deletion failed: {exc}") from exc
     finally:
         for descriptor in (operation_fd, card_fd, parent_fd):
             if descriptor is not None:
@@ -528,7 +696,7 @@ def _load_journal(recovery_directory: Path) -> dict:
 
     try:
         journal = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_keys)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, ValueError) as exc:
         raise FolderMemoryCardWriteError("Recovery journal is malformed.") from exc
     required = {
         "format", "version", "operation", "status", "card_path", "card_device",
@@ -538,11 +706,11 @@ def _load_journal(recovery_directory: Path) -> dict:
     }
     if (
         not isinstance(journal, dict)
-        or set(journal) != required
+        or set(journal) != (required | ({"post_index_sha256"} if journal.get("version") == 2 else set()))
         or journal["format"] != "ps2mm-folder-save-recovery"
-        or journal["version"] != 1
+        or journal["version"] not in {1, 2}
         or journal["operation"] != "delete"
-        or journal["status"] not in {"prepared", "deleted", "restored"}
+        or journal["status"] not in {"prepared", "deleted", "restoring", "restored"}
         or not isinstance(journal["card_path"], str)
         or not Path(journal["card_path"]).is_absolute()
         or not isinstance(journal["source_relative_path"], str)
@@ -560,6 +728,14 @@ def _load_journal(recovery_directory: Path) -> dict:
         )
     ):
         raise FolderMemoryCardWriteError("Recovery journal fields are invalid.")
+    if journal["version"] == 2:
+        post_hash = journal["post_index_sha256"]
+        if post_hash is not None and (
+            not isinstance(post_hash, str)
+            or len(post_hash) != 64
+            or any(c not in "0123456789abcdef" for c in post_hash)
+        ):
+            raise FolderMemoryCardWriteError("Recovery journal fields are invalid.")
     root = Path(journal["card_path"])
     if root.resolve(strict=True) != root:
         raise FolderMemoryCardWriteError("Recorded card path is not canonical.")
@@ -578,12 +754,10 @@ def _load_journal(recovery_directory: Path) -> dict:
 
 
 def restore_folder_save(recovery_directory) -> str:
-    """Restore a retained save only to its original card and absent host path."""
+    """Resume restoration only when recorded index and save identities still match."""
     _require_linux_rename_noreplace()
     recovery = Path(recovery_directory).expanduser().absolute()
     journal = _load_journal(recovery)
-    if journal["status"] == "restored":
-        raise FolderMemoryCardWriteError("This recovery operation was already restored.")
     root = Path(journal["card_path"])
     card_info = _plain_directory(root)
     if (
@@ -592,18 +766,61 @@ def restore_folder_save(recovery_directory) -> str:
         != journal["superblock_sha256"]
     ):
         raise FolderMemoryCardWriteError("Original card identity changed; restore was refused.")
-    if any(save.name == journal["save_name"] for save in inspect_folder_memory_card(root).saves):
+    source_name = journal["source_relative_path"]
+    archived = recovery / _SAVE_ARCHIVE
+    restored = root / source_name
+
+    def exists(path):
+        try:
+            path.lstat()
+            return True
+        except FileNotFoundError:
+            return False
+
+    def verify_save(path):
+        info = _plain_directory(path)
+        if (
+            _identity(info) != (journal["save_device"], journal["save_inode"])
+            or _tree_digest(path) != journal["tree_sha256"]
+        ):
+            raise FolderMemoryCardWriteError("Save failed verification; restore was refused.")
+
+    archive_exists = exists(archived)
+    source_exists = exists(restored)
+    if source_exists and (archive_exists or journal["status"] not in {"restoring", "restored"}):
+        raise FolderMemoryCardWriteError(
+            "Original save path is occupied; recovery will not overwrite it."
+        )
+    if not archive_exists and not source_exists:
+        raise FolderMemoryCardWriteError("Retained save is missing; restore was refused.")
+    if journal["status"] == "restored" and archive_exists:
+        raise FolderMemoryCardWriteError("Restored save state is inconsistent; restore was refused.")
+    verify_save(archived if archive_exists else restored)
+    if any(
+        save.name == journal["save_name"]
+        and (not source_exists or save.source_relative_path != source_name)
+        for save in inspect_folder_memory_card(root).saves
+    ):
         raise FolderMemoryCardWriteError(
             "A save with this logical directory ID already exists; restore was refused."
         )
-    archived = recovery / _SAVE_ARCHIVE
-    archived_info = _plain_directory(archived)
-    if (
-        _identity(archived_info) != (journal["save_device"], journal["save_inode"])
-        or _tree_digest(archived) != journal["tree_sha256"]
-    ):
-        raise FolderMemoryCardWriteError("Retained save failed verification; restore was refused.")
-    source_name = journal["source_relative_path"]
+    original_index = updated_index = None
+    if journal["version"] == 2:
+        if journal["card_index_sha256"] is not None:
+            original_index = _read_index(recovery / _INDEX_BACKUP)
+            if _index_hash(original_index) != journal["card_index_sha256"]:
+                raise FolderMemoryCardWriteError("Root index backup failed verification.")
+            updated_index = _index_without_entry(original_index, journal["source_relative_path"])
+        if _index_hash(updated_index) != journal["post_index_sha256"]:
+            raise FolderMemoryCardWriteError("Recovery journal index state failed verification.")
+        index_now = _read_index(root / _INDEX)
+        allowed = [updated_index]
+        if journal["status"] in {"prepared", "restoring"} and archive_exists:
+            allowed.append(original_index)
+        if not archive_exists:
+            allowed = [original_index]
+        if index_now not in allowed:
+            raise FolderMemoryCardWriteError("Root index changed externally; restore was refused.")
     parent_fd = card_fd = recovery_fd = None
     try:
         parent_fd, _parent_info = _open_directory(root.parent)
@@ -611,30 +828,46 @@ def restore_folder_save(recovery_directory) -> str:
         recovery_fd, _recovery_info = _open_directory(recovery)
         if _identity(opened_card) != _identity(card_info):
             raise FolderMemoryCardWriteError("Original card changed while opening for restore.")
-        try:
-            os.stat(source_name, dir_fd=card_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        else:
+        if exists(archived) != archive_exists or exists(restored) != source_exists:
             raise FolderMemoryCardWriteError(
-                "Original save path is occupied; recovery will not overwrite it."
+                "Save location changed; recovery will not overwrite it."
             )
-        _rename_noreplace(recovery_fd, _SAVE_ARCHIVE, card_fd, source_name)
+        verify_save(archived if archive_exists else restored)
+        if journal["version"] == 2:
+            index_now = _read_index(root / _INDEX)
+            allowed = [updated_index]
+            if journal["status"] in {"prepared", "restoring"} and archive_exists:
+                allowed.append(original_index)
+            if not archive_exists:
+                allowed = [original_index]
+            if index_now not in allowed:
+                raise FolderMemoryCardWriteError("Root index changed externally; restore was refused.")
+        if journal["status"] == "restored":
+            return str(restored)
+        if journal["status"] != "restoring":
+            journal["status"] = "restoring"
+            _write_journal(recovery_fd, journal)
+        if archive_exists:
+            if journal["version"] == 2 and index_now != original_index:
+                _replace_index(root, card_fd, recovery, recovery_fd, updated_index, original_index)
+            if journal["version"] == 2 and _read_index(root / _INDEX) != original_index:
+                raise FolderMemoryCardWriteError("Root index changed externally; restore was refused.")
+            _rename_noreplace(recovery_fd, _SAVE_ARCHIVE, card_fd, source_name)
         _sync_directory(recovery_fd)
         _sync_directory(card_fd)
-        restored = root / source_name
-        if _tree_digest(restored) != journal["tree_sha256"]:
-            raise FolderMemoryCardWriteError(
-                f"Restored save is retained at {restored} but failed verification."
-            )
+        verify_save(restored)
+        if journal["version"] == 2 and _read_index(root / _INDEX) != original_index:
+            raise FolderMemoryCardWriteError("Root index changed externally; restore was refused.")
         journal["status"] = "restored"
         _write_journal(recovery_fd, journal)
         _sync_directory(parent_fd)
         return str(restored)
-    except FolderMemoryCardWriteError:
-        raise
-    except OSError as exc:
-        raise FolderMemoryCardWriteError(f"Could not restore folder-card save: {exc}") from exc
+    except (FolderMemoryCardWriteError, OSError) as exc:
+        if isinstance(exc, FolderMemoryCardWriteError):
+            raise
+        raise FolderMemoryCardWriteError(
+            f"Could not restore folder-card save: {exc}; retain the recovery directory and retry."
+        ) from exc
     finally:
         for descriptor in (recovery_fd, card_fd, parent_fd):
             if descriptor is not None:

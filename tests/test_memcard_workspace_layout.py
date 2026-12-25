@@ -15,6 +15,7 @@ from mymc_py.builder import build_card
 
 from src.models.mod import AppConfig
 from src.ui.memcard_workspace_layout import install_memcard_workspace_layout
+from tests.test_memcard_folder_workspace_ui import _folder_card
 from tests.test_memcard_psu_ui import _load_real_memcard_panel
 
 
@@ -204,6 +205,74 @@ class MemoryCardWorkspaceLayoutTests(unittest.TestCase):
         self.assertEqual(self.panel._right_scroll.verticalScrollBar().maximum(), 0)
         self.assertTrue(self.panel._saves_empty_state.isVisible())
         self.assertFalse(self.panel._export_folder_btn.isEnabled())
+
+    def test_capacity_tracks_real_inspection_and_clears_on_card_change(self):
+        workspace = install_memcard_workspace_layout(self.panel)
+        self.show()
+        self.assertIn("unavailable", workspace.capacity_summary.text())
+        self.assertTrue(workspace.usage_bar.isHidden())
+        self.populate()
+        self.app.processEvents()
+        inspection = self.module.inspect_memory_card(self.panel._current_card)
+        summary = workspace.capacity_summary.text()
+        self.assertIn(f"{inspection.physical_capacity_bytes:,} bytes", summary)
+        self.assertIn(f"{inspection.allocatable_capacity_bytes:,} bytes", summary)
+        self.assertIn(f"{inspection.used_bytes:,} used", summary)
+        self.assertIn(f"{inspection.free_bytes:,} free", summary)
+        self.assertEqual(
+            workspace.usage_bar.value(),
+            round(1000 * inspection.used_bytes / inspection.allocatable_capacity_bytes),
+        )
+        self.assertTrue(workspace.usage_bar.isVisible())
+        self.panel._current_card = str(self.root / "missing.ps2")
+        self.panel._load_saves()
+        self.app.processEvents()
+        self.assertIn("unavailable", workspace.capacity_summary.text())
+        self.assertTrue(workspace.usage_bar.isHidden())
+
+    def test_folder_capacity_is_not_mistaken_for_filesystem_free_space(self):
+        workspace = install_memcard_workspace_layout(self.panel)
+        self.show()
+        folder = _folder_card(self.root)
+        self.panel._current_card = str(folder)
+        self.panel._load_saves()
+        self.app.processEvents()
+        inspection = self.module.inspect_folder_memory_card(folder)
+        self.assertIn(f"{inspection.physical_capacity_bytes:,} bytes",
+                      workspace.capacity_summary.text())
+        self.assertIn("usage unavailable", workspace.capacity_summary.text())
+        self.assertTrue(workspace.usage_bar.isHidden())
+
+    def test_bad_or_incomplete_measurements_are_not_displayed_as_usage(self):
+        self.populate()
+        workspace = install_memcard_workspace_layout(self.panel)
+        self.show()
+        self.panel._info_lbl.setText(
+            "File: broken.ps2\nCard geometry: 1,000 bytes data capacity\n"
+            "Filesystem allocation: 500 used / 900 bytes · 100 free\n"
+            "ECC pages checked: 1"
+        )
+        self.app.processEvents()
+        self.assertIn("unavailable", workspace.capacity_summary.text())
+        self.assertTrue(workspace.usage_bar.isHidden())
+
+    def test_workspace_panes_can_be_resized_and_details_inherit_theme(self):
+        self.populate()
+        workspace = install_memcard_workspace_layout(self.panel)
+        self.show(900, 640)
+        workspace.content_splitter.setSizes([200, 300])
+        self.app.processEvents()
+        first = workspace.content_splitter.sizes()
+        workspace.content_splitter.setSizes([350, 150])
+        self.app.processEvents()
+        second = workspace.content_splitter.sizes()
+        self.assertGreater(second[0], first[0])
+        self.assertLess(second[1], first[1])
+        self.panel._splitter.setSizes([350, 550])
+        self.app.processEvents()
+        self.assertGreater(self.panel._splitter.sizes()[0], 0)
+        self.assertGreater(self.panel._splitter.sizes()[1], 0)
+        self.assertNotIn("color:", self.panel._info_lbl.styleSheet())
 
     def test_incompatible_panel_fails_without_changing_layout(self):
         invalid = QWidget()
