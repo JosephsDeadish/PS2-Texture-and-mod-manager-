@@ -24,7 +24,7 @@ from typing import List, Optional
 from urllib.parse import unquote, urlparse
 
 from PyQt6.QtCore import QAbstractTableModel, QObject, Qt, QTimer, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QImage, QPixmap, QAction, QPalette
+from PyQt6.QtGui import QImage, QPixmap, QAction
 from PyQt6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -849,8 +849,7 @@ class CatalogueCard(QFrame):
         layout.addLayout(action_row)
 
     def _theme_text_color(self, dark_theme_color, light_theme_color):
-        palette = self.palette()
-        light = palette.color(QPalette.ColorRole.Window).lightness() > 160
+        light = self.palette().window().color().lightness() > 160
         return light_theme_color if light else dark_theme_color
 
     def set_compact(self, compact: bool) -> None:
@@ -2954,7 +2953,7 @@ class _CatalogueTableModel(QAbstractTableModel):
         entry = self._entries[index.row()]
         if role == Qt.ItemDataRole.UserRole:
             return entry
-        if role != Qt.ItemDataRole.DisplayRole:
+        if role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
             return None
         key = self._columns[index.column()]
         if key == "serial":
@@ -3114,6 +3113,7 @@ class _CatalogueTabContent(QWidget):
     def set_view_mode(self, mode):
         self._view_mode = "table" if mode == "table" else "gallery"
         self._view_stack.setCurrentIndex(1 if self._view_mode == "table" else 0)
+        self._apply_responsive_table_columns()
 
     def set_card_size(self, size):
         self._card_size = max(200, min(420, int(size)))
@@ -3123,7 +3123,24 @@ class _CatalogueTabContent(QWidget):
 
     def set_table_columns(self, columns):
         self._table_columns = list(columns)
-        self._table_model.set_columns(columns)
+        self._apply_responsive_table_columns()
+
+    def _apply_responsive_table_columns(self):
+        configured = list(self._table_columns)
+        width = self._table.viewport().width()
+        if width < 700:
+            priority = ("name", "game", "serial", "status")
+        elif width < 940:
+            priority = ("name", "game", "serial", "creator", "status")
+        else:
+            priority = configured
+        columns = [key for key in configured if key in priority]
+        self._table_model.set_columns(columns or configured[:4])
+        header = self._table.horizontalHeader()
+        header.setSectionResizeMode(
+            QHeaderView.ResizeMode.Stretch
+            if width < 700 else QHeaderView.ResizeMode.Interactive
+        )
 
     def set_status_provider(self, provider):
         self._table_model.set_status_provider(provider)
@@ -3365,7 +3382,11 @@ class _CatalogueTabContent(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        QTimer.singleShot(0, self._reflow_cards)
+        QTimer.singleShot(0, self._reflow_responsive_views)
+
+    def _reflow_responsive_views(self):
+        self._reflow_cards()
+        self._apply_responsive_table_columns()
 
     def _load_more(self):
         """Append the next page of catalogue cards."""

@@ -199,6 +199,9 @@ class DownloadInstallPolicyTests(unittest.TestCase):
                     "name": "Fixture archive",
                     "game_id": "SLUS-20062",
                     "mod_type": "cover_art",
+                    "version": "1.0",
+                    "catalogue_id": "fixture-source/cover_art/fixture-pack",
+                    "source_url": "https://example.test/fixture-pack",
                 }
                 url = f"http://127.0.0.1:{self.server.server_port}"
                 first = queue.add(
@@ -253,6 +256,11 @@ class DownloadInstallPolicyTests(unittest.TestCase):
                 mod = db.mods[0]
                 self.assertFalse(mod.enabled)
                 self.assertEqual(mod.download_queue_id, group_id)
+                self.assertEqual(
+                    mod.catalogue_id, "fixture-source/cover_art/fixture-pack",
+                )
+                self.assertEqual(mod.version, "1.0")
+                self.assertEqual(mod.source_url, "https://example.test/fixture-pack")
                 self.assertTrue((Path(mod.path) / "cover-one.png").exists())
                 self.assertTrue((Path(mod.path) / "cover-two.png").exists())
                 self.assertEqual(self.server.requests, 2)

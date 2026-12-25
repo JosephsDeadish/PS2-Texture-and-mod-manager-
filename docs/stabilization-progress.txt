@@ -2387,3 +2387,49 @@ Recovery Center work; PS2 Texture Database interoperability; intelligent
 texture conflict management; and final Windows acceptance. Earlier notes at
 6547f31 describe the state at that checkpoint and are superseded only for the
 two deliverables documented here.
+
+2026-12-25 Discover workspace and cross-workspace integration
+------------------------------------------------------------
+Discover now provides a responsive gallery and sortable table, persisted
+gallery/table selection, card sizing, configurable columns, favorites, and a
+collapsible details inspector. Catalogue rows/cards and the inspector display
+provided game titles, serials, creator, description, tags, category and
+version. Installed/download states use the stable source/type/catalogue ID,
+not name or game overlap; update availability requires comparable numeric
+versions. Clipped table values retain full-value tooltips, and compact layouts
+hide lower-priority columns without changing the saved column preference.
+
+Direct catalogue downloads flow through the existing persistent queue and
+installation preference. Queue metadata retains catalogue provenance and safe
+source attribution, enabling Discover to offer queue/installed-mod navigation.
+Installation provenance transfers to installed ModInfo records. Shared
+database notifications refresh Dashboard, Discover, Downloads, Game Library
+and Mod Manager after durable mutations; stable mod IDs are used for focused
+navigation. Existing exact-serial owned-game filtering and Game Library
+navigation remain in place.
+
+Focused validation used Linux x86_64 / Python 3.12.3, fixture catalogue data,
+real offscreen Qt controls, and a controlled local HTTP server. The Discover
+download button was clicked through Qt; the completed archive, persisted
+catalogue identity and Downloaded status were checked. Existing queue/install
+tests also exercised local HTTP multipart acquisition, installation disabled
+by default, provenance transfer, retry/duplicate guards, and manual grouping.
+Compact gallery/table and large gallery/table screenshots are
+`docs/discover-compact-gallery.png`, `docs/discover-compact-table.png`,
+`docs/discover-large-gallery.png`, and `docs/discover-large-table.png`.
+They were inspected at compact and large window sizes; compact views had no
+horizontal scrollbar.
+
+This is fixture/local-server verification, not live-source, Windows packaging
+or runtime, real-library/separate-process restart, or PCSX2-emulator
+verification. Provider-specific manual download actions remain on their
+existing review/source-page flows; multipart catalogue parts are only
+pre-grouped when reliable part metadata exists, otherwise the existing manual
+grouping controls remain authoritative. A single full production-source
+workflow across every workspace and a real library was not performed. Keep the
+remaining roadmap intact: Memory Cards & Saves; Settings and Recovery Center;
+PS2 Texture Database interoperability without duplicating its encyclopedia;
+metadata-aware texture identification and intelligent conflict management;
+final visual polish; live artwork/source checks; Windows and emulator
+acceptance; and release preparation. Earlier progress notes describe their
+own checkpoints and are not rewritten as evidence for this phase.

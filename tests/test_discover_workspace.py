@@ -1,15 +1,19 @@
 """Focused Qt coverage for Discover views and catalogue provenance."""
 
+import io
 import os
 import tempfile
+import threading
 import time
 import unittest
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QSignalSpy, QTest
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QPushButton
 
 from src.core.mod_manager import ModDatabase
 from src.models.mod import AppConfig, ModInfo, ModType
@@ -19,6 +23,7 @@ from src.ui.browse_panel import (
     _CatalogueTabContent,
     _catalogue_identity,
 )
+from src.ui.downloads_panel import DownloadsPanel
 
 
 _FIXTURES = [
@@ -69,6 +74,9 @@ class DiscoverWorkspaceTests(unittest.TestCase):
             table.sortByColumn(0, Qt.SortOrder.DescendingOrder)
             self.assertEqual(
                 model.data(model.index(0, 0), Qt.ItemDataRole.DisplayRole), "Beta Pack",
+            )
+            self.assertEqual(
+                model.data(model.index(0, 0), Qt.ItemDataRole.ToolTipRole), "Beta Pack",
             )
             table.selectRow(0)
             self.assertGreater(len(spy), 0)
@@ -148,6 +156,84 @@ class DiscoverWorkspaceTests(unittest.TestCase):
                 database.remove("stateful")
             self.assertEqual(notifications, ["changed", "changed", "changed"])
 
+    def test_catalogue_button_queues_local_archive_and_updates_status(self):
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, "w") as archive:
+            archive.writestr("SLUS-20287/readme.txt", "fixture")
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                body = self.server.payload
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.payload = payload.getvalue()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            entry = dict(_FIXTURES[0])
+            entry.update(
+                direct_download_url=f"http://127.0.0.1:{server.server_port}/pack.zip",
+                download_action="",
+            )
+
+            class Database:
+                def all(self):
+                    return []
+
+            config = AppConfig()
+            with patch("src.ui.browse_panel.save_config"), patch(
+                "src.ui.browse_panel.CATALOGUE", [entry],
+            ), patch("src.ui.browse_panel.ALL_SOURCES", ["Fixture Source"]), patch(
+                "src.ui.downloads_panel.save_config",
+            ), patch.object(
+                CatalogueCard, "_load_cover_with_fallback", return_value=False,
+            ), patch("src.core.config_manager.get_exe_dir", return_value=root), patch(
+                "src.core.download_history.record_event",
+            ):
+                downloads = DownloadsPanel(config, db=Database())
+                downloads.show()
+                self.assertTrue(self._wait(lambda: downloads._download_queue is not None))
+                browse = BrowsePanel(config)
+                browse.set_db(Database())
+                browse.set_download_queue(downloads._download_queue)
+                browse.catalogue_download_requested.connect(
+                    downloads.enqueue_catalogue_entry,
+                )
+                tab = browse._tab_contents[0]
+                card = next(card for card in tab._cards if card.entry["id"] == entry["id"])
+                button = next(
+                    button for button in card.findChildren(QPushButton)
+                    if "Download" in button.text()
+                )
+                QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+                self.assertTrue(self._wait(
+                    lambda: any(
+                        item["status"] == "completed"
+                        and item["install_metadata"].get("catalogue_id")
+                        == _catalogue_identity(entry)
+                        for item in downloads._download_queue.entries()
+                    ),
+                ))
+                queued = next(
+                    item for item in downloads._download_queue.entries()
+                    if item["install_metadata"].get("catalogue_id")
+                    == _catalogue_identity(entry)
+                )
+                self.assertEqual(Path(queued["destination"]).read_bytes(), server.payload)
+                self.assertEqual(browse._entry_state(entry)[0], "Downloaded")
+                browse.close()
+                downloads.close()
+
     def test_populated_catalogue_screenshots(self):
         output = os.environ.get("DISCOVER_SCREENSHOT_DIR")
         if not output:
@@ -170,7 +256,16 @@ class DiscoverWorkspaceTests(unittest.TestCase):
             panel.resize(800, 640)
             panel._view_mode_combo.setCurrentIndex(0)
             QTest.qWait(100)
+            self.assertEqual(
+                panel._tab_contents[0]._scroll.horizontalScrollBar().maximum(), 0,
+            )
             self.assertTrue(panel.grab().save(str(output_path / "discover-compact-gallery.png")))
+            panel._view_mode_combo.setCurrentIndex(1)
+            QTest.qWait(50)
+            self.assertEqual(
+                panel._tab_contents[0]._table.horizontalScrollBar().maximum(), 0,
+            )
+            self.assertTrue(panel.grab().save(str(output_path / "discover-compact-table.png")))
             panel.close()
 
 
