@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import struct
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -32,6 +33,7 @@ def _formatted_superblock():
     return bytes(raw)
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux backup backend tests")
 class FolderCardBackupTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(
@@ -386,6 +388,67 @@ class FolderCardBackupTests(unittest.TestCase):
         manifest.write_bytes(manifest.read_bytes() + b" ")
         with self.assertRaises(FolderCardBackupError):
             preview_folder_card_restore(result.bundle_path)
+
+
+@unittest.skipUnless(os.name == "nt", "Windows local-NTFS backup tests")
+class WindowsFolderCardBackupTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(
+            dir=Path(__file__).resolve().parent,
+            prefix=".folder-card-backup-windows-test-",
+        )
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.card = self.root / "Native.ps2"
+        self.card.mkdir()
+        (self.card / "_pcsx2_superblock").write_bytes(_formatted_superblock())
+        nested = self.card / "save" / "nested"
+        nested.mkdir(parents=True)
+        self.payload = bytes(range(251)) * 37
+        (nested / "DATA.BIN").write_bytes(self.payload)
+        (self.card / "opaque-native-file").write_bytes(b"native data")
+
+    def test_backup_restore_and_existing_destination_collision(self):
+        bundle = self.root / "backup.bundle"
+        backup = backup_folder_card(
+            self.card, bundle,
+            expected_snapshot=preview_folder_card_backup(self.card),
+        )
+        self.assertEqual(
+            (Path(backup.card_path) / "save" / "nested" / "DATA.BIN").read_bytes(),
+            self.payload,
+        )
+        restore_snapshot = preview_folder_card_restore(bundle)
+        destination = self.root / "restored.ps2"
+        restored = restore_folder_card_backup(
+            bundle, destination, expected_snapshot=restore_snapshot,
+        )
+        self.assertEqual(Path(restored.destination_path), destination)
+        self.assertEqual((destination / "save" / "nested" / "DATA.BIN").read_bytes(), self.payload)
+        self.assertEqual((destination / "opaque-native-file").read_bytes(), b"native data")
+        self.assertEqual(
+            (destination / "_pcsx2_superblock").read_bytes(), _formatted_superblock()
+        )
+
+        marker = destination / "keep"
+        marker.write_bytes(b"existing destination")
+        with self.assertRaises(FolderCardBackupError):
+            restore_folder_card_backup(
+                bundle, destination, expected_snapshot=restore_snapshot,
+            )
+        self.assertEqual(marker.read_bytes(), b"existing destination")
+
+    def test_backup_does_not_replace_existing_destination(self):
+        destination = self.root / "existing.bundle"
+        destination.mkdir()
+        marker = destination / "keep"
+        marker.write_bytes(b"existing destination")
+        snapshot = preview_folder_card_backup(self.card)
+        with self.assertRaises(FolderCardBackupError):
+            backup_folder_card(
+                self.card, destination, expected_snapshot=snapshot,
+            )
+        self.assertEqual(marker.read_bytes(), b"existing destination")
 
 
 if __name__ == "__main__":
