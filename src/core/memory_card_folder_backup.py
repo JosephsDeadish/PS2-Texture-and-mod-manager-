@@ -1321,21 +1321,26 @@ def _win_robocopy(
 def _win_stage(parent, destination_name):
     backend = _WindowsBackend()
     parent_handle = backend.open_directory(parent)
+    stage_handle = None
     try:
         parent_identity = backend.identity(parent_handle)
         name = f".{destination_name}.staging-{secrets.token_hex(12)}"
         stage_handle = backend.create_directory_exclusive(parent_handle, name)
         stage_identity = backend.identity(stage_handle)
-        stage_handle.close()
-        return backend, parent_handle, parent_identity, parent / name, stage_identity
+        return (
+            backend, parent_handle, parent_identity, parent / name,
+            stage_identity, stage_handle,
+        )
     except BaseException:
+        if stage_handle is not None:
+            stage_handle.close()
         parent_handle.close()
         raise
 
 
 def _win_publish(stage_path, final_path, backend, parent_handle,
                  parent_identity, stage_identity, *, cancel=None,
-                 on_published=None):
+                 on_published=None, source_handle=None):
     if backend.identity(parent_handle) != parent_identity:
         raise FolderCardBackupError("Destination parent changed before publication.")
     if _win_identity(final_path.parent) != (
@@ -1343,9 +1348,14 @@ def _win_publish(stage_path, final_path, backend, parent_handle,
     ):
         raise FolderCardBackupError("Destination parent path identity changed.")
     _cancelled(cancel)
-    backend.move_noreplace(
-        stage_path, parent_handle, final_path.name, stage_identity
-    )
+    if source_handle is None:
+        backend.move_noreplace(
+            stage_path, parent_handle, final_path.name, stage_identity
+        )
+    else:
+        backend.move_handle_noreplace(
+            source_handle, parent_handle, final_path.name, stage_identity
+        )
     if on_published is not None:
         on_published()
     if not backend.flush_directory(parent_handle):
@@ -1371,14 +1381,13 @@ def _win_backup_folder_card(source, destination, *, expected_snapshot, progress,
     ) != snapshot):
         raise FolderCardBackupError("Folder card changed before staging began.")
 
-    backend, parent_handle, parent_identity, stage_path, stage_identity = _win_stage(
-        parent_path, final_path.name
-    )
+    (
+        backend, parent_handle, parent_identity, stage_path,
+        stage_identity, stage_handle,
+    ) = _win_stage(parent_path, final_path.name)
     published = False
-    stage_handle = None
     card_handle = None
     try:
-        stage_handle = backend.open_directory(stage_path)
         if backend.identity(stage_handle) != stage_identity:
             raise FolderCardBackupError("Backup staging identity changed before copy.")
         card_handle = backend.create_directory_exclusive(stage_handle, _CARD_NAME)
@@ -1427,12 +1436,10 @@ def _win_backup_folder_card(source, destination, *, expected_snapshot, progress,
 
         card_handle.close()
         card_handle = None
-        stage_handle.close()
-        stage_handle = None
         _win_publish(
             stage_path, final_path, backend, parent_handle,
             parent_identity, stage_identity, cancel=cancel,
-            on_published=mark_published,
+            on_published=mark_published, source_handle=stage_handle,
         )
         verified = _win_preview_restore(final_path, cancel=cancel)
         if verified.manifest_sha256 != snapshot.manifest_sha256:
@@ -1462,8 +1469,7 @@ def _win_backup_folder_card(source, destination, *, expected_snapshot, progress,
     finally:
         if card_handle is not None:
             card_handle.close()
-        if stage_handle is not None:
-            stage_handle.close()
+        stage_handle.close()
         parent_handle.close()
 
 
@@ -1485,13 +1491,12 @@ def _win_restore_folder_card(backup, destination, *, expected_snapshot, progress
         manifest_path=bundle_path / _MANIFEST_NAME,
     ) != snapshot:
         raise FolderCardBackupError("Backup payload changed while restore staging began.")
-    backend, parent_handle, parent_identity, stage_path, stage_identity = _win_stage(
-        parent_path, final_path.name
-    )
+    (
+        backend, parent_handle, parent_identity, stage_path,
+        stage_identity, stage_handle,
+    ) = _win_stage(parent_path, final_path.name)
     published = False
-    stage_handle = None
     try:
-        stage_handle = backend.open_directory(stage_path)
         if backend.identity(stage_handle) != stage_identity:
             raise FolderCardBackupError("Restore staging identity changed before copy.")
         _win_robocopy(
@@ -1519,12 +1524,10 @@ def _win_restore_folder_card(backup, destination, *, expected_snapshot, progress
             stage_path = final_path
             published = True
 
-        stage_handle.close()
-        stage_handle = None
         _win_publish(
             stage_path, final_path, backend, parent_handle,
             parent_identity, stage_identity, cancel=cancel,
-            on_published=mark_published,
+            on_published=mark_published, source_handle=stage_handle,
         )
         final_records, final_bytes = _win_walk(final_path, cancel=cancel)
         if (_win_manifest(final_records)[0] != expected_manifest
@@ -1551,8 +1554,7 @@ def _win_restore_folder_card(backup, destination, *, expected_snapshot, progress
         )
         raise FolderCardBackupError(f"Folder-card restore failed: {exc}. {location}") from exc
     finally:
-        if stage_handle is not None:
-            stage_handle.close()
+        stage_handle.close()
         parent_handle.close()
 
 

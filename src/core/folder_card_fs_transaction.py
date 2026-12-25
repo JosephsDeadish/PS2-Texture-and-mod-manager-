@@ -316,7 +316,7 @@ class _WindowsBackend:
         _validate_name(name)
         handle = _windows.create_relative(
             directory.value, name,
-            _windows.FILE_LIST_DIRECTORY | _windows.FILE_READ_ATTRIBUTES
+            _windows.DELETE | _windows.FILE_LIST_DIRECTORY | _windows.FILE_READ_ATTRIBUTES
             | _windows.FILE_ADD_FILE | _windows.FILE_ADD_SUBDIRECTORY,
             _windows.FILE_SHARE_READ | _windows.FILE_SHARE_WRITE,
             _windows.FILE_CREATE,
@@ -396,6 +396,23 @@ class _WindowsBackend:
             return identity
         finally:
             _windows.kernel32.CloseHandle(handle)
+
+    @staticmethod
+    def move_handle_noreplace(source_handle, destination_directory,
+                              destination_name, expected_identity):
+        _validate_name(destination_name)
+        handle = source_handle.value
+        identity, attributes = _windows.identity(handle)
+        if attributes & _windows.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise FolderCardTransactionError("Refusing to move a reparse point.")
+        if identity != expected_identity:
+            raise FolderCardTransactionError("Source identity changed before move.")
+        _windows.rename_handle_noreplace(
+            handle, destination_directory.value, destination_name
+        )
+        if _windows.identity(handle)[0] != expected_identity:
+            raise FolderCardTransactionError("Moved directory identity changed unexpectedly.")
+        return identity
 
     @staticmethod
     def flush_directory(directory):

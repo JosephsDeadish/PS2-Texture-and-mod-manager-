@@ -3886,3 +3886,26 @@ directory-copy flag; directory timestamps/attributes now use `/DCOPY:DAT`,
 while `/COPY:DATS` continues to request file security descriptors. The retry
 stopped before the Windows backup and real-Qt backup/restore tests, so those
 results are still pending.
+
+Hosted restore finding and focused correction
+---------------------------------------------
+
+Focused run 51829420684 passed the Windows backup-copy and collision tests, but
+three restore cases reached final verification and failed: restore published
+the staging wrapper, which contained a nested `card` directory, rather than
+publishing the card tree at the requested destination. The resulting manifest
+mismatch was correctly treated as uncertain and preserved for review.
+
+Restore now copies into the exclusive staging directory itself, verifies that
+tree, and publishes it through the already-open handle-based no-replace
+transaction. Keeping the handle acquired before Robocopy applies the restored
+root DACL preserves the ability to rename even when that DACL is restrictive;
+destination collision protection and the final tree verification remain in
+place. Backup publication uses the same pinned-handle move.
+
+Local focused backup/backend and real offscreen Qt validation passed 29 tests
+with five expected platform skips, and the changed modules compile. This does
+not validate the Windows-only code path. Hosted Windows backend, NTFS metadata/
+ADS checks, actual Qt workspace interactions and destination collision checks
+must pass before Windows support is considered validated. Remaining application
+roadmap items above are unchanged.
