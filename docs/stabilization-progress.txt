@@ -3151,3 +3151,61 @@ mandatory, including PS1 support, MAX export, PSV/PWS, comprehensive
 conversion, resizing/merging, archives, PCSX2 assignments and runtime
 acceptance, Game Library integration, Settings and Recovery Center, texture
 database and conflict/LOD work, final polish and Windows packaging.
+
+Folder index safety and workspace layout checkpoint
+---------------------------------------------------
+
+Implementation commit: f20639b37daa89ef221fe1de1d51bbe52e412045. The session
+started from clean commit 25c10111318cd3770cf3270bf04c838996d13986, which
+matched the branch's remote-tracking ref.
+
+PCSX2 folder-card write status remains experimental and Linux-only. The
+existing logical single-save deletion now removes the save directory's key
+from the root `_pcsx2_index` for a deliberately narrow, byte-preserved subset
+of block-style YAML. Unsupported YAML, linked or changed index files, and
+external modifications fail closed. A verified raw save tree, extracted-save
+backup, index backup and durable journal are retained. Restoration verifies
+card/save identity, restores the index and save, and can resume an interrupted
+restore after its durable `restoring` transition. Crashes while the index is
+briefly absent during its two-rename replacement, and older ambiguous
+`deleted` journals whose index has already been restored, require manual
+inspection; preserve the recovery directory and do not treat these states as
+automatically recovered.
+
+This is not general writable PCSX2 folder-card support. Creation/configuration,
+save import, copy, move, whole-card backup/restore and image/folder
+conversion/transfers are not implemented. The backend does not write
+`_pcsx2_meta_directory` or per-file `_pcsx2_meta` records. PCSX2 or other
+writers must be closed. Windows write support is not established: the
+no-replace rename and directory-durability operations used here have not been
+ported and verified there. Folder-card writes are not exposed as
+production-ready workspace actions.
+
+The Memory Cards workspace now has a vertically resizable browser/action
+splitter, an image-card capacity/used/free summary with a visual allocation
+bar, and a declared virtual-capacity summary for folder cards (actual folder
+usage is unavailable). Selected-card details use theme-inherited foreground
+styling. The focused Qt agent run reports 11 passing tests and populated
+full-window checks at 1280x900 and 1920x1080. These checks do not constitute a
+new screenshot review or proof that every operation works through the GUI.
+No new screenshot artifact was captured in this checkpoint; the historical
+screenshots above predate these layout changes and are not evidence of the
+current appearance.
+
+The folder-write agent reports 18 focused tests passing, including its
+index-update and interrupted-restore coverage. No full regression suite was
+run in this checkpoint. There was no independent PCSX2 implementation or
+emulator runtime validation, and no Windows runtime validation. Accordingly,
+independent interoperability and release readiness are unverified; no
+universal folder-card write compatibility is claimed. The previous recorded
+full regression baseline remains 5,061 tests, 6 skipped, with no failures.
+
+All prior roadmap items remain outstanding, including writable folder-card
+operations beyond guarded deletion/restoration, Windows support, PS1 cards
+and save formats, MAX export, PSV/PWS, additional verified formats,
+comprehensive conversion, resizing and merging, archives, PCSX2 assignments,
+Game Library integration, Settings and Recovery Center, PS2 Texture Database
+interoperability, metadata-aware texture conflicts, large-scale conflict
+grouping and bulk preferences, automatic LOD relationships, final UI/UX
+polish, screenshots of the current full-window design, and Windows/PCSX2
+runtime acceptance.
