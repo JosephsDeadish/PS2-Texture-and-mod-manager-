@@ -2487,3 +2487,79 @@ reader verification, Windows, and PCSX2 runtime checks remain outstanding.
 The broader game-centric workspace, validated filesystem/save parsing and
 transactional individual-save operations remain unimplemented and must not be
 treated as completed acceptance criteria.
+
+Memory Cards & Saves filesystem checkpoint (2026-12-25)
+------------------------------------------------------
+
+Qt environment restoration: installed the same headless Linux runtime
+libraries listed in `.github/workflows/ci.yml` (`libegl1`, `libxkbcommon-x11-0`,
+and the listed XCB helpers), then installed project requirements. A minimal
+PyQt6 6.12.2 application ran with `QT_QPA_PLATFORM=offscreen`. Recovery Center
+passed 16 focused tests; `test_rar_fixtures` followed by Recovery Center passed
+18; `test_restore_preview` followed by Recovery Center passed 64. The earlier
+segmentation fault did not reproduce in these focused runs and is not
+considered fixed. No full discovery run was performed; keep the shared-process
+crash as an explicit release blocker.
+
+Selected backend: a commit-pinned `mymc-py` 1.0.0 source archive at
+`0b9380399447f722e93461b440cbc480699ea05c`, based on Ross Ridge's public
+domain mymc filesystem/ECC work. The Python 3 port is MIT-licensed; its
+`NOTICE` attributes the upstream public-domain implementation. The pinned
+project is pure Python with no runtime dependencies and Python 3.8+ support,
+which is suitable for offline Windows packaging after the existing PyInstaller
+bundle includes its modules and third-party notice. The immutable archive
+installed successfully via `requirements.txt`; version 1.0.0 had no advisory
+database findings. It is an early beta with no published PyPI package/release
+and limited upstream history, so this is a provisional inspection backend,
+not a blanket reliability or interoperability claim. Original mymc and the
+Python 3 PSU-capable fork were also examined; the former is Python 2, and the
+latter is alpha with an unnecessary FastAPI stack and a destructive
+delete-before-import web flow. PCSX2 myMCpp is an experimental native/GPLv3
+tool and was not selected as a runtime dependency.
+
+The new adapter is deliberately read-only. It accepts only card images whose
+superblock geometry describes standard 8/16 MiB data capacity, 512-byte pages,
+two pages per cluster, and 16 pages per erase block; exact image length must
+match either packed 512-byte pages or 512-byte pages with the expected 16-byte
+ECC spare area. It scans the ECC area on every page (recognizing all-0xFF
+erased pages), rejects correctable and uncorrectable ECC damage, and runs the
+backend's filesystem-chain check before enumerating saves. Reports distinguish
+physical data capacity from allocatable filesystem capacity, used/free space,
+format, save directory IDs, nested filenames, logical sizes, attributes, and
+card-local modification timestamps. Inspection runs on the selected card in
+the existing panel; unidentified entries are explicitly shown as unknown
+games, not inferred from similar names.
+
+Verification is limited to synthetic images created by the same upstream
+implementation and derived no-ECC fixtures. Five backend tests cover those
+layouts, exact geometry/space reporting, preserved input bytes, truncation,
+and both correctable and uncorrectable ECC damage. The selected Qt panel was
+also exercised against a synthetic card with one save; an offscreen screenshot
+was captured and visually inspected (`/tmp/memcard-backend-qt.png`, not
+committed). No independently produced memory-card sample, PCSX2/myMCpp
+interoperability run, Windows verification, or emulator runtime test was
+available. During investigation the upstream formatter's no-ECC path produced
+a file length inconsistent with its declared geometry; this application does
+not use its formatter or any backend write API.
+
+Supported by this application in this checkpoint: read-only inspection of
+standard 8/16 MiB 512-byte-page images, with or without the recognized ECC
+spare layout, only when full checks pass. Folder-based cards and other
+geometries/layouts are unsupported. No PSU, MAX, CBS, XPS, SPS, PSV, or other
+individual save package import/export is implemented; none is claimed as
+supported. Individual save export/import/copy/move/delete and transactional
+card writes remain deferred until independently validated. Existing raw-page
+operations remain explicitly experimental and labeled as such in the UI.
+Game title/`icon.sys` parsing, user labels, artwork, and a redesigned
+game-centric table/inspector are also outstanding.
+
+Focused results: 97 memory-card backend/core/panel/discovery/creation/write
+tests passed; 55 creation/backup/restore safety tests passed; Recovery Center
+16 passed alone and the two preceding-module sequences passed (18 and 64).
+Modified Python modules compiled, `git diff --check` passed, and the backend
+was installed from the pinned requirements URL. These are synthetic fixture
+results, not independent interoperability evidence or a full-suite pass.
+Windows packaging, independent fixtures, the unresolved crash, and the
+remaining roadmap (Settings/Recovery Center, database interoperability,
+metadata-aware and intelligent/LOD-aware texture management, final visual
+polish and release acceptance) remain outstanding.

@@ -1218,21 +1218,24 @@ class TestMemoryCard(unittest.TestCase):
         with self.assertLogs("src.core.memory_card", level="WARNING") as logs:
             with self.assertRaises(MemoryCardError):
                 list_saves(str(p))
-        self.assertTrue(any("invalid header" in msg for msg in logs.output))
+        self.assertTrue(any("Could not inspect memory card" in msg for msg in logs.output))
 
     def test_list_saves_logs_warning_on_parse_error(self):
         from src.core.memory_card import create_memcard, list_saves, MemoryCardError
-        import struct
+        from src.core.memory_card_backend import MemoryCardBackendError
 
         card = Path(self.tmpdir) / "card.ps2"
         create_memcard(str(card), size_mb=1)
 
-        with patch("src.core.memory_card.struct.unpack_from", side_effect=struct.error("boom")):
+        with patch(
+            "src.core.memory_card_backend.inspect_memory_card",
+            side_effect=MemoryCardBackendError("invalid allocation chain"),
+        ):
             with self.assertLogs("src.core.memory_card", level="WARNING") as logs:
                 with self.assertRaises(MemoryCardError):
                     list_saves(str(card))
 
-        self.assertTrue(any("Could not parse memory card" in msg for msg in logs.output))
+        self.assertTrue(any("invalid allocation chain" in msg for msg in logs.output))
 
 
 class TestDownloader(unittest.TestCase):
@@ -14640,7 +14643,19 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
                 return_value=SimpleNamespace(st_size=4 * 1024 * 1024),
             ):
                 with patch.object(memcard_panel, "is_valid_memcard", return_value=True):
-                    with patch.object(memcard_panel, "list_saves", return_value=fake_saves):
+                    with patch.object(
+                        memcard_panel,
+                        "inspect_memory_card",
+                        return_value=SimpleNamespace(
+                            saves=fake_saves,
+                            format_name="synthetic test card",
+                            physical_capacity_bytes=8 * 1024 * 1024,
+                            used_bytes=1024,
+                            allocatable_capacity_bytes=7 * 1024 * 1024,
+                            free_bytes=7 * 1024 * 1024 - 1024,
+                            ecc_pages_checked=0,
+                        ),
+                    ):
                         MemoryCardPanel._load_saves(panel)
 
         self.assertEqual(panel._saves_list.current_row, 1)
@@ -14724,7 +14739,7 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
         panel._card_valid = panel._card_exists = True
         panel._all_saves = [SaveEntry("Alpha", "A", 512), SaveEntry("Beta", "B", 1024)]
         panel._saves_list = self._make_save_list(panel)
-        with patch.object(module, "list_saves") as read, patch.object(module, "save_config"):
+        with patch.object(module, "inspect_memory_card") as read, patch.object(module, "save_config"):
             panel._apply_save_filters()
             self.assertEqual(panel._saves_list.items[0].data(module.Qt.ItemDataRole.UserRole), "A")
             self.assertIn("512 bytes", panel._saves_list.items[0].text)
@@ -14818,7 +14833,8 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
             panel._apply_save_filters()
             panel._saves_list.setCurrentRow(0)
             panel._selected_save_info.setText.assert_called_with(
-                "<b>Alpha</b>\nDirectory ID: ALPHA\nListed size: 512 bytes"
+                "Game title: unavailable\nInternal save ID: ALPHA\n"
+                "Save data size: 512 bytes\nModified: unknown\nFiles: unavailable"
             )
             panel._search_edit.text.return_value = "missing"
             panel._apply_save_filters()
@@ -15250,14 +15266,30 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
             panel._backup_btn.setEnabled.assert_called_with(True)
             panel._import_btn.setEnabled.assert_called_with(False)
             with patch.object(module, "is_valid_memcard", return_value=True):
-                with patch.object(module, "list_saves", return_value=[]):
+                with patch.object(
+                    module,
+                    "inspect_memory_card",
+                    return_value=SimpleNamespace(
+                        saves=[],
+                        format_name="synthetic test card",
+                        physical_capacity_bytes=8 * 1024 * 1024,
+                        used_bytes=0,
+                        allocatable_capacity_bytes=7 * 1024 * 1024,
+                        free_bytes=7 * 1024 * 1024,
+                        ecc_pages_checked=0,
+                    ),
+                ):
                     panel._load_saves()
                 self.assertEqual(panel._empty_action, "import")
                 self.assertFalse(panel._saves_list.visible)
                 panel._export_all_btn.setEnabled.assert_called_with(False)
                 panel._import_btn.setEnabled.assert_called_with(True)
                 self.assertIn("0 of 0", panel._saves_summary.setText.call_args.args[0])
-                with patch.object(module, "list_saves", side_effect=module.MemoryCardError("bad data")):
+                with patch.object(
+                    module,
+                    "inspect_memory_card",
+                    side_effect=module.MemoryCardBackendError("bad data"),
+                ):
                     with self.assertLogs("src.ui.memcard_panel", level="WARNING"):
                         panel._load_saves()
                 self.assertEqual(panel._empty_action, "refresh")

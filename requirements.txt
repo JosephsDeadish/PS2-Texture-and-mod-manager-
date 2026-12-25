@@ -3,3 +3,4 @@ requests>=2.31.0
 Pillow>=13.0.0
 py7zr>=0.20.0
 rarfile>=4.0
+mymc-py @ https://github.com/G4brym/mymc-py/archive/0b9380399447f722e93461b440cbc480699ea05c.zip

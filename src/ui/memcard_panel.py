@@ -34,11 +34,14 @@ from src.core.memory_card import (
     export_save,
     import_raw_save,
     is_valid_memcard,
-    list_saves,
     restore_memcard,
     validate_card_restore,
 )
 from src.core.config_manager import save_config, ui_state_bucket
+from src.core.memory_card_backend import (
+    MemoryCardBackendError,
+    inspect_memory_card,
+)
 from src.models.mod import AppConfig
 from src.ui.base_panel import BasePanel
 
@@ -282,15 +285,46 @@ class MemoryCardPanel(BasePanel):
         self._import_btn.setEnabled(self._card_valid and not busy)
         self._export_all_btn.setEnabled(self._card_valid and bool(self._all_saves) and not busy)
         self._export_shown_btn.setEnabled(self._card_valid and bool(self._shown_saves) and not busy)
-        self._export_shown_btn.setText(f"Export Shown ({len(self._shown_saves)})")
+        self._export_shown_btn.setText(
+            f"Export Shown Raw Pages ({len(self._shown_saves)})"
+        )
         self._backup_btn.setEnabled(self._card_exists and not busy)
         if hasattr(self, "_restore_card_btn"):
             self._restore_card_btn.setEnabled(self._card_valid and not busy)
         save = self._selected_save()
         self._selected_save_info.setText(
-            f"{save.name}\nDirectory ID: {save.dir_name}\nListed size: {save.size_bytes:,} bytes"
-            if save else "Select a save to see its directory ID and listed size."
+            (
+                f"Game title: unavailable\nInternal save ID: {save.dir_name}\n"
+                f"Save data size: {save.size_bytes:,} bytes\n"
+                f"Modified: {self._format_save_date(getattr(save, 'modified_at', None))}\n"
+                f"Files: {self._format_save_files(getattr(save, 'files', ()))}"
+            )
+            if save else "Select a save to inspect its internal ID and file metadata."
         )
+
+    @staticmethod
+    def _format_save_date(value):
+        if value is None:
+            return "unknown"
+        try:
+            return value.astimezone().strftime("%Y-%m-%d %H:%M %Z")
+        except (AttributeError, OSError, OverflowError, ValueError):
+            return "unknown"
+
+    @staticmethod
+    def _format_save_files(files):
+        names = []
+        for item in files:
+            name = getattr(item, "relative_path", item)
+            if isinstance(name, str):
+                names.append(name)
+        if not names:
+            return "unavailable"
+        shown = names[:12]
+        summary = ", ".join(shown)
+        if len(names) > len(shown):
+            summary += f", and {len(names) - len(shown)} more"
+        return summary
 
     def _selected_save(self):
         item = self._saves_list.currentItem()
@@ -372,14 +406,22 @@ class MemoryCardPanel(BasePanel):
                 f"{sum(save.size_bytes for save in self._all_saves):,} bytes listed"
             )
             if not self._all_saves:
-                self._show_saves_empty("No saves found on this card.", "import", "Import Save")
+                self._show_saves_empty(
+                    "No saves found on this validated card.",
+                    "import",
+                    "Import Raw Pages (experimental)",
+                )
             elif not saves:
                 self._show_saves_empty("No saves match your search.", "clear", "Clear Search")
             else:
                 self._set_saves_placeholder_visible(False)
                 for save in saves:
+                    modified = self._format_save_date(
+                        getattr(save, "modified_at", None)
+                    )
                     item = QListWidgetItem(
-                        f"💾  {save.name}\n{save.dir_name} · {save.size_bytes:,} bytes"
+                        f"💾  Unknown game · {save.dir_name}\n"
+                        f"{save.size_bytes:,} bytes · Modified {modified}"
                     )
                     item.setData(Qt.ItemDataRole.UserRole, save.dir_name)
                     item.setToolTip(f"{save.dir_name}\nSize: {save.size_bytes:,} bytes")
@@ -464,7 +506,10 @@ class MemoryCardPanel(BasePanel):
 
         export_all_btn = QPushButton("📤 Export All Saves")
         self._export_all_btn = export_all_btn
-        export_all_btn.setToolTip("Export every save on the card, including saves hidden by search")
+        export_all_btn.setText("📤 Export All Raw Pages")
+        export_all_btn.setToolTip(
+            "Experimental raw-page dumps for every save, including saves hidden by search"
+        )
         export_all_btn.clicked.connect(self._export_all)
         info_layout.addWidget(export_all_btn)
 
@@ -539,18 +584,20 @@ class MemoryCardPanel(BasePanel):
         self._selected_save_info.setWordWrap(True)
         self._selected_save_info.setTextFormat(Qt.TextFormat.PlainText)
         self._selected_save_info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._selected_save_info.setTextFormat(Qt.TextFormat.PlainText)
         right_layout.addWidget(self._selected_save_info)
         self._copy_id_btn = QPushButton("Copy Directory ID")
         self._copy_id_btn.clicked.connect(self._copy_save_id)
         right_layout.addWidget(self._copy_id_btn)
 
         save_actions = QHBoxLayout()
-        export_btn = QPushButton("📤 Export Selected")
+        export_btn = QPushButton("📤 Export Raw Pages…")
         self._export_btn = export_btn
         export_btn.clicked.connect(self._export_selected)
         save_actions.addWidget(export_btn)
 
-        copy_btn = QPushButton("📋 Copy to Other Card")
+        copy_btn = QPushButton("📋 Copy Raw Pages…")
+        copy_btn.setToolTip("Experimental raw-page transfer; not a validated save copy")
         self._copy_btn = copy_btn
         copy_btn.setToolTip("Confirm a best-effort raw copy; a full destination-card backup is required first")
         copy_btn.clicked.connect(self._copy_save_to_other_card)
@@ -570,7 +617,8 @@ class MemoryCardPanel(BasePanel):
         export_hint.setWordWrap(True)
         right_layout.addWidget(export_hint)
 
-        import_btn = QPushButton("📥 Import Save")
+        import_btn = QPushButton("📥 Import Raw Pages…")
+        import_btn.setToolTip("Experimental raw-page import; compatible save packages are unsupported")
         self._import_btn = import_btn
         import_btn.setToolTip("Confirm a best-effort raw import; a full destination-card backup is required first")
         import_btn.setObjectName("primary_btn")
@@ -747,29 +795,41 @@ class MemoryCardPanel(BasePanel):
                 f"File: {card_path.name}\n"
                 f"Image size: {size_bytes:,} bytes\n"
                 f"Last modified: {modified}\n"
-                + (
-                    "Recognition: PS2 image header detected; filesystem not validated. "
-                    "Safe full-filesystem editing is unsupported; raw transfers are experimental."
-                    if valid else
-                    "Recognition: Unrecognized or malformed image; save operations unavailable."
-                )
+                "Recognition: PS2 image header detected; filesystem inspection in progress."
             )
             self._info_lbl.setText(card_info)
 
             if not valid:
+                self._info_lbl.setText(
+                    f"File: {card_path.name}\n"
+                    f"Image size: {size_bytes:,} bytes\n"
+                    "Recognition: Unrecognized or malformed image."
+                )
                 self._show_saves_empty("This file is not a valid PS2 memory card.", "browse", "Choose Another Card")
                 return
 
             try:
-                self._all_saves = list_saves(self._current_card)
+                inspection = inspect_memory_card(self._current_card)
+                self._all_saves = list(inspection.saves)
                 self._card_valid = True
-            except MemoryCardError as exc:
+            except (MemoryCardBackendError, MemoryCardError) as exc:
                 logger.warning("Failed to load memory card saves for %s: %s", self._current_card, exc)
-                self._show_saves_empty(f"Error reading card: {exc}", "refresh", "Retry")
+                self._info_lbl.setText(
+                    card_info
+                    + f"Filesystem: damaged or unsupported — {exc}\n"
+                    "Writable filesystem operations are unavailable."
+                )
+                self._show_saves_empty(f"Card inspection failed: {exc}", "refresh", "Retry")
                 return
             self._info_lbl.setText(
-                card_info
-                + f"\nHeuristic save entries (not filesystem-validated): {len(self._all_saves)}"
+                f"File: {card_path.name}\n"
+                f"Image size: {size_bytes:,} bytes · {inspection.format_name}\n"
+                f"Filesystem: validated · {len(inspection.saves)} save directory(ies)\n"
+                f"Card geometry: {inspection.physical_capacity_bytes:,} bytes data capacity\n"
+                f"Filesystem allocation: {inspection.used_bytes:,} used / "
+                f"{inspection.allocatable_capacity_bytes:,} bytes · "
+                f"{inspection.free_bytes:,} free\n"
+                f"ECC pages checked: {inspection.ecc_pages_checked:,}"
             )
             self._apply_save_filters()
         except OSError as exc:

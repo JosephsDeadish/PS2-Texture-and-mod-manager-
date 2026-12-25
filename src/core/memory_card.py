@@ -6,13 +6,12 @@ The PS2 memory card format has a well-documented layout:
   - Each card is 8 MB = 8388608 bytes for a standard card
 
 This module provides:
-  - Listing saves from a memory card image
-  - Extracting individual saves
-  - Importing saves back into a card image
+  - Read-only filesystem inspection through the pinned mymc-py backend
+  - Legacy experimental raw-page export and import operations
 
 References:
-  https://psx-scene.com/forums/f291/ps2-memcard-format-60806/
-  mymc source (open source PS2 memory card manager, GPL-2.0)
+  https://github.com/G4brym/mymc-py
+  https://github.com/PCSX2/pcsx2/blob/master/pcsx2/Reference/PS2-MemoryCardFileSystem.htm
 """
 
 import errno
@@ -21,7 +20,6 @@ import logging
 import os
 import shutil
 import stat
-import struct
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -242,62 +240,26 @@ def is_valid_memcard(path: str) -> bool:
 
 
 def list_saves(memcard_path: str) -> List[SaveEntry]:
-    """
-    Return a list of saves found in a PS2 memory card image.
-
-    This is a best-effort parser that reads the FAT-based directory
-    structure.  Full format details: mymc project (GPL-2.0).
-    """
-    path = Path(memcard_path)
-    if not path.is_file():
-        logger.warning("Memory card file not found: %s", memcard_path)
-        raise MemoryCardError(f"File not found: {memcard_path}")
-
-    saves: List[SaveEntry] = []
-
+    """Return saves only after full read-only filesystem and ECC validation."""
+    from src.core.memory_card_backend import (
+        MemoryCardBackendError,
+        inspect_memory_card,
+    )
     try:
-        with open(memcard_path, "rb") as f:
-            data = f.read()
+        inspection = inspect_memory_card(memcard_path)
+    except (MemoryCardBackendError, OSError) as exc:
+        logger.warning("Could not inspect memory card %s: %s", memcard_path, exc)
+        raise MemoryCardError(f"Failed to inspect memory card: {exc}") from exc
 
-        if not data.startswith(MC_SUPERBLOCK_MAGIC):
-            logger.warning("Memory card %s has an invalid header", memcard_path)
-            raise MemoryCardError("Not a valid PS2 memory card image")
-
-        # Each directory entry starts at a cluster; do a simple scan for
-        # directory entries that match the PS2 save dir pattern.
-        # Directory entries are 512-byte pages; entry starts with mode flags.
-        # Scan the full card (up to MC_CARD_SIZE) so no saves are missed
-        # on larger or heavily-used cards.
-        ENTRY_SIZE = 512
-        for offset in range(0, min(len(data), MC_CARD_SIZE), ENTRY_SIZE):
-            chunk = data[offset : offset + ENTRY_SIZE]
-            if len(chunk) < 64:
-                break
-            mode = struct.unpack_from("<H", chunk, 0)[0]
-            # 0x8427 = dir entry that is used
-            if mode not in (0x8427, 0x8417):
-                continue
-            # length field
-            length = struct.unpack_from("<I", chunk, 4)[0]
-            if length == 0:
-                continue
-            # name at offset 0x40, null-terminated, up to 32 chars
-            name_bytes = chunk[0x40:0x60]
-            name = name_bytes.split(b"\x00")[0].decode("ascii", errors="replace")
-            if not name or len(name) < 3:
-                continue
-            saves.append(
-                SaveEntry(
-                    name=name,
-                    dir_name=name,
-                    size_bytes=length * ENTRY_SIZE,
-                )
-            )
-    except (struct.error, UnicodeDecodeError, OSError) as exc:
-        logger.warning("Could not parse memory card %s: %s", memcard_path, exc)
-        raise MemoryCardError(f"Failed to parse memory card: {exc}") from exc
-
-    return saves
+    return [
+        SaveEntry(
+            name=save.dir_name,
+            dir_name=save.dir_name,
+            size_bytes=save.size_bytes,
+            files=[file.relative_path for file in save.files],
+        )
+        for save in inspection.saves
+    ]
 
 
 def export_save(
@@ -787,9 +749,9 @@ def copy_save_between_cards(
 
 
 def list_memcard_files(memcards_dir: str) -> List[str]:
-    """Return paths to all recognised PS2 memory card files in *memcards_dir*.
+    """Return paths to files with common PS2 memory-card image extensions.
 
-    Supported extensions: .ps2, .mcd, .mc2, .bin (PCSX2 also uses .bin).
+    Extensions are candidates only; this function does not validate image data.
     """
     result = []
     d = Path(memcards_dir)
