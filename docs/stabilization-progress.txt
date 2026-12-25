@@ -3639,3 +3639,58 @@ PSV/PWS and other verified formats, resizing, merging, archives, PCSX2
 assignments, Game Library integration, persistent texture metadata, grouped
 bulk conflict decisions, LOD relationships, Settings, Recovery Center, UI
 polish and Windows release validation.
+
+Hosted run 51802066635 follow-up and current limits
+--------------------------------------------------
+
+The live Actions result for run 51802066635 identifies head
+`b55047165689c3dce7613f81344dd96cd209ef76`. The hosted folder-card
+transaction, write, and actual Qt workspace steps passed on Windows Python
+3.11 and Ubuntu Python 3.11/3.12. These tests used synthetic cards; they do
+not prove PCSX2-generated-card interoperability.
+
+The full-suite results in that run were not green:
+
+* Ubuntu Python 3.11 and 3.12 each ran 5,133 tests and ended with 4 failures,
+  14 errors, and 10 skipped tests.
+* macOS ran 5,133 tests and ended with 41 failures, 50 errors, and 32 skipped
+  tests, including image-card atomic-exchange tests unsupported on macOS.
+* Windows passed its focused folder-card steps, then its full-suite step was
+  cancelled. No Windows full-suite success is claimed.
+* The hosted logs identify a folder-capacity summary mismatch and a
+  partially-initialized MemoryCardPanel save-export failure. The subsequent
+  workspace fix makes capacity parsing independent of explanatory copy,
+  makes export dispatch tolerate that legacy/test construction state, and
+  removes the inaccurate blanket “read-only” tooltip for folder cards.
+  Other full-suite failures from this run remain unaddressed.
+
+Local validation after the workspace fix:
+
+* `QT_QPA_PLATFORM=offscreen python -m unittest -v tests.test_core.TestMemoryCardPanelStatePersistence.test_save_folder_export_uses_frozen_card_and_selected_internal_id`
+  — 1 test passed.
+* The folder transaction/write portions of
+  `QT_QPA_PLATFORM=offscreen python -m unittest -v tests.test_folder_card_fs_transaction tests.test_memory_card_folder_write tests.test_memcard_folder_workspace_ui tests.test_memcard_workspace_layout`
+  — 45 tests passed and 4 Windows-only tests skipped. The two Qt test modules
+  could not import because `libEGL.so.1` is absent on this runner; installing
+  system packages is not permitted here. The command therefore exited with
+  errors and is not a complete Qt validation.
+* No full regression suite was rerun. The post-fix real Qt behavior still
+  requires hosted validation.
+
+Current folder-card scope remains experimental. Browsing and complete
+save-folder export are available; individual and batch save deletion plus
+individual recovery are exposed only when the verified write-backend gate
+allows them. Linux writes require the existing no-replace transaction
+backend. Windows writes are local-NTFS-only; file/journal flushes are checked,
+but directory-entry durability is not guaranteed. External writers are not
+excluded, and ambiguous recovery states must be preserved for manual review.
+Native folder-card creation, whole-card backup/restore, save import/copy/move,
+batch import/export/copy/move/restoration, and folder/image card conversion
+are still outstanding. No production readiness or independent PCSX2
+interoperability is claimed.
+
+The complete roadmap remains mandatory: PS1 compatibility, MAX export,
+PSV/PWS and other verified save formats, resizing, merging, archives, PCSX2
+assignments, Game Library integration, persistent texture metadata imports,
+grouped bulk conflict decisions, LOD relationships, remaining Settings and
+Recovery Center work, final UI polish, and Windows release verification.
