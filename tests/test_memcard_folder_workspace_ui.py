@@ -115,6 +115,8 @@ class FolderWorkspaceUiTests(unittest.TestCase):
         self.assertTrue(self.panel._label_btn.isEnabled())
         self.assertIn("Experimental", self.panel._info_lbl.text())
         self.assertIn("No independent guest filesystem validation", self.panel._info_lbl.text())
+        self.assertIn("Selected-save deletion", self.panel._info_lbl.text())
+        self.assertNotIn("No folder writes", self.panel._info_lbl.text())
         for name in ("_import_btn", "_copy_filesystem_btn",
                      "_move_filesystem_btn", "_backup_btn", "_restore_card_btn",
                      "_export_psu_btn", "_export_btn"):
@@ -140,6 +142,11 @@ class FolderWorkspaceUiTests(unittest.TestCase):
             recovery = next(self.root.glob(".folder-card-folder-card-recovery-*"))
             self.assertFalse((self.card / "SAVE").exists())
             self.assertTrue((recovery / "shared-save" / "SAVE").is_dir())
+            self.assertEqual(
+                [title for title, _text, _kwargs in outcomes],
+                ["Folder-Card Save Deleted — Experimental"],
+            )
+            self.assertFalse(outcomes[0][2].get("failed", False))
             with patch.object(
                 QFileDialog, "getExistingDirectory", return_value=str(recovery),
             ):

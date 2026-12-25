@@ -74,6 +74,23 @@ class FolderCardFilesystemTransactionTests(unittest.TestCase):
             "already completed",
         )
 
+    def test_completed_transaction_can_be_checked_after_a_later_index_update(self):
+        self.transaction.replace_index(self.replacement)
+        later_recovery = self.root / "later-recovery"
+        later_recovery.mkdir()
+        later = FolderCardIndexTransaction(self.card, later_recovery)
+        later.replace_index(b"$ROOT:\n  timeCreated: 2\n")
+
+        with self.assertRaisesRegex(
+            FolderCardTransactionError, "Completed transaction artifacts",
+        ):
+            self.transaction.recover()
+        self.assertEqual(
+            self.transaction.recover(allow_subsequent_index_state=True),
+            "already completed",
+        )
+        self.assertEqual(self.index.read_bytes(), b"$ROOT:\n  timeCreated: 2\n")
+
     def test_destination_collision_never_replaces_existing_file(self):
         backend = self._backend()
         source = self.root / "source.bin"

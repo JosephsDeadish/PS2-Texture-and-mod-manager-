@@ -1283,11 +1283,12 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         self._card_valid = True
         self._info_lbl.setText(
             f"Folder: {card_path.name}\n{inspection.format_name}\n"
-            f"Experimental · read-only · {len(inspection.saves)} save directory(ies)\n"
+            f"Experimental · {len(inspection.saves)} save directory(ies)\n"
             f"Declared virtual capacity: {inspection.physical_capacity_bytes:,} bytes\n"
             f"Stored save files: {inspection.stored_file_bytes:,} bytes\n"
-            "Only browsing, local labels and complete save-folder exports are supported. "
-            "No folder writes, imports, deletion, raw-page operations or whole-card backup/restore.\n"
+            "Selected-save deletion and individual recovery are available only on verified "
+            "filesystem backends. Other folder writes, imports, raw-page operations and "
+            "whole-card backup/restore are unavailable.\n"
             "No independent guest filesystem validation. Index ordering is not preserved; "
             "index-controlled timestamps may be unknown. Compatibility is not emulator-verified.\n"
             + "\n".join(inspection.diagnostics)

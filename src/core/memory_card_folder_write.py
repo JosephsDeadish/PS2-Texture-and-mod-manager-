@@ -1154,7 +1154,7 @@ def _windows_restore_folder_save(
                 continue
             transaction = FolderCardIndexTransaction(root, entry)
             try:
-                transaction.recover()
+                transaction.recover(allow_subsequent_index_state=True)
             except FolderCardTransactionError as exc:
                 raise FolderMemoryCardWriteError(
                     "Root index changed externally or its transaction state is "

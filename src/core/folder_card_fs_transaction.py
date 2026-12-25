@@ -800,7 +800,7 @@ class FolderCardIndexTransaction:
                 self.backend.flush_directory(recovery)
                 return self.recovery_path / displaced
 
-    def recover(self):
+    def recover(self, *, allow_subsequent_index_state=False):
         with _backend_lock:
             with self.backend.open_directory(self.card_path) as card, \
                     self.backend.open_directory(self.recovery_path) as recovery:
@@ -888,13 +888,18 @@ class FolderCardIndexTransaction:
                     completed_backup = self._maybe_read(recovery, displaced)
                     completed_stage = self._maybe_read(recovery, staged)
                     if (
-                        completed_index is not None
-                        and self._digest(completed_index) == new_hash
-                        and completed_backup is not None
+                        completed_backup is not None
                         and self._digest(completed_backup) == old_hash
                         and completed_stage is None
                     ):
-                        return "already completed"
+                        if (
+                            allow_subsequent_index_state
+                            or (
+                                completed_index is not None
+                                and self._digest(completed_index) == new_hash
+                            )
+                        ):
+                            return "already completed"
                     raise FolderCardTransactionError(
                         "Completed transaction artifacts changed; all available data was preserved."
                     )
