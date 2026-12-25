@@ -317,6 +317,96 @@ class ResumableDownloadTests(unittest.TestCase):
                 queue.stage_completed(entry_id, staged)
         self.assertTrue(self.dest.exists())
 
+    def test_explicit_group_recovery_staging_and_missing_member_guard(self):
+        import json
+
+        self.server.hold = False
+        queue = DownloadQueue(self.store, max_concurrent=1, retry_limit=0)
+        group_id = queue.add_group(
+            [
+                (self.url, str(self.root / "Pack.part01.rar")),
+                (self.url + "&part=2", str(self.root / "Pack.part02.rar")),
+            ],
+            label="Texture pack parts",
+        )
+        queue.start_group(group_id)
+        wait_for(lambda: queue.groups()[0]["status"] == "completed")
+        self.assertEqual(queue.groups()[0]["received"], len(DATA) * 2)
+
+        recovered = DownloadQueue(self.store)
+        group = recovered.groups()[0]
+        self.assertEqual(group["id"], group_id)
+        self.assertEqual(group["count"], 2)
+        with tempfile.TemporaryDirectory() as staging:
+            staged = recovered.stage_group_completed(group_id, staging)
+            self.assertEqual([path.name for path in staged],
+                             ["Pack.part01.rar", "Pack.part02.rar"])
+            self.assertTrue(all(path.read_bytes() == DATA for path in staged))
+
+        stored = json.loads(self.store.read_text())
+        stored = [entry for entry in stored if entry["group_index"] == 1]
+        self.store.write_text(json.dumps(stored))
+        partial_group = DownloadQueue(self.store)
+        summary = partial_group.groups()[0]
+        self.assertEqual(summary["status"], "incomplete")
+        self.assertEqual(summary["missing_parts"], [2])
+        with tempfile.TemporaryDirectory() as staging:
+            with self.assertRaisesRegex(DownloadError, "incomplete"):
+                partial_group.stage_group_completed(group_id, staging)
+            self.assertEqual(list(Path(staging).iterdir()), [])
+
+    def test_group_retries_failed_part_without_redownloading_completed_part(self):
+        self.server.hold = False
+        self.server.retry_responses = 1
+        queue = DownloadQueue(self.store, max_concurrent=1, retry_limit=0)
+        group_id = queue.add_group(
+            [
+                (self.url, str(self.root / "Pack_Part1.zip")),
+                (self.url + "&part=2", str(self.root / "Pack_Part2.zip")),
+            ],
+        )
+        queue.start_group(group_id)
+        wait_for(lambda: all(
+            entry["status"] in ("failed", "completed")
+            for entry in queue.entries()
+        ))
+        entries = queue.groups()[0]["entries"]
+        self.assertEqual([entry["status"] for entry in entries], ["failed", "completed"])
+        completed_part = Path(entries[1]["destination"])
+        self.assertTrue(completed_part.exists())
+        requests_before_retry = self.server.requests
+        self.server.retry_responses = 0
+        queue.start(entries[0]["id"])
+        wait_for(lambda: queue.groups()[0]["status"] == "completed")
+        self.assertEqual(self.server.requests, requests_before_retry + 1)
+        self.assertEqual(completed_part.read_bytes(), DATA)
+
+    def test_installation_mode_defaults_to_download_only_and_claim_is_atomic(self):
+        self.server.hold = False
+        queue = DownloadQueue(self.store)
+        ordinary = queue.add(self.url, str(self.dest))
+        automatic = queue.add(
+            self.url, str(self.root / "automatic.bin"),
+            install_mode="automatic",
+            metadata={"game_id": "SLUS-20062", "mod_type": "texture_pack"},
+        )
+        records = {entry["id"]: entry for entry in DownloadQueue(self.store).entries()}
+        self.assertEqual(records[ordinary]["install_mode"], "download_only")
+        self.assertEqual(records[ordinary]["install_state"], "download_only")
+        self.assertEqual(records[automatic]["install_state"], "awaiting_review")
+        self.assertFalse(queue.claim_install(ordinary, automatic=True))
+        queue.start(automatic)
+        wait_for(lambda: next(
+            entry for entry in queue.entries() if entry["id"] == automatic
+        )["status"] in ("completed", "failed"))
+        self.assertTrue(queue.claim_install(automatic, automatic=True))
+        self.assertFalse(queue.claim_install(automatic, automatic=True))
+        queue.set_installation_state(automatic, "awaiting_review", "retryable failure")
+        self.assertEqual(
+            next(entry for entry in queue.entries() if entry["id"] == automatic)["install_error"],
+            "retryable failure",
+        )
+
     def test_completed_queue_install_rejects_multipart_and_invalid_archive(self):
         from unittest.mock import MagicMock
         from src.models.mod import ModType

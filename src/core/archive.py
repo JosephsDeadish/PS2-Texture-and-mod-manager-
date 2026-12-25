@@ -63,6 +63,11 @@ _NAMED_PART_RE = _re.compile(
 # 7-zip multi-volume: Pack.7z.001, Pack.7z.002 …
 _7Z_MULTI_RE = _re.compile(r"^(?P<base>.+\.7z)\.(?P<num>\d{3,})$", _re.IGNORECASE)
 
+# Multipart RAR: Pack.part1.rar, Pack.part01.rar, …
+_RAR_MULTI_RE = _re.compile(
+    r"^(?P<base>.+)\.part(?P<num>\d+)\.rar$", _re.IGNORECASE,
+)
+
 # Zip split volumes: Pack.z01, Pack.z02 …  (final piece is Pack.zip)
 _ZIP_SPLIT_RE = _re.compile(r"^(?P<base>.+)\.z(?P<num>\d{2,})$", _re.IGNORECASE)
 # Extraction remains useful for large texture packs while bounding pathological
@@ -89,6 +94,7 @@ def is_multipart_archive(path: str) -> bool:
     return bool(
         _NAMED_PART_RE.match(name)
         or _7Z_MULTI_RE.match(name)
+        or _RAR_MULTI_RE.match(name)
         or is_zip_split_archive(path)
     )
 
@@ -122,7 +128,7 @@ def _zip_split_candidates(parent: Path, base: str) -> List[Tuple[int, str]]:
 def _parse_multipart(path: str) -> Optional[Tuple]:
     """Return ``(parent, base, part_num, kind)`` or ``None`` if not multi-part.
 
-    *kind* is one of ``'named_zip'``, ``'named_7z'``, ``'7z_multi'``, ``'zip_split'``.
+    *kind* identifies named ZIP/7z/RAR pieces, 7z volumes, or split ZIP volumes.
     """
     p = Path(path)
     name = p.name
@@ -136,6 +142,10 @@ def _parse_multipart(path: str) -> Optional[Tuple]:
     m = _7Z_MULTI_RE.match(name)
     if m:
         return parent, m.group("base"), int(m.group("num")), "7z_multi"
+
+    m = _RAR_MULTI_RE.match(name)
+    if m:
+        return parent, m.group("base"), int(m.group("num")), "rar_multi"
 
     m = _ZIP_SPLIT_RE.match(name)
     if m:
@@ -306,10 +316,25 @@ def extract_archive(source_path: str, dest_dir: str) -> List[str]:
         parsed = _parse_multipart(source_path)
         kind = parsed[3] if parsed else ""
 
+        if kind in ("7z_multi", "rar_multi"):
+            complete, parts, missing = check_multipart_completeness(source_path)
+            _reject_duplicate_part_numbers(parts)
+            parsed_parts = [_parse_multipart(part) for part in parts]
+            first_number = min(
+                (item[2] for item in parsed_parts if item is not None),
+                default=0,
+            )
+            if not complete or not parsed or parsed[2] != first_number:
+                raise ArchiveError(
+                    f"Multi-part archive is incomplete ({missing} missing part(s) detected). "
+                    "Keep every numbered volume together and start with part 1."
+                )
         if kind == "7z_multi":
             # py7zr finds sibling volumes automatically from the first-part path
-            _reject_duplicate_part_numbers(find_multipart_parts(source_path))
             return _extract_7z(src, dest)
+
+        if kind == "rar_multi":
+            return _extract_rar(src, dest)
 
         if kind in ("named_zip", "named_7z"):
             complete, parts, missing = check_multipart_completeness(source_path)

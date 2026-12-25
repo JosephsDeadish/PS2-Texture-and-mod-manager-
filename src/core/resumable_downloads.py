@@ -106,6 +106,14 @@ class DownloadQueue:
                     entry.setdefault("checkpoint_received", 0)
                     entry.setdefault("part_hash", _digest(""))
                     entry.setdefault("retry_count", 0)
+                    entry.setdefault("group_id", "")
+                    entry.setdefault("group_index", 0)
+                    entry.setdefault("group_count", 0)
+                    entry.setdefault("group_label", "")
+                    entry.setdefault("install_mode", "download_only")
+                    entry.setdefault("install_state", "download_only")
+                    entry.setdefault("install_error", "")
+                    entry.setdefault("install_metadata", {})
                     saved_url = entry.get("saved_url")
                     if saved_url:
                         self._urls[entry["id"]] = saved_url
@@ -113,6 +121,9 @@ class DownloadQueue:
                         raise ValueError()
                     if entry["status"] in ("downloading", "pausing", "retrying", "queued"):
                         entry["status"] = "paused"
+                    if entry["install_state"] == "installing":
+                        entry["install_state"] = "awaiting_review"
+                        entry["install_error"] = "Installation was interrupted; review and retry."
                     if entry["status"] in ("paused", "failed"):
                         part = self._part(entry)
                         dest = Path(entry["destination"])
@@ -132,6 +143,15 @@ class DownloadQueue:
                             entry["status"] = "failed"
                             entry["error"] = str(exc)
                     self._entries[entry["id"]] = entry
+                grouped = {}
+                for entry in self._entries.values():
+                    if entry.get("group_id"):
+                        grouped.setdefault(entry["group_id"], []).append(entry)
+                for members in grouped.values():
+                    counts = {entry["group_count"] for entry in members}
+                    indexes = [entry["group_index"] for entry in members]
+                    if len(counts) != 1 or len(indexes) != len(set(indexes)):
+                        raise ValueError()
         except (OSError, ValueError, TypeError, KeyError):
             self._entries.clear()
             self.load_error = "Download queue could not be read; it was not overwritten."
@@ -171,6 +191,38 @@ class DownloadQueue:
             or _digest(entry["saved_url"]) != entry["url_hash"]
         ):
             raise ValueError()
+        if "group_id" in entry and entry["group_id"] and not re.fullmatch(
+            r"[0-9a-f]{32}", entry["group_id"]
+        ):
+            raise ValueError()
+        for key in ("group_index", "group_count"):
+            if key in entry and (type(entry[key]) is not int or entry[key] < 0):
+                raise ValueError()
+        if entry.get("group_id"):
+            if not 1 <= entry.get("group_index", 0) <= entry.get("group_count", 0):
+                raise ValueError()
+        elif entry.get("group_index", 0) or entry.get("group_count", 0):
+            raise ValueError()
+        if not isinstance(entry.get("group_label", ""), str) or len(entry.get("group_label", "")) > 128:
+            raise ValueError()
+        if entry.get("install_mode", "download_only") not in (
+            "download_only", "review", "automatic",
+        ):
+            raise ValueError()
+        if entry.get("install_state", "download_only") not in (
+            "download_only", "awaiting_review", "installing", "installed",
+        ):
+            raise ValueError()
+        if not isinstance(entry.get("install_error", ""), str) or len(
+            entry.get("install_error", "")
+        ) > 1000:
+            raise ValueError()
+        metadata = entry.get("install_metadata", {})
+        if not isinstance(metadata, dict) or any(
+            not isinstance(key, str) or not isinstance(value, str) or len(key) > 64 or len(value) > 512
+            for key, value in metadata.items()
+        ) or set(metadata) - {"name", "author", "version", "description", "game_id", "mod_type"}:
+            raise ValueError()
 
     def _save(self):
         if self.load_error:
@@ -182,7 +234,9 @@ class DownloadQueue:
                 # Whitelist fields so URLs and request errors cannot leak to disk.
                 fields = ("id", "destination", "status", "url_hash", "etag_hash",
                           "dev", "ino", "received", "total", "checkpoint_received",
-                          "part_hash", "retry_count")
+                          "part_hash", "retry_count", "group_id", "group_index",
+                          "group_count", "group_label", "install_mode", "install_state",
+                          "install_error", "install_metadata")
                 records = []
                 for entry in self._entries.values():
                     record = {key: entry[key] for key in fields}
@@ -254,9 +308,21 @@ class DownloadQueue:
         except ValueError:
             return ""
 
-    def add(self, url: str, destination: str) -> str:
+    def add(
+        self, url: str, destination: str, *, install_mode: str = "download_only",
+        metadata: dict | None = None,
+    ) -> str:
         url = _url(url)
         dest = Path(destination).absolute()
+        metadata = dict(metadata or {})
+        if install_mode not in ("download_only", "review", "automatic"):
+            raise DownloadError("Choose a valid download installation mode.")
+        if any(
+            not isinstance(key, str) or not isinstance(value, str)
+            or len(key) > 64 or len(value) > 512
+            for key, value in metadata.items()
+        ) or set(metadata) - {"name", "author", "version", "description", "game_id", "mod_type"}:
+            raise DownloadError("Download installation details are invalid.")
         if not dest.name or not dest.parent.is_dir():
             raise DownloadError("Choose a destination in an existing directory.")
         if os.path.lexists(dest):
@@ -271,7 +337,12 @@ class DownloadQueue:
                 raise DownloadError("A queued download already uses that destination.")
             entry = dict(id=uuid.uuid4().hex, destination=str(dest), status="paused",
                          url_hash=_digest(url), etag_hash="", dev=0, ino=0, received=0, total=0,
-                         checkpoint_received=0, part_hash=_digest(""), retry_count=0)
+                         checkpoint_received=0, part_hash=_digest(""), retry_count=0,
+                         group_id="", group_index=0, group_count=0, group_label="",
+                         install_mode=install_mode,
+                         install_state=("awaiting_review" if install_mode != "download_only"
+                                        else "download_only"),
+                         install_error="", install_metadata=metadata)
             if _safe_to_persist_url(url):
                 entry["saved_url"] = url
             part = self._part(entry)
@@ -291,6 +362,266 @@ class DownloadQueue:
                 part.unlink(missing_ok=True)
                 raise
             return entry["id"]
+
+    def add_group(
+        self, parts, *, label: str = "", install_mode: str = "download_only",
+        metadata: dict | None = None,
+    ) -> str:
+        """Create a durable, explicitly user-defined multipart download group.
+
+        ``parts`` is an ordered sequence of ``(url, destination)`` pairs. The
+        queue never infers group membership from similar filenames.
+        """
+        parts = list(parts)
+        if len(parts) < 2 or len(parts) > 100:
+            raise DownloadError("A multipart group must contain between 2 and 100 parts.")
+        if not isinstance(label, str) or len(label) > 128:
+            raise DownloadError("Multipart group name is invalid.")
+        if install_mode not in ("download_only", "review", "automatic"):
+            raise DownloadError("Choose a valid download installation mode.")
+        metadata = dict(metadata or {})
+        if any(
+            not isinstance(key, str) or not isinstance(value, str)
+            or len(key) > 64 or len(value) > 512
+            for key, value in metadata.items()
+        ) or set(metadata) - {"name", "author", "version", "description", "game_id", "mod_type"}:
+            raise DownloadError("Download installation details are invalid.")
+        normalized = []
+        for url, destination in parts:
+            url = _url(url)
+            dest = Path(destination).absolute()
+            if not dest.name or not dest.parent.is_dir() or os.path.lexists(dest):
+                raise DownloadError("Choose distinct destinations in existing folders for every part.")
+            normalized.append((url, dest))
+        keys = [
+            os.path.normcase(os.path.join(os.path.realpath(dest.parent), dest.name))
+            for _, dest in normalized
+        ]
+        if len(set(keys)) != len(keys):
+            raise DownloadError("Multipart parts must use distinct destination filenames.")
+
+        with self._lock:
+            if self.load_error:
+                raise DownloadError(self.load_error)
+            if any(
+                key == existing
+                and entry["status"] not in ("completed", "cancelled")
+                for key in keys
+                for entry in self._entries.values()
+                for existing in (
+                    os.path.normcase(os.path.join(
+                        os.path.realpath(Path(entry["destination"]).parent),
+                        Path(entry["destination"]).name,
+                    )),
+                )
+            ):
+                raise DownloadError("A queued download already uses one of those destinations.")
+
+            group_id = uuid.uuid4().hex
+            created = []
+            try:
+                for index, (url, dest) in enumerate(normalized, start=1):
+                    entry = dict(
+                        id=uuid.uuid4().hex, destination=str(dest), status="paused",
+                        url_hash=_digest(url), etag_hash="", dev=0, ino=0, received=0,
+                        total=0, checkpoint_received=0, part_hash=_digest(""),
+                        retry_count=0, group_id=group_id, group_index=index,
+                        group_count=len(normalized), group_label=label,
+                        install_mode=install_mode,
+                        install_state=("awaiting_review" if install_mode != "download_only"
+                                       else "download_only"),
+                        install_error="", install_metadata=metadata,
+                    )
+                    part = self._part(entry)
+                    fd = os.open(part, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    try:
+                        st = os.fstat(fd)
+                        entry.update(dev=st.st_dev, ino=st.st_ino)
+                    finally:
+                        os.close(fd)
+                    if _safe_to_persist_url(url):
+                        entry["saved_url"] = url
+                    self._entries[entry["id"]] = entry
+                    self._urls[entry["id"]] = url
+                    created.append((entry, part))
+                self._save()
+            except Exception:
+                for entry, part in created:
+                    self._entries.pop(entry["id"], None)
+                    self._urls.pop(entry["id"], None)
+                    part.unlink(missing_ok=True)
+                raise
+            return group_id
+
+    def group_entries(self, entry_ids, *, label: str = "") -> str:
+        """Manually group existing queue parts without filename-based guessing."""
+        entry_ids = list(dict.fromkeys(entry_ids))
+        if len(entry_ids) < 2 or len(entry_ids) > 100:
+            raise DownloadError("Select between 2 and 100 downloads to create a multipart group.")
+        if not isinstance(label, str) or len(label) > 128:
+            raise DownloadError("Multipart group name is invalid.")
+        with self._lock:
+            entries = []
+            for entry_id in entry_ids:
+                entry = self._entries.get(entry_id)
+                if entry is None:
+                    raise DownloadError("A selected download is no longer in the queue.")
+                if entry.get("group_id"):
+                    raise DownloadError("A selected download already belongs to a multipart group.")
+                if entry["status"] not in ("paused", "failed", "completed", "queued"):
+                    raise DownloadError("Pause selected downloads before grouping them.")
+                entries.append(entry)
+            previous = [
+                (entry, entry.get("group_id", ""), entry.get("group_index", 0),
+                 entry.get("group_count", 0), entry.get("group_label", ""))
+                for entry in entries
+            ]
+            group_id = uuid.uuid4().hex
+            for index, entry in enumerate(entries, start=1):
+                entry.update(
+                    group_id=group_id, group_index=index,
+                    group_count=len(entries), group_label=label,
+                )
+            try:
+                self._save()
+            except Exception:
+                for entry, old_id, old_index, old_count, old_label in previous:
+                    entry.update(
+                        group_id=old_id, group_index=old_index,
+                        group_count=old_count, group_label=old_label,
+                    )
+                raise
+            return group_id
+
+    def groups(self):
+        """Return grouped parts with aggregate status and byte progress."""
+        with self._lock:
+            grouped = {}
+            for entry in self._entries.values():
+                group_id = entry.get("group_id")
+                if not group_id:
+                    continue
+                grouped.setdefault(group_id, []).append(dict(entry))
+            result = []
+            for group_id, entries in grouped.items():
+                entries.sort(key=lambda item: item["group_index"])
+                count = max((item["group_count"] for item in entries), default=0)
+                present = {item["group_index"] for item in entries}
+                missing = [index for index in range(1, count + 1) if index not in present]
+                statuses = [item["status"] for item in entries]
+                if missing:
+                    status = "incomplete"
+                elif all(value == "completed" for value in statuses):
+                    status = "completed"
+                elif any(value in ("downloading", "pausing", "retrying") for value in statuses):
+                    status = "downloading"
+                elif any(value == "failed" for value in statuses):
+                    status = "failed"
+                elif all(value == "cancelled" for value in statuses):
+                    status = "cancelled"
+                else:
+                    status = "paused"
+                result.append({
+                    "id": group_id, "label": entries[0].get("group_label") or
+                    f"Multipart download ({count} parts)", "entries": entries,
+                    "count": count, "missing_parts": missing, "status": status,
+                    "received": sum(item["received"] for item in entries),
+                    "total": sum(item["total"] for item in entries),
+                })
+            return result
+
+    def _group_entry_ids_locked(self, group_id):
+        entries = [
+            entry for entry in self._entries.values()
+            if entry.get("group_id") == group_id
+        ]
+        if not entries:
+            raise DownloadError("Multipart group is no longer in the queue.")
+        return [entry["id"] for entry in sorted(entries, key=lambda item: item["group_index"])]
+
+    def start_group(self, group_id):
+        with self._lock:
+            entry_ids = self._group_entry_ids_locked(group_id)
+        for entry_id in entry_ids:
+            entry = self._entries[entry_id]
+            if entry["status"] in ("paused", "failed", "queued"):
+                self.start(entry_id)
+
+    def pause_group(self, group_id):
+        with self._lock:
+            entry_ids = self._group_entry_ids_locked(group_id)
+        for entry_id in entry_ids:
+            if self._entries[entry_id]["status"] not in ("completed", "cancelled"):
+                self.pause(entry_id)
+
+    def cancel_group(self, group_id):
+        """Cancel unfinished parts without deleting successfully downloaded parts."""
+        with self._lock:
+            entry_ids = self._group_entry_ids_locked(group_id)
+        for entry_id in entry_ids:
+            entry = self._entries[entry_id]
+            if entry["status"] == "completed" or entry["status"] == "cancelled":
+                continue
+            if entry_id in self._stops:
+                self.pause(entry_id)
+                continue
+            self.cancel(entry_id)
+
+    def stage_group_completed(self, group_id: str, directory: str) -> list[Path]:
+        """Stage every verified group member only after all required parts complete."""
+        groups = {group["id"]: group for group in self.groups()}
+        group = groups.get(group_id)
+        if group is None or group["status"] != "completed":
+            missing = group.get("missing_parts", []) if group else []
+            detail = f" Missing part numbers: {', '.join(map(str, missing))}." if missing else ""
+            raise DownloadError("Multipart archive is incomplete; no parts were staged." + detail)
+        return [
+            self.stage_completed(entry["id"], directory)
+            for entry in group["entries"]
+        ]
+
+    def claim_install(self, entry_id: str, *, automatic: bool = False) -> bool:
+        """Atomically claim installation; recovery converts interrupted claims to review."""
+        with self._lock:
+            entry = self._entries[entry_id]
+            if entry["status"] != "completed":
+                return False
+            if entry.get("group_id"):
+                summary = next(
+                    (group for group in self.groups() if group["id"] == entry["group_id"]),
+                    None,
+                )
+                if summary is None or summary["status"] != "completed":
+                    return False
+            if entry.get("install_state") in ("installing", "installed"):
+                return False
+            if automatic and entry.get("install_mode") != "automatic":
+                return False
+            previous = entry.get("install_state", "awaiting_review")
+            entry["install_state"] = "installing"
+            entry["install_error"] = ""
+            try:
+                self._save()
+            except Exception:
+                entry["install_state"] = previous
+                raise
+            return True
+
+    def set_installation_state(self, entry_id: str, state: str, error: str = "") -> None:
+        if state not in ("download_only", "awaiting_review", "installing", "installed"):
+            raise DownloadError("Invalid installation state.")
+        if not isinstance(error, str):
+            error = ""
+        with self._lock:
+            entry = self._entries[entry_id]
+            previous = (entry.get("install_state"), entry.get("install_error", ""))
+            entry["install_state"] = state
+            entry["install_error"] = error[:1000]
+            try:
+                self._save()
+            except Exception:
+                entry["install_state"], entry["install_error"] = previous
+                raise
 
     def start(self, entry_id: str, url: str | None = None):
         with self._lock:
