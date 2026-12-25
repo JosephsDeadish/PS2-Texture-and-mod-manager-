@@ -3909,3 +3909,12 @@ not validate the Windows-only code path. Hosted Windows backend, NTFS metadata/
 ADS checks, actual Qt workspace interactions and destination collision checks
 must pass before Windows support is considered validated. Remaining application
 roadmap items above are unchanged.
+
+The next focused dispatch (51830286245) exposed that adding DELETE access to
+every transaction-created directory handle interfered with the existing
+Windows folder-save tests. DELETE access is now limited to the backup/restore
+publication staging handle; the existing write/recovery directory handles
+retain their prior access and sharing behavior. The affected local transaction,
+folder-write, backup and real-Qt modules pass 78 tests with 10 expected
+platform skips. The hosted rerun is required; the failed dispatch stopped
+before Windows backup/restore and workspace tests.

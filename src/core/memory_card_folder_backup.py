@@ -1325,7 +1325,9 @@ def _win_stage(parent, destination_name):
     try:
         parent_identity = backend.identity(parent_handle)
         name = f".{destination_name}.staging-{secrets.token_hex(12)}"
-        stage_handle = backend.create_directory_exclusive(parent_handle, name)
+        stage_handle = backend.create_directory_exclusive(
+            parent_handle, name, moveable=True
+        )
         stage_identity = backend.identity(stage_handle)
         return (
             backend, parent_handle, parent_identity, parent / name,
