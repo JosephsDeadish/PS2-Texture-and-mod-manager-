@@ -211,6 +211,15 @@ class DownloadQueue:
         with self._lock:
             return [dict(e) for e in self._entries.values()]
 
+    def source_host(self, entry_id: str) -> str:
+        """Return the source hostname only; never expose saved URL credentials or queries."""
+        with self._lock:
+            value = self._urls.get(entry_id, "")
+        try:
+            return (urlsplit(value).hostname or "") if value else ""
+        except ValueError:
+            return ""
+
     def add(self, url: str, destination: str) -> str:
         url = _url(url)
         dest = Path(destination).absolute()

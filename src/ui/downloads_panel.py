@@ -27,6 +27,10 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSplitter,
+    QHeaderView,
+    QAbstractItemView,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -315,7 +319,12 @@ class DownloadsPanel(BasePanel):
         queue_path = Path(get_exe_dir()) / "download_queue.json"
         def load_queue():
             from src.core.resumable_downloads import DownloadQueue
-            queue = DownloadQueue(queue_path)
+            state = ui_state_bucket(self.config, "downloads_panel")
+            queue = DownloadQueue(
+                queue_path,
+                max_concurrent=state.get("queue_concurrency", 3),
+                retry_limit=state.get("queue_retries", 2),
+            )
             try:
                 self._queue_ready.emit(queue)
             except RuntimeError:
@@ -539,18 +548,65 @@ class DownloadsPanel(BasePanel):
         self._active_scroll.setWidget(self._active_container)
         content.addWidget(self._active_scroll)
 
-        queue_header = QLabel("Resumable direct downloads (files are not installed)")
-        queue_header.setWordWrap(True)
-        content.addWidget(queue_header)
-        self._queue_list = QListWidget()
+        queue_header = QHBoxLayout()
+        queue_title = QLabel("Resumable direct downloads")
+        queue_title.setStyleSheet("font-weight: bold; color: #a0a0d0;")
+        queue_header.addWidget(queue_title)
+        queue_header.addWidget(QLabel("Parallel:"))
+        self._queue_concurrency = QComboBox()
+        self._queue_concurrency.setAccessibleName("Maximum simultaneous direct downloads")
+        for count in (1, 2, 3, 4, 6, 8):
+            self._queue_concurrency.addItem(str(count), count)
+        saved_queue_state = ui_state_bucket(self.config, "downloads_panel")
+        concurrency = saved_queue_state.get("queue_concurrency", 3)
+        self._queue_concurrency.setCurrentIndex(max(
+            0, self._queue_concurrency.findData(concurrency)
+        ))
+        self._queue_concurrency.currentIndexChanged.connect(self._queue_policy_changed)
+        queue_header.addWidget(self._queue_concurrency)
+        queue_header.addWidget(QLabel("Retries:"))
+        self._queue_retries = QComboBox()
+        self._queue_retries.setAccessibleName("Automatic transient retry limit")
+        for count in range(6):
+            self._queue_retries.addItem(str(count), count)
+        retries = saved_queue_state.get("queue_retries", 2)
+        self._queue_retries.setCurrentIndex(max(0, self._queue_retries.findData(retries)))
+        self._queue_retries.currentIndexChanged.connect(self._queue_policy_changed)
+        queue_header.addWidget(self._queue_retries)
+        queue_header.addStretch(1)
+        content.addLayout(queue_header)
+
+        queue_workspace = QSplitter(Qt.Orientation.Horizontal)
+        self._queue_list = QTableWidget(0, 5)
         self._queue_list.setAccessibleName("Resumable download queue")
-        self._queue_list.setMaximumHeight(120)
-        self._queue_list.currentItemChanged.connect(self._queue_selection_changed)
-        content.addWidget(self._queue_list)
+        self._queue_list.setHorizontalHeaderLabels(
+            ["File", "Status", "Downloaded", "Speed", "ETA"]
+        )
+        self._queue_list.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self._queue_list.setSelectionMode(
+            QAbstractItemView.SelectionMode.ExtendedSelection
+        )
+        self._queue_list.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._queue_list.verticalHeader().setVisible(False)
+        self._queue_list.setSortingEnabled(False)
+        self._queue_list.setMaximumHeight(210)
+        self._queue_list.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Stretch
+        )
+        for column, width in ((1, 96), (2, 150), (3, 90), (4, 70)):
+            self._queue_list.setColumnWidth(column, width)
+        self._queue_list.currentCellChanged.connect(self._queue_selection_changed)
+        queue_workspace.addWidget(self._queue_list)
         self._queue_location = QLabel("Select a download to see its destination.")
         self._queue_location.setWordWrap(True)
         self._queue_location.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        content.addWidget(self._queue_location)
+        self._queue_location.setMinimumWidth(170)
+        queue_workspace.addWidget(self._queue_location)
+        queue_workspace.setStretchFactor(0, 4)
+        queue_workspace.setStretchFactor(1, 2)
+        content.addWidget(queue_workspace)
         queue_controls = QHBoxLayout()
         for label, callback in (
             ("New download", self._queue_add),
@@ -560,14 +616,16 @@ class DownloadsPanel(BasePanel):
             ("Move up", lambda: self._queue_move(-1)),
             ("Move down", lambda: self._queue_move(1)),
             ("Cancel", self._queue_cancel),
+            ("Pause all", self._queue_pause_all),
+            ("Resume all", self._queue_resume_all),
         ):
             button = QPushButton(label)
             button.clicked.connect(callback)
             queue_controls.addWidget(button)
         content.addLayout(queue_controls)
         self._queue_message = QLabel(
-            "Source URLs are not saved. Resume requires the original URL; Refresh source safely "
-            "restarts with a new link. Partial data is checked before resuming; existing files are never replaced."
+            "Completed entries are downloaded files, not installed mods. Signed/private URLs may need to be "
+            "re-entered after restart; partial data is checked before resuming and destinations are never replaced."
         )
         self._queue_message.setWordWrap(True)
         content.addWidget(self._queue_message)
@@ -916,7 +974,28 @@ class DownloadsPanel(BasePanel):
 
     def _on_queue_ready(self, queue):
         self._download_queue = queue
+        queue.configure(
+            max_concurrent=self._queue_concurrency.currentData(),
+            retry_limit=self._queue_retries.currentData(),
+        )
         self._refresh_queue()
+
+    def _queue_policy_changed(self, *_):
+        state = self._history_panel_bucket()
+        state.update({
+            "queue_concurrency": self._queue_concurrency.currentData(),
+            "queue_retries": self._queue_retries.currentData(),
+        })
+        self._save_panel_config("updating direct-download queue policy")
+        if self._download_queue is not None:
+            self._queue_dispatch(
+                lambda: self._download_queue.configure(
+                    max_concurrent=self._queue_concurrency.currentData(),
+                    retry_limit=self._queue_retries.currentData(),
+                ),
+                "Download queue policy updated.",
+                "Could not update download queue policy.",
+            )
 
     def _on_queue_feedback(self, message):
         self._notify_status(message)
@@ -938,37 +1017,113 @@ class DownloadsPanel(BasePanel):
     def _refresh_queue(self):
         if self._download_queue is None:
             return
-        current = self._queue_list.currentItem()
-        selected = current.data(Qt.ItemDataRole.UserRole) if current else None
-        self._queue_list.clear()
-        for entry in self._download_queue.entries():
+        selected = {
+            self._queue_list.item(index.row(), 0).data(Qt.ItemDataRole.UserRole)
+            for index in self._queue_list.selectionModel().selectedRows()
+            if self._queue_list.item(index.row(), 0)
+        }
+        current_row = self._queue_list.currentRow()
+        current_item = self._queue_list.item(current_row, 0) if current_row >= 0 else None
+        current_id = current_item.data(Qt.ItemDataRole.UserRole) if current_item else None
+        entries = self._download_queue.entries()
+        self._queue_list.setSortingEnabled(False)
+        self._queue_list.setRowCount(len(entries))
+        for row, entry in enumerate(entries):
             path = Path(entry["destination"])
-            progress = _download_size(entry["received"])
+            downloaded = _download_size(entry["received"])
             if entry["total"]:
-                progress += " / " + _download_size(entry["total"])
-            error = entry.get("error", "")
-            self._queue_list.addItem(
-                f"{path.name} — {entry['status']} — {progress}" + (f" — {error}" if error else "")
-            )
-            item = self._queue_list.item(self._queue_list.count() - 1)
-            item.setData(Qt.ItemDataRole.UserRole, entry["id"])
-            item.setToolTip(str(path))
-            if selected == entry["id"]:
-                self._queue_list.setCurrentItem(item)
+                downloaded += " / " + _download_size(entry["total"])
+                downloaded += f" ({entry['received'] * 100 // entry['total']}%)"
+            else:
+                downloaded += " / size unknown"
+            speed = entry.get("speed_bps", 0.0)
+            eta = entry.get("eta_seconds")
+            speed_text = f"{_download_size(int(speed))}/s" if speed else "—"
+            eta_text = self._format_eta(eta)
+            values = (path.name, entry["status"].capitalize(), downloaded, speed_text, eta_text)
+            for column, text in enumerate(values):
+                item = QTableWidgetItem(text)
+                item.setToolTip(text)
+                if column == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, entry["id"])
+                if entry.get("error"):
+                    item.setToolTip(f"{text}\n{entry['error']}")
+                self._queue_list.setItem(row, column, item)
+            if entry["id"] in selected:
+                self._queue_list.selectRow(row)
+            if entry["id"] == current_id:
+                self._queue_list.setCurrentCell(row, 0)
+        self._queue_list.setSortingEnabled(False)
         if self._download_queue.load_error:
             self._queue_message.setText(self._download_queue.load_error)
+        self._queue_selection_changed()
 
-    def _queue_selection_changed(self, current, _previous):
-        self._queue_location.setText(
-            "Destination: " + current.toolTip() if current else "Select a download to see its destination."
+    @staticmethod
+    def _format_eta(seconds):
+        if not isinstance(seconds, (int, float)) or seconds < 0:
+            return "—"
+        seconds = int(seconds)
+        if seconds < 60:
+            return f"{seconds}s"
+        minutes, seconds = divmod(seconds, 60)
+        if minutes < 60:
+            return f"{minutes}m {seconds:02d}s"
+        hours, minutes = divmod(minutes, 60)
+        return f"{hours}h {minutes:02d}m"
+
+    def _queue_selection_changed(self, *_args):
+        row = self._queue_list.currentRow()
+        current = self._queue_list.item(row, 0) if row >= 0 else None
+        if current is None or self._download_queue is None:
+            self._queue_location.setText("Select a download to inspect its status and destination.")
+            return
+        entry_id = current.data(Qt.ItemDataRole.UserRole)
+        entry = next(
+            (candidate for candidate in self._download_queue.entries()
+             if candidate["id"] == entry_id),
+            None,
         )
+        if entry is None:
+            self._queue_location.setText("Selected download is no longer in the queue.")
+            return
+        destination = Path(entry["destination"])
+        source = self._download_queue.source_host(entry_id) or "source URL must be re-entered"
+        status = entry["status"].capitalize()
+        lines = [
+            f"<b>{html.escape(destination.name)}</b>",
+            f"Status: {html.escape(status)}",
+            f"Source host: {html.escape(source)}",
+            f"Destination: {html.escape(str(destination))}",
+            "Downloaded file only; installation has not been reviewed.",
+        ]
+        if entry.get("total"):
+            lines.append(
+                f"Transfer: {_download_size(entry['received'])} of {_download_size(entry['total'])}"
+            )
+        if entry.get("retry_count"):
+            lines.append(f"Automatic retries: {entry['retry_count']}")
+        if entry.get("error"):
+            lines.append(f"Diagnostic: {html.escape(entry['error'])}")
+        if entry["status"] == "completed":
+            lines.append(
+                "Transfer length and local partial-file integrity were checked; no publisher checksum was provided."
+            )
+        self._queue_location.setText("<br>".join(lines))
 
     def _queue_selected(self):
-        item = self._queue_list.currentItem()
+        row = self._queue_list.currentRow()
+        item = self._queue_list.item(row, 0) if row >= 0 else None
         if item is None:
             self._notify_status("Select a resumable download first.")
             return None
         return item.data(Qt.ItemDataRole.UserRole)
+
+    def _queue_selected_ids(self):
+        return [
+            self._queue_list.item(index.row(), 0).data(Qt.ItemDataRole.UserRole)
+            for index in self._queue_list.selectionModel().selectedRows()
+            if self._queue_list.item(index.row(), 0)
+        ]
 
     def _queue_add(self):
         from PyQt6.QtWidgets import QFileDialog, QInputDialog
@@ -988,23 +1143,55 @@ class DownloadsPanel(BasePanel):
                              "Could not start download. Check the URL and destination.")
 
     def _queue_pause(self):
-        entry_id = self._queue_selected()
-        if entry_id:
-            self._download_queue.pause(entry_id)
-            self._refresh_queue()
+        entry_ids = self._queue_selected_ids()
+        if entry_ids:
+            self._queue_dispatch(
+                lambda: [self._download_queue.pause(entry_id) for entry_id in entry_ids],
+                "Selected downloads paused.",
+                "Could not pause every selected download.",
+            )
 
     def _queue_resume(self):
         from PyQt6.QtWidgets import QInputDialog
-        entry_id = self._queue_selected()
-        if not entry_id:
+        entry_ids = self._queue_selected_ids()
+        if not entry_ids:
+            entry_id = self._queue_selected()
+            if not entry_id:
+                return
+            entry_ids = [entry_id]
+        if len(entry_ids) > 1 and any(
+            self._download_queue.needs_url(entry_id) for entry_id in entry_ids
+        ):
+            self._notify_status(
+                "One or more selected downloads need their original URL re-entered; resume those individually."
+            )
             return
         url = None
-        if self._download_queue.needs_url(entry_id):
+        if len(entry_ids) == 1 and self._download_queue.needs_url(entry_ids[0]):
             url, ok = QInputDialog.getText(self, "Resume download", "Re-enter the original URL:")
             if not ok:
                 return
-        self._queue_dispatch(lambda: self._download_queue.start(entry_id, url),
-                             "Download resumed.", "Could not resume. Check the URL and download state.")
+        self._queue_dispatch(
+            lambda: [self._download_queue.start(entry_id, url) for entry_id in entry_ids],
+            "Selected downloads resumed or queued.",
+            "Could not resume every selected download. Check the URL and download state.",
+        )
+
+    def _queue_pause_all(self):
+        if self._download_queue is not None:
+            self._queue_dispatch(
+                self._download_queue.pause_all,
+                "All direct downloads paused.",
+                "Could not pause all direct downloads.",
+            )
+
+    def _queue_resume_all(self):
+        if self._download_queue is not None:
+            self._queue_dispatch(
+                self._download_queue.resume_all,
+                "Eligible direct downloads resumed or queued.",
+                "Could not resume direct downloads.",
+            )
 
     def _queue_refresh_source(self):
         from PyQt6.QtWidgets import QInputDialog
@@ -1042,11 +1229,27 @@ class DownloadsPanel(BasePanel):
         )
 
     def _queue_cancel(self):
-        entry_id = self._queue_selected()
-        if not entry_id:
+        entry_ids = self._queue_selected_ids()
+        if not entry_ids:
+            entry_id = self._queue_selected()
+            if not entry_id:
+                return
+            entry_ids = [entry_id]
+        def cancel_selected():
+            errors = []
+            for entry_id in entry_ids:
+                try:
+                    self._download_queue.cancel(entry_id)
+                except Exception as exc:
+                    errors.append(str(exc))
+            if errors:
+                raise RuntimeError("; ".join(errors))
+        if not self._download_queue:
             return
-        self._queue_dispatch(lambda: self._download_queue.cancel(entry_id),
-                             "Download cancelled.", "Could not cancel. Pause the download and wait first.")
+        self._queue_dispatch(
+            cancel_selected, "Selected downloads cancelled.",
+            "Could not cancel one or more downloads. Pause active transfers and retry.",
+        )
 
     def _refresh_active(self):
         active = ActiveDownloads.all()
