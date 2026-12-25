@@ -3878,3 +3878,11 @@ These are slow but progressing tests; the 30-minute CI cancellation was
 caused by the specific blocked Qt methods recorded above, not by those
 measured backend tests. The other three full shards and complete hosted matrix
 remain to be validated.
+
+Focused hosted retry 51828670003 confirmed the handle-identity fix and passed
+the Windows transaction/unsafe-name tests, but the backup backend then failed
+with Robocopy exit code 16. The copy command used `/DCOPY:DATS`, an unsupported
+directory-copy flag; directory timestamps/attributes now use `/DCOPY:DAT`,
+while `/COPY:DATS` continues to request file security descriptors. The retry
+stopped before the Windows backup and real-Qt backup/restore tests, so those
+results are still pending.

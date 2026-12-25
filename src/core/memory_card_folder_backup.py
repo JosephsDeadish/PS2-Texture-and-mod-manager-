@@ -1261,7 +1261,7 @@ def _win_robocopy(source, destination, *, progress=None, cancel=None, total=0):
         raise FolderCardBackupError("Windows Robocopy is not a plain system executable.")
     command = [
         os.fspath(robocopy), os.fspath(source), os.fspath(destination),
-        "/E", "/COPY:DATS", "/DCOPY:DATS", "/XJ", "/SL", "/R:0", "/W:0",
+        "/E", "/COPY:DATS", "/DCOPY:DAT", "/XJ", "/SL", "/R:0", "/W:0",
         "/NFL", "/NDL", "/NJH", "/NJS", "/NP",
     ]
     _notify(progress, 0, total, "Copying native folder-card tree")
