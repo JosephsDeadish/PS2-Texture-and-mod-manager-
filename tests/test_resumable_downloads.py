@@ -300,6 +300,28 @@ class ResumableDownloadTests(unittest.TestCase):
         self.assertEqual(self.server.requests, 1)
         self.assertEqual(queue.entries()[0]["retry_count"], 0)
 
+    def test_download_queue_status_filter_groups_live_transfer_states(self):
+        from src.ui.downloads_panel import _filter_queue_entries
+
+        entries = [
+            {"id": "a", "status": "downloading"},
+            {"id": "b", "status": "retrying"},
+            {"id": "c", "status": "queued"},
+            {"id": "d", "status": "paused"},
+            {"id": "e", "status": "completed"},
+            {"id": "f", "status": "failed"},
+            {"id": "g", "status": "cancelled"},
+        ]
+        self.assertEqual(
+            [entry["id"] for entry in _filter_queue_entries(entries, "active")],
+            ["a", "b"],
+        )
+        self.assertEqual(
+            [entry["id"] for entry in _filter_queue_entries(entries, "failed")],
+            ["f"],
+        )
+        self.assertEqual(_filter_queue_entries(entries, "all"), entries)
+
     def test_nonresumable_response_restarts_from_zero(self):
         self.server.etag = 'W/"weak"'
         queue, entry_id = self.pause_partial()

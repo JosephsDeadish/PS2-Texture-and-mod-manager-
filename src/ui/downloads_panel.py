@@ -57,6 +57,24 @@ def _history_summary_message(
 
 
 _HISTORY_SORTS = ("Newest first", "Oldest first", "Name (A–Z)", "Largest first")
+_QUEUE_STATUS_FILTERS = (
+    ("All statuses", "all"),
+    ("In progress", "active"),
+    ("Queued", "queued"),
+    ("Paused", "paused"),
+    ("Completed", "completed"),
+    ("Failed", "failed"),
+    ("Cancelled", "cancelled"),
+)
+
+
+def _filter_queue_entries(entries, status_filter):
+    active_statuses = {"downloading", "pausing", "retrying"}
+    if status_filter == "all":
+        return list(entries)
+    if status_filter == "active":
+        return [entry for entry in entries if entry.get("status") in active_statuses]
+    return [entry for entry in entries if entry.get("status") == status_filter]
 
 
 def _filter_history(entries, status, mod_type, serial, query, sort):
@@ -519,6 +537,7 @@ class DownloadsPanel(BasePanel):
         from PyQt6.QtWidgets import (
             QAbstractItemView,
             QHeaderView,
+            QMenu,
             QTableWidget,
         )
 
@@ -575,6 +594,16 @@ class DownloadsPanel(BasePanel):
         self._queue_retries.setCurrentIndex(max(0, self._queue_retries.findData(retries)))
         self._queue_retries.currentIndexChanged.connect(self._queue_policy_changed)
         queue_header.addWidget(self._queue_retries)
+        queue_header.addWidget(QLabel("Show:"))
+        self._queue_status_filter = QComboBox()
+        self._queue_status_filter.setAccessibleName("Filter resumable downloads by status")
+        for label, value in _QUEUE_STATUS_FILTERS:
+            self._queue_status_filter.addItem(label, value)
+        saved_status_filter = saved_queue_state.get("queue_status_filter", "all")
+        status_index = self._queue_status_filter.findData(saved_status_filter)
+        self._queue_status_filter.setCurrentIndex(max(0, status_index))
+        self._queue_status_filter.currentIndexChanged.connect(self._queue_filter_changed)
+        queue_header.addWidget(self._queue_status_filter)
         queue_header.addStretch(1)
         content.addLayout(queue_header)
 
@@ -614,9 +643,6 @@ class DownloadsPanel(BasePanel):
             ("New download", self._queue_add),
             ("Pause", self._queue_pause),
             ("Resume / Retry", self._queue_resume),
-            ("Refresh source", self._queue_refresh_source),
-            ("Move up", lambda: self._queue_move(-1)),
-            ("Move down", lambda: self._queue_move(1)),
             ("Cancel", self._queue_cancel),
             ("Pause all", self._queue_pause_all),
             ("Resume all", self._queue_resume_all),
@@ -624,6 +650,14 @@ class DownloadsPanel(BasePanel):
             button = QPushButton(label)
             button.clicked.connect(callback)
             queue_controls.addWidget(button)
+        more_button = QPushButton("More")
+        more_button.setToolTip("Additional actions for the selected download")
+        more_menu = QMenu(more_button)
+        more_menu.addAction("Refresh source…", self._queue_refresh_source)
+        more_menu.addAction("Move up", lambda: self._queue_move(-1))
+        more_menu.addAction("Move down", lambda: self._queue_move(1))
+        more_button.setMenu(more_menu)
+        queue_controls.addWidget(more_button)
         content.addLayout(queue_controls)
         self._queue_message = QLabel(
             "Completed entries are downloaded files, not installed mods. Signed/private URLs may need to be "
@@ -999,6 +1033,13 @@ class DownloadsPanel(BasePanel):
                 "Could not update download queue policy.",
             )
 
+    def _queue_filter_changed(self, *_):
+        self._history_panel_bucket()["queue_status_filter"] = (
+            self._queue_status_filter.currentData() or "all"
+        )
+        self._save_panel_config("updating direct-download status filter")
+        self._refresh_queue()
+
     def _on_queue_feedback(self, message):
         self._notify_status(message)
         self._refresh_queue()
@@ -1029,7 +1070,10 @@ class DownloadsPanel(BasePanel):
         current_row = self._queue_list.currentRow()
         current_item = self._queue_list.item(current_row, 0) if current_row >= 0 else None
         current_id = current_item.data(Qt.ItemDataRole.UserRole) if current_item else None
-        entries = self._download_queue.entries()
+        entries = _filter_queue_entries(
+            self._download_queue.entries(),
+            self._queue_status_filter.currentData() or "all",
+        )
         self._queue_list.setSortingEnabled(False)
         self._queue_list.setRowCount(len(entries))
         for row, entry in enumerate(entries):

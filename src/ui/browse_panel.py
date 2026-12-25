@@ -3285,7 +3285,7 @@ class BrowsePanel(BasePanel):
         self._favs_check.setChecked(favs_only)
         browse_state = ui_state_bucket(self.config, "browse_panel")
         self._in_app_check.setChecked(bool(browse_state.get("in_app_only", False)))
-        owned_check = getattr(self, "_owned_only_check", None)
+        owned_check = self.__dict__.get("_owned_only_check")
         if owned_check is not None:
             owned_check.setChecked(bool(browse_state.get("owned_only", False)))
 
@@ -3317,7 +3317,7 @@ class BrowsePanel(BasePanel):
         self.config.browse_sort_mode = _normalise_sort_mode(sort_mode)
         self.config.browse_selected_tab = tab_index
         browse_state["in_app_only"] = self._in_app_check.isChecked()
-        owned_check = getattr(self, "_owned_only_check", None)
+        owned_check = self.__dict__.get("_owned_only_check")
         browse_state["owned_only"] = bool(
             getattr(owned_check, "isChecked", lambda: browse_state.get("owned_only", False))()
         )
@@ -3607,11 +3607,8 @@ class BrowsePanel(BasePanel):
             show_paid, show_account_required, show_incomplete,
             in_app_only, sort_mode,
             self._owned_game_serials,
-            bool(getattr(
-                getattr(self, "_owned_only_check", None),
-                "isChecked",
-                lambda: False,
-            )()),
+            bool(self.__dict__.get("_owned_only_check")
+                 and self._owned_only_check.isChecked()),
         )
 
     def _active_tab_index(self) -> int:
@@ -3726,7 +3723,7 @@ class BrowsePanel(BasePanel):
 
     def _clear_filters(self):
         """Reset all search and filter controls to their default state."""
-        owned_check = getattr(self, "_owned_only_check", None)
+        owned_check = self.__dict__.get("_owned_only_check")
         # Block signals while resetting to avoid multiple filter refreshes
         widgets = [
             self._search,

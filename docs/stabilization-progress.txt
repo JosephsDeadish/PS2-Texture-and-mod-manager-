@@ -2244,3 +2244,56 @@ secrets in the changed files. CodeQL on the original cheat-filter commit
 reported zero alerts for Python and Actions; the follow-up CodeQL request after
 the Dashboard commit timed out and was cancelled, and the tool instructed not
 to retry.
+
+2026-12-25 Discover and Downloads implementation tranche
+---------------------------------------------------------
+Extended the resumable direct-download queue with bounded concurrency,
+persisted queue priority/order, pause/resume-all, bounded retries for transient
+network and HTTP failures, Retry-After handling, and transient transfer speed
+and ETA. Permanent HTTP errors such as 404 are not retried. Added a compact
+table view with file, status, downloaded size, speed, and ETA; configurable
+concurrency/retry policy; status filtering; multi-selection; details including
+safe source-host display and failure diagnostics; and a More menu for source
+refresh and queue ordering. Retry policy and status-filter choices persist.
+Completed queue entries remain downloaded files only and are not treated as
+installed mods.
+
+Discover now has an owned-games filter based on exact normalized serials from
+the configured disc-library scan, and remembers that filter. The existing
+Game Library action continues to prefill Discover search with the selected
+serial. Filter controls wrap at narrower widths and the catalogue grid reflows;
+an 820px offscreen Qt capture stayed 820px wide and showed two card columns
+instead of forcing a 1159px minimum width.
+
+Local HTTP acceptance covers simultaneous queue activity, persistent order,
+pause/resume-all, interrupted/restarted downloads, transient Retry-After
+recovery, no retry for permanent 404, and safe handling of private URLs and
+destinations. Focused results: queue and Download UI 28 passed; Browse
+regression selection 106 passed (46 subtests); download operation/privacy
+checks 14 passed, 1 skipped (16 subtests). The first full-suite attempt exposed
+uninitialized Qt test-double handling and the missing environment install of
+the already-declared Pillow dependency; both were addressed for validation.
+The final full regression suite passed 4,758 tests, with 9 skipped, 2 expected
+duplicate-entry warnings, and 9,751 subtests.
+
+Inspected synthetic dark-theme screenshots (not live-source or real-library
+verification):
+Discover, large: https://github.com/user-attachments/assets/ca6a7111-d055-46d1-b4bd-89f20b174d2f
+Discover, compact owned-serial filter: https://github.com/user-attachments/assets/f7e2991d-84ae-4f2e-99f1-d9ec2cc93e26
+Downloads, synthetic active/queued/paused/completed/failed states:
+https://github.com/user-attachments/assets/2a20ee99-e93f-432e-ab52-6a036066e09b
+Cover retrieval was disabled for screenshot capture; no live cover artwork was
+verified. The prior synthetic queue test screenshot used a local HTTP fixture.
+
+Remaining work in this roadmap stage includes a compact table/list mode and
+details inspector for Discover, reliable installed/update indicators, queue
+history and richer game/source/installation metadata, reviewed installation
+from completed queue files, automatic-install policy, multipart grouping,
+duplicate-safe cross-workspace registration, and populated live-source
+acceptance. This tranche does not complete the requested Discover and Downloads
+redesign or the remaining Memory Cards, Settings/Recovery, texture
+interoperability, Windows, and emulator roadmap. Real-library restart checks,
+live official sources, bulk-cover retrieval, Windows packaging/Pillow, and
+PCSX2 runtime remain environmental acceptance items. CodeQL was not rerun:
+the prior request was explicitly cancelled and must not be retried without
+authorization. The final changed-file secret scan is pending.
