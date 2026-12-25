@@ -20,6 +20,21 @@ class SimulatedInterruption(BaseException):
     pass
 
 
+@unittest.skipUnless(os.name == "nt", "Windows drive classification")
+class WindowsDriveGateTests(unittest.TestCase):
+    def test_remote_and_unknown_drives_are_rejected_before_filesystem_probe(self):
+        from src.core.folder_card_fs_transaction import _windows
+
+        with tempfile.TemporaryDirectory() as root:
+            for drive_type in (0, 1, 4, 5, 6):
+                with self.subTest(drive_type=drive_type):
+                    with mock.patch.object(_windows, "drive_type", return_value=drive_type), \
+                            mock.patch.object(_windows, "filesystem_name") as filesystem:
+                        with self.assertRaisesRegex(FolderCardTransactionError, "local NTFS"):
+                            _WindowsBackend().open_directory(root)
+                        filesystem.assert_not_called()
+
+
 def _terminate_after_first_index_move(card_directory, recovery_directory):
     transaction = FolderCardIndexTransaction(card_directory, recovery_directory)
     move = transaction.backend.move_noreplace

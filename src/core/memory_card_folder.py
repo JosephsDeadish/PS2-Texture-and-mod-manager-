@@ -283,6 +283,11 @@ def _parse_metadata(raw: bytes, *, expected_kind: str) -> dict:
 
 
 def _superblock_geometry(raw: bytes) -> tuple[int, int]:
+    if not raw:
+        raise FolderMemoryCardError(
+            "Empty superblock: this may be an unformatted PCSX2 folder card. "
+            "Format it in PCSX2 before inspection; a formatted superblock is 8192 bytes."
+        )
     if len(raw) != _SUPERBLOCK_SIZE:
         raise FolderMemoryCardError(
             "Folder-card superblock must be exactly 8192 bytes."

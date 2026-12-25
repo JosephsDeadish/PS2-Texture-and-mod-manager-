@@ -224,7 +224,12 @@ class _WindowsBackend:
             raise FolderCardTransactionError(
                 "Windows folder-card transactions require a local drive path."
             )
-        if _windows.filesystem_name(path) != "NTFS":
+        if (
+            _windows.drive_type(path.anchor) not in (
+                _windows.DRIVE_REMOVABLE, _windows.DRIVE_FIXED,
+            )
+            or _windows.filesystem_name(path) != "NTFS"
+        ):
             raise FolderCardTransactionError(
                 "Windows folder-card transactions are supported only on local NTFS volumes."
             )
@@ -400,6 +405,8 @@ class _WindowsBackend:
 
 
 class _WindowsApi:
+    DRIVE_REMOVABLE = 2
+    DRIVE_FIXED = 3
     GENERIC_READ = 0x80000000
     GENERIC_WRITE = 0x40000000
     FILE_LIST_DIRECTORY = 0x0001
@@ -465,6 +472,8 @@ class _WindowsApi:
             ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32,
         ]
         w.GetVolumePathNameW.restype = ctypes.c_int
+        w.GetDriveTypeW.argtypes = [ctypes.c_wchar_p]
+        w.GetDriveTypeW.restype = ctypes.c_uint32
         w.GetVolumeInformationW.argtypes = [
             ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32,
             ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
@@ -485,6 +494,9 @@ class _WindowsApi:
             ctypes.c_int,
         ]
         self.ntdll.NtSetInformationFile.restype = ctypes.c_long
+
+    def drive_type(self, root):
+        return self.kernel32.GetDriveTypeW(os.fspath(root))
 
     def filesystem_name(self, path):
         volume_path = ctypes.create_unicode_buffer(32768)

@@ -149,10 +149,10 @@
 - Imports that would extend past the end of the card fail rather than silently truncating the save
 - Raw memory-card writes stage and sync a complete replacement image before atomically replacing the original card
 - **Backup** any card with a timestamped copy. Repeated backups use unique names and never replace existing files, including when created within the same second
-- **New Card** exclusively creates an ECC-formatted 8/16/32/64 MiB image and validates its filesystem before success; 32/64 MiB cards may have game compatibility issues. PCSX2 runtime compatibility has not been tested.
+- **New Card** creates either an ECC-formatted 8/16/32/64 MiB image, or an experimental native PCSX2 folder card. Folder names use a lowercase `.ps2` suffix for PCSX2 discovery. Folder creation follows PCSX2's empty `_pcsx2_superblock` convention: it is **unformatted** and must be selected and formatted in the PS2 browser under PCSX2 before this manager can inspect it. No capacity, index, or guest metadata is configured by this operation. PCSX2's virtual capacity/filtering and available host storage still apply. Close PCSX2 during creation. Existing paths are never replaced; interrupted staging folders are retained for inspection. Windows creation requires local NTFS and directory durability is best-effort. PCSX2 runtime compatibility has not been tested.
 - **Restore Full Card** replaces the selected card only after confirmation and a fresh destination backup. It compares the recovery and staged copies byte-for-byte before replacement, requiring extra read time and space for two card images. Matching image sizes and PS2 headers do not prove image integrity; close PCSX2 first and verify the restored card.
 - Search save names and directory IDs, with saved sorting and selection preserved across filters
-- Clear empty-state actions and selection-aware controls; browsed cards survive refresh and new cards open automatically
+- Clear empty-state actions and selection-aware controls; browsed cards survive refresh and new image cards open automatically
 
 ### ⚡ Cheats Manager
 - Manage widescreen and other `.pnach`-format cheat files

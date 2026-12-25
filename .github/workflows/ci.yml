@@ -100,8 +100,11 @@ jobs:
 
       - name: Run focused folder-card write and real workspace tests
         if: runner.os != 'macOS' && inputs.test_scope == 'folder-card-focused'
+        shell: bash
         run: |
           python -m unittest -v tests.test_memory_card_folder_write
+          python -m unittest -v tests.test_memory_card_folder_create
+          python -m unittest -v tests.test_memcard_folder_create_qt
           python -m unittest -v \
             tests.test_memcard_folder_workspace_ui.FolderWorkspaceUiTests.test_browsing_disables_image_operations_with_explanations \
             tests.test_memcard_folder_workspace_ui.FolderWorkspaceUiTests.test_folder_card_delete_and_individual_recovery_restore_use_worker \

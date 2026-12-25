@@ -70,6 +70,9 @@ from src.core.memory_card_folder import (
     inspect_folder_memory_card,
 )
 from src.core.folder_card_fs_transaction import folder_card_write_support
+from src.core.memory_card_folder_create import (
+    FolderCardCreationError, create_folder_memory_card,
+)
 from src.core.memory_card_copy import (
     MemoryCardCopyError,
     copy_single_save,
@@ -1330,7 +1333,7 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         return export_save_directory(card, directory, destination)
 
     def _create_card(self):
-        """Create a new blank PCSX2-format memory card image."""
+        """Create a formatted image or an unformatted native folder card."""
         # Get destination folder — prefer configured memcards dir
         cards_dir = self.config.memcards_path
         if not cards_dir:
@@ -1368,24 +1371,45 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
                 "names, special characters, and a trailing period.",
             )
             return
-        if not filename.lower().endswith(".ps2"):
-            filename += ".ps2"
-
         capacity, accepted = QInputDialog.getItem(
             self,
             "Memory Card Capacity",
-            "Choose a formatted PCSX2 PS2 image capacity:",
+            "Choose a formatted image capacity or an experimental folder card:",
             ["8 MiB (most compatible)", "16 MiB", "32 MiB (may have game compatibility issues)",
-             "64 MiB (may have game compatibility issues)"],
+             "64 MiB (may have game compatibility issues)",
+             "Folder card (experimental, unformatted)"],
             0,
             False,
         )
         if not accepted:
             return
-        size_mb = int(capacity.split()[0])
+        folder_card = capacity.startswith("Folder card")
+        if folder_card:
+            if filename.lower().endswith(".ps2"):
+                filename = filename[:-4] + ".ps2"
+            else:
+                filename += ".ps2"
+        elif not filename.lower().endswith(".ps2"):
+            filename += ".ps2"
         dest_path = str(Path(cards_dir) / filename)
 
         try:
+            if folder_card:
+                path = create_folder_memory_card(dest_path)
+                QMessageBox.information(
+                    self, "Folder Card Created",
+                    f"Unformatted PCSX2 folder card created at:\n{path}\n\n"
+                    "Select it in PCSX2 and format it in the PS2 browser before use. "
+                    "This application cannot inspect it until PCSX2 has written a formatted "
+                    "superblock, so it is not selected here. No index or guest metadata was "
+                    "fabricated. Folder cards "
+                    "are subject to PCSX2's virtual capacity and filtering, and host storage "
+                    "limits; no capacity is configured here. Compatibility has not been tested "
+                    "in PCSX2. On Windows, directory durability is best-effort.",
+                )
+                self.emit_status(f"Created unformatted folder card: {filename}")
+                return
+            size_mb = int(capacity.split()[0])
             path = create_formatted_memcard(dest_path, size_mb=size_mb)
             QMessageBox.information(
                 self,
@@ -1396,7 +1420,7 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             )
             self.emit_status(f"Created memory card: {filename}")
             self._select_card_path(path)
-        except MemoryCardError as exc:
+        except (MemoryCardError, FolderCardCreationError) as exc:
             QMessageBox.critical(self, "Error", str(exc))
 
     def _export_selected(self):
