@@ -741,8 +741,8 @@ class DownloadsPanel(BasePanel):
         queue_controls.addWidget(more_button)
         content.addLayout(queue_controls)
         self._queue_message = QLabel(
-            "Completed entries are downloaded files, not installed mods. Signed/private URLs may need to be "
-            "re-entered after restart; partial data is checked before resuming and destinations are never replaced."
+            "Completed transfers are not installed automatically. Use More to review installation or open "
+            "the archive folder. Signed/private URLs may need to be re-entered after restart."
         )
         self._queue_message.setWordWrap(True)
         content.addWidget(self._queue_message)

@@ -12512,6 +12512,8 @@ class TestDownloadsPanelHistoryHandling(unittest.TestCase):
         )
         qtcore.QTimer = type("QTimer", (), {})
         qtcore.pyqtSignal = lambda *args, **kwargs: type("Signal", (), {})()
+        qtcore.QObject = type("QObject", (), {})
+        qtcore.pyqtSlot = lambda *args, **kwargs: lambda func: func
         qtwidgets = types.ModuleType("PyQt6.QtWidgets")
         for name in (
             "QApplication", "QComboBox", "QFrame", "QHBoxLayout", "QLabel", "QLineEdit", "QListWidget",

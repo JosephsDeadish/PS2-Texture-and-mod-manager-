@@ -2298,3 +2298,47 @@ PCSX2 runtime remain environmental acceptance items. CodeQL was not rerun:
 the prior request was explicitly cancelled and must not be retried without
 authorization. Final secret scanning found no secrets. Implementation commits:
 25df31f, 3d0667d, 2b01be5, c4e45db, 01f6d2f.
+
+2026-12-25 Reviewed queue-install checkpoint
+-------------------------------------------
+Added a Downloads More menu action to review a completed single-file archive
+in the existing import dialog and another action to open its folder. The user
+chooses the type and reviews metadata; installation prepares the archive off
+the UI thread using existing archive safety checks and managed storage.
+Completed queue files are copied into private temporary staging only after
+checking the saved file identity, length and SHA-256 checkpoint. Externally
+modified files are rejected. The original download remains available after
+failure and can be retried without another transfer.
+
+Successful reviewed installations are registered disabled, with their queue
+entry ID persisted on the mod record. The Downloads table reports installed or
+awaiting review from this exact ID, not similar names, and repeated use of the
+same queue entry does not register another installed mod. The existing
+mod-installed notification is emitted. No automatic activation or deployment
+is performed. Missing database or storage configuration blocks installation.
+Recognized multipart files are rejected rather than being extracted as an
+incomplete or unconfirmed set. This is not multipart queue support.
+
+Local-HTTP and Qt tests covered completed archive review, a simulated
+installation failure followed by retry without downloading again, disabled
+registration, duplicate prevention, an external same-inode modification,
+malformed archives, and rejection of multipart installation. The Qt test
+automated the review dialog and used a test database; it was not the full
+Game Library-to-uninstall acceptance workflow or a separate-process restart.
+The full regression suite passed 4,767 tests, 5 skipped, and 9,751 subtests;
+two expected duplicate-ZIP-entry warnings were reported.
+
+Inspected local-HTTP paused queue screenshot (default Qt theme, no mod
+database, so installation status is unknown):
+https://github.com/user-attachments/assets/e65cdb44-0950-418e-8d69-3d0cbdcb529c
+
+The requested phase is still incomplete: Discover cannot yet enqueue a
+catalogue entry or show provenance-based installed state; compact table and
+inspector, multipart grouping, auto-install, persisted installation recovery
+after process termination, installed-mod navigation, and complete
+cross-workspace acceptance remain outstanding. Queue provenance prevents a
+second successful registration, but prepared folders can remain after a
+registration failure or a process interruption and require manual recovery.
+Live sources, real-library and separate-process testing, Windows/Pillow
+packaging and PCSX2 runtime remain unverified. Implementation checkpoint:
+6547f31.

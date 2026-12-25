@@ -317,6 +317,34 @@ class ResumableDownloadTests(unittest.TestCase):
                 queue.stage_completed(entry_id, staged)
         self.assertTrue(self.dest.exists())
 
+    def test_completed_queue_install_rejects_multipart_and_invalid_archive(self):
+        from unittest.mock import MagicMock
+        from src.models.mod import ModType
+        from src.ui.downloads_panel import _prepare_queued_install
+
+        result = MagicMock()
+        queue = MagicMock()
+        _prepare_queued_install(
+            result, queue, "entry", str(self.root / "Pack.7z.001"),
+            ModType.TEXTURE_PACK, str(self.root / "storage"), {},
+        )
+        self.assertIn("Multipart downloads", result.prepared.emit.call_args.args[1])
+        queue.stage_completed.assert_not_called()
+
+        self.server.hold = False
+        archive = self.root / "broken.zip"
+        queue = DownloadQueue(self.store)
+        entry_id = queue.add(self.url, str(archive))
+        queue.start(entry_id)
+        wait_for(lambda: queue.entries()[0]["status"] in ("completed", "failed"))
+        result.reset_mock()
+        _prepare_queued_install(
+            result, queue, entry_id, str(archive),
+            ModType.TEXTURE_PACK, str(self.root / "storage"), {},
+        )
+        self.assertIn("Installation failed", result.prepared.emit.call_args.args[1])
+        self.assertTrue(archive.exists())
+
     def test_download_queue_status_filter_groups_live_transfer_states(self):
         from src.ui.downloads_panel import _filter_queue_entries
 
@@ -423,6 +451,8 @@ class ResumableDownloadUiTests(ResumableDownloadTests):
             self.assertEqual(ModInfo.from_dict(mod.to_dict()).download_queue_id, entry_id)
             self.assertTrue(archive_path.exists())
             self.assertEqual(self.server.requests, 1)
+            panel._refresh_queue()
+            self.assertEqual(panel._queue_list.item(0, 5).text(), "Installed")
             panel._queue_review_install()
             self.assertEqual(len(db.mods), 1)
             self.assertTrue(any("already installed" in x for x in feedback))
