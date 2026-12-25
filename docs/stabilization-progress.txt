@@ -3002,8 +3002,9 @@ Individual-save backup and restore update
   `53f61b5d85442426608d0355ad22d1a05f11fce815d4cf573cab36c59c8f7c62` before
   and after the full suite.
 * Secret scanning reported no secrets in changed files. CodeQL for the agent's
-  isolated adapter work timed out; the final post-commit CodeQL request/result
-  is recorded below. The earlier 4,851-test run is not evidence for this tree.
+  isolated adapter work timed out. The final post-commit CodeQL request was not
+  started because the checker budget was exhausted; no CodeQL pass is claimed.
+  The earlier 4,851-test run is not evidence for this tree.
 * Final offscreen screenshots use synthetic 8 MiB cards and package fixtures,
   not user cards. Visually inspected compact and large populated workspaces,
   compact lower action controls, import conflict preview, and CBS export
@@ -3013,3 +3014,4 @@ Individual-save backup and restore update
   large: https://github.com/user-attachments/assets/fcc0078a-6cbb-441b-b7d5-e8cc8c566c6e
   import conflict: https://github.com/user-attachments/assets/2f00b6b8-8235-4de5-b437-f27772ce0bb5
   CBS export confirmation: https://github.com/user-attachments/assets/389306b6-5d7f-4442-ab61-6fc274ac24ec
+* This checkpoint was committed as `714e6dd988e0253084d1937bd2e86d1ad33a6e0d`.
