@@ -1616,25 +1616,27 @@ class TestDownloaderLogging(unittest.TestCase):
             self.assertEqual(list_pcsx2_widescreen_patches(), [])
         self.assertTrue(any("Failed to list PCSX2 widescreen patches" in msg for msg in logs.output))
 
-    @patch("src.core.downloader.requests.head")
-    def test_search_pcsx2_patches_by_crc_logs_failure(self, mock_head):
+    @patch("src.core.downloader.requests.get")
+    def test_search_pcsx2_patches_by_crc_logs_failure(self, mock_get):
         from src.core.downloader import search_pcsx2_patches_by_crc
 
-        mock_head.side_effect = Exception("timeout")
+        mock_get.side_effect = Exception("timeout")
         with self.assertLogs("src.core.downloader", level="WARNING") as logs:
             self.assertIsNone(search_pcsx2_patches_by_crc("F0A235B4"))
+        mock_get.assert_called_once()
         self.assertTrue(any("Failed to check PCSX2 patch" in msg for msg in logs.output))
 
-    @patch("src.core.downloader.requests.head")
-    def test_search_pcsx2_patches_by_crc_logs_http_failure(self, mock_head):
+    @patch("src.core.downloader.requests.get")
+    def test_search_pcsx2_patches_by_crc_logs_http_failure(self, mock_get):
         from src.core.downloader import search_pcsx2_patches_by_crc
 
         mock_resp = MagicMock()
         mock_resp.status_code = 503
-        mock_head.return_value = mock_resp
+        mock_get.return_value = mock_resp
 
         with self.assertLogs("src.core.downloader", level="WARNING") as logs:
             self.assertIsNone(search_pcsx2_patches_by_crc("F0A235B4"))
+        mock_get.assert_called_once()
         self.assertTrue(any("Failed to check PCSX2 patch" in msg for msg in logs.output))
 
     @patch("src.core.downloader.requests.get")
@@ -6141,6 +6143,7 @@ class TestManagedConflictReview(unittest.TestCase):
         d = self.dialog = SimpleNamespace(
             db=self.db, manager=MagicMock(), config=AppConfig(textures_path="/target"),
             _busy=False, _selected_pair=None, _visible_pairs=[], _row=-1,
+            _metadata={}, _metadata_source="",
             _pairs=module.ConflictDialog._group_conflicts(self.conflicts, self.addresses),
             _texture_conflicts=self.conflicts, pnach_conflicts=self.addresses,
         )
