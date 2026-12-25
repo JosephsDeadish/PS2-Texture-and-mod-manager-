@@ -137,17 +137,19 @@
 
 ### 💾 Memory Card & Save File Manager
 - Browse all `.ps2` / `.mcd` memory card images
+- Inspect PCSX2-compatible 8/16/32/64 MiB image-card geometries when their filesystem and ECC checks pass; PCSX2 notes 32/64 MiB compatibility caveats
+- Export a selected save as its complete extracted directory, including icon files; a hidden sidecar preserves PS2 modes, attributes, and timestamps, and existing folders are never overwritten
 - Inspect the selected save's directory ID and listed size; copy the ID without opening a dialog
-- Export the selected save, only the search results (**Export Shown**), or every save including hidden results (**Export All Saves**). Existing dumps are never overwritten; export results include copyable details of successes and failures
+- Export raw page dumps for the selected save, only the search results (**Export Shown**), or every save including hidden results (**Export All Saves**). Existing dumps are never overwritten; these are not complete save packages
 - Exports are best-effort raw page dumps of up to 64 KiB, not complete save archives. Use **Backup Card** for a full card image or mymc for compatible save archives
-- List and export individual saves
+- List and extract individual save directories
 - **Import** a raw dump or **Copy** a save between cards using an exact-source/destination confirmation (defaults to No). These are best-effort raw page writes, not full save-archive operations; close PCSX2 first and use mymc when archive compatibility is needed
-- Raw save import and copy do not understand the card's full filesystem and can damage other saves or produce unusable data. Keep a separate verified full-card backup and use a dedicated memory-card tool for reliable individual-save transfers. PSU/MAX archives and folder-based cards are not supported.
+- Raw save import and copy do not understand the card's full filesystem and can damage other saves or produce unusable data. Keep a separate verified full-card backup and use a dedicated memory-card tool for reliable individual-save transfers. PSU/MAX/CBS/XPS and other save packages and PCSX2 folder cards are not supported.
 - Every confirmed import/copy first creates and byte-verifies a full destination-card image in its adjacent `backups` folder; a failed backup cancels the write. Success and write-failure messages include the backup path for manual recovery. Close PCSX2 first: concurrent changes can still race with replacement.
 - Imports that would extend past the end of the card fail rather than silently truncating the save
 - Raw memory-card writes stage and sync a complete replacement image before atomically replacing the original card
 - **Backup** any card with a timestamped copy. Repeated backups use unique names and never replace existing files, including when created within the same second
-- **New Card** uses exclusive creation, never truncates an existing file, and rejects paths or Windows-reserved filenames in the filename field. This does not validate the PS2 filesystem of an existing card.
+- **New Card** exclusively creates an ECC-formatted 8/16/32/64 MiB image and validates its filesystem before success; 32/64 MiB cards may have game compatibility issues. PCSX2 runtime compatibility has not been tested.
 - **Restore Full Card** replaces the selected card only after confirmation and a fresh destination backup. It compares the recovery and staged copies byte-for-byte before replacement, requiring extra read time and space for two card images. Matching image sizes and PS2 headers do not prove image integrity; close PCSX2 first and verify the restored card.
 - Search save names and directory IDs, with saved sorting and selection preserved across filters
 - Clear empty-state actions and selection-aware controls; browsed cards survive refresh and new cards open automatically

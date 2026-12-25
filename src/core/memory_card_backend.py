@@ -35,6 +35,15 @@ class MemoryCardSave:
     attributes: int
     mode: int
     files: tuple[MemoryCardFile, ...] = ()
+    directories: tuple["MemoryCardDirectoryEntry", ...] = ()
+
+
+@dataclass(frozen=True)
+class MemoryCardDirectoryEntry:
+    relative_path: str
+    attributes: int
+    mode: int
+    modified_at: datetime | None
 
 
 @dataclass(frozen=True)
@@ -85,9 +94,11 @@ def _safe_component(name):
     return name.encode("latin-1")
 
 
-def _list_directory(mc, path, save_name, *, depth=0):
+def _list_directory(mc, path, save_name, *, depth=0, directories=None):
     from mymc_py.ps2mc_dir import DF_EXISTS, mode_is_dir
 
+    if directories is None:
+        directories = []
     if depth > 32:
         raise MemoryCardBackendError("Save directory nesting exceeds the safe inspection limit.")
 
@@ -103,8 +114,17 @@ def _list_directory(mc, path, save_name, *, depth=0):
             component = _safe_component(name)
             child_path = path.rstrip(b"/") + b"/" + component
             if mode_is_dir(mode):
+                directories.append(MemoryCardDirectoryEntry(
+                    relative_path=child_path.decode("latin-1").lstrip("/"),
+                    attributes=int(entry[7]),
+                    mode=int(mode),
+                    modified_at=_entry_time(entry[6]),
+                ))
                 files.extend(
-                    _list_directory(mc, child_path, save_name, depth=depth + 1)
+                    _list_directory(
+                        mc, child_path, save_name, depth=depth + 1,
+                        directories=directories,
+                    )
                 )
                 continue
             modified = _entry_time(entry[6])
@@ -151,7 +171,12 @@ def inspect_memory_card(path) -> MemoryCardInspection:
         if not card_path.is_file():
             raise MemoryCardBackendError("Memory card image does not exist.")
         file_size = card_path.stat().st_size
-        standard_sizes = {8 * 1024 * 1024, 16 * 1024 * 1024}
+        standard_sizes = {
+            8 * 1024 * 1024,
+            16 * 1024 * 1024,
+            32 * 1024 * 1024,
+            64 * 1024 * 1024,
+        }
         possible_sizes = set()
         for capacity in standard_sizes:
             pages = capacity // 512
@@ -159,7 +184,7 @@ def inspect_memory_card(path) -> MemoryCardInspection:
             possible_sizes.add(capacity + pages * 16)
         if file_size not in possible_sizes:
             raise MemoryCardBackendError(
-                "Image length is not a standard 8/16 MiB PS2 card layout."
+                "Image length is not a standard PCSX2-supported 8/16/32/64 MiB PS2 card layout."
             )
         with card_path.open("rb") as stream:
             try:
@@ -174,10 +199,10 @@ def inspect_memory_card(path) -> MemoryCardInspection:
                     mc.page_size != 512
                     or mc.pages_per_cluster != 2
                     or mc.pages_per_erase_block != 16
-                    or mc.clusters_per_card not in (8192, 16384)
+                    or mc.clusters_per_card not in (8192, 16384, 32768, 65536)
                 ):
                     raise MemoryCardBackendError(
-                        "Unsupported PS2 card geometry; only standard 8/16 MiB "
+                        "Unsupported PS2 card geometry; only standard 8/16/32/64 MiB "
                         "512-byte-page layouts are inspected."
                     )
 
@@ -241,7 +266,7 @@ def inspect_memory_card(path) -> MemoryCardInspection:
                     format_name = "PS2 raw image (512-byte pages + ECC spare)"
                 else:
                     raise MemoryCardBackendError(
-                        "Image length does not match the declared standard 8/16 MiB "
+                        "Image length does not match the declared standard 8/16/32/64 MiB "
                         "card geometry."
                     )
 
@@ -296,7 +321,10 @@ def inspect_memory_card(path) -> MemoryCardInspection:
                         name = _decode_name(entry[8])
                         component = _safe_component(name)
                         save_path = b"/" + component
-                        files = _list_directory(mc, save_path, name)
+                        directories = []
+                        files = _list_directory(
+                            mc, save_path, name, directories=directories,
+                        )
                         saves.append(MemoryCardSave(
                             name=name,
                             dir_name=name,
@@ -305,6 +333,7 @@ def inspect_memory_card(path) -> MemoryCardInspection:
                             attributes=int(entry[7]),
                             mode=int(mode),
                             files=tuple(files),
+                            directories=tuple(directories),
                         ))
                         if len(saves) > 4096:
                             raise MemoryCardBackendError(

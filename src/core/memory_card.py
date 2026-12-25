@@ -16,6 +16,7 @@ References:
 
 import errno
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -260,6 +261,303 @@ def list_saves(memcard_path: str) -> List[SaveEntry]:
         )
         for save in inspection.saves
     ]
+
+
+def _safe_export_component(component: str) -> str:
+    if (
+        not component
+        or component in (".", "..")
+        or component.endswith((".", " "))
+        or any(ord(char) < 32 or char in '<>:"/\\|?*' for char in component)
+        or component.split(".")[0].upper() in (
+            "CON", "PRN", "AUX", "NUL",
+            *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10)),
+        )
+    ):
+        raise MemoryCardError(
+            f"Save contains a name that cannot be safely exported: {component!r}"
+        )
+    return component
+
+
+def export_save_directory(memcard_path: str, save_name: str, dest_dir: str) -> str:
+    """Extract one validated PS2 save as files plus a metadata sidecar.
+
+    The source is never modified. The destination save directory is created
+    exclusively; existing files and folders are never replaced. The hidden
+    sidecar retains PS2 mode, attribute and timestamp metadata not represented
+    by ordinary host filesystems.
+    """
+    from src.core.memory_card_backend import (
+        MemoryCardBackendError,
+        inspect_memory_card,
+    )
+
+    try:
+        source_identity = card_file_identity(memcard_path)
+        inspection = inspect_memory_card(memcard_path)
+        if card_file_identity(memcard_path) != source_identity:
+            raise MemoryCardError("Memory card changed during validation; export was stopped.")
+        save = next(
+            (item for item in inspection.saves if item.dir_name == save_name),
+            None,
+        )
+        if save is None:
+            raise MemoryCardError(f"Save {save_name!r} is not present on the validated card.")
+
+        destination_root = Path(dest_dir)
+        destination_root.mkdir(parents=True, exist_ok=True)
+        root_info = destination_root.lstat()
+        if (
+            not stat.S_ISDIR(root_info.st_mode)
+            or destination_root.is_symlink()
+            or getattr(root_info, "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        ):
+            raise MemoryCardError("Export destination must be a regular, non-linked directory.")
+
+        save_component = _safe_export_component(save.dir_name)
+        output = destination_root / save_component
+        output.mkdir()
+        created = {output: (output.lstat().st_dev, output.lstat().st_ino, True)}
+        metadata_name = ".ps2mm-save-metadata.json"
+        file_paths = {}
+        directories = {}
+
+        def cleanup_created_paths():
+            for path, (device, inode, is_directory) in reversed(tuple(created.items())):
+                try:
+                    info = path.lstat()
+                    if (info.st_dev, info.st_ino) != (device, inode):
+                        continue
+                    if is_directory:
+                        path.rmdir()
+                    else:
+                        path.unlink()
+                except (FileNotFoundError, OSError):
+                    pass
+
+        def relative_components(relative_path):
+            parts = relative_path.split("/")
+            if len(parts) < 2 or parts[0] != save.dir_name:
+                raise MemoryCardError("Save file path does not match its inspected directory.")
+            return tuple(_safe_export_component(part) for part in parts[1:])
+
+        try:
+            for directory in save.directories:
+                components = relative_components(directory.relative_path)
+                directory_key = "/".join(components).casefold()
+                previous = directories.get(directory_key)
+                if previous is not None and previous[0] != components:
+                    raise MemoryCardError("Save contains case-colliding directory names.")
+                directories[directory_key] = (components, directory)
+            for item in save.files:
+                components = relative_components(item.relative_path)
+                key = "/".join(components).casefold()
+                if key == metadata_name.casefold() or key in file_paths:
+                    raise MemoryCardError("Save contains duplicate or reserved export filenames.")
+                file_paths[key] = (components, item)
+
+            all_directory_keys = set(directories)
+            for components, _item in file_paths.values():
+                for index in range(1, len(components)):
+                    parent_components = components[:index]
+                    parent = "/".join(parent_components).casefold()
+                    if parent not in all_directory_keys:
+                        directories[parent] = (parent_components, None)
+                        all_directory_keys.add(parent)
+            for key in directories:
+                if key in file_paths:
+                    raise MemoryCardError("Save path is both a file and a directory.")
+
+            def mkdir_owned(path):
+                path.mkdir()
+                info = path.lstat()
+                if not stat.S_ISDIR(info.st_mode):
+                    raise MemoryCardError("Export directory changed during extraction.")
+                created[path] = (info.st_dev, info.st_ino, True)
+
+            for components, _entry in sorted(
+                directories.values(), key=lambda value: (len(value[0]), value[0]),
+            ):
+                parent = output
+                for component in components:
+                    child = parent / component
+                    if not child.exists():
+                        mkdir_owned(child)
+                    elif not child.is_dir() or child.is_symlink():
+                        raise MemoryCardError("Save contains a conflicting export path.")
+                    parent = child
+        except Exception:
+            cleanup_created_paths()
+            raise
+
+        try:
+            from mymc_py.ps2mc import ps2mc
+
+            exported_files = []
+            with Path(memcard_path).open("rb") as source:
+                mc = ps2mc(source, ignore_ecc=False)
+                try:
+                    for components, item in sorted(file_paths.values()):
+                        card_file = mc.open(
+                            b"/" + save_component.encode("latin-1")
+                            + b"/" + b"/".join(part.encode("latin-1") for part in components),
+                            "rb",
+                        )
+                        target = output.joinpath(*components)
+                        digest = hashlib.sha256()
+                        count = 0
+                        try:
+                            with target.open("xb") as exported:
+                                info = os.fstat(exported.fileno())
+                                created[target] = (info.st_dev, info.st_ino, False)
+                                while True:
+                                    chunk = card_file.read(64 * 1024)
+                                    if not chunk:
+                                        break
+                                    count += len(chunk)
+                                    if count > item.size_bytes:
+                                        raise MemoryCardError(
+                                            f"Save file {item.relative_path!r} exceeded its inspected size."
+                                        )
+                                    digest.update(chunk)
+                                    exported.write(chunk)
+                                exported.flush()
+                                os.fsync(exported.fileno())
+                        finally:
+                            card_file.close()
+                        if count != item.size_bytes:
+                            raise MemoryCardError(
+                                f"Save file {item.relative_path!r} changed or was truncated during export."
+                            )
+                        if item.modified_at is not None:
+                            timestamp = item.modified_at.timestamp()
+                            os.utime(target, (timestamp, timestamp), follow_symlinks=False)
+                        exported_files.append({
+                            "path": "/".join(components),
+                            "size_bytes": count,
+                            "attributes": item.attributes,
+                            "mode": item.mode,
+                            "modified_at": item.modified_at.isoformat()
+                            if item.modified_at else None,
+                            "sha256": digest.hexdigest(),
+                        })
+                finally:
+                    mc.close()
+
+            manifest = {
+                "format": "ps2mm-extracted-save",
+                "version": 1,
+                "save_directory": save.dir_name,
+                "attributes": save.attributes,
+                "mode": save.mode,
+                "modified_at": save.modified_at.isoformat() if save.modified_at else None,
+                "directories": [
+                    {
+                        "path": "/".join(components),
+                        "attributes": entry.attributes if entry else None,
+                        "mode": entry.mode if entry else None,
+                        "modified_at": entry.modified_at.isoformat()
+                        if entry and entry.modified_at else None,
+                    }
+                    for components, entry in sorted(
+                        directories.values(), key=lambda value: value[0],
+                    )
+                ],
+                "files": exported_files,
+            }
+            metadata_path = output / metadata_name
+            with metadata_path.open("xb") as metadata:
+                info = os.fstat(metadata.fileno())
+                created[metadata_path] = (info.st_dev, info.st_ino, False)
+                metadata.write(
+                    (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                )
+                metadata.flush()
+                os.fsync(metadata.fileno())
+
+            actual_files = set()
+            actual_directories = set()
+
+            def walk_error(exc):
+                raise exc
+
+            for current, dirnames, filenames in os.walk(
+                output, topdown=True, followlinks=False, onerror=walk_error,
+            ):
+                current_path = Path(current)
+                for directory_name in dirnames:
+                    child = current_path / directory_name
+                    info = child.lstat()
+                    if (
+                        not stat.S_ISDIR(info.st_mode)
+                        or child.is_symlink()
+                        or getattr(info, "st_file_attributes", 0)
+                        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+                    ):
+                        raise MemoryCardError("Export contains a linked or unexpected directory.")
+                    actual_directories.add(child.relative_to(output).as_posix().casefold())
+                for filename in filenames:
+                    child = current_path / filename
+                    info = child.lstat()
+                    if (
+                        not stat.S_ISREG(info.st_mode)
+                        or child.is_symlink()
+                        or getattr(info, "st_file_attributes", 0)
+                        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+                    ):
+                        raise MemoryCardError("Export contains a linked or unexpected file.")
+                    actual_files.add(child.relative_to(output).as_posix().casefold())
+            expected_files = {
+                "/".join(components).casefold()
+                for components, _item in file_paths.values()
+            } | {metadata_name.casefold()}
+            expected_directories = set(directories)
+            if actual_files != expected_files or actual_directories != expected_directories:
+                raise MemoryCardError("Extracted save layout did not match the validated contents.")
+            if json.loads(metadata_path.read_text(encoding="utf-8")) != manifest:
+                raise MemoryCardError("Export metadata sidecar failed validation.")
+            for item in exported_files:
+                path = output.joinpath(*item["path"].split("/"))
+                if path.stat().st_size != item["size_bytes"]:
+                    raise MemoryCardError(f"Exported file {item['path']!r} failed size validation.")
+                digest = hashlib.sha256()
+                with path.open("rb") as exported:
+                    for chunk in iter(lambda: exported.read(64 * 1024), b""):
+                        digest.update(chunk)
+                if digest.hexdigest() != item["sha256"]:
+                    raise MemoryCardError(f"Exported file {item['path']!r} failed hash validation.")
+
+            if save.modified_at is not None:
+                timestamp = save.modified_at.timestamp()
+                os.utime(output, (timestamp, timestamp), follow_symlinks=False)
+            if card_file_identity(memcard_path) != source_identity:
+                raise MemoryCardError(
+                    "Memory card changed during extraction; review the exported files before relying on them."
+                )
+            return str(output)
+        except Exception:
+            for path, (device, inode, is_directory) in reversed(tuple(created.items())):
+                try:
+                    info = path.lstat()
+                    if (info.st_dev, info.st_ino) != (device, inode):
+                        continue
+                    if is_directory:
+                        path.rmdir()
+                    else:
+                        path.unlink()
+                except (FileNotFoundError, OSError):
+                    pass
+            raise
+    except Exception as exc:
+        if isinstance(exc, MemoryCardError):
+            raise
+        logger.warning(
+            "Failed to extract save %r from memory card %s to %s: %s",
+            save_name, memcard_path, dest_dir, exc,
+        )
+        raise MemoryCardError(f"Save extraction failed: {exc}") from exc
 
 
 def export_save(
@@ -848,3 +1146,82 @@ def create_memcard(dest_path: str, size_mb: int = 8) -> str:
         raise
 
     return str(dest)
+
+
+def create_formatted_memcard(dest_path: str, size_mb: int = 8) -> str:
+    """Create and verify a new ECC-formatted PCSX2 PS2 image card exclusively."""
+    capacities = (8, 16, 32, 64)
+    if isinstance(size_mb, bool) or not isinstance(size_mb, int) or size_mb not in capacities:
+        raise MemoryCardError(
+            "Formatted PS2 cards must use a PCSX2 capacity of 8, 16, 32, or 64 MiB."
+        )
+
+    dest = Path(dest_path).absolute()
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise MemoryCardError(f"Could not create card directory: {exc}") from exc
+
+    created_identity = None
+    complete = False
+    try:
+        _require_absent_path(dest)
+        with open(dest, "x+b") as stream:
+            info = os.fstat(stream.fileno())
+            created_identity = (info.st_dev, info.st_ino)
+            _require_created_regular_path(dest, created_identity)
+            try:
+                from mymc_py.ps2mc import ps2mc
+            except ImportError as exc:
+                raise MemoryCardError(
+                    "The PS2 filesystem formatter is unavailable; reinstall the application."
+                ) from exc
+            filesystem = ps2mc(
+                stream,
+                ignore_ecc=True,
+                params=(True, MC_PAGE_SIZE, MC_PAGES_PER_BLOCK,
+                        size_mb * 1024 * 1024 // MC_PAGE_SIZE),
+            )
+            filesystem.close()
+            stream.flush()
+            os.fsync(stream.fileno())
+
+        from src.core.memory_card_backend import inspect_memory_card
+        inspection = inspect_memory_card(dest)
+        if (
+            not inspection.filesystem_valid
+            or inspection.physical_capacity_bytes != size_mb * 1024 * 1024
+            or inspection.ecc_corrected_pages
+        ):
+            raise MemoryCardError("Formatted card did not pass filesystem/ECC validation.")
+        _require_created_regular_path(dest, created_identity)
+        complete = True
+        try:
+            _sync_directory(dest.parent)
+        except OSError as exc:
+            raise MemoryCardError(
+                f"Formatted card was created at {dest}, but directory durability "
+                f"could not be confirmed: {exc}. Inspect the card before retrying."
+            ) from exc
+        return str(dest)
+    except BaseException as exc:
+        if isinstance(exc, FileExistsError) and created_identity is None:
+            raise MemoryCardError(f"File already exists: {dest}") from exc
+        if created_identity is not None and not complete:
+            try:
+                current = dest.lstat()
+                if (
+                    (current.st_dev, current.st_ino) == created_identity
+                    and not dest.is_symlink()
+                ):
+                    dest.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as cleanup_exc:
+                logger.warning("Could not remove partial formatted card %s: %s", dest, cleanup_exc)
+        if isinstance(exc, MemoryCardError):
+            raise
+        if not isinstance(exc, Exception):
+            raise
+        logger.warning("Failed to create formatted memory card %s: %s", dest, exc)
+        raise MemoryCardError(f"Failed to create formatted card: {exc}") from exc

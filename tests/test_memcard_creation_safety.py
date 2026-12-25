@@ -9,7 +9,11 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from src.core import memory_card
-from src.core.memory_card import MemoryCardError, create_memcard
+from src.core.memory_card import (
+    MemoryCardError,
+    create_formatted_memcard,
+    create_memcard,
+)
 
 
 class MemoryCardCreationSafetyTests(unittest.TestCase):
@@ -213,6 +217,36 @@ class CreatorLinkTests(unittest.TestCase):
         self.assertEqual(PATREON_URL, "https://www.patreon.com/DeadOnTheInside")
 
 
+class FormattedMemoryCardCreationTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+
+    def test_creates_exclusive_ecc_formatted_and_validated_card(self):
+        from src.core.memory_card_backend import inspect_memory_card
+
+        card = self.root / "formatted.ps2"
+        result = create_formatted_memcard(str(card), 8)
+
+        inspection = inspect_memory_card(result)
+        self.assertTrue(inspection.filesystem_valid)
+        self.assertEqual(inspection.physical_capacity_bytes, 8 * 1024 * 1024)
+        self.assertEqual(inspection.format_name, "PS2 raw image (512-byte pages + ECC spare)")
+        self.assertEqual(inspection.saves, ())
+
+    def test_refuses_unverified_sizes_and_preserves_existing_output(self):
+        card = self.root / "formatted.ps2"
+        with self.assertRaisesRegex(MemoryCardError, "8, 16, 32, or 64"):
+            create_formatted_memcard(str(card), 12)
+        self.assertFalse(card.exists())
+
+        card.write_bytes(b"keep")
+        with self.assertRaisesRegex(MemoryCardError, "File already exists"):
+            create_formatted_memcard(str(card), 8)
+        self.assertEqual(card.read_bytes(), b"keep")
+
+
 class MemoryCardFilenameTests(unittest.TestCase):
     def setUp(self):
         import sys
@@ -236,7 +270,7 @@ class MemoryCardFilenameTests(unittest.TestCase):
             with self.subTest(name=name), \
                  patch.object(memcard_panel.QInputDialog, "getText", return_value=(name, True), create=True), \
                  patch.object(memcard_panel.QMessageBox, "warning", create=True) as warning, \
-                 patch.object(memcard_panel, "create_memcard") as create:
+                 patch.object(memcard_panel, "create_formatted_memcard") as create:
                 memcard_panel.MemoryCardPanel._create_card(panel)
             create.assert_not_called()
             warning.assert_called_once()
@@ -250,7 +284,8 @@ class MemoryCardFilenameTests(unittest.TestCase):
             emit_status=MagicMock(), _select_card_path=MagicMock(),
         )
         with patch.object(memcard_panel.QInputDialog, "getText", return_value=("Card.PS2", True), create=True), \
+             patch.object(memcard_panel.QInputDialog, "getItem", return_value=("8 MiB (most compatible)", True), create=True), \
              patch.object(memcard_panel.QMessageBox, "information", create=True), \
-             patch.object(memcard_panel, "create_memcard", return_value="/cards/Card.PS2") as create:
+             patch.object(memcard_panel, "create_formatted_memcard", return_value="/cards/Card.PS2") as create:
             memcard_panel.MemoryCardPanel._create_card(panel)
-        create.assert_called_once_with(str(Path("/cards") / "Card.PS2"))
+        create.assert_called_once_with(str(Path("/cards") / "Card.PS2"), size_mb=8)

@@ -1292,11 +1292,19 @@ class DownloadsPanel(BasePanel):
             self._download_queue.entries(),
             self._queue_status_filter.currentData() or "all",
         )
-        installed_ids = (
-            {mod.download_queue_id for mod in self._db.all()
-             if mod.download_queue_id and mod.installed}
-            if self._db is not None else set()
-        )
+        database_available = False
+        installed_ids = set()
+        if self._db is not None:
+            try:
+                installed_ids = {
+                    mod.download_queue_id for mod in self._db.all()
+                    if mod.download_queue_id and mod.installed
+                }
+                database_available = True
+            except Exception:
+                logger.exception(
+                    "Could not read installed downloads while refreshing the queue"
+                )
         self._queue_list.setSortingEnabled(False)
         self._queue_list.setRowCount(len(entries))
         for row, entry in enumerate(entries):
@@ -1312,7 +1320,7 @@ class DownloadsPanel(BasePanel):
             eta = entry.get("eta_seconds")
             speed_text = f"{_download_size(int(speed))}/s" if speed else "—"
             eta_text = self._format_eta(eta)
-            if self._db is None:
+            if not database_available:
                 installation = "Unknown"
             elif install_key in installed_ids or entry.get("install_state") == "installed":
                 installation = "Installed"

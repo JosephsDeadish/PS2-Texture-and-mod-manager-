@@ -1,5 +1,6 @@
 import os
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -33,7 +34,16 @@ class DownloadHistoryQtTests(unittest.TestCase):
                 panel.show()
                 panel._refresh_history()
                 panel._list_widget.setCurrentRow(0)
-                app.processEvents()
+                deadline = time.monotonic() + 5
+                with self.assertLogs("src.ui.downloads_panel", level="ERROR") as logs:
+                    while panel._download_queue is None and time.monotonic() < deadline:
+                        app.processEvents()
+                        QTest.qWait(10)
+                self.assertIsNotNone(panel._download_queue)
+                self.assertTrue(any(
+                    "Could not read installed downloads" in message
+                    for message in logs.output
+                ))
                 self.assertTrue(panel._review_download_btn.isEnabled())
                 with self.assertLogs("src.ui.downloads_panel", level="WARNING"):
                     QTest.mouseClick(panel._review_download_btn, Qt.MouseButton.LeftButton)

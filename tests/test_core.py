@@ -14778,6 +14778,32 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
                 panel._edit_save_label()
             self.assertNotIn("save_labels_by_card", panel._panel_state_bucket())
 
+    def test_save_folder_export_uses_frozen_card_and_selected_internal_id(self):
+        from src.core.memory_card import SaveEntry
+        module = self._import_memcard_panel()
+        panel = self._make_panel(module)
+        panel._current_card = "/cards/card.ps2"
+        panel._card_valid = True
+        panel._all_saves = [SaveEntry("Unknown", "SAVE-ID", 512)]
+        panel._saves_list = self._make_save_list(panel)
+        panel._apply_save_filters()
+        panel._saves_list.current_row = 0
+        panel.emit_status = MagicMock()
+        with patch.object(module, "save_config"), \
+             patch.object(
+                 module.QFileDialog, "getExistingDirectory",
+                 return_value="/exports", create=True,
+             ), patch.object(
+                 module, "export_save_directory", return_value="/exports/SAVE-ID",
+             ) as export, patch.object(
+                 module.QMessageBox, "information", create=True,
+             ):
+            panel._export_save_folder()
+
+        export.assert_called_once_with("/cards/card.ps2", "SAVE-ID", "/exports")
+        self.assertFalse(panel._export_busy)
+        panel.emit_status.assert_called_once_with("Exported save folder SAVE-ID.")
+
     def test_filtering_preserves_selection_without_reparsing_card(self):
         from src.core.memory_card import SaveEntry
         module = self._import_memcard_panel()
@@ -15416,10 +15442,17 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
         panel._select_card_path = MagicMock()
         panel.emit_status = MagicMock()
         with patch.object(module.QInputDialog, "getText", return_value=("NewCard", True), create=True):
-            with patch.object(module, "create_memcard", return_value="/cards/NewCard.ps2") as create:
-                with patch.object(module.QMessageBox, "information", create=True):
-                    panel._create_card()
-        create.assert_called_once_with("/cards/NewCard.ps2")
+            with patch.object(
+                module.QInputDialog, "getItem",
+                return_value=("8 MiB (most compatible)", True), create=True,
+            ):
+                with patch.object(
+                    module, "create_formatted_memcard",
+                    return_value="/cards/NewCard.ps2",
+                ) as create:
+                    with patch.object(module.QMessageBox, "information", create=True):
+                        panel._create_card()
+        create.assert_called_once_with("/cards/NewCard.ps2", size_mb=8)
         panel._select_card_path.assert_called_once_with("/cards/NewCard.ps2")
 
     def test_restore_selected_card_warns_when_missing(self):

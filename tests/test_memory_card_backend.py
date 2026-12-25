@@ -1,5 +1,6 @@
 import hashlib
 import importlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +12,7 @@ from src.core.memory_card_backend import (
     MemoryCardBackendError,
     inspect_memory_card,
 )
+from src.core.memory_card import MemoryCardError, export_save_directory
 
 
 class MemoryCardBackendTests(unittest.TestCase):
@@ -120,6 +122,104 @@ class MemoryCardBackendTests(unittest.TestCase):
         self.assertEqual(inspection.ecc_pages_checked, 0)
         save, = inspection.saves
         self.assertEqual(save.dir_name, "BESLES-TEST00001")
+
+    def test_extracts_validated_save_files_and_preserves_metadata_without_card_writes(self):
+        save_dir = self.saves / "BESLES-TEST00001"
+        self.card.unlink()
+        build_card(str(self.saves), str(self.card), size_mb=8)
+        from mymc_py.ps2mc import ps2mc
+        with self.card.open("r+b") as stream:
+            filesystem = ps2mc(stream, ignore_ecc=False)
+            filesystem.mkdir(b"/BESLES-TEST00001/nested")
+            nested_file = filesystem.open(
+                b"/BESLES-TEST00001/nested/EXTRA.DAT", "wb",
+            )
+            nested_file.write(b"nested save contents")
+            nested_file.close()
+            filesystem.close()
+        original_hash = hashlib.sha256(self.card.read_bytes()).digest()
+        output_root = self.root / "exports"
+
+        exported = Path(export_save_directory(
+            str(self.card), "BESLES-TEST00001", str(output_root),
+        ))
+
+        self.assertEqual(
+            (exported / "SAVEDATA.BIN").read_bytes(),
+            (save_dir / "SAVEDATA.BIN").read_bytes(),
+        )
+        self.assertEqual(
+            (exported / "nested" / "EXTRA.DAT").read_bytes(),
+            b"nested save contents",
+        )
+        manifest = json.loads((exported / ".ps2mm-save-metadata.json").read_text())
+        self.assertEqual(manifest["save_directory"], "BESLES-TEST00001")
+        self.assertEqual(
+            {item["path"] for item in manifest["files"]},
+            {"icon.sys", "SAVEDATA.BIN", "nested/EXTRA.DAT"},
+        )
+        self.assertTrue(all(item["sha256"] for item in manifest["files"]))
+        self.assertEqual(manifest["directories"][0]["path"], "nested")
+        self.assertEqual(hashlib.sha256(self.card.read_bytes()).digest(), original_hash)
+
+    def test_extraction_never_overwrites_an_existing_save_folder(self):
+        existing = self.root / "exports" / "BESLES-TEST00001"
+        existing.mkdir(parents=True)
+        marker = existing / "keep.txt"
+        marker.write_text("preserve")
+
+        with self.assertRaisesRegex(MemoryCardError, "File exists|already exists"):
+            export_save_directory(
+                str(self.card), "BESLES-TEST00001", str(existing.parent),
+            )
+
+        self.assertEqual(marker.read_text(), "preserve")
+
+    def test_extraction_rejects_host_unsafe_names_and_cleans_partial_output(self):
+        from mymc_py.ps2mc import ps2mc
+
+        with self.card.open("r+b") as stream:
+            filesystem = ps2mc(stream, ignore_ecc=False)
+            unsafe = filesystem.open(
+                b"/BESLES-TEST00001/bad\\name.dat", "wb",
+            )
+            unsafe.write(b"unsafe path")
+            unsafe.close()
+            filesystem.close()
+
+        output_root = self.root / "unsafe-exports"
+        with self.assertRaisesRegex(MemoryCardError, "cannot be safely exported"):
+            export_save_directory(
+                str(self.card), "BESLES-TEST00001", str(output_root),
+            )
+        self.assertEqual(list(output_root.iterdir()), [])
+
+    def test_inspects_pcsx2_32_and_64_mib_cards(self):
+        from mymc_py.ps2mc import ps2mc
+
+        for size_mb in (32, 64):
+            with self.subTest(size_mb=size_mb):
+                card = self.root / f"card-{size_mb}.ps2"
+                pages = size_mb * 1024 * 1024 // 512
+                with card.open("w+b") as stream:
+                    filesystem = ps2mc(
+                        stream, ignore_ecc=True,
+                        params=(True, 512, 16, pages),
+                    )
+                    filesystem.close()
+
+                inspection = inspect_memory_card(card)
+
+                self.assertEqual(
+                    inspection.physical_capacity_bytes,
+                    size_mb * 1024 * 1024,
+                )
+                self.assertEqual(
+                    inspection.clusters_per_card,
+                    size_mb * 1024,
+                )
+                self.assertTrue(inspection.filesystem_valid)
+                self.assertEqual(inspection.saves, ())
 
 
 if __name__ == "__main__":

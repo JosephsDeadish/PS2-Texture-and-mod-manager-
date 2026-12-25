@@ -29,9 +29,10 @@ from src.core.memory_card import (
     backup_memcard,
     card_file_identity,
     copy_save_between_cards,
-    create_memcard,
+    create_formatted_memcard,
     discover_memcards,
     export_save,
+    export_save_directory,
     import_raw_save,
     is_valid_memcard,
     restore_memcard,
@@ -330,6 +331,8 @@ class MemoryCardPanel(BasePanel):
         selected = bool(item and item.data(Qt.ItemDataRole.UserRole))
         busy = self._export_busy or self._write_busy
         self._export_btn.setEnabled(self._card_valid and selected and not busy)
+        if hasattr(self, "_export_folder_btn"):
+            self._export_folder_btn.setEnabled(self._card_valid and selected and not busy)
         self._copy_btn.setEnabled(self._card_valid and selected and not busy)
         self._copy_id_btn.setEnabled(self._card_valid and selected)
         if hasattr(self, "_label_btn"):
@@ -652,6 +655,15 @@ class MemoryCardPanel(BasePanel):
         right_layout.addWidget(self._label_btn)
 
         save_actions = QHBoxLayout()
+        export_folder_btn = QPushButton("Export Save Folder…")
+        export_folder_btn.setToolTip(
+            "Extract all save files and preserve PS2 metadata in a hidden sidecar; "
+            "existing folders are never replaced."
+        )
+        self._export_folder_btn = export_folder_btn
+        export_folder_btn.clicked.connect(self._export_save_folder)
+        save_actions.addWidget(export_folder_btn)
+
         export_btn = QPushButton("📤 Export Raw Pages…")
         self._export_btn = export_btn
         export_btn.clicked.connect(self._export_selected)
@@ -943,16 +955,28 @@ class MemoryCardPanel(BasePanel):
         if not filename.lower().endswith(".ps2"):
             filename += ".ps2"
 
+        capacity, accepted = QInputDialog.getItem(
+            self,
+            "Memory Card Capacity",
+            "Choose a formatted PCSX2 PS2 image capacity:",
+            ["8 MiB (most compatible)", "16 MiB", "32 MiB (may have game compatibility issues)",
+             "64 MiB (may have game compatibility issues)"],
+            0,
+            False,
+        )
+        if not accepted:
+            return
+        size_mb = int(capacity.split()[0])
         dest_path = str(Path(cards_dir) / filename)
 
         try:
-            path = create_memcard(dest_path)
+            path = create_formatted_memcard(dest_path, size_mb=size_mb)
             QMessageBox.information(
                 self,
                 "Memory Card Created",
-                f"Blank memory-card image created at:\n{path}\n\n"
-                "This image has a header but no validated PS2 filesystem. "
-                "Format it in PCSX2 and verify it before relying on it for saves.",
+                f"Formatted {size_mb} MiB memory-card image created and validated at:\n{path}\n\n"
+                "PCSX2 notes that 32 and 64 MiB cards may have game compatibility issues. "
+                "The card was not tested in PCSX2 by this application.",
             )
             self.emit_status(f"Created memory card: {filename}")
             self._select_card_path(path)
@@ -965,6 +989,49 @@ class MemoryCardPanel(BasePanel):
             QMessageBox.information(self, "No Selection", "Please select a save to export.")
             return
         self._export_saves("Selected Save", [save])
+
+    def _export_save_folder(self):
+        if self._export_busy or self._write_busy or not self._card_valid:
+            return
+        save = self._selected_save()
+        if save is None:
+            QMessageBox.information(self, "No Selection", "Select a save folder to export.")
+            return
+
+        card = self._current_card
+        save_name = save.dir_name
+        self._export_busy = True
+        self._update_save_actions()
+        try:
+            destination = QFileDialog.getExistingDirectory(
+                self, "Export Complete Save Folder",
+                self._last_paths_bucket().get("memcard_export_dir", ""),
+            )
+            if not destination:
+                return
+            if (
+                self._current_card != card
+                or not self._card_valid
+                or self._selected_save() is None
+                or self._selected_save().dir_name != save_name
+            ):
+                raise MemoryCardError(
+                    "Card or save selection changed while choosing the destination; no export was made."
+                )
+            self._remember_last_path("memcard_export_dir", destination)
+            exported = export_save_directory(card, save_name, destination)
+            QMessageBox.information(
+                self, "Save Folder Exported",
+                f"Complete save files were extracted to:\n{exported}\n\n"
+                "The source card was not modified. The hidden metadata sidecar "
+                "preserves PS2 attributes and timestamps.",
+            )
+            self.emit_status(f"Exported save folder {save_name}.")
+        except MemoryCardError as exc:
+            QMessageBox.warning(self, "Save Export Failed", str(exc))
+        finally:
+            self._export_busy = False
+            self._update_save_actions()
 
     def _export_shown(self):
         if self._filter_timer.isActive():
