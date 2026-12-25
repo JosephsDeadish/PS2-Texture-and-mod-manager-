@@ -21423,9 +21423,11 @@ class TestExeAdjacentPaths(unittest.TestCase):
         from src.core.config_manager import get_data_dir, get_exe_dir
         self.assertEqual(get_data_dir(), get_exe_dir() / "data")
 
-    def test_config_file_is_next_to_exe(self):
-        from src.core.config_manager import CONFIG_FILE, get_exe_dir
-        self.assertEqual(CONFIG_FILE.parent, get_exe_dir())
+    def test_test_config_is_isolated_from_exe_directory(self):
+        from src.core.config_manager import CONFIG_FILE, get_config_dir, get_exe_dir
+        from tests import ISOLATED_CONFIG_FILE
+        self.assertEqual(CONFIG_FILE, ISOLATED_CONFIG_FILE)
+        self.assertEqual(get_config_dir() / "config.json", get_exe_dir() / "config.json")
 
     def test_mods_db_file_is_in_data_dir(self):
         # Other tests temporarily patch cm.MODS_DB_FILE without restoring it,
