@@ -3081,7 +3081,8 @@ through different disposable card fixtures; it finished before thread or
 current-test diagnostics could be collected. No stall was established.
 Secret scanning reported no secrets in changed files. PCSX2 and Wine were not
 available on this runner. CodeQL attempts for isolated work timed out or were
-unavailable; no new CodeQL pass is claimed.
+unavailable; the final post-commit request did not start because the checker
+budget was exhausted. No new CodeQL pass is claimed.
 
 Folder-card writes, complete batch workspace integration, PS1 cards and save
 formats, MAX export, PSV/PWS, additional verified formats, card resizing and
