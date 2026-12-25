@@ -30,8 +30,8 @@ _XPS_ENTRY_MAX_SIZE = 4096
 _XPS_MAX_PACKAGE_SIZE = 80 * 1024 * 1024
 _XPS_MAX_FILE_BYTES = 64 * 1024 * 1024
 _XPS_METADATA_WARNING = (
-    "XPS/SPS attributes and descriptive titles/comments are not preserved; "
-    "attributes default to zero. XPS/SPS export is unsupported."
+    "XPS/SPS attributes and original descriptive titles/comments are not preserved; "
+    "PS2 attributes default to zero."
 )
 
 
@@ -362,3 +362,147 @@ def import_xps_save(
         raise
     except OSError as exc:
         raise MemoryCardError(f"XPS/SPS import failed: {exc}") from exc
+
+
+def export_extracted_save_to_xps(
+    source_directory, dest_dir, *, extension="xps", expected_source_identity=None,
+):
+    """Encode a flat extracted save as a non-overwriting XPS or SPS package.
+
+    The XPS container can represent file modes and timestamps, but not the
+    application's full PS2 attribute fields or original SharkPort comments.
+    """
+    from mymc_py.ps2mc_dir import mode_is_dir, mode_is_file
+
+    from .memory_card import (
+        MemoryCardError, _EXTRACTED_SAVE_METADATA, _manifest_component,
+        _path_identity, _ps2_timestamp, _read_extracted_save,
+    )
+    from .memory_card_psu import _prepare_destination
+
+    if extension not in ("xps", "sps"):
+        raise MemoryCardError("XPS export extension must be 'xps' or 'sps'.")
+    try:
+        destination = _prepare_destination(dest_dir)
+        plan = _read_extracted_save(source_directory)
+        if expected_source_identity is not None and plan != expected_source_identity:
+            raise MemoryCardError("Extracted save changed after conversion preview.")
+        if plan.directories:
+            raise MemoryCardError("XPS/SPS export does not support nested directories.")
+        if not mode_is_dir(plan.mode) or any(not mode_is_file(item.mode) for item in plan.files):
+            raise MemoryCardError("Save has unsupported filesystem entry types.")
+
+        def fixed_name(value, width, description):
+            try:
+                encoded = value.encode("latin-1")
+            except UnicodeEncodeError as exc:
+                raise MemoryCardError(
+                    f"{description} cannot be represented in XPS/SPS."
+                ) from exc
+            if not encoded or b"\0" in encoded or len(encoded) > width:
+                raise MemoryCardError(f"{description} does not fit the XPS/SPS field.")
+            return encoded.ljust(width, b"\0")
+
+        def timestamp(value):
+            fields = _ps2_timestamp(value) if value is not None else [0] * 6
+            return struct.pack("<BBBBBBH", 0, *fields)
+
+        def entry_header(name, size, mode, created, modified, *, title=b"", title_sjis=b""):
+            header_size = 250
+            record = bytearray(header_size)
+            struct.pack_into("<H", record, 0, header_size)
+            record[2:66] = fixed_name(name, 64, "Save entry name")
+            struct.pack_into("<IIII", record, 66, size, 0, 0, mode)
+            record[82:90] = timestamp(created)
+            record[90:98] = timestamp(modified)
+            record[98:106] = bytes(8)
+            record[106:114] = timestamp(modified)
+            if title:
+                record[114:178] = title[:64].ljust(64, b"\0")
+            if title_sjis:
+                record[178:242] = title_sjis[:64].ljust(64, b"\0")
+            return record
+
+        output = destination / f"{_manifest_component(plan.directory_id)}.{extension}"
+        with tempfile.TemporaryDirectory(prefix=".ps2mm-xps-", dir=destination) as work:
+            staged = Path(work) / "package"
+            body_length = 250 + sum(250 + item.size_bytes for item in plan.files)
+            with staged.open("xb") as stream:
+                stream.write(struct.pack("<I", 13))
+                stream.write(b"SharkPortSave" + bytes(4))
+                title = plan.directory_id.encode("latin-1")
+                stream.write(struct.pack("<I", len(title)) + title)
+                stream.write(struct.pack("<I", 0))
+                stream.write(struct.pack("<I", 0))
+                stream.write(struct.pack("<I", body_length))
+                stream.write(entry_header(
+                    plan.directory_id, len(plan.files) + 2, plan.mode,
+                    plan.created_at, plan.modified_at,
+                    title=title,
+                ))
+                for item in plan.files:
+                    stream.write(entry_header(
+                        item.relative_path, item.size_bytes, item.mode,
+                        item.created_at, item.modified_at,
+                    ))
+                    flags = (
+                        os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                        | getattr(os, "O_NOFOLLOW", 0)
+                    )
+                    descriptor = os.open(item.source_path, flags)
+                    digest = hashlib.sha256()
+                    count = 0
+                    with os.fdopen(descriptor, "rb") as source:
+                        if _path_identity(os.fstat(source.fileno())) != item.identity:
+                            raise MemoryCardError("Save changed during XPS/SPS export.")
+                        while True:
+                            chunk = source.read(64 * 1024)
+                            if not chunk:
+                                break
+                            count += len(chunk)
+                            if count > item.size_bytes:
+                                raise MemoryCardError("Save changed during XPS/SPS export.")
+                            digest.update(chunk)
+                            stream.write(chunk)
+                        if (
+                            count != item.size_bytes
+                            or _path_identity(os.fstat(source.fileno())) != item.identity
+                            or digest.hexdigest() != item.sha256
+                        ):
+                            raise MemoryCardError("Save changed during XPS/SPS export.")
+                stream.flush()
+                os.fsync(stream.fileno())
+            if (
+                _path_identity(plan.root.lstat()) != plan.root_identity
+                or _path_identity(
+                    (plan.root / _EXTRACTED_SAVE_METADATA).lstat()
+                ) != plan.metadata_identity
+                or any(
+                    _path_identity(Path(item.source_path).lstat()) != item.identity
+                    for item in plan.files
+                )
+            ):
+                raise MemoryCardError("Save changed during XPS/SPS export.")
+            os.link(staged, output)
+        return str(output)
+    except MemoryCardError:
+        raise
+    except (OSError, ValueError, OverflowError, struct.error) as exc:
+        raise MemoryCardError(f"XPS/SPS export failed: {exc}") from exc
+
+
+def export_xps_save(memcard_path, save_name, dest_dir, *, extension="xps"):
+    from .memory_card import MemoryCardError, export_save_directory
+
+    try:
+        destination = Path(dest_dir).expanduser()
+        destination.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".ps2mm-xps-", dir=destination) as work:
+            extracted = export_save_directory(memcard_path, save_name, work)
+            return export_extracted_save_to_xps(
+                extracted, dest_dir, extension=extension,
+            )
+    except MemoryCardError:
+        raise
+    except OSError as exc:
+        raise MemoryCardError(f"XPS/SPS export failed: {exc}") from exc

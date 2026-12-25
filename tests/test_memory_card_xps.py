@@ -8,7 +8,8 @@ from pathlib import Path
 from mymc_py.builder import build_card
 
 from src.core.memory_card import (
-    MemoryCardError, extract_xps_save, get_xps_source_identity, import_xps_save,
+    MemoryCardError, export_extracted_save_to_xps, extract_xps_save,
+    get_xps_source_identity, import_xps_save,
     inspect_xps_save, preview_xps_import,
 )
 from src.core.memory_card_backend import inspect_memory_card
@@ -148,6 +149,41 @@ class XpsAdapterTests(unittest.TestCase):
                 expected_source_identity=preview.source_identity,
             )
         self.assertNotEqual(hashlib.sha256(self.package.read_bytes()).digest(), before)
+
+    def test_xps_and_sps_exports_round_trip_without_overwriting(self):
+        source = Path(extract_xps_save(self.package, self.root / "source"))
+        for extension in ("xps", "sps"):
+            with self.subTest(extension=extension):
+                out_dir = self.root / f"out-{extension}"
+                out_dir.mkdir()
+                exported = Path(export_extracted_save_to_xps(
+                    source, out_dir, extension=extension,
+                ))
+                self.assertEqual(exported.suffix, f".{extension}")
+                info = inspect_xps_save(exported)
+                self.assertEqual((info.directory_id, info.file_count), ("BESLES-TEST", 2))
+                self.assertTrue(any("attributes" in warning for warning in info.metadata_warnings))
+                round_trip = Path(extract_xps_save(exported, self.root / f"round-{extension}"))
+                self.assertEqual(
+                    (round_trip / "DATA.BIN").read_bytes(),
+                    (source / "DATA.BIN").read_bytes(),
+                )
+                self.assertEqual(
+                    (round_trip / "EMPTY").read_bytes(),
+                    (source / "EMPTY").read_bytes(),
+                )
+                with self.assertRaises(MemoryCardError):
+                    export_extracted_save_to_xps(source, out_dir, extension=extension)
+
+    def test_xps_export_rejects_nested_save_and_unknown_extension(self):
+        source = Path(extract_xps_save(self.package, self.root / "source"))
+        nested = source / "folder"
+        nested.mkdir()
+        (nested / "data.bin").write_bytes(b"nested")
+        with self.assertRaises(MemoryCardError):
+            export_extracted_save_to_xps(source, self.root / "nested")
+        with self.assertRaisesRegex(MemoryCardError, "extension"):
+            export_extracted_save_to_xps(source, self.root / "invalid", extension="max")
 
 
 if __name__ == "__main__":

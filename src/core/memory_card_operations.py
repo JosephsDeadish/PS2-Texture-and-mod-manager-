@@ -1,0 +1,427 @@
+"""Confirmed, transactional deletion of a single PS2 memory-card save.
+
+The caller must retain the preview for confirmation. Deletion requires an
+atomic path exchange; platforms without that primitive are rejected rather
+than falling back to an unguarded replacement.
+"""
+
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import stat
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from src.core.memory_card import (
+    MemoryCardError,
+    _card_copies_match,
+    _close_exclusive_card_access,
+    _exchange_card_paths,
+    _is_reparse_point,
+    _open_exclusive_card_access,
+    _stable_card_identity,
+    _sync_directory,
+    backup_memcard,
+    card_file_identity,
+)
+from src.core.memory_card_backend import MemoryCardSave, inspect_memory_card
+from src.core.memory_card_copy import MemoryCardCopyError, _resolve_card
+
+
+@dataclass(frozen=True)
+class SingleSaveDeletePreview:
+    card_path: str
+    card_identity: tuple
+    save_name: str
+    save: MemoryCardSave
+
+
+@dataclass(frozen=True)
+class SingleSaveMoveResult:
+    destination_backup: str
+    source_backup: str
+    deletion_backup: str
+    recovery_record: str
+
+
+def _resolve_delete_card(path):
+    try:
+        return _resolve_card(path)
+    except MemoryCardCopyError as exc:
+        raise MemoryCardError(str(exc)) from exc
+
+
+def _selected_save(inspection, name):
+    if not isinstance(name, str) or not name:
+        raise MemoryCardError("A valid save directory ID is required.")
+    matches = [save for save in inspection.saves if save.dir_name.casefold() == name.casefold()]
+    if len(matches) != 1 or matches[0].dir_name != name:
+        raise MemoryCardError("Save does not exist exactly or its directory ID is ambiguous.")
+    return matches[0]
+
+
+def prepare_single_save_delete(card_path: str, save_name: str) -> SingleSaveDeletePreview:
+    """Inspect the entire card and bind the selected save to its full identity."""
+    card, identity = _resolve_delete_card(card_path)
+    inspection = inspect_memory_card(card)
+    selected = _selected_save(inspection, save_name)
+    if card_file_identity(str(card)) != identity:
+        raise MemoryCardError("Card changed while the delete preview was prepared.")
+    return SingleSaveDeletePreview(str(card), identity, save_name, selected)
+
+
+def _freeze(value):
+    if isinstance(value, (tuple, list)):
+        return tuple(_freeze(item) for item in value)
+    return value
+
+
+def _save_snapshots(path, saves):
+    """Capture raw entry metadata and all file contents of unrelated saves."""
+    from mymc_py.ps2mc import ps2mc
+    from mymc_py.ps2mc_dir import DF_EXISTS, mode_is_dir, mode_is_file
+
+    snapshots = {}
+    with path.open("rb") as stream:
+        mc = ps2mc(stream, ignore_ecc=False)
+        try:
+            def visit(card_path, entry, depth):
+                if depth > 32:
+                    raise MemoryCardError("Save directory nesting exceeds the safe limit.")
+                metadata = _freeze(entry)
+                if mode_is_dir(entry[0]):
+                    directory = mc.dir_open(card_path)
+                    try:
+                        children = [directory[i] for i in range(2, len(directory))
+                                    if directory[i][0] & DF_EXISTS]
+                    finally:
+                        directory.close()
+                    result = []
+                    for child in children:
+                        name = child[8]
+                        if not isinstance(name, bytes) or not name or b"/" in name or name in (b".", b".."):
+                            raise MemoryCardError("Invalid save entry name.")
+                        result.append((name, visit(card_path + b"/" + name, child, depth + 1)))
+                    return metadata, tuple(sorted(result))
+                if not mode_is_file(entry[0]):
+                    raise MemoryCardError("Unsupported save entry type.")
+                digest = hashlib.sha256()
+                count = 0
+                source = mc.open(card_path, "rb")
+                try:
+                    for chunk in iter(lambda: source.read(64 * 1024), b""):
+                        count += len(chunk)
+                        digest.update(chunk)
+                finally:
+                    source.close()
+                if count != entry[2]:
+                    raise MemoryCardError("Save file length changed during validation.")
+                return metadata, digest.digest()
+
+            for save in saves:
+                root = b"/" + save.dir_name.encode("latin-1")
+                snapshots[save.dir_name] = visit(root, mc.get_dirent(root), 0)
+        finally:
+            mc.close()
+    return snapshots
+
+
+def _new_staged_file(card):
+    for _ in range(100):
+        path = card.parent / f".{card.name}.save-delete-{secrets.token_hex(16)}.tmp"
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR
+                         | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
+            return path, fd
+        except FileExistsError:
+            continue
+    raise MemoryCardError("Could not allocate a unique staged card path.")
+
+
+def delete_single_save(preview: SingleSaveDeletePreview, *, confirm: bool) -> str:
+    """Delete the previewed save and return the verified full-card backup path.
+
+    The operation holds the existing cooperative card lock through validation,
+    backup, exchange and any rollback. Uncooperative writers are not excluded.
+    """
+    from mymc_py.ps2mc import ps2mc
+    from mymc_py.ps2mc_dir import DF_EXISTS, mode_is_dir
+
+    if not isinstance(preview, SingleSaveDeletePreview):
+        raise TypeError("preview must be a SingleSaveDeletePreview.")
+    if confirm is not True:
+        raise MemoryCardError("Deletion requires explicit confirmation.")
+    card, identity = _resolve_delete_card(preview.card_path)
+    if identity != preview.card_identity:
+        raise MemoryCardError("Card changed after the delete preview.")
+    descriptor = _open_exclusive_card_access(card)
+    stage = None
+    stage_inode = None
+    backup = ""
+    try:
+        if card_file_identity(str(card)) != identity or (
+            os.fstat(descriptor).st_dev, os.fstat(descriptor).st_ino
+        ) != identity[:2]:
+            raise MemoryCardError("Card changed before delete validation.")
+        inspection = inspect_memory_card(card)
+        if _selected_save(inspection, preview.save_name) != preview.save:
+            raise MemoryCardError("Selected save changed after preview.")
+        others = tuple(save for save in inspection.saves if save.dir_name != preview.save_name)
+        snapshots = _save_snapshots(card, others)
+        if card_file_identity(str(card)) != identity:
+            raise MemoryCardError("Card changed during delete validation.")
+
+        stage, fd = _new_staged_file(card)
+        info = os.fstat(fd)
+        stage_inode = (info.st_dev, info.st_ino)
+        with os.fdopen(fd, "wb") as target, card.open("rb") as source:
+            shutil.copyfileobj(source, target, length=1024 * 1024)
+            target.flush()
+            os.fsync(target.fileno())
+        shutil.copystat(card, stage)
+        if (card_file_identity(str(card)) != identity
+                or card_file_identity(str(stage))[:2] != stage_inode
+                or not _card_copies_match(card, stage)):
+            raise MemoryCardError("Card changed while staging deletion.")
+
+        with stage.open("r+b") as stream:
+            mc = ps2mc(stream, ignore_ecc=False)
+            try:
+                def remove_tree(path):
+                    directory = mc.dir_open(path)
+                    try:
+                        children = [(directory[i][8], mode_is_dir(directory[i][0]))
+                                    for i in range(2, len(directory))
+                                    if directory[i][0] & DF_EXISTS]
+                    finally:
+                        directory.close()
+                    for name, is_dir in children:
+                        child = path + b"/" + name
+                        if is_dir:
+                            remove_tree(child)
+                        mc.remove(child)
+
+                root = b"/" + preview.save_name.encode("latin-1")
+                remove_tree(root)
+                mc.remove(root)
+                mc.flush()
+            finally:
+                mc.close()
+            stream.flush()
+            os.fsync(stream.fileno())
+
+        staged_identity = card_file_identity(str(stage))
+        if staged_identity[:2] != stage_inode:
+            raise MemoryCardError("Staged card path changed during deletion.")
+        after = inspect_memory_card(stage)
+        geometry = lambda value: (
+            value.format_name, value.physical_capacity_bytes,
+            value.allocatable_capacity_bytes, value.page_size, value.spare_size,
+            value.pages_per_cluster, value.clusters_per_card,
+        )
+        if (geometry(after) != geometry(inspection) or after.saves != others
+                or _save_snapshots(stage, after.saves) != snapshots):
+            raise MemoryCardError("Staged deletion did not preserve unrelated saves.")
+        if card_file_identity(str(stage)) != staged_identity:
+            raise MemoryCardError("Staged card changed during validation.")
+        if card_file_identity(str(card)) != identity:
+            raise MemoryCardError("Card changed while deletion was staged.")
+        backup = backup_memcard(str(card), str(card.parent / "backups"))
+        backup_identity = card_file_identity(backup)
+        if (backup_identity[:2] in (identity[:2], staged_identity[:2])
+                or card_file_identity(str(card)) != identity
+                or not _card_copies_match(card, Path(backup))
+                or card_file_identity(backup) != backup_identity
+                or card_file_identity(str(card)) != identity
+                or card_file_identity(str(stage)) != staged_identity):
+            raise MemoryCardError("Card, staged image, or backup changed before commit.")
+
+        if not _exchange_card_paths(stage, card):
+            raise MemoryCardError("Atomic card exchange is unavailable; deletion was not committed.")
+        stage_inode = identity[:2]
+        try:
+            installed = card_file_identity(str(card))
+            displaced = card_file_identity(str(stage))
+            if (_stable_card_identity(installed) != _stable_card_identity(staged_identity)
+                    or _stable_card_identity(displaced) != _stable_card_identity(identity)):
+                raise MemoryCardError("Card or staged image changed during atomic exchange.")
+            _sync_directory(card.parent)
+        except Exception as exc:
+            try:
+                if (_stable_card_identity(card_file_identity(str(card)))
+                        != _stable_card_identity(staged_identity)
+                        or _stable_card_identity(card_file_identity(str(stage)))
+                        != _stable_card_identity(identity)):
+                    raise MemoryCardError("Exchange paths changed; automatic rollback is unsafe.")
+                if not _exchange_card_paths(stage, card):
+                    raise MemoryCardError("Atomic exchange rollback is unavailable.")
+                stage_inode = staged_identity[:2]
+                _sync_directory(card.parent)
+            except Exception as rollback_exc:
+                # The displaced original may still be at the staged path.
+                stage_inode = None
+                raise MemoryCardError(
+                    f"Deletion commit failed ({exc}); rollback could not be confirmed "
+                    f"({rollback_exc}). Original backup: {backup}"
+                ) from rollback_exc
+            raise MemoryCardError(
+                f"Deletion commit failed; original restored. Backup: {backup}. {exc}"
+            ) from exc
+        return backup
+    except MemoryCardError as exc:
+        if backup and backup not in str(exc):
+            raise MemoryCardError(f"{exc} Original-card backup: {backup}") from exc
+        raise
+    except Exception as exc:
+        suffix = f" Original backup: {backup}" if backup else ""
+        raise MemoryCardError(f"Single-save deletion failed: {exc}.{suffix}") from exc
+    finally:
+        try:
+            _close_exclusive_card_access(descriptor)
+        finally:
+            if stage is not None and stage_inode is not None:
+                try:
+                    info = stage.lstat()
+                    if (stat.S_ISREG(info.st_mode) and not _is_reparse_point(info)
+                            and (info.st_dev, info.st_ino) == stage_inode):
+                        stage.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
+
+
+def _write_move_recovery_record(path, payload, expected_identity=None):
+    parent = path.parent
+    descriptor, temporary = tempfile.mkstemp(prefix=".ps2mm-move-", dir=parent)
+    temp_path = Path(temporary)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if expected_identity is not None:
+            info = path.lstat()
+            if (info.st_dev, info.st_ino) != expected_identity or _is_reparse_point(info):
+                raise MemoryCardError("Move recovery record changed unexpectedly.")
+        if expected_identity is None:
+            os.link(temp_path, path)
+            temp_path.unlink()
+        else:
+            os.replace(temp_path, path)
+        _sync_directory(parent)
+        current = path.lstat()
+        return current.st_dev, current.st_ino
+    finally:
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def move_single_save(copy_preview, *, confirm: bool) -> SingleSaveMoveResult:
+    """Copy, independently verify, then delete a save with durable recovery state.
+
+    The operation is deliberately non-atomic across cards. Any failure after
+    destination installation leaves a clearly journaled duplicate rather than
+    removing the only verified copy.
+    """
+    from src.core.memory_card_copy import SingleSaveCopyPreview, copy_single_save
+
+    if not isinstance(copy_preview, SingleSaveCopyPreview):
+        raise TypeError("copy_preview must be a SingleSaveCopyPreview.")
+    if confirm is not True:
+        raise MemoryCardError("Moving a save requires explicit confirmation.")
+    source = Path(copy_preview.source_card_path)
+    destination = Path(copy_preview.destination_card_path)
+    if _resolve_delete_card(source)[0] == _resolve_delete_card(destination)[0]:
+        raise MemoryCardError("Source and destination must be different memory cards.")
+    if card_file_identity(str(source)) != copy_preview.source_identity:
+        raise MemoryCardError("Source card changed after the move preview.")
+    initial_source = inspect_memory_card(source)
+    selected = _selected_save(initial_source, copy_preview.save_name)
+    destination_backup = ""
+    source_backup = ""
+    deletion_backup = ""
+    journal_path = None
+    journal_inode = None
+    state = {
+        "operation": "single-save-move",
+        "version": 1,
+        "status": "starting",
+        "save_directory": copy_preview.save_name,
+        "source_card": str(source),
+        "destination_card": str(destination),
+        "destination_backup": "",
+        "source_backup": "",
+        "deletion_backup": "",
+    }
+    try:
+        destination_backup = copy_single_save(
+            copy_preview,
+            replace_existing=copy_preview.import_preview.replaces_existing,
+        )
+        destination_state = inspect_memory_card(destination)
+        matches = [save for save in destination_state.saves
+                   if save.dir_name == copy_preview.save_name]
+        if len(matches) != 1 or matches[0] != selected:
+            raise MemoryCardError(
+                f"Destination copy was not identical; source remains. "
+                f"Destination backup: {destination_backup}"
+            )
+        if card_file_identity(str(source)) != copy_preview.source_identity:
+            raise MemoryCardError(
+                f"Source changed after destination copy; source was not removed. "
+                f"Destination backup: {destination_backup}"
+            )
+
+        state.update({
+            "status": "destination-verified",
+            "destination_backup": destination_backup,
+        })
+        journal_path = source.parent / f".ps2mm-save-move-{secrets.token_hex(16)}.json"
+        journal_inode = _write_move_recovery_record(journal_path, state)
+        source_backup = backup_memcard(str(source), str(source.parent / "backups"))
+        backup_identity = card_file_identity(source_backup)
+        if (not _card_copies_match(source, Path(source_backup))
+                or card_file_identity(source_backup) != backup_identity
+                or card_file_identity(str(source)) != copy_preview.source_identity):
+            raise MemoryCardError("Could not verify source backup; source was not removed.")
+
+        state.update({
+            "status": "destination-verified-source-backed-up",
+            "source_backup": source_backup,
+        })
+        journal_inode = _write_move_recovery_record(journal_path, state, journal_inode)
+
+        delete_preview = prepare_single_save_delete(source, copy_preview.save_name)
+        if (delete_preview.card_identity != copy_preview.source_identity
+                or delete_preview.save != selected):
+            raise MemoryCardError("Source changed before move deletion; source remains.")
+        deletion_backup = delete_single_save(delete_preview, confirm=True)
+        state.update({
+            "status": "complete",
+            "deletion_backup": deletion_backup,
+        })
+        journal_inode = _write_move_recovery_record(journal_path, state, journal_inode)
+        return SingleSaveMoveResult(
+            destination_backup, source_backup, deletion_backup, str(journal_path),
+        )
+    except Exception as exc:
+        if journal_path is not None:
+            state["status"] = "partial-or-recovery-required"
+            state["deletion_backup"] = deletion_backup
+            try:
+                journal_inode = _write_move_recovery_record(journal_path, state, journal_inode)
+            except Exception:
+                pass
+        details = [
+            f"Move did not complete safely: {exc}",
+            *( [f"Destination backup: {destination_backup}"] if destination_backup else [] ),
+            *( [f"Source backup: {source_backup}"] if source_backup else [] ),
+            *( [f"Recovery record: {journal_path}"] if journal_path else [] ),
+        ]
+        raise MemoryCardError("\n".join(details)) from exc

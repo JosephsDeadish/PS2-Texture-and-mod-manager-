@@ -14447,7 +14447,8 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
                 self.foreground = color
 
         for name in (
-            "QComboBox", "QFileDialog", "QFrame", "QHBoxLayout", "QInputDialog",
+            "QAbstractItemView", "QComboBox", "QFileDialog", "QFrame", "QGridLayout",
+            "QHBoxLayout", "QInputDialog",
             "QLabel", "QLineEdit", "QListWidget", "QListWidgetItem", "QMessageBox", "QPushButton",
             "QScrollArea", "QSplitter", "QVBoxLayout", "QWidget",
         ):

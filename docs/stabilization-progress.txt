@@ -2922,19 +2922,23 @@ Format | Detection and inspection | Create, import, export, modification and con
 --- | --- | --- | --- | ---
 PS2 image 8/16/32/64 MiB | Header, filesystem and present ECC validation; inspection and capacity reporting | ECC-backed image creation; experimental staged folder/PSU import, complete-save copy and export; full-card backup before destination replacement | ps2mcd read one imported file at each capacity and one copied file at 8 MiB; also read an imported file on an upstream 8 MiB fixture. No independent ECC or comprehensive integrity check | Real Qt offscreen tests; PCSX2, hardware and Windows package not verified
 PS2 PSU | Content-based validation and inspection | Flat-save import/export and conversion with extracted save folders; experimental staged card writes | Prior pypsu package interoperability check; no broad device corpus | Qt PSU workflows tested; PCSX2 and Windows package not verified
-PS2 XPS/SPS | SharkPort content header, structure and optional checksum validation; flat uncompressed save inspection | API-only extraction and experimental staged card import, using the existing PSU/extracted-folder path. No XPS/SPS encoding or export and no workspace action | Synthetic constructed packages only; no independently generated device package tested | No PCSX2 or Windows runtime verification
-PS2 MAX/CBS/PSV/PWS and other verified formats | No parser or validated detection | No package operations | Not verified | Not verified
+PS2 XPS/SPS | SharkPort content header, structure and optional checksum validation; flat uncompressed save inspection | Flat extraction, non-overwriting XPS/SPS encoding and conversion through extracted-save representation; experimental staged import, inspect/extract/import and conversion are in the workspace | Synthetic fixtures and adapter round trips only; no independently generated device package tested | Offscreen Qt tested; no PCSX2 or Windows runtime verification
+PS2 MAX | Content-based header/CRC, record and LZARI validation; extraction and inspection | Experimental staged import and conversion to PSU/extracted folder; export unsupported; pure-Python decoder is capped at 8 MiB | Synthetic package fixtures; independent original LZARI source compiled with GCC 13.3.0 decoded a 4,512-byte synthetic sample; this is not a device-produced package check | Offscreen Qt MAX import tested; no PCSX2 or Windows runtime verification
+PS2 CBS | Content-based header, RC4/zlib, records, lengths and timestamps validated | Experimental staged import, non-overwriting export with explicit metadata-loss opt-in, PSU/CBS conversion and extracted-folder conversion | Synthetic fixtures and adapter round trips only; no independent CBS package implementation/device fixture tested | Offscreen Qt export tested; no PCSX2 or Windows runtime verification
+PS2 PSV/PWS and other verified formats | No parser or validated detection | No package operations | Not verified | Not verified
 PS2 folder cards and PS1 card/save formats | Not implemented | No operations or conversion | Not verified | Not verified
-Extracted save folder | Versioned sidecar, host tree and hashes validated | Export without overwriting; experimental staged import and conversion to/from PSU; XPS/SPS extraction | No independent extracted-folder consumer | Qt workflows tested; no PCSX2 or Windows verification
+Extracted save folder | Versioned sidecar, host tree and hashes validated | Export without overwriting; experimental staged import; conversion to/from PSU, XPS/SPS and CBS; MAX/CBS/XPS/SPS/PSU extraction | No independent extracted-folder consumer | Offscreen Qt workflows tested; no PCSX2 or Windows verification
 
 The XPS/SPS adapter references PS2SaveUtility (MIT) and Apollo PS2 (GPL-3.0)
 as format documentation; it incorporates no source from either project or new
 dependency. It warns that attributes default to zero and descriptive titles
 and comments are not preserved, and rejects nested saves. Missing creation
-times are also warned. Those limitations and synthetic-only package tests
-preclude claiming faithful round-trip or device interoperability. MAX, CBS,
-additional package variants, PS1 and folder-card support, conversion, batch
-operations and the remaining comprehensive roadmap remain required.
+times are also warned. CBS export warns that attributes, fractional seconds,
+title and reserved fields are not faithfully represented; the UI requires a
+default-No confirmation before opting into lossy export. MAX timestamps, modes,
+attributes and display title are absent or unavailable, and MAX export is not
+implemented. Formats are dispatched by content signatures/structure, not file
+extensions. Synthetic-only package tests do not establish device interoperability.
 
 The adapter's focused XPS and PSU suites passed 14 tests, followed by five
 XPS tests in a separate final run; four offscreen PSU UI tests also passed.
@@ -2962,7 +2966,50 @@ Individual-save backup and restore update
   the save list without selecting the card in the combo box; it must not be
   mistaken for a successful end-to-end card-selection screenshot. Import,
   export, conversion and conflict-dialog screenshots remain outstanding.
-* Move, delete, batch save management, durable multi-card recovery, XPS/SPS
-  workspace actions and the unified conversion workflow remain unimplemented.
-  Independent reader checks above did not validate the restore operation,
-  metadata preservation, or complete filesystem integrity.
+* This checkpoint supersedes the older "unimplemented" line above for the
+  individually implemented actions: single-save move/delete and XPS/SPS
+  workspace actions now exist, and a shared package conversion dialog is wired.
+  Batch import/export/copy/move/delete/backup/restore are still not implemented.
+  Multi-selection is available for browsing only; single-save action buttons
+  require exactly one selected save. MAX/CBS actions remain experimental.
+* Move copies the complete save, compares destination save metadata and files
+  with the source, captures full-card backups and writes a durable recovery JSON
+  before source deletion. If source deletion fails, the destination copy is
+  retained and the recovery record reports partial/recovery-required state.
+  Delete stages and validates the whole-card update, backs up before atomic
+  exchange and verifies unrelated save snapshots. Both depend on the current
+  filesystem writer and remain experimental.
+* Independent `ps2mcd` evidence still covers payload recovery from images of
+  8/16/32/64 MiB, one copied payload on 8 MiB, and one upstream 8 MiB fixture.
+  It does not independently verify allocation structures/free-space figures,
+  directory chains, ECC/spare data, attributes/timestamps, deletion, movement,
+  restoration or repeated modifications. No PCSX2 runtime test was performed.
+* The XPS/SPS and MAX/CBS package fixtures are synthetic. The LZARI comparison
+  used the original encoder at
+  https://github.com/okumuralab/compression/blob/d91bb0ec25cc6459388c1f6544a5503dddd96fcf/lzari.c
+  (lines 357–408), compiled with GCC 13.3.0; decoded output matched for a
+  4,512-byte synthetic sample. It does not validate the complete MAX package
+  adapter against an independent device-produced package. CBS format constants
+  reference the explicitly public-domain `ps2dev/mymc` `ps2save.py`; GPL
+  documentation was used only as format reference, with no copied source.
+* Final focused tests: 42 passed across package detection/conversion, MAX/CBS,
+  XPS/SPS, save operations and Qt interactions.
+* Full regression: `QT_QPA_PLATFORM=offscreen
+  /tmp/ps2mm-venv/bin/python -m unittest discover -q` ran 4,898 tests in
+  416.365 seconds; OK, 6 skipped. The first attempt exposed legacy Qt test
+  stubs missing the newly used selection API and a selection fallback mismatch;
+  those were corrected before this passing run. `config.json` SHA-256 remained
+  `53f61b5d85442426608d0355ad22d1a05f11fce815d4cf573cab36c59c8f7c62` before
+  and after the full suite.
+* Secret scanning reported no secrets in changed files. CodeQL for the agent's
+  isolated adapter work timed out; the final post-commit CodeQL request/result
+  is recorded below. The earlier 4,851-test run is not evidence for this tree.
+* Final offscreen screenshots use synthetic 8 MiB cards and package fixtures,
+  not user cards. Visually inspected compact and large populated workspaces,
+  compact lower action controls, import conflict preview, and CBS export
+  confirmation:
+  compact: https://github.com/user-attachments/assets/f294bfdb-d7de-43d9-951d-8d7c2fb9c88a
+  compact action controls: https://github.com/user-attachments/assets/5d39651a-1cb9-4223-926c-276246023fea
+  large: https://github.com/user-attachments/assets/fcc0078a-6cbb-441b-b7d5-e8cc8c566c6e
+  import conflict: https://github.com/user-attachments/assets/2f00b6b8-8235-4de5-b437-f27772ce0bb5
+  CBS export confirmation: https://github.com/user-attachments/assets/389306b6-5d7f-4442-ab61-6fc274ac24ec

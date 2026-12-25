@@ -222,7 +222,9 @@ def import_psu_save(source_path, memcard_path, *, replace_existing=False,
         raise MemoryCardError(f"Could not stage PSU package: {exc}") from exc
 
 
-def export_extracted_save_to_psu(source_directory, dest_dir):
+def export_extracted_save_to_psu(
+    source_directory, dest_dir, *, expected_source_identity=None,
+):
     from mymc_py.ps2mc_dir import mode_is_dir, mode_is_file, pack_dirent
     from .memory_card import (
         MemoryCardError, _PS2_TIMEZONE, _manifest_component, _path_identity,
@@ -239,6 +241,8 @@ def export_extracted_save_to_psu(source_directory, dest_dir):
     try:
         destination = _prepare_destination(dest_dir)
         plan = _read_extracted_save(source_directory)
+        if expected_source_identity is not None and plan != expected_source_identity:
+            raise MemoryCardError("Extracted save changed after conversion preview.")
         name = _manifest_component(plan.directory_id)
         output = destination / (name + ".psu")
         for item, item_name in ((plan, plan.directory_id), *((item, item.relative_path) for item in plan.files)):

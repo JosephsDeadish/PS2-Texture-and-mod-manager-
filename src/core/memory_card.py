@@ -1668,7 +1668,8 @@ from src.core.memory_card_psu import (
     get_psu_source_identity, import_psu_save, inspect_psu_save, preview_psu_import,
 )
 from src.core.memory_card_xps import (
-    extract_xps_save, get_xps_source_identity, import_xps_save,
+    export_extracted_save_to_xps, export_xps_save, extract_xps_save,
+    get_xps_source_identity, import_xps_save,
     inspect_xps_save, preview_xps_import,
 )
 

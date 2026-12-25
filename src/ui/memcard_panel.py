@@ -8,9 +8,11 @@ from pathlib import Path
 
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QComboBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -33,19 +35,25 @@ from src.core.memory_card import (
     create_formatted_memcard,
     discover_memcards,
     export_extracted_save_to_psu,
+    export_extracted_save_to_xps,
     export_save,
     export_save_directory,
     export_psu_save,
+    export_xps_save,
     extracted_save_identity,
     extract_psu_save,
+    extract_xps_save,
     get_psu_source_identity,
     import_extracted_save_directory,
     import_psu_save,
+    import_xps_save,
     import_raw_save,
     is_valid_memcard,
     inspect_psu_save,
+    inspect_xps_save,
     preview_extracted_save_import,
     preview_psu_import,
+    preview_xps_import,
     restore_memcard,
     validate_card_restore,
 )
@@ -58,6 +66,19 @@ from src.core.memory_card_copy import (
     MemoryCardCopyError,
     copy_single_save,
     prepare_single_save_copy,
+)
+from src.core.memory_card_operations import (
+    delete_single_save,
+    move_single_save,
+    prepare_single_save_delete,
+)
+from src.core.memory_card_max_cbs import export_cbs_save
+from src.core.memory_card_packages import (
+    convert_save_package,
+    extract_save_package,
+    import_save_package,
+    inspect_save_package,
+    preview_save_package_import,
 )
 from src.models.mod import AppConfig
 from src.ui.base_panel import BasePanel
@@ -344,7 +365,15 @@ class MemoryCardPanel(BasePanel):
 
     def _update_save_actions(self):
         item = self._saves_list.currentItem()
-        selected = bool(item and item.data(Qt.ItemDataRole.UserRole))
+        selected_items = getattr(self._saves_list, "selectedItems", None)
+        selection = selected_items() if callable(selected_items) else None
+        selected_count = (
+            len(selection) if isinstance(selection, (list, tuple))
+            else int(item is not None)
+        )
+        selected = bool(
+            selected_count == 1 and item and item.data(Qt.ItemDataRole.UserRole)
+        )
         busy = self._export_busy or self._write_busy
         self._export_btn.setEnabled(self._card_valid and selected and not busy)
         if hasattr(self, "_export_folder_btn"):
@@ -353,9 +382,17 @@ class MemoryCardPanel(BasePanel):
             self._restore_save_btn.setEnabled(self._card_valid and selected and not busy)
         if hasattr(self, "_export_psu_btn"):
             self._export_psu_btn.setEnabled(self._card_valid and selected and not busy)
+        if hasattr(self, "_export_xps_btn"):
+            self._export_xps_btn.setEnabled(self._card_valid and selected and not busy)
+        if hasattr(self, "_export_cbs_btn"):
+            self._export_cbs_btn.setEnabled(self._card_valid and selected and not busy)
         self._copy_btn.setEnabled(self._card_valid and selected and not busy)
         if hasattr(self, "_copy_filesystem_btn"):
             self._copy_filesystem_btn.setEnabled(self._card_valid and selected and not busy)
+        if hasattr(self, "_move_filesystem_btn"):
+            self._move_filesystem_btn.setEnabled(self._card_valid and selected and not busy)
+        if hasattr(self, "_delete_save_btn"):
+            self._delete_save_btn.setEnabled(self._card_valid and selected and not busy)
         self._copy_id_btn.setEnabled(self._card_valid and selected)
         if hasattr(self, "_label_btn"):
             self._label_btn.setEnabled(self._card_valid and selected)
@@ -364,9 +401,16 @@ class MemoryCardPanel(BasePanel):
             self._import_folder_btn.setEnabled(self._card_valid and not busy)
         if hasattr(self, "_import_psu_btn"):
             self._import_psu_btn.setEnabled(self._card_valid and not busy)
+        if hasattr(self, "_import_xps_btn"):
+            self._import_xps_btn.setEnabled(self._card_valid and not busy)
         if hasattr(self, "_extract_psu_btn"):
             self._extract_psu_btn.setEnabled(not busy)
             self._folder_to_psu_btn.setEnabled(not busy)
+        if hasattr(self, "_extract_xps_btn"):
+            self._extract_xps_btn.setEnabled(not busy)
+            self._convert_package_btn.setEnabled(not busy)
+            self._convert_folder_btn.setEnabled(not busy)
+            self._folder_to_xps_btn.setEnabled(not busy)
         self._export_all_btn.setEnabled(self._card_valid and bool(self._all_saves) and not busy)
         self._export_shown_btn.setEnabled(self._card_valid and bool(self._shown_saves) and not busy)
         self._export_shown_btn.setText(
@@ -574,6 +618,7 @@ class MemoryCardPanel(BasePanel):
 
         # ---- Splitter: card info + saves list ----
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(True)
 
         # Left: card info
         info_frame = QFrame()
@@ -590,6 +635,7 @@ class MemoryCardPanel(BasePanel):
         self._info_lbl.setStyleSheet("color: #7070a0; font-size: 12px;")
         self._info_lbl.setWordWrap(True)
         self._info_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self._info_lbl.setMinimumWidth(0)
         info_layout.addWidget(self._info_lbl)
         info_layout.addStretch()
 
@@ -657,7 +703,14 @@ class MemoryCardPanel(BasePanel):
 
         self._saves_list = QListWidget()
         self._saves_list.setWordWrap(True)
+        self._saves_list.setSelectionMode(
+            QAbstractItemView.SelectionMode.ExtendedSelection
+        )
         self._saves_list.setAccessibleName("Memory card saves")
+        self._saves_list.setToolTip(
+            "Multi-selection is available for browsing; current save actions require exactly "
+            "one selected save. Batch save operations are not available yet."
+        )
         self._saves_list.setStyleSheet(
             "QListWidget { background: #0f1830; border-radius: 6px; }"
             "QListWidget::item { padding: 8px; color: #e0e0e0; }"
@@ -666,6 +719,9 @@ class MemoryCardPanel(BasePanel):
         save_selection_changed = getattr(self._saves_list, "currentRowChanged", None)
         if callable(getattr(save_selection_changed, "connect", None)):
             save_selection_changed.connect(self._on_save_selected)
+        selection_changed = getattr(self._saves_list, "itemSelectionChanged", None)
+        if callable(getattr(selection_changed, "connect", None)):
+            selection_changed.connect(self._update_save_actions)
         right_layout.addWidget(self._saves_list, 1)
         self._set_saves_placeholder_visible(True)
 
@@ -683,7 +739,7 @@ class MemoryCardPanel(BasePanel):
         self._label_btn.clicked.connect(self._edit_save_label)
         right_layout.addWidget(self._label_btn)
 
-        save_actions = QHBoxLayout()
+        save_action_buttons = []
         export_folder_btn = QPushButton("Back Up / Export Save Folder…")
         export_folder_btn.setToolTip(
             "Extract all save files and preserve PS2 metadata in a hidden sidecar; "
@@ -692,28 +748,46 @@ class MemoryCardPanel(BasePanel):
         )
         self._export_folder_btn = export_folder_btn
         export_folder_btn.clicked.connect(self._export_save_folder)
-        save_actions.addWidget(export_folder_btn)
+        save_action_buttons.append(export_folder_btn)
 
         self._export_psu_btn = QPushButton("Export PSU… (Experimental)")
         self._export_psu_btn.setToolTip(
             "Export the selected flat save as a PSU package; existing files are never overwritten."
         )
         self._export_psu_btn.clicked.connect(self._export_psu)
-        save_actions.addWidget(self._export_psu_btn)
+        save_action_buttons.append(self._export_psu_btn)
+
+        self._export_xps_btn = QPushButton("Export XPS/SPS… (Experimental)")
+        self._export_xps_btn.setToolTip(
+            "Convert the selected flat save to XPS or SPS. Format-specific attributes and "
+            "descriptive comments are not represented; existing packages are never replaced."
+        )
+        self._export_xps_btn.clicked.connect(self._export_xps)
+        save_action_buttons.append(self._export_xps_btn)
+
+        self._export_cbs_btn = QPushButton("Export CBS… (Experimental)")
+        self._export_cbs_btn.setToolTip(
+            "Export the selected flat save as CBS. The format discards attributes and fractional "
+            "seconds; conversion requires explicit confirmation. Existing packages are not replaced."
+        )
+        self._export_cbs_btn.clicked.connect(self._export_cbs)
+        save_action_buttons.append(self._export_cbs_btn)
 
         export_btn = QPushButton("📤 Export Raw Pages…")
         self._export_btn = export_btn
         export_btn.clicked.connect(self._export_selected)
-        save_actions.addWidget(export_btn)
+        save_action_buttons.append(export_btn)
 
         copy_btn = QPushButton("📋 Copy Raw Pages…")
         copy_btn.setToolTip("Experimental raw-page transfer; not a validated save copy")
         self._copy_btn = copy_btn
         copy_btn.setToolTip("Confirm a best-effort raw copy; a full destination-card backup is required first")
         copy_btn.clicked.connect(self._copy_save_to_other_card)
-        save_actions.addWidget(copy_btn)
+        save_action_buttons.append(copy_btn)
 
-        save_actions.addStretch()
+        save_actions = QGridLayout()
+        for index, button in enumerate(save_action_buttons):
+            save_actions.addWidget(button, index // 2, index % 2)
         right_layout.addLayout(save_actions)
 
         self._copy_filesystem_btn = QPushButton("Copy Complete Save to Card… (Experimental)")
@@ -722,6 +796,21 @@ class MemoryCardPanel(BasePanel):
         )
         self._copy_filesystem_btn.clicked.connect(self._copy_filesystem_save)
         right_layout.addWidget(self._copy_filesystem_btn)
+
+        self._move_filesystem_btn = QPushButton("Move Complete Save… (Experimental)")
+        self._move_filesystem_btn.setToolTip(
+            "Copy to another card, verify the complete save and persist recovery details "
+            "before deleting the source."
+        )
+        self._move_filesystem_btn.clicked.connect(self._move_filesystem_save)
+        right_layout.addWidget(self._move_filesystem_btn)
+
+        self._delete_save_btn = QPushButton("Delete Selected Save… (Experimental)")
+        self._delete_save_btn.setToolTip(
+            "Delete one save only after a verified full-card backup and staged validation."
+        )
+        self._delete_save_btn.clicked.connect(self._delete_selected_save)
+        right_layout.addWidget(self._delete_save_btn)
 
         self._restore_save_btn = QPushButton("Restore Selected Save from Folder… (Experimental)")
         self._restore_save_btn.setToolTip(
@@ -766,20 +855,62 @@ class MemoryCardPanel(BasePanel):
         self._import_psu_btn.clicked.connect(self._import_psu)
         right_layout.addWidget(self._import_psu_btn)
 
+        self._import_xps_btn = QPushButton("Import Compatible Save Package… (Experimental)")
+        self._import_xps_btn.setToolTip(
+            "Detect PSU, XPS/SPS, MAX, or CBS by package contents, then preview conflicts "
+            "and capacity before staged import."
+        )
+        self._import_xps_btn.clicked.connect(self._import_xps)
+        right_layout.addWidget(self._import_xps_btn)
+
         self._extract_psu_btn = QPushButton("Inspect and Extract PSU… (Experimental)")
         self._extract_psu_btn.setToolTip(
             "Inspect a PSU package and extract a save folder without replacing existing output."
         )
         self._extract_psu_btn.clicked.connect(self._extract_psu)
         right_layout.addWidget(self._extract_psu_btn)
+        self._extract_xps_btn = QPushButton("Inspect and Extract Save Package…")
+        self._extract_xps_btn.setToolTip(
+            "Detect and inspect supported PSU, XPS/SPS, MAX, and CBS packages by contents, "
+            "then extract without overwriting."
+        )
+        self._extract_xps_btn.clicked.connect(self._extract_xps)
+        right_layout.addWidget(self._extract_xps_btn)
+        self._convert_package_btn = QPushButton("Convert Save Package… (Experimental)")
+        self._convert_package_btn.setToolTip(
+            "Inspect a supported package and convert through the shared extracted-save representation. "
+            "MAX output is unavailable; CBS output may lose metadata."
+        )
+        self._convert_package_btn.clicked.connect(self._convert_package)
+        right_layout.addWidget(self._convert_package_btn)
+        self._convert_folder_btn = QPushButton("Convert Extracted Save Folder… (Experimental)")
+        self._convert_folder_btn.setToolTip(
+            "Convert a validated flat or nested extracted save to PSU, XPS/SPS, or CBS "
+            "without replacing existing output."
+        )
+        self._convert_folder_btn.clicked.connect(self._convert_save_folder)
+        right_layout.addWidget(self._convert_folder_btn)
         self._folder_to_psu_btn = QPushButton("Convert Extracted Save Folder to PSU… (Experimental)")
         self._folder_to_psu_btn.setToolTip(
             "Convert an extracted save folder to PSU without overwriting; nested directories are unsupported."
         )
         self._folder_to_psu_btn.clicked.connect(self._folder_to_psu)
         right_layout.addWidget(self._folder_to_psu_btn)
+        self._folder_to_xps_btn = QPushButton("Convert Extracted Save Folder to XPS/SPS… (Experimental)")
+        self._folder_to_xps_btn.setToolTip(
+            "Convert one flat extracted save without replacing an existing package."
+        )
+        self._folder_to_xps_btn.clicked.connect(self._folder_to_xps)
+        right_layout.addWidget(self._folder_to_xps_btn)
 
-        splitter.addWidget(right_widget)
+        right_scroll = QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        right_scroll.setMinimumWidth(0)
+        right_widget.setMinimumWidth(0)
+        right_scroll.setWidget(right_widget)
+        self._right_scroll = right_scroll
+        splitter.addWidget(right_scroll)
         splitter.setSizes([240, 460])
         self._splitter = splitter
         splitter_moved = getattr(splitter, "splitterMoved", None)
@@ -1146,6 +1277,118 @@ class MemoryCardPanel(BasePanel):
             self.emit_status(f"Exported experimental PSU save {save_name}.")
         except (MemoryCardError, MemoryCardBackendError, OSError, RuntimeError) as exc:
             QMessageBox.warning(self, "PSU Export Failed", str(exc))
+        finally:
+            self._export_busy = False
+            self._update_save_actions()
+
+    def _choose_xps_extension(self, title):
+        selected, accepted = QInputDialog.getItem(
+            self, title, "Output package format:", ("XPS (.xps)", "SPS (.sps)"), 0, False,
+        )
+        if not accepted:
+            return ""
+        return "sps" if selected.startswith("SPS") else "xps"
+
+    def _export_xps(self):
+        if self._export_busy or self._write_busy or not self._card_valid or not self._current_card:
+            return
+        save = self._selected_save()
+        if save is None:
+            QMessageBox.information(self, "No Selection", "Select a save to export.")
+            return
+        card, save_name = self._current_card, save.dir_name
+        extension = self._choose_xps_extension("Export XPS/SPS Save")
+        if not extension:
+            return
+        self._export_busy = True
+        self._update_save_actions()
+        try:
+            identity = card_file_identity(card)
+            destination = QFileDialog.getExistingDirectory(
+                self, "Export XPS/SPS Save",
+                self._last_paths_bucket().get("memcard_export_dir", ""),
+            )
+            if not destination:
+                return
+            selected = self._selected_save()
+            if (self._current_card != card or not self._card_valid or selected is None
+                    or selected.dir_name != save_name or card_file_identity(card) != identity):
+                raise MemoryCardError("Card or save selection changed; no export was made.")
+            exported = export_xps_save(
+                card, save_name, destination, extension=extension,
+            )
+            warning = (
+                "XPS/SPS cannot store all source attributes or descriptive comments; "
+                "those fields are not preserved."
+            )
+            QMessageBox.information(
+                self, "Experimental XPS/SPS Export Finished",
+                f"Exported package:\n{exported}\n\n{warning}\n"
+                "The source card was not modified.",
+            )
+            self.emit_status(f"Exported experimental {extension.upper()} save {save_name}.")
+        except (MemoryCardError, MemoryCardBackendError, OSError, RuntimeError) as exc:
+            logger.warning("XPS/SPS export failed: %s", exc)
+            self._show_card_result("XPS/SPS Export Failed", str(exc), failed=True)
+        finally:
+            self._export_busy = False
+            self._update_save_actions()
+
+    def _export_cbs(self):
+        if self._export_busy or self._write_busy or not self._card_valid or not self._current_card:
+            return
+        save = self._selected_save()
+        if save is None:
+            QMessageBox.information(self, "No Selection", "Select one save to export.")
+            return
+        card, save_name = self._current_card, save.dir_name
+        self._export_busy = True
+        self._update_save_actions()
+        try:
+            identity = card_file_identity(card)
+            destination = QFileDialog.getExistingDirectory(
+                self, "Export CBS Save",
+                self._last_paths_bucket().get("memcard_export_dir", ""),
+            )
+            if not destination:
+                return
+            selected = self._selected_save()
+            if (self._current_card != card or not self._card_valid or selected is None
+                    or selected.dir_name != save_name or card_file_identity(card) != identity):
+                raise MemoryCardError("Card or save selection changed; no export was made.")
+            output_preview = Path(destination) / f"{save_name}.cbs"
+            question = QMessageBox(self)
+            question.setWindowTitle("Export CBS — Experimental")
+            question.setTextFormat(Qt.TextFormat.PlainText)
+            question.setIcon(QMessageBox.Icon.Warning)
+            question.setText(
+                f"Save: {save_name}\nOutput preview: {output_preview}\n\n"
+                "CBS cannot preserve PS2 attributes or fractional timestamp seconds; title and "
+                "reserved fields are not available. Only flat saves are supported. Existing "
+                "packages will not be overwritten. Export with these metadata losses?"
+            )
+            question.setStandardButtons(QMessageBox.StandardButton(
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            ))
+            question.setDefaultButton(QMessageBox.StandardButton.No)
+            if question.exec() != QMessageBox.StandardButton.Yes:
+                return
+            if (self._current_card != card or not self._card_valid
+                    or card_file_identity(card) != identity):
+                raise MemoryCardError("Card changed after export preview; no export was made.")
+            self._remember_last_path("memcard_export_dir", destination)
+            output = export_cbs_save(
+                card, save_name, destination, allow_metadata_loss=True,
+            )
+            self._show_card_result(
+                "Experimental CBS Export Finished",
+                f"Exported CBS package:\n{output}\n\n"
+                "The card was not modified. Attributes and fractional timestamp seconds were lost.",
+            )
+            self.emit_status(f"Exported experimental CBS save {save_name}.")
+        except (MemoryCardError, MemoryCardBackendError, OSError, RuntimeError) as exc:
+            logger.warning("CBS export failed: %s", exc)
+            self._show_card_result("CBS Export Failed", str(exc), failed=True)
         finally:
             self._export_busy = False
             self._update_save_actions()
@@ -1571,6 +1814,357 @@ class MemoryCardPanel(BasePanel):
             if self._card_valid and self._current_card == card:
                 self._load_saves()
 
+    def _import_xps(self):
+        if self._write_busy or self._export_busy or not self._card_valid or not self._current_card:
+            return
+        card = self._current_card
+        self._write_busy = True
+        self._update_save_actions()
+        try:
+            source, _ = QFileDialog.getOpenFileName(
+                self, "Select Compatible Save Package",
+                self._last_paths_bucket().get("memcard_import_psu_dir", self.config.memcards_path or ""),
+                "PS2 save packages (*.psu *.xps *.sps *.max *.cbs);;All files (*)",
+            )
+            if not source:
+                return
+            if self._current_card != card or not self._card_valid:
+                raise MemoryCardError("Destination card selection changed; no import was attempted.")
+            identity = card_file_identity(card)
+            package_format, package_inspection = inspect_save_package(source)
+            preview = preview_save_package_import(source, card)
+            if self._current_card != card or not self._card_valid or card_file_identity(card) != identity:
+                raise MemoryCardError("Destination card changed during preview; no import was attempted.")
+            conflict = (
+                f"\n\nCONFLICT: Existing save {preview.directory_id} will be replaced."
+                if preview.replaces_existing else ""
+            )
+            warnings = (
+                "\n\nMetadata warnings:\n• " + "\n• ".join(preview.metadata_warnings)
+                if preview.metadata_warnings else ""
+            )
+            question = QMessageBox(self)
+            question.setWindowTitle(f"Import {package_format.upper()} Save — Experimental")
+            question.setTextFormat(Qt.TextFormat.PlainText)
+            question.setIcon(QMessageBox.Icon.Warning)
+            question.setText(
+                f"Source package: {source}\nSave directory: {preview.directory_id}\n"
+                f"Files: {preview.file_count} · data: {preview.total_size_bytes:,} bytes\n"
+                f"Destination card: {card}\nAvailable: {preview.free_bytes:,} bytes\n"
+                f"Estimated allocation: at least {preview.estimated_size_bytes:,} bytes"
+                f"{conflict}{warnings}\n\n"
+                "The card is staged, validated, and backed up before replacement. Close PCSX2 first. "
+                "All package imports remain experimental; independently verify the imported save.\n\n"
+                + ("Replace the existing save?" if preview.replaces_existing else "Import this save?")
+            )
+            question.setStandardButtons(QMessageBox.StandardButton(
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            ))
+            question.setDefaultButton(QMessageBox.StandardButton.No)
+            if question.exec() != QMessageBox.StandardButton.Yes:
+                return
+            if self._current_card != card or not self._card_valid or card_file_identity(card) != identity:
+                raise MemoryCardError("Destination card changed after preview; no import was attempted.")
+            if inspect_save_package(source)[1].source_identity != package_inspection.source_identity:
+                raise MemoryCardError("Save package changed after preview; no import was attempted.")
+            backup = import_save_package(
+                source, card,
+                replace_existing=preview.replaces_existing,
+                expected_destination_identity=identity,
+                expected_source_identity=preview.source_identity,
+            )
+            self._remember_last_path("memcard_import_psu_dir", str(Path(source).parent))
+            self._show_card_result(
+                f"Experimental {package_format.upper()} Import Finished",
+                f"Imported {preview.directory_id} to:\n{card}\n\n"
+                f"Verified pre-import full-card backup:\n{backup}\n\n"
+                + ("Metadata warnings:\n• " + "\n• ".join(preview.metadata_warnings) + "\n\n"
+                   if preview.metadata_warnings else "")
+                + "Close PCSX2 before testing this card.",
+            )
+            self.emit_status(f"Experimental {package_format.upper()} import finished; backup: {backup}")
+        except (MemoryCardError, MemoryCardBackendError, OSError, RuntimeError) as exc:
+            logger.warning("Save package import failed: %s", exc)
+            self._show_card_result("Save Package Import Failed", str(exc), failed=True)
+        finally:
+            self._write_busy = False
+            self._update_save_actions()
+            if self._card_valid and self._current_card == card:
+                self._load_saves()
+
+    def _extract_xps(self):
+        if self._write_busy or self._export_busy:
+            return
+        self._export_busy = True
+        self._update_save_actions()
+        try:
+            source, _ = QFileDialog.getOpenFileName(
+                self, "Inspect Save Package",
+                self._last_paths_bucket().get("memcard_import_psu_dir", ""),
+                "PS2 save packages (*.psu *.xps *.sps *.max *.cbs);;All files (*)",
+            )
+            if not source:
+                return
+            package_format, inspection = inspect_save_package(source)
+            destination = QFileDialog.getExistingDirectory(
+                self, "Choose Save Extraction Destination",
+                self._last_paths_bucket().get("memcard_export_dir", ""),
+            )
+            if not destination:
+                return
+            warnings = (
+                "\n\nMetadata warnings:\n• " + "\n• ".join(inspection.metadata_warnings)
+                if inspection.metadata_warnings else ""
+            )
+            question = QMessageBox(self)
+            question.setWindowTitle(f"Inspect and Extract {package_format.upper()}")
+            question.setTextFormat(Qt.TextFormat.PlainText)
+            question.setIcon(QMessageBox.Icon.Warning)
+            question.setText(
+                f"Package: {source}\nSave directory: {inspection.directory_id}\n"
+                f"Files: {inspection.file_count} · data: {inspection.total_size_bytes:,} bytes\n"
+                f"Destination: {destination}{warnings}\n\n"
+                "Extraction will not replace an existing save folder. Extract?"
+            )
+            question.setStandardButtons(QMessageBox.StandardButton(
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            ))
+            question.setDefaultButton(QMessageBox.StandardButton.No)
+            if question.exec() != QMessageBox.StandardButton.Yes:
+                return
+            self._remember_last_path("memcard_import_psu_dir", str(Path(source).parent))
+            self._remember_last_path("memcard_export_dir", destination)
+            extracted = extract_save_package(
+                source, destination, expected_source_identity=inspection.source_identity,
+            )
+            self._show_card_result(
+                f"{package_format.upper()} Extraction Finished",
+                f"Extracted save folder:\n{extracted}\n\n"
+                "The original package was not modified.",
+            )
+            self.emit_status(f"Extracted {package_format.upper()} save {inspection.directory_id}.")
+        except (MemoryCardError, MemoryCardBackendError, OSError, RuntimeError) as exc:
+            logger.warning("Save package inspection or extraction failed: %s", exc)
+            self._show_card_result("Save Package Operation Failed", str(exc), failed=True)
+        finally:
+            self._export_busy = False
+            self._update_save_actions()
+
+    def _convert_package(self):
+        if self._write_busy or self._export_busy:
+            return
+        self._export_busy = True
+        self._update_save_actions()
+        try:
+            source, _ = QFileDialog.getOpenFileName(
+                self, "Select Save Package",
+                self._last_paths_bucket().get("memcard_import_psu_dir", ""),
+                "PS2 save packages (*.psu *.xps *.sps *.max *.cbs);;All files (*)",
+            )
+            if not source:
+                return
+            package_format, inspection = inspect_save_package(source)
+            choices = ["Extracted folder", "PSU", "XPS", "SPS", "CBS"]
+            target, accepted = QInputDialog.getItem(
+                self, "Convert Save Package", "Destination format:", choices, 1, False,
+            )
+            if not accepted or not target:
+                return
+            destination_format = {
+                "Extracted folder": "directory", "PSU": "psu", "XPS": "xps",
+                "SPS": "sps", "CBS": "cbs",
+            }[target]
+            destination = QFileDialog.getExistingDirectory(
+                self, "Choose Conversion Destination",
+                self._last_paths_bucket().get("memcard_export_dir", ""),
+            )
+            if not destination:
+                return
+            warnings = list(inspection.metadata_warnings)
+            if destination_format in ("xps", "sps"):
+                warnings.append(
+                    "XPS/SPS do not preserve PS2 attribute bits or descriptive comments."
+                )
+            elif destination_format == "cbs":
+                warnings.append(
+                    "CBS export discards attributes and fractional timestamp seconds; "
+                    "title and reserved fields are unavailable."
+                )
+            warning_text = (
+                "\n\nMetadata warnings:\n• " + "\n• ".join(warnings) if warnings else ""
+            )
+            if destination_format == "directory":
+                preview = Path(destination) / inspection.directory_id
+            else:
+                preview = Path(destination) / f"{inspection.directory_id}.{destination_format}"
+            question = QMessageBox(self)
+            question.setWindowTitle("Convert Save Package — Experimental")
+            question.setTextFormat(Qt.TextFormat.PlainText)
+            question.setIcon(QMessageBox.Icon.Warning)
+            question.setText(
+                f"Source: {source} ({package_format.upper()})\n"
+                f"Save directory: {inspection.directory_id}\n"
+                f"Files: {inspection.file_count} · data: {inspection.total_size_bytes:,} bytes\n"
+                f"Output preview: {preview}{warning_text}\n\n"
+                "The source remains unchanged. Existing outputs are never replaced. "
+                "Conversion is experimental; proceed?"
+            )
+            question.setStandardButtons(QMessageBox.StandardButton(
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            ))
+            question.setDefaultButton(QMessageBox.StandardButton.No)
+            if question.exec() != QMessageBox.StandardButton.Yes:
+                return
+            output = convert_save_package(
+                source, destination_format, destination,
+                extension=destination_format if destination_format in ("xps", "sps") else None,
+                expected_source_identity=inspection.source_identity,
+                allow_metadata_loss=destination_format == "cbs",
+            )
+            self._show_card_result(
+                "Save Conversion Finished",
+                f"Converted {package_format.upper()} to {target}:\n{output}\n\n"
+                "The original source was not modified."
+                + ("\n\nMetadata warnings:\n• " + "\n• ".join(warnings) if warnings else ""),
+            )
+            self.emit_status(f"Converted {package_format.upper()} save to {target}.")
+        except (MemoryCardError, MemoryCardBackendError, OSError, RuntimeError) as exc:
+            logger.warning("Save package conversion failed: %s", exc)
+            self._show_card_result("Save Conversion Failed", str(exc), failed=True)
+        finally:
+            self._export_busy = False
+            self._update_save_actions()
+
+    def _convert_save_folder(self):
+        if self._write_busy or self._export_busy:
+            return
+        self._export_busy = True
+        self._update_save_actions()
+        try:
+            source = QFileDialog.getExistingDirectory(
+                self, "Select Extracted Save Folder",
+                self._last_paths_bucket().get("memcard_import_folder_dir", ""),
+            )
+            if not source:
+                return
+            package_format, inspection = inspect_save_package(source)
+            if package_format != "directory":
+                raise MemoryCardError("Selected folder is not a validated extracted save.")
+            choices = ["PSU", "XPS", "SPS", "CBS"]
+            target, accepted = QInputDialog.getItem(
+                self, "Convert Extracted Save", "Destination format:", choices, 0, False,
+            )
+            if not accepted or not target:
+                return
+            destination_format = target.casefold()
+            destination = QFileDialog.getExistingDirectory(
+                self, "Choose Conversion Destination",
+                self._last_paths_bucket().get("memcard_export_dir", ""),
+            )
+            if not destination:
+                return
+            warnings = list(inspection.metadata_warnings)
+            if destination_format in ("xps", "sps"):
+                warnings.append(
+                    "XPS/SPS do not preserve PS2 attribute bits or descriptive comments."
+                )
+            elif destination_format == "cbs":
+                warnings.append(
+                    "CBS export discards attributes and fractional timestamp seconds; "
+                    "title and reserved fields are unavailable."
+                )
+            preview = Path(destination) / f"{inspection.directory_id}.{destination_format}"
+            question = QMessageBox(self)
+            question.setWindowTitle("Convert Extracted Save — Experimental")
+            question.setTextFormat(Qt.TextFormat.PlainText)
+            question.setIcon(QMessageBox.Icon.Warning)
+            question.setText(
+                f"Source folder: {source}\nSave directory: {inspection.directory_id}\n"
+                f"Files: {inspection.file_count} · data: {inspection.total_size_bytes:,} bytes\n"
+                f"Output preview: {preview}"
+                + ("\n\nMetadata warnings:\n• " + "\n• ".join(warnings) if warnings else "")
+                + "\n\nThe source remains unchanged and existing outputs are never replaced. Convert?"
+            )
+            question.setStandardButtons(QMessageBox.StandardButton(
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            ))
+            question.setDefaultButton(QMessageBox.StandardButton.No)
+            if question.exec() != QMessageBox.StandardButton.Yes:
+                return
+            output = convert_save_package(
+                source, destination_format, destination,
+                extension=destination_format if destination_format in ("xps", "sps") else None,
+                expected_source_identity=inspection.source_identity,
+                allow_metadata_loss=destination_format == "cbs",
+            )
+            self._show_card_result(
+                "Save Conversion Finished",
+                f"Converted extracted save to {target}:\n{output}\n\n"
+                "The source folder was not modified."
+                + ("\n\nMetadata warnings:\n• " + "\n• ".join(warnings) if warnings else ""),
+            )
+            self.emit_status(f"Converted extracted save to {target}.")
+        except (MemoryCardError, MemoryCardBackendError, OSError, RuntimeError) as exc:
+            logger.warning("Extracted save conversion failed: %s", exc)
+            self._show_card_result("Save Conversion Failed", str(exc), failed=True)
+        finally:
+            self._export_busy = False
+            self._update_save_actions()
+
+    def _folder_to_xps(self):
+        if self._write_busy or self._export_busy:
+            return
+        extension = self._choose_xps_extension("Convert Save Folder to XPS/SPS")
+        if not extension:
+            return
+        self._export_busy = True
+        self._update_save_actions()
+        try:
+            source = QFileDialog.getExistingDirectory(
+                self, "Select Extracted Save Folder",
+                self._last_paths_bucket().get("memcard_import_folder_dir", ""),
+            )
+            if not source:
+                return
+            destination = QFileDialog.getExistingDirectory(
+                self, "Choose XPS/SPS Conversion Destination",
+                self._last_paths_bucket().get("memcard_export_dir", ""),
+            )
+            if not destination:
+                return
+            question = QMessageBox(self)
+            question.setWindowTitle("Convert Save Folder to XPS/SPS — Experimental")
+            question.setTextFormat(Qt.TextFormat.PlainText)
+            question.setIcon(QMessageBox.Icon.Warning)
+            question.setText(
+                f"Source folder: {source}\nDestination: {destination}\nFormat: {extension.upper()}\n\n"
+                "Only flat extracted save folders are supported. PS2 attribute bits and original "
+                "descriptive comments are not represented in XPS/SPS. Existing output is not "
+                "overwritten. Convert this save?"
+            )
+            question.setStandardButtons(QMessageBox.StandardButton(
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            ))
+            question.setDefaultButton(QMessageBox.StandardButton.No)
+            if question.exec() != QMessageBox.StandardButton.Yes:
+                return
+            output = export_extracted_save_to_xps(
+                source, destination, extension=extension,
+            )
+            self._remember_last_path("memcard_import_folder_dir", str(Path(source).parent))
+            self._remember_last_path("memcard_export_dir", destination)
+            self._show_card_result(
+                "XPS/SPS Conversion Finished",
+                f"Converted package:\n{output}\n\n"
+                "The source was not modified; unsupported metadata was not preserved.",
+            )
+        except (MemoryCardError, MemoryCardBackendError, OSError, RuntimeError) as exc:
+            logger.warning("XPS/SPS conversion failed: %s", exc)
+            self._show_card_result("XPS/SPS Conversion Failed", str(exc), failed=True)
+        finally:
+            self._export_busy = False
+            self._update_save_actions()
+
     def _restore_selected_save_folder(self):
         if self._write_busy or self._export_busy or not self._card_valid or not self._current_card:
             return
@@ -1788,6 +2382,61 @@ class MemoryCardPanel(BasePanel):
     # Copy save to another card
     # ------------------------------------------------------------------
 
+    def _delete_selected_save(self):
+        if self._write_busy or self._export_busy or not self._card_valid or not self._current_card:
+            return
+        save = self._selected_save()
+        if save is None:
+            QMessageBox.information(self, "No Selection", "Select one save to delete.")
+            return
+        card, save_name = self._current_card, save.dir_name
+        backup = ""
+        self._write_busy = True
+        self._update_save_actions()
+        try:
+            preview = prepare_single_save_delete(card, save_name)
+            if self._current_card != card or card_file_identity(card) != preview.card_identity:
+                raise MemoryCardError("Card changed during delete preview; no deletion was attempted.")
+            question = QMessageBox(self)
+            question.setWindowTitle("Delete Save — Experimental")
+            question.setTextFormat(Qt.TextFormat.PlainText)
+            question.setIcon(QMessageBox.Icon.Warning)
+            question.setText(
+                f"Delete {save_name} from:\n{card}\n\n"
+                "A verified full-card backup and staged filesystem validation are required. "
+                "Close PCSX2 before proceeding. This operation cannot be undone without "
+                "restoring the full-card backup.\n\nDelete this save?"
+            )
+            question.setStandardButtons(QMessageBox.StandardButton(
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            ))
+            question.setDefaultButton(QMessageBox.StandardButton.No)
+            if question.exec() != QMessageBox.StandardButton.Yes:
+                return
+            selected = self._selected_save()
+            if (self._current_card != card or not self._card_valid or selected is None
+                    or selected.dir_name != save_name
+                    or card_file_identity(card) != preview.card_identity):
+                raise MemoryCardError("Card or selection changed after preview; no deletion was attempted.")
+            backup = delete_single_save(preview, confirm=True)
+            self._load_saves()
+            self._show_card_result(
+                "Experimental Save Deletion Finished",
+                f"Deleted {save_name}.\n\n"
+                f"Verified pre-deletion full-card backup:\n{backup}\n\n"
+                "Verify the remaining card contents in PCSX2 before relying on them.",
+            )
+            self.emit_status(f"Experimental save deletion finished; backup: {backup}")
+        except (MemoryCardError, MemoryCardBackendError, OSError, RuntimeError) as exc:
+            logger.warning("Single-save deletion failed: %s", exc)
+            message = str(exc)
+            if backup:
+                message += f"\n\nVerified pre-deletion full-card backup:\n{backup}"
+            self._show_card_result("Save Deletion Failed", message, failed=True)
+        finally:
+            self._write_busy = False
+            self._update_save_actions()
+
     def _copy_filesystem_save(self):
         if self._write_busy or self._export_busy or not self._card_valid or not self._current_card:
             return
@@ -1871,6 +2520,94 @@ class MemoryCardPanel(BasePanel):
             if backup:
                 message += f"\n\nVerified pre-copy full-card backup:\n{backup}"
             self._show_card_result("Save Copy Failed", message, failed=True)
+        finally:
+            self._write_busy = False
+            self._update_save_actions()
+
+    def _move_filesystem_save(self):
+        if self._write_busy or self._export_busy or not self._card_valid or not self._current_card:
+            return
+        save = self._selected_save()
+        if save is None:
+            QMessageBox.information(self, "No Selection", "Select one save to move.")
+            return
+        source, save_name = self._current_card, save.dir_name
+        self._write_busy = True
+        self._update_save_actions()
+        try:
+            source_identity = card_file_identity(source)
+            destination, _ = QFileDialog.getOpenFileName(
+                self, "Select Destination Memory Card",
+                self._last_paths_bucket().get("memcard_copy_card_dir", self.config.memcards_path or ""),
+                "Memory Cards (*.ps2 *.mcd *.mc2 *.bin);;All Files (*)",
+            )
+            if not destination:
+                return
+            selected = self._selected_save()
+            if (self._current_card != source or not self._card_valid or selected is None
+                    or selected.dir_name != save_name or card_file_identity(source) != source_identity):
+                raise MemoryCardCopyError("Source card or selection changed; no move was attempted.")
+            self._remember_last_path("memcard_copy_card_dir", str(Path(destination).parent))
+            destination_identity = card_file_identity(destination)
+            with tempfile.TemporaryDirectory(
+                prefix=".ps2mm-save-move-", dir=str(Path(destination).absolute().parent),
+            ) as staging:
+                preview = prepare_single_save_copy(source, save_name, destination, staging)
+                if (preview.source_identity != source_identity
+                        or preview.destination_identity != destination_identity):
+                    raise MemoryCardCopyError("A card changed during preview; no move was attempted.")
+                details = preview.import_preview
+                conflict = (
+                    f"\n\nCONFLICT: Existing destination save {details.directory_id} "
+                    "will be replaced."
+                    if details.replaces_existing else ""
+                )
+                warnings = (
+                    "\n\nMetadata warnings:\n• " + "\n• ".join(details.metadata_warnings)
+                    if details.metadata_warnings else ""
+                )
+                question = QMessageBox(self)
+                question.setWindowTitle("Move Complete Save — Experimental")
+                question.setTextFormat(Qt.TextFormat.PlainText)
+                question.setIcon(QMessageBox.Icon.Warning)
+                question.setText(
+                    f"Source card: {source}\nSave: {details.directory_id}\n"
+                    f"Files: {details.file_count} · data: {details.total_size_bytes:,} bytes\n"
+                    f"Destination card: {destination}\nAvailable: {details.free_bytes:,} bytes\n"
+                    f"Estimated allocation: at least {details.estimated_size_bytes:,} bytes"
+                    f"{conflict}{warnings}\n\n"
+                    "The destination is copied and verified before the source is removed. "
+                    "Full-card backups and a durable recovery record are created. If source "
+                    "deletion fails, both copies are retained. Close PCSX2 first.\n\n"
+                    + ("Replace destination save and move?" if details.replaces_existing else "Move this save?")
+                )
+                question.setStandardButtons(QMessageBox.StandardButton(
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+                ))
+                question.setDefaultButton(QMessageBox.StandardButton.No)
+                if question.exec() != QMessageBox.StandardButton.Yes:
+                    return
+                selected = self._selected_save()
+                if (self._current_card != source or not self._card_valid or selected is None
+                        or selected.dir_name != save_name
+                        or card_file_identity(source) != source_identity
+                        or card_file_identity(destination) != destination_identity):
+                    raise MemoryCardCopyError("Card or selection changed after preview; no move was attempted.")
+                result = move_single_save(preview, confirm=True)
+            self._load_saves()
+            self._show_card_result(
+                "Experimental Save Move Finished",
+                f"Moved {save_name} to:\n{destination}\n\n"
+                f"Destination pre-write backup:\n{result.destination_backup}\n\n"
+                f"Source pre-delete backup:\n{result.source_backup}\n\n"
+                f"Deletion backup:\n{result.deletion_backup}\n\n"
+                f"Durable recovery record:\n{result.recovery_record}\n\n"
+                "Verify the moved save in PCSX2 before relying on it.",
+            )
+            self.emit_status(f"Experimental save move finished; recovery: {result.recovery_record}")
+        except (MemoryCardCopyError, MemoryCardError, MemoryCardBackendError, OSError, RuntimeError) as exc:
+            logger.warning("Complete save move failed: %s", exc)
+            self._show_card_result("Save Move Failed or Partial", str(exc), failed=True)
         finally:
             self._write_busy = False
             self._update_save_actions()
