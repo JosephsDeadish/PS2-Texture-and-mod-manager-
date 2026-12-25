@@ -3302,3 +3302,62 @@ interoperability is claimed. The application configuration SHA-256 remained
 The existing Linux-only backend remains experimental and is not exposed as a
 folder-card write workflow in the workspace. All prior roadmap items remain
 mandatory.
+
+Offline texture metadata integration checkpoint
+-----------------------------------------------
+
+Started at clean commit 0bee7ae; implementation commit
+b4f2a0e9d5607204117a64dc589f72e55179e427. Windows native folder-card writes
+remain deferred, not removed from the roadmap.
+
+The companion repository's default branch contains only its README. Its
+development branch at commit 5cde2ce3ea5919855ae214eb396bf2f669f9fbae
+contains the Portable Manifest v1 exporter and contract. The manager now
+accepts a bounded local v1 JSON manifest in the existing managed-conflict
+dialog, loads it in a background worker, and shows and searches attributed
+texture, entity, role and category details. Matching requires the game serial,
+an explicitly supplied complete PCSX2 identifier and the exact texture
+filename in a supported serial/replacements conflict path. It does not infer
+identity from image hashes, cross-game filenames or similarity. Multiple
+claims are marked ambiguous; a single claim is still unverified because the
+conflict path does not establish release, CRC, region or revision. Unknown
+paths remain available in the existing workflow. Existing load-order,
+individual-winner and deployment decisions are not changed by metadata.
+
+The importer preserves the parsed manifest's relationship and provenance
+collections in memory and rejects invalid or over-limit inputs. Its current
+limit is 16 MiB; imports are session-only and must be loaded again when the
+dialog is reopened. It does not modify texture packs or require an online
+service. This checkpoint does not implement a persistent metadata library,
+complete entity and LOD navigation, grouped bulk-decision previews, lazy
+thumbnail loading, pagination or large-scale performance verification.
+Support for unsupported identifier/path shapes and more complete relationship
+presentation remains outstanding. The existing managed-conflict grouping is
+by mod pair, not the requested entity-based grouping.
+
+Interoperability was checked against the companion project's illustrative
+example at
+https://github.com/JosephsDeadish/PS2-Texture-Database-mod-/blob/5cde2ce3ea5919855ae214eb396bf2f669f9fbae/examples/portable-manifest-v1.json
+(Git blob e83e4404d9717e5d67a85fd184bea5d2e851062a). The exact example bytes
+were checked in memory without committing the fixture. The two example
+records remained distinct despite identical file hashes; exact same-game
+identifier lookups succeeded and different-game/partial lookups did not.
+This is the companion's synthetic compatibility example, not a real user
+catalog or end-to-end export from a running companion application. Its
+short illustrative identifiers do not exercise the UI's canonical PCSX2
+filename matcher. No license was found in the examined companion branch;
+no companion code or fixture was copied into this repository.
+
+Agents reported six focused parser tests and 37 focused/regression tests
+passing, including real offscreen Qt import, search, ambiguity, failure and
+worker-lifetime interactions using synthetic fixtures. The isolated Python
+environment passed `pip check`; the application `config.json` SHA-256 stayed
+53f61b5d85442426608d0355ad22d1a05f11fce815d4cf573cab36c59c8f7c62.
+Secret scanning found no secrets. The UI agent's CodeQL run reported zero
+Python alerts; the final request was skipped as unchanged since that run.
+No new full regression, Windows UI validation, large-catalog benchmark or
+PCSX2 verification is claimed.
+
+All prior memory-card, package-format, texture-conflict, Settings, Recovery
+Center, Game Library, LOD, application polish and release-verification
+roadmap requirements remain mandatory.
