@@ -310,6 +310,36 @@ class SaveCopyUiTests(unittest.TestCase):
         self.assertIn("Destination recovery record:", self.results[-1][0][1])
         self.assertIn("Source recovery record:", self.results[-1][0][1])
 
+    def test_cancelled_move_reports_retained_source_and_recovery(self):
+        save = self.root / "cancel-saves" / "BESLES-CANCEL001"
+        save.mkdir(parents=True)
+        (save / "DATA.BIN").write_bytes(b"cancel before deletion")
+        source = self.root / "cancel-source.ps2"
+        build_card(str(save.parent), str(source), size_mb=8)
+        destination = _folder_card(self.root, "cancel-destination", {"KEEP": b"keep"})
+        original_source = source.read_bytes()
+        self._select_source_save(source)
+
+        with patch.object(
+            QInputDialog, "getItem", return_value=("PCSX2 folder card", True),
+        ), patch.object(
+            QFileDialog, "getExistingDirectory", return_value=str(destination),
+        ), patch.object(
+            self.module,
+            "move_single_save",
+            side_effect=self.module.MemoryCardCopyCancelled(
+                "Move cancelled.\nRecovery record: move.json",
+            ),
+        ):
+            self._accept_move_confirmation()
+            self.panel._move_filesystem_btn.click()
+
+        self.assertEqual(
+            self.results[-1][0][0], "Save Move Cancelled — Source Retained",
+        )
+        self.assertIn("Recovery record: move.json", self.results[-1][0][1])
+        self.assertEqual(source.read_bytes(), original_source)
+
 
 if __name__ == "__main__":
     unittest.main()

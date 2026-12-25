@@ -773,6 +773,14 @@ def _move_cross_format_save(copy_preview, *, cancel=None, progress=None):
               if source_recovery_record else []),
             f"Recovery record: {journal_path}",
         ]
+        cancelled = isinstance(exc, MemoryCardCopyCancelled)
+        if not cancelled and state.get("status") != "source-deletion-in-progress":
+            try:
+                cancelled = bool(cancel is not None and cancel())
+            except Exception:
+                pass
+        if cancelled:
+            raise MemoryCardCopyCancelled("\n".join(details)) from exc
         raise MemoryCardError("\n".join(details)) from exc
     finally:
         if destination_descriptor is not None:
@@ -965,6 +973,14 @@ def move_single_save(
             *( [f"Source backup: {source_backup}"] if source_backup else [] ),
             *( [f"Recovery record: {journal_path}"] if journal_path else [] ),
         ]
+        cancelled = isinstance(exc, MemoryCardCopyCancelled)
+        if not cancelled and state.get("status") != "source-deletion-in-progress":
+            try:
+                cancelled = bool(cancel is not None and cancel())
+            except Exception:
+                pass
+        if cancelled:
+            raise MemoryCardCopyCancelled("\n".join(details)) from exc
         raise MemoryCardError("\n".join(details)) from exc
     finally:
         if destination_descriptor is not None:

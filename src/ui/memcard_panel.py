@@ -76,6 +76,7 @@ from src.core.memory_card_folder_create import (
     FolderCardCreationError, create_folder_memory_card,
 )
 from src.core.memory_card_copy import (
+    MemoryCardCopyCancelled,
     MemoryCardCopyError,
     copy_single_save,
     prepare_single_save_copy,
@@ -3921,8 +3922,8 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             QMessageBox.information(self, "No Selection", "Please select a save to copy.")
             return
         source, save_name = self._current_card, save.dir_name
-        self._write_busy = True
-        self._update_save_actions()
+        if not self._begin_workspace():
+            return
         try:
             destination_kind, accepted = QInputDialog.getItem(
                 self,
@@ -4058,6 +4059,9 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
                 + "Verify the copied save in PCSX2 before relying on it.",
             )
             self.emit_status(f"Experimental save copy finished: {destination}")
+        except MemoryCardCopyCancelled as exc:
+            logger.info("Complete save copy cancelled: %s", exc)
+            self._show_card_result("Save Copy Cancelled — Source Retained", str(exc))
         except (
             MemoryCardCopyError, MemoryCardError, MemoryCardBackendError,
             FolderMemoryCardError, OSError, RuntimeError,
@@ -4065,8 +4069,7 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             logger.warning("Complete save copy failed: %s", exc)
             self._show_card_result("Save Copy Failed", str(exc), failed=True)
         finally:
-            self._write_busy = False
-            self._update_save_actions()
+            self._finish_workspace()
 
     def _move_filesystem_save(self):
         if self._write_busy or self._export_busy or not self._card_valid or not self._current_card:
@@ -4077,8 +4080,8 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             return
         source, save_name = self._current_card, save.dir_name
         folder_source = bool(getattr(self, "_folder_card", False))
-        self._write_busy = True
-        self._update_save_actions()
+        if not self._begin_workspace():
+            return
         try:
             source_identity = None if folder_source else card_file_identity(source)
             destination_kind, accepted = QInputDialog.getItem(
@@ -4235,6 +4238,9 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
                 + "Verify the moved save in PCSX2 before relying on it.",
             )
             self.emit_status(f"Experimental save move finished; recovery: {result.recovery_record}")
+        except MemoryCardCopyCancelled as exc:
+            logger.info("Complete save move cancelled: %s", exc)
+            self._show_card_result("Save Move Cancelled — Source Retained", str(exc))
         except (
             MemoryCardCopyError, MemoryCardError, MemoryCardBackendError,
             FolderMemoryCardError, OSError, RuntimeError,
@@ -4242,8 +4248,7 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             logger.warning("Complete save move failed: %s", exc)
             self._show_card_result("Save Move Failed or Partial", str(exc), failed=True)
         finally:
-            self._write_busy = False
-            self._update_save_actions()
+            self._finish_workspace(source)
 
     def _copy_save_to_other_card(self):
         """Copy the selected save to a different memory card."""

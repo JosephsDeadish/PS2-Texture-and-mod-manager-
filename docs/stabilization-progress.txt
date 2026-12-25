@@ -3932,7 +3932,8 @@ A fresh focused dispatch for the same commit was queued as run 51845856190:
 https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/actions/runs/51845856190
 It does not validate any subsequent changes.
 
-Native folder-card save imports, copies and moves are not implemented.
+At the pre-import/copy baseline for this section, native folder-card save
+imports, copies and moves were not implemented.
 They must retain verified backups, no-overwrite publication, conflict
 previews, capacity checks, external-change detection, recoverable journals,
 metadata and index ordering, and game filtering. Moves must verify the
@@ -3974,8 +3975,10 @@ The Memory Cards workspace enables extracted-folder and supported-package
 imports only for the verified folder-card backend. Preview and import run in
 the existing background worker/progress/cancellation workspace, with a
 default-No confirmation and a retained verified backup/recovery location.
-Single-save folder imports are not full support: folder-card copies, moves,
-batch imports/transfers, and image/folder conversion remain outstanding.
+At this import-only checkpoint, folder-card copies, moves, batch
+imports/transfers, and image/folder conversion remained outstanding. The
+single-save cross-format copy/move milestone is recorded later in this
+document; batch transfers and the broader application roadmap remain.
 
 Local validation: 58 focused import, filesystem transaction, and folder-save
 backend tests passed with 5 expected platform skips. Actual offscreen Qt

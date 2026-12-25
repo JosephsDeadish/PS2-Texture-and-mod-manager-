@@ -23,6 +23,7 @@ from src.core.memory_card_operations import (
     prepare_single_save_delete,
 )
 from src.core.memory_card_copy import prepare_single_save_copy
+from src.core.memory_card_copy import MemoryCardCopyCancelled
 from tests.test_memory_card_folder_import import _folder_card
 
 
@@ -503,7 +504,7 @@ class SingleSaveMoveTests(unittest.TestCase):
             if message == "Destination save independently verified":
                 cancelled = True
 
-        with self.assertRaisesRegex(MemoryCardError, "cancelled"):
+        with self.assertRaisesRegex(MemoryCardCopyCancelled, "cancelled"):
             move_single_save(
                 preview, confirm=True, progress=progress, cancel=lambda: cancelled,
             )
