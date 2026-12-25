@@ -9,7 +9,9 @@ import re
 import shutil
 import stat
 import threading
+import time
 import uuid
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -81,12 +83,18 @@ def _strong_etag(value: str) -> str:
 class DownloadQueue:
     """A thread-safe queue; callers explicitly resume interrupted transfers."""
 
-    def __init__(self, path: Path):
+    def __init__(
+        self, path: Path, *, max_concurrent: int = 3, retry_limit: int = 2,
+        retry_backoff: float = 1.0,
+    ):
         self.path = Path(path)
         self._lock = threading.RLock()
         self._entries = {}
         self._urls = {}
         self._stops = {}
+        self._max_concurrent = max(1, min(8, int(max_concurrent)))
+        self._retry_limit = max(0, min(5, int(retry_limit)))
+        self._retry_backoff = max(0.1, min(30.0, float(retry_backoff)))
         self.load_error = ""
         try:
             if self.path.exists():
@@ -97,12 +105,13 @@ class DownloadQueue:
                     self._validate_entry(entry)
                     entry.setdefault("checkpoint_received", 0)
                     entry.setdefault("part_hash", _digest(""))
+                    entry.setdefault("retry_count", 0)
                     saved_url = entry.get("saved_url")
                     if saved_url:
                         self._urls[entry["id"]] = saved_url
                     if entry["id"] in self._entries:
                         raise ValueError()
-                    if entry["status"] in ("downloading", "pausing"):
+                    if entry["status"] in ("downloading", "pausing", "retrying", "queued"):
                         entry["status"] = "paused"
                     if entry["status"] in ("paused", "failed"):
                         part = self._part(entry)
@@ -135,7 +144,10 @@ class DownloadQueue:
             raise ValueError()
         if not isinstance(entry["destination"], str) or not Path(entry["destination"]).is_absolute():
             raise ValueError()
-        if entry["status"] not in ("downloading", "pausing", "paused", "failed", "completed", "cancelled"):
+        if entry["status"] not in (
+            "downloading", "pausing", "retrying", "queued", "paused", "failed",
+            "completed", "cancelled",
+        ):
             raise ValueError()
         if not re.fullmatch(r"[0-9a-f]{64}", entry["url_hash"]):
             raise ValueError()
@@ -145,6 +157,10 @@ class DownloadQueue:
             raise ValueError()
         if "checkpoint_received" in entry and (
             type(entry["checkpoint_received"]) is not int or entry["checkpoint_received"] < 0
+        ):
+            raise ValueError()
+        if "retry_count" in entry and (
+            type(entry["retry_count"]) is not int or not 0 <= entry["retry_count"] <= 100
         ):
             raise ValueError()
         if "part_hash" in entry and not re.fullmatch(r"[0-9a-f]{64}", entry["part_hash"]):
@@ -166,7 +182,7 @@ class DownloadQueue:
                 # Whitelist fields so URLs and request errors cannot leak to disk.
                 fields = ("id", "destination", "status", "url_hash", "etag_hash",
                           "dev", "ino", "received", "total", "checkpoint_received",
-                          "part_hash")
+                          "part_hash", "retry_count")
                 records = []
                 for entry in self._entries.values():
                     record = {key: entry[key] for key in fields}
@@ -212,7 +228,7 @@ class DownloadQueue:
                 raise DownloadError("A queued download already uses that destination.")
             entry = dict(id=uuid.uuid4().hex, destination=str(dest), status="paused",
                          url_hash=_digest(url), etag_hash="", dev=0, ino=0, received=0, total=0,
-                         checkpoint_received=0, part_hash=_digest(""))
+                         checkpoint_received=0, part_hash=_digest(""), retry_count=0)
             if _safe_to_persist_url(url):
                 entry["saved_url"] = url
             part = self._part(entry)
@@ -236,7 +252,7 @@ class DownloadQueue:
     def start(self, entry_id: str, url: str | None = None):
         with self._lock:
             entry = self._entries[entry_id]
-            if entry["status"] not in ("paused", "failed"):
+            if entry["status"] not in ("paused", "failed", "queued"):
                 raise DownloadError("This download cannot be resumed.")
             url = _url(url if url is not None else self._urls.get(entry_id, ""))
             if _digest(url) != entry["url_hash"]:
@@ -246,17 +262,81 @@ class DownloadQueue:
                 entry["saved_url"] = url
             else:
                 entry.pop("saved_url", None)
-            stop = threading.Event()
-            self._stops[entry_id] = stop
-            entry.pop("error", None)
-            entry["status"] = "downloading"
-            try:
-                self._save()
-            except Exception:
-                entry["status"] = "failed"
-                self._stops.pop(entry_id, None)
-                raise
-            threading.Thread(target=self._run, args=(entry_id, url, stop), daemon=True).start()
+            entry["retry_count"] = 0
+            if len(self._stops) >= self._max_concurrent:
+                entry["status"] = "queued"
+                try:
+                    self._save()
+                except Exception:
+                    entry["status"] = "failed"
+                    raise
+                return
+            self._launch_locked(entry_id, url)
+
+    def _launch_locked(self, entry_id: str, url: str) -> None:
+        entry = self._entries[entry_id]
+        stop = threading.Event()
+        self._stops[entry_id] = stop
+        entry.pop("error", None)
+        entry["status"] = "downloading"
+        try:
+            self._save()
+        except Exception:
+            entry["status"] = "failed"
+            self._stops.pop(entry_id, None)
+            raise
+        threading.Thread(
+            target=self._run, args=(entry_id, url, stop),
+            name=f"download-{entry_id[:8]}", daemon=True,
+        ).start()
+
+    def configure(self, *, max_concurrent=None, retry_limit=None) -> None:
+        """Update bounded queue policy and start eligible queued entries."""
+        with self._lock:
+            if max_concurrent is not None:
+                self._max_concurrent = max(1, min(8, int(max_concurrent)))
+            if retry_limit is not None:
+                self._retry_limit = max(0, min(5, int(retry_limit)))
+            self._start_queued_locked()
+            self._save()
+
+    def _start_queued_locked(self) -> None:
+        for entry in self._entries.values():
+            if len(self._stops) >= self._max_concurrent:
+                break
+            if entry["status"] != "queued":
+                continue
+            url = self._urls.get(entry["id"], "")
+            if url and _digest(url) == entry["url_hash"]:
+                self._launch_locked(entry["id"], url)
+
+    def pause_all(self) -> None:
+        with self._lock:
+            for entry_id, entry in self._entries.items():
+                if entry["status"] == "queued":
+                    entry["status"] = "paused"
+                elif entry_id in self._stops:
+                    entry["status"] = "pausing"
+                    self._stops[entry_id].set()
+            self._save()
+
+    def resume_all(self) -> int:
+        started = 0
+        with self._lock:
+            for entry in self._entries.values():
+                if entry["status"] not in ("paused", "failed"):
+                    continue
+                url = self._urls.get(entry["id"], "")
+                if not url or _digest(url) != entry["url_hash"]:
+                    continue
+                entry["retry_count"] = 0
+                if len(self._stops) < self._max_concurrent:
+                    self._launch_locked(entry["id"], url)
+                else:
+                    entry["status"] = "queued"
+                started += 1
+            self._save()
+        return started
 
     def needs_url(self, entry_id):
         with self._lock:
@@ -319,7 +399,10 @@ class DownloadQueue:
 
     def pause(self, entry_id):
         with self._lock:
-            if entry_id in self._stops:
+            if self._entries[entry_id]["status"] == "queued":
+                self._entries[entry_id]["status"] = "paused"
+                self._save()
+            elif entry_id in self._stops:
                 self._entries[entry_id]["status"] = "pausing"
                 self._stops[entry_id].set()
 
@@ -340,6 +423,54 @@ class DownloadQueue:
             self._urls.pop(entry_id, None)
             entry.pop("saved_url", None)
             self._save()
+            self._start_queued_locked()
+
+    @staticmethod
+    def _retry_delay(exc, retry_number: int, backoff: float):
+        """Return a bounded delay for transient transport/server failures only."""
+        retry_after = None
+        if isinstance(exc, requests.HTTPError):
+            response = exc.response
+            status = getattr(response, "status_code", None)
+            if status not in (408, 425, 429, 500, 502, 503, 504):
+                return None
+            value = (getattr(response, "headers", {}) or {}).get("Retry-After", "")
+            try:
+                retry_after = float(value)
+            except (TypeError, ValueError):
+                try:
+                    date = parsedate_to_datetime(value)
+                    retry_after = max(0.0, date.timestamp() - time.time())
+                except (TypeError, ValueError, OverflowError):
+                    retry_after = None
+        elif isinstance(exc, (
+            requests.Timeout, requests.ConnectionError,
+            requests.exceptions.ChunkedEncodingError,
+        )):
+            pass
+        else:
+            return None
+        return min(300.0, max(backoff * (2 ** (retry_number - 1)), retry_after or 0.0))
+
+    def _transfer_with_retries(self, entry, url, stop):
+        for retry_number in range(self._retry_limit + 1):
+            try:
+                self._transfer(entry, url, stop)
+                return
+            except Exception as exc:
+                delay = self._retry_delay(exc, retry_number + 1, self._retry_backoff)
+                if delay is None or retry_number >= self._retry_limit or stop.is_set():
+                    raise
+                with self._lock:
+                    entry["status"] = "retrying"
+                    entry["retry_count"] = retry_number + 1
+                    entry["error"] = (
+                        f"Temporary network/server error; retry "
+                        f"{retry_number + 1}/{self._retry_limit} in {delay:g}s."
+                    )
+                    self._save()
+                if stop.wait(delay):
+                    raise DownloadError("Paused during automatic retry.")
 
     def _run(self, entry_id, url, stop):
         entry = self._entries[entry_id]
@@ -352,9 +483,11 @@ class DownloadQueue:
                     raise DownloadError("Destination is in use.")
                 _reserved_destinations.add(key)
                 reserved = True
-            self._transfer(entry, url, stop)
+            self._transfer_with_retries(entry, url, stop)
             with self._lock:
                 entry["status"] = "completed"
+                entry["speed_bps"] = 0.0
+                entry["eta_seconds"] = None
                 self._urls.pop(entry_id, None)
                 entry.pop("saved_url", None)
         except Exception as exc:
@@ -378,6 +511,8 @@ class DownloadQueue:
                     entry["error"] = "Destination already exists. Move it before retrying."
                 else:
                     entry["error"] = "Could not read or write the download. Check file permissions and retry."
+                entry["speed_bps"] = 0.0
+                entry["eta_seconds"] = None
         finally:
             if reserved:
                 with _destination_lock:
@@ -388,6 +523,7 @@ class DownloadQueue:
                     self._save()
                 except OSError:
                     entry["status"] = "failed"
+                self._start_queued_locked()
 
     def _transfer(self, entry, url, stop):
         part = self._part(entry)
@@ -471,6 +607,8 @@ class DownloadQueue:
                             raise DownloadError("Not enough disk space.")
                 received = offset
                 first = not offset
+                rate_started = time.monotonic()
+                rate_received = received
                 try:
                     for chunk in response.iter_content(chunk_size=65536):
                         if stop.is_set():
@@ -487,6 +625,16 @@ class DownloadQueue:
                         digest.update(chunk)
                         with self._lock:
                             entry["received"], entry["total"] = received, total
+                            elapsed = time.monotonic() - rate_started
+                            if elapsed >= 0.25:
+                                speed = max(0.0, (received - rate_received) / elapsed)
+                                entry["speed_bps"] = speed
+                                entry["eta_seconds"] = (
+                                    (total - received) / speed
+                                    if total > received and speed > 0 else None
+                                )
+                                rate_started = time.monotonic()
+                                rate_received = received
                         if received - entry.get("checkpoint_received", 0) >= 1024 * 1024:
                             output.flush()
                             os.fsync(output.fileno())

@@ -31,11 +31,24 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         requested = self.headers.get("Range")
         self.server.ranges.append(requested)
+        self.server.requests += 1
+        self.server.active += 1
+        self.server.max_active = max(self.server.max_active, self.server.active)
+        if self.server.retry_responses:
+            self.server.retry_responses -= 1
+            self.send_response(self.server.retry_status)
+            if self.server.retry_after:
+                self.send_header("Retry-After", self.server.retry_after)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            self.server.active -= 1
+            return
         start = int(requested[6:-1]) if requested else 0
         if start >= len(DATA):
             self.send_response(416)
             self.send_header("Content-Length", "0")
             self.end_headers()
+            self.server.active -= 1
             return
         self.send_response(206 if requested else 200)
         self.send_header("Content-Type", "application/octet-stream")
@@ -58,6 +71,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(DATA[start:])
         except (BrokenPipeError, ConnectionResetError):
             pass
+        finally:
+            self.server.active -= 1
 
 
 class ResumableDownloadTests(unittest.TestCase):
@@ -71,6 +86,12 @@ class ResumableDownloadTests(unittest.TestCase):
         self.server.bad_range = False
         self.server.encoding = ""
         self.server.hold = True
+        self.server.active = 0
+        self.server.max_active = 0
+        self.server.requests = 0
+        self.server.retry_responses = 0
+        self.server.retry_status = 503
+        self.server.retry_after = ""
         self.server.first_chunk = threading.Event()
         self.server.release = threading.Event()
         self.server.daemon_threads = True
@@ -223,6 +244,61 @@ class ResumableDownloadTests(unittest.TestCase):
         recovered = DownloadQueue(self.store)
         self.assertFalse(recovered.needs_url(public_id))
         self.assertTrue(recovered.needs_url(signed_id))
+
+    def test_concurrency_limit_pause_all_resume_all_and_queue_order(self):
+        queue = DownloadQueue(self.store, max_concurrent=1, retry_limit=0)
+        first_id = queue.add(self.url, str(self.dest))
+        second_dest = self.root / "second.bin"
+        second_id = queue.add(self.url, str(second_dest))
+        queue.start(first_id)
+        self.assertTrue(self.server.first_chunk.wait(5))
+        queue.start(second_id)
+        self.assertEqual(
+            {entry["id"]: entry["status"] for entry in queue.entries()}[second_id],
+            "queued",
+        )
+        queue.pause_all()
+        self.server.release.set()
+        wait_for(lambda: all(
+            entry["status"] == "paused" for entry in queue.entries()
+        ))
+        self.assertEqual(queue.resume_all(), 2)
+        wait_for(lambda: all(
+            entry["status"] == "completed" for entry in queue.entries()
+        ))
+        self.assertEqual(self.server.max_active, 1)
+        self.assertEqual(self.dest.read_bytes(), DATA)
+        self.assertEqual(second_dest.read_bytes(), DATA)
+
+    def test_transient_http_failure_retries_with_retry_after(self):
+        self.server.retry_responses = 1
+        self.server.retry_status = 503
+        self.server.retry_after = "0.1"
+        self.server.release.set()
+        queue = DownloadQueue(
+            self.store, max_concurrent=1, retry_limit=1, retry_backoff=0.1,
+        )
+        entry_id = queue.add(self.url, str(self.dest))
+        queue.start(entry_id)
+        wait_for(lambda: queue.entries()[0]["status"] in ("completed", "failed"))
+        entry = queue.entries()[0]
+        self.assertEqual(entry["status"], "completed")
+        self.assertEqual(entry["retry_count"], 1)
+        self.assertEqual(self.server.requests, 2)
+        self.assertEqual(self.dest.read_bytes(), DATA)
+
+    def test_permanent_http_error_is_not_retried(self):
+        self.server.retry_responses = 1
+        self.server.retry_status = 404
+        self.server.release.set()
+        queue = DownloadQueue(
+            self.store, max_concurrent=1, retry_limit=4, retry_backoff=0.1,
+        )
+        entry_id = queue.add(self.url, str(self.dest))
+        queue.start(entry_id)
+        wait_for(lambda: queue.entries()[0]["status"] == "failed")
+        self.assertEqual(self.server.requests, 1)
+        self.assertEqual(queue.entries()[0]["retry_count"], 0)
 
     def test_nonresumable_response_restarts_from_zero(self):
         self.server.etag = 'W/"weak"'
