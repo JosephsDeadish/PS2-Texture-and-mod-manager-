@@ -276,7 +276,7 @@ class FolderWorkspaceUiTests(unittest.TestCase):
                     side_effect=interrupt_after_first,
                 ):
             self.panel._delete_selected_folder_saves()
-        self.assertEqual(calls, selected_names[:2])
+        self.assertEqual(calls, list(selected_names[:2]))
         self.assertEqual(
             [(name, status) for name, status, _detail in outcomes],
             [

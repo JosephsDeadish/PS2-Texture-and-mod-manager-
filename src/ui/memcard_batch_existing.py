@@ -18,7 +18,7 @@ from threading import Event
 
 from PyQt6 import sip
 from PyQt6.QtCore import QEvent, QEventLoop, QObject, Qt, pyqtSlot
-from PyQt6.QtWidgets import QApplication, QFileDialog, QProgressDialog
+from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox, QProgressDialog
 
 from src.core.memory_card import card_file_identity, export_save_directory
 from src.core.memory_card_batch_copy import copy_batch, prepare_batch_copy
