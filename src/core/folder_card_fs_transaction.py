@@ -470,7 +470,8 @@ class _WindowsApi:
 
         name_buffer = ctypes.create_unicode_buffer(name)
         unicode_name = UnicodeString(
-            len(name.encode("utf-16-le")), len(name.encode("utf-16-le")) + 2, name_buffer
+            len(name.encode("utf-16-le")), len(name.encode("utf-16-le")) + 2,
+            ctypes.cast(name_buffer, ctypes.c_wchar_p),
         )
         attributes = ObjectAttributes(
             ctypes.sizeof(ObjectAttributes), directory_handle,
