@@ -335,7 +335,7 @@ class ResumableDownloadUiTests(ResumableDownloadTests):
             self.assertTrue(self.server.first_chunk.wait(5))
             wait_for(lambda: panel._download_queue.entries()[0]["received"] >= 65536)
             panel._refresh_queue()
-            panel._queue_list.setCurrentRow(0)
+            panel._queue_list.setCurrentCell(0, 0)
             QTest.mouseClick(buttons["Pause"], Qt.MouseButton.LeftButton)
             self.server.release.set()
             wait_for(lambda: panel._download_queue.entries()[0]["status"] == "paused")
@@ -352,7 +352,7 @@ class ResumableDownloadUiTests(ResumableDownloadTests):
             recovered.show()
             app.processEvents()
             wait_for(lambda: (app.processEvents() or True) and recovered._download_queue is not None)
-            recovered._queue_list.setCurrentRow(0)
+            recovered._queue_list.setCurrentCell(0, 0)
             buttons = {button.text(): button for button in recovered.findChildren(QPushButton)}
             QTest.mouseClick(buttons["Resume / Retry"], Qt.MouseButton.LeftButton)
             wait_for(lambda: recovered._download_queue.entries()[0]["status"] in ("completed", "failed"))

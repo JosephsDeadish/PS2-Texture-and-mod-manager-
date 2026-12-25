@@ -155,6 +155,19 @@ class TestUpdaterReliabilityImprovements(unittest.TestCase):
 
 
 class TestCatalogueSearchReliabilityImprovements(unittest.TestCase):
+    def test_owned_game_filter_uses_exact_normalized_serials(self):
+        from src.core.catalogue_loader import (
+            catalogue_entry_matches_serial,
+            catalogue_entry_serials,
+        )
+
+        entry = {"game_serial": "SLUS-20240"}
+        self.assertTrue(catalogue_entry_matches_serial(entry, "slus 20240"))
+        self.assertFalse(catalogue_entry_matches_serial(entry, "SLUS-2024"))
+        self.assertEqual(catalogue_entry_serials({"game_serial": ["SLUS-20240", ""]}),
+                         frozenset({"slus20240"}))
+        self.assertFalse(catalogue_entry_matches_serial(None, "SLUS-20240"))
+
     def test_compact_search_does_not_join_unrelated_fields_or_tags(self):
         from src.core.catalogue_loader import catalogue_matches_query
         from src.ui.browse_panel import _entry_matches_query

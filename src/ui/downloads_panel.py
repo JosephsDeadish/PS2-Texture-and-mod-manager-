@@ -27,10 +27,6 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSplitter,
-    QHeaderView,
-    QAbstractItemView,
-    QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -520,6 +516,12 @@ class DownloadsPanel(BasePanel):
     # ------------------------------------------------------------------
 
     def _build(self):
+        from PyQt6.QtWidgets import (
+            QAbstractItemView,
+            QHeaderView,
+            QTableWidget,
+        )
+
         content = self._content_layout
 
         # ── Active downloads section ──────────────────────────────────────
@@ -1017,6 +1019,8 @@ class DownloadsPanel(BasePanel):
     def _refresh_queue(self):
         if self._download_queue is None:
             return
+        from PyQt6.QtWidgets import QTableWidgetItem
+
         selected = {
             self._queue_list.item(index.row(), 0).data(Qt.ItemDataRole.UserRole)
             for index in self._queue_list.selectionModel().selectedRows()

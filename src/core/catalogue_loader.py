@@ -174,6 +174,33 @@ def _catalogue_search_key(value: object) -> str:
     return " ".join(value.casefold().split())
 
 
+def normalize_catalogue_serial(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    return "".join(character for character in value.casefold() if character.isalnum())
+
+
+def catalogue_entry_serials(entry: object) -> frozenset[str]:
+    if not isinstance(entry, dict):
+        return frozenset()
+    values = entry.get("game_serial", "")
+    if isinstance(values, str):
+        values = (values,)
+    elif not isinstance(values, (list, tuple, set)):
+        return frozenset()
+    return frozenset(
+        normalized
+        for value in values
+        if (normalized := normalize_catalogue_serial(value))
+    )
+
+
+def catalogue_entry_matches_serial(entry: object, serial: object) -> bool:
+    """Match a catalogue entry to an exact game serial, ignoring punctuation."""
+    target = normalize_catalogue_serial(serial)
+    return bool(target and target in catalogue_entry_serials(entry))
+
+
 def catalogue_matches_query(entry: object, query: object, serial_db: Optional[object] = None) -> bool:
     """Return whether a catalogue entry matches a user search query.
 

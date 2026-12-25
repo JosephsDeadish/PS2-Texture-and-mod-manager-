@@ -12056,6 +12056,7 @@ class TestBrowsePanelStatePersistence(unittest.TestCase):
             show_account_required=True,
             show_incomplete=False,
             in_app_only=True,
+            owned_only=True,
         )
 
         self.assertIn("No catalogue entries match", message)
@@ -12063,6 +12064,7 @@ class TestBrowsePanelStatePersistence(unittest.TestCase):
         self.assertIn("source", message)
         self.assertIn("favorites only", message)
         self.assertIn("in-app downloads only", message)
+        self.assertIn("owned games only", message)
         self.assertIn("Clear Filters", message)
 
     def test_catalogue_empty_state_message_mentions_reload(self):

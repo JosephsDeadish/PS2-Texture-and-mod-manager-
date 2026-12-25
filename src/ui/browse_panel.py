@@ -50,6 +50,8 @@ from src.core.catalogue_loader import (
     CATALOGUE,
     ALL_SOURCES,
     catalogue_matches_query,
+    catalogue_entry_serials,
+    normalize_catalogue_serial,
     is_placeholder_author,
 )
 from src.core.browse_layout import calculate_catalogue_columns
@@ -280,6 +282,7 @@ def _catalogue_empty_state_message(
     show_incomplete: bool,
     in_app_only: bool,
     has_entries: bool = True,
+    owned_only: bool = False,
 ) -> str:
     filters = []
     if query.strip():
@@ -300,6 +303,8 @@ def _catalogue_empty_state_message(
         filters.append("partial packs hidden")
     if in_app_only:
         filters.append("in-app downloads only")
+    if owned_only:
+        filters.append("owned games only")
 
     if not has_entries or not filters:
         return (
@@ -2861,6 +2866,8 @@ class _CatalogueTabContent(QWidget):
         self._show_account_required = False
         self._show_incomplete = True
         self._in_app_only = False
+        self._owned_only = False
+        self._owned_serials: set[str] = set()
         self._last_filter_key = None
         self._compact = bool(ui_state_bucket(config, "browse_panel").get("compact_cards", False))
         self._cards = []
@@ -2893,10 +2900,18 @@ class _CatalogueTabContent(QWidget):
                       show_account_required: bool = False,
                       show_incomplete: bool = True,
                       in_app_only: bool = False,
-                      sort_mode: str = "featured"):
+                      sort_mode: str = "featured",
+                      owned_serials=(),
+                      owned_only: bool = False):
+        normalized_owned = frozenset(
+            normalize_catalogue_serial(serial)
+            for serial in owned_serials
+            if normalize_catalogue_serial(serial)
+        )
         filter_key = (
             query, source, author, favs_only, show_nsfw, show_paid,
             show_account_required, show_incomplete, in_app_only, sort_mode,
+            normalized_owned, owned_only,
             tuple(getattr(self.config, "favorite_authors", [])),
         )
         if filter_key == self._last_filter_key:
@@ -2912,6 +2927,8 @@ class _CatalogueTabContent(QWidget):
         self._show_account_required = show_account_required
         self._show_incomplete = show_incomplete
         self._in_app_only = in_app_only
+        self._owned_serials = set(normalized_owned)
+        self._owned_only = bool(owned_only)
 
         q = query.strip()
         fav_authors = getattr(self.config, "favorite_authors", [])
@@ -2949,6 +2966,8 @@ class _CatalogueTabContent(QWidget):
                 continue
             # In-app download filter — hide entries that require a browser or external tool
             if in_app_only and not _entry_is_in_app_downloadable(e):
+                continue
+            if owned_only and normalized_owned and not catalogue_entry_serials(e).intersection(normalized_owned):
                 continue
             if q and not _entry_matches_query(e, q, _sdb):
                 continue
@@ -3004,6 +3023,7 @@ class _CatalogueTabContent(QWidget):
                     self._show_incomplete,
                     self._in_app_only,
                     has_entries=bool(self._all_entries),
+                    owned_only=getattr(self, "_owned_only", False),
                 )
             )
             empty_lbl.setWordWrap(True)
@@ -3141,6 +3161,7 @@ class BrowsePanel(BasePanel):
         )
         self.config = config
         self._db = None
+        self._owned_game_serials: set[str] = set()
         self._build()
 
     def set_db(self, db):
@@ -3262,6 +3283,9 @@ class BrowsePanel(BasePanel):
         self._favs_check.setChecked(favs_only)
         browse_state = ui_state_bucket(self.config, "browse_panel")
         self._in_app_check.setChecked(bool(browse_state.get("in_app_only", False)))
+        owned_check = getattr(self, "_owned_only_check", None)
+        if owned_check is not None:
+            owned_check.setChecked(bool(browse_state.get("owned_only", False)))
 
         if getattr(self, "_tabs", None) is not None:
             tab_count = self._tabs.count() if hasattr(self._tabs, "count") else 0
@@ -3291,6 +3315,10 @@ class BrowsePanel(BasePanel):
         self.config.browse_sort_mode = _normalise_sort_mode(sort_mode)
         self.config.browse_selected_tab = tab_index
         browse_state["in_app_only"] = self._in_app_check.isChecked()
+        owned_check = getattr(self, "_owned_only_check", None)
+        browse_state["owned_only"] = bool(
+            getattr(owned_check, "isChecked", lambda: browse_state.get("owned_only", False))()
+        )
         _save_browse_config(self.config, context)
 
     def _build(self):
@@ -3400,6 +3428,12 @@ class BrowsePanel(BasePanel):
         self._favs_check = QCheckBox("❤ Favorites Only")
         self._favs_check.setStyleSheet("color: #c08090; font-size: 12px;")
         filter_row.addWidget(self._favs_check)
+
+        self._owned_only_check = QCheckBox("Owned games")
+        self._owned_only_check.setToolTip(
+            "Show entries only for game serials found in the configured disc library scan."
+        )
+        filter_row.addWidget(self._owned_only_check)
 
         # NSFW toggle — hidden by default; LoversLab results etc. are NSFW-adjacent
         self._nsfw_check = QCheckBox("🔞 Show NSFW")
@@ -3546,6 +3580,7 @@ class BrowsePanel(BasePanel):
         self._acct_check.stateChanged.connect(self._on_acct_toggled)
         self._incomplete_check.stateChanged.connect(self._on_incomplete_toggled)
         self._in_app_check.stateChanged.connect(self._on_in_app_toggled)
+        self._owned_only_check.stateChanged.connect(self._on_owned_only_toggled)
         self._tabs.currentChanged.connect(self._on_tab_changed)
 
         self._apply_filters()
@@ -3565,6 +3600,12 @@ class BrowsePanel(BasePanel):
             query, source, author, favs_only, show_nsfw,
             show_paid, show_account_required, show_incomplete,
             in_app_only, sort_mode,
+            self._owned_game_serials,
+            bool(getattr(
+                getattr(self, "_owned_only_check", None),
+                "isChecked",
+                lambda: False,
+            )()),
         )
 
     def _active_tab_index(self) -> int:
@@ -3646,8 +3687,26 @@ class BrowsePanel(BasePanel):
         self._save_browse_state("updating in-app-only preference")
         self._apply_filters()
 
+    def _on_owned_only_toggled(self, _state: int):
+        self._save_browse_state("updating owned-games filter")
+        self._apply_filters()
+
+    def set_owned_game_serials(self, serials) -> None:
+        """Update the set of serials found in the user's scanned disc library."""
+        self._owned_game_serials = {
+            normalized
+            for serial in serials
+            if (normalized := normalize_catalogue_serial(serial))
+        }
+        self._apply_filters()
+
     def _on_result_count_changed(self, visible: int, total: int):
         """Update the result count label when the active tab's filter changes."""
+        if self._owned_only_check.isChecked() and not self._owned_game_serials:
+            self._result_count_lbl.setText(
+                f"Showing {visible} of {total} entries • Visit My Library to load scanned games"
+            )
+            return
         if visible == total:
             self._result_count_lbl.setText(f"Showing all {total} entries")
         else:
@@ -3661,8 +3720,9 @@ class BrowsePanel(BasePanel):
 
     def _clear_filters(self):
         """Reset all search and filter controls to their default state."""
+        owned_check = getattr(self, "_owned_only_check", None)
         # Block signals while resetting to avoid multiple filter refreshes
-        for widget in (
+        widgets = [
             self._search,
             self._source_filter,
             self._author_filter,
@@ -3673,7 +3733,10 @@ class BrowsePanel(BasePanel):
             self._acct_check,
             self._incomplete_check,
             self._in_app_check,
-        ):
+        ]
+        if owned_check is not None:
+            widgets.append(owned_check)
+        for widget in widgets:
             widget.blockSignals(True)
 
         self._search.clear()
@@ -3689,20 +3752,12 @@ class BrowsePanel(BasePanel):
         self._incomplete_check.setChecked(True)
         self.config.show_incomplete = True
         self._in_app_check.setChecked(False)
+        if owned_check is not None:
+            owned_check.setChecked(False)
         ui_state_bucket(self.config, "browse_panel")["in_app_only"] = False
+        ui_state_bucket(self.config, "browse_panel")["owned_only"] = False
 
-        for widget in (
-            self._search,
-            self._source_filter,
-            self._author_filter,
-            self._sort_filter,
-            self._favs_check,
-            self._nsfw_check,
-            self._paid_check,
-            self._acct_check,
-            self._incomplete_check,
-            self._in_app_check,
-        ):
+        for widget in widgets:
             widget.blockSignals(False)
 
         self._save_browse_state("clearing browse filters")

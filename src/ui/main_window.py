@@ -483,6 +483,11 @@ class MainWindow(QMainWindow):
     def _on_library_browse_game(self, serial: str):
         """Navigate to the Discover panel and pre-filter by *serial*."""
         self._activate_nav(1)  # Discover is at index 1
+        scanned_games = getattr(self._library_panel, "_library_scan_cache", ())
+        if hasattr(self._browse_panel, "set_owned_game_serials"):
+            self._browse_panel.set_owned_game_serials(
+                game.serial for game in scanned_games if getattr(game, "serial", "")
+            )
         if hasattr(self._browse_panel, "filter_by_serial"):
             self._browse_panel.filter_by_serial(serial)
         self._show_status(f"Browsing catalogue for {serial}")
