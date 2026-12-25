@@ -17,18 +17,18 @@
   "show_paid": false,
   "show_account_required": false,
   "show_incomplete": true,
-  "browse_query": "gta",
-  "browse_source_filter": "GBAtemp",
-  "browse_author_filter": "Curse_Arms",
-  "browse_favorites_only": true,
-  "browse_sort_mode": "game",
-  "browse_selected_tab": 2,
+  "browse_query": "",
+  "browse_source_filter": "",
+  "browse_author_filter": "",
+  "browse_favorites_only": false,
+  "browse_sort_mode": "featured",
+  "browse_selected_tab": 0,
   "download_history_status_filter": "All",
   "download_history_type_filter": "All",
   "download_history_serial_filter": "",
   "ui_state": {
     "browse_panel": {
-      "in_app_only": true,
+      "in_app_only": false,
       "owned_only": false
     }
   },

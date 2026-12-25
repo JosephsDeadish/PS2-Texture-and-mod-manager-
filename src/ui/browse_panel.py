@@ -408,7 +408,7 @@ class CatalogueCard(QFrame):
         self.entry = entry
         self.config = config
         self.setObjectName("card")
-        self.setMinimumWidth(260)  # issue #21: give cards enough room for button text
+        self.setMinimumWidth(180)
         self.setMaximumWidth(420)
         self._fav_btn = None   # set to a QLabel widget inside _build() for non-hub entries; hub entries skip the favourite button entirely, so callers must guard with `if self._fav_btn`
         self._detail_widgets = []
@@ -720,8 +720,10 @@ class CatalogueCard(QFrame):
         source_row = QHBoxLayout()
         source_row.setSpacing(6)
 
-        visit_btn = QPushButton("🌐 Visit Source")
+        visit_btn = QPushButton("🌐 Source")
         visit_btn.setObjectName("primary_btn")
+        visit_btn.setToolTip("Open the original catalogue source page")
+        visit_btn.setAccessibleName("Visit Source")
         visit_btn.clicked.connect(lambda: self.open_url.emit(self.entry["url"]))
         source_row.addWidget(visit_btn, 1)
 
@@ -782,7 +784,7 @@ class CatalogueCard(QFrame):
 
         elif download_action in ("manual", "download_save"):
             # Manual download — user must browse to the source page
-            find_btn = QPushButton("🔍 Find on GBAtemp")
+            find_btn = QPushButton("🔍 Find download")
             find_btn.setObjectName("primary_btn")
             find_btn.setToolTip(
                 "Opens the GBAtemp page where you can find and download this file.\n"
@@ -793,7 +795,7 @@ class CatalogueCard(QFrame):
 
         else:
             # Generic: direct download available or user can paste a URL
-            dl_label = "⬇ Download from URL"
+            dl_label = "⬇ Download"
             dl_btn = QPushButton(dl_label)
             dl_btn.setObjectName("primary_btn")
             dl_btn.setToolTip(
@@ -3394,46 +3396,53 @@ class BrowsePanel(BasePanel):
         content.addLayout(tools_row)
 
         # ── Filter row ───────────────────────────────────────────────────
-        filter_row = QHBoxLayout()
-        filter_row.setSpacing(8)
+        filter_row = QGridLayout()
+        filter_row.setHorizontalSpacing(10)
+        filter_row.setVerticalSpacing(4)
+
+        def _filter_cell(label, control):
+            cell = QWidget()
+            row = QHBoxLayout(cell)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(6)
+            row.addWidget(QLabel(label))
+            row.addWidget(control, 1)
+            return cell
 
         # Source filter
-        filter_row.addWidget(QLabel("🌐 Source:"))
         self._source_filter = QComboBox()
-        self._source_filter.setMinimumWidth(130)
+        self._source_filter.setMinimumWidth(90)
         self._source_filter.addItem("All Sources", "")
         for src in ALL_SOURCES:
             self._source_filter.addItem(src, src)
-        filter_row.addWidget(self._source_filter)
+        filter_row.addWidget(_filter_cell("🌐 Source:", self._source_filter), 0, 0)
 
         # Author filter — only shows named (non-hub) authors with a real profile
-        filter_row.addWidget(QLabel("👤 Author:"))
         self._author_filter = QComboBox()
-        self._author_filter.setMinimumWidth(150)
+        self._author_filter.setMinimumWidth(90)
         self._author_filter.addItem("All Authors", "")
         named_authors = _browse_authors(CATALOGUE)
         for a in named_authors:
             fav = a in getattr(self.config, "favorite_authors", [])
             self._author_filter.addItem(("❤ " if fav else "") + a, a)
-        filter_row.addWidget(self._author_filter)
+        filter_row.addWidget(_filter_cell("👤 Author:", self._author_filter), 0, 1)
 
-        filter_row.addWidget(QLabel("⇅ Sort:"))
         self._sort_filter = QComboBox()
-        self._sort_filter.setMinimumWidth(150)
+        self._sort_filter.setMinimumWidth(100)
         for label, value in _SORT_OPTIONS:
             self._sort_filter.addItem(label, value)
-        filter_row.addWidget(self._sort_filter)
+        filter_row.addWidget(_filter_cell("⇅ Sort:", self._sort_filter), 0, 2)
 
         # Favorites only checkbox
         self._favs_check = QCheckBox("❤ Favorites Only")
         self._favs_check.setStyleSheet("color: #c08090; font-size: 12px;")
-        filter_row.addWidget(self._favs_check)
+        filter_row.addWidget(self._favs_check, 1, 0)
 
         self._owned_only_check = QCheckBox("Owned games")
         self._owned_only_check.setToolTip(
             "Show entries only for game serials found in the configured disc library scan."
         )
-        filter_row.addWidget(self._owned_only_check)
+        filter_row.addWidget(self._owned_only_check, 1, 1)
 
         # NSFW toggle — hidden by default; LoversLab results etc. are NSFW-adjacent
         self._nsfw_check = QCheckBox("🔞 Show NSFW")
@@ -3443,14 +3452,13 @@ class BrowsePanel(BasePanel):
             "LoversLab and similar sources may contain adult content.\n"
             "Enable this to show those results in the browser."
         )
-        filter_row.addWidget(self._nsfw_check)
-
-        filter_row.addStretch()
+        filter_row.addWidget(self._nsfw_check, 1, 2)
         content.addLayout(filter_row)
 
         # ── Content-type filter row ───────────────────────────────────────
-        type_filter_row = QHBoxLayout()
-        type_filter_row.setSpacing(8)
+        type_filter_row = QGridLayout()
+        type_filter_row.setHorizontalSpacing(10)
+        type_filter_row.setVerticalSpacing(4)
 
         # Paid content toggle
         self._paid_check = QCheckBox("💰 Show Paid")
@@ -3460,7 +3468,7 @@ class BrowsePanel(BasePanel):
             "By default only free content is shown.\n"
             "Enable this to also see paid / subscription-only texture packs and mods."
         )
-        type_filter_row.addWidget(self._paid_check)
+        type_filter_row.addWidget(self._paid_check, 0, 0)
 
         # Account-required toggle
         self._acct_check = QCheckBox("🔐 Show Account-Required")
@@ -3471,7 +3479,7 @@ class BrowsePanel(BasePanel):
             "require a free or paid account to download files.\n"
             "Uncheck to hide those entries and only show account-free sources."
         )
-        type_filter_row.addWidget(self._acct_check)
+        type_filter_row.addWidget(self._acct_check, 0, 1)
 
         # Incomplete / partial packs toggle
         self._incomplete_check = QCheckBox("🔧 Show Incomplete/Partial")
@@ -3483,7 +3491,7 @@ class BrowsePanel(BasePanel):
             "or body types rather than covering the whole game.\n"
             "Uncheck to show only complete, whole-game texture packs."
         )
-        type_filter_row.addWidget(self._incomplete_check)
+        type_filter_row.addWidget(self._incomplete_check, 0, 2)
 
         # In-app download toggle
         self._in_app_check = QCheckBox("📥 In-App Downloads Only")
@@ -3500,16 +3508,14 @@ class BrowsePanel(BasePanel):
             "\n"
             "When unchecked, all entries (including manual downloads) are shown."
         )
-        type_filter_row.addWidget(self._in_app_check)
-
-        type_filter_row.addStretch()
+        type_filter_row.addWidget(self._in_app_check, 1, 0)
 
         # Clear Filters button — resets all filters to defaults
         clear_btn = QPushButton("✖ Clear Filters")
         clear_btn.setToolTip("Reset all search and filter controls to their defaults")
         clear_btn.setFixedWidth(110)
         clear_btn.clicked.connect(self._clear_filters)
-        type_filter_row.addWidget(clear_btn)
+        type_filter_row.addWidget(clear_btn, 1, 2, alignment=Qt.AlignmentFlag.AlignRight)
 
         content.addLayout(type_filter_row)
 
