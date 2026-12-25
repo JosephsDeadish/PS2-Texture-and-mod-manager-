@@ -1295,12 +1295,12 @@ def _win_robocopy(
     command = [
         os.fspath(robocopy), os.fspath(source), os.fspath(destination),
         "/E", "/COPY:DATS", "/DCOPY:DAT", "/XJ", "/SL", "/R:0", "/W:0",
-        "/NFL", "/NDL", "/NJH", "/NJS", "/NP",
+        "/NFL", "/NDL", "/NP",
     ]
     _notify(progress, 0, total, "Copying native folder-card tree")
     try:
         process = subprocess.Popen(
-            command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            command,
         )
     except OSError as exc:
         raise FolderCardBackupError(f"Could not start Windows Robocopy: {exc}") from exc
