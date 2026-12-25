@@ -1,5 +1,6 @@
 import hashlib
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import struct
@@ -40,6 +41,21 @@ def _directory_entry(name):
     encoded = name.encode("latin-1")
     raw[0x40:0x40 + len(encoded)] = encoded
     return bytes(raw)
+
+
+def _terminate_windows_delete_after_save_move(card_path):
+    append_state = writer._windows_append_state
+
+    def terminate_after_move(recovery, status):
+        append_state(recovery, status)
+        if status == "save_moved":
+            os._exit(88)
+
+    writer._windows_append_state = terminate_after_move
+    identity = folder_save_identity(card_path, "BESLES-TEST00001")
+    delete_folder_save(
+        card_path, "BESLES-TEST00001", expected_identity=identity,
+    )
 
 
 linux_writer_fault_injection = unittest.skipIf(
@@ -663,6 +679,31 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
         self.assertEqual(
             restore_folder_save(recovery, expected_save_name="BESLES-TEST00001"),
             str(self.save),
+        )
+
+    @unittest.skipUnless(os.name == "nt", "Windows native folder-card backend only.")
+    def test_windows_process_termination_after_save_move_recovers(self):
+        process = multiprocessing.get_context("spawn").Process(
+            target=_terminate_windows_delete_after_save_move,
+            args=(str(self.card),),
+        )
+        process.start()
+        process.join(30)
+        if process.is_alive():
+            process.terminate()
+            process.join(5)
+            self.fail("Interrupted folder-card deletion child did not terminate.")
+        self.assertEqual(process.exitcode, 88)
+        recovery, = self.parent.glob(".folder-card-folder-card-recovery-*")
+        self.assertFalse(self.save.exists())
+        self.assertTrue((recovery / "save" / "DATA.BIN").is_file())
+        self.assertEqual(
+            restore_folder_save(recovery, expected_save_name="BESLES-TEST00001"),
+            str(self.save),
+        )
+        self.assertEqual(
+            (self.card / "_pcsx2_index").read_bytes(),
+            b"$ROOT:\n  timeCreated: 1\nHOSTSAVE:\n  order: 2\n",
         )
 
     @unittest.skipUnless(os.name == "nt", "Windows native folder-card backend only.")

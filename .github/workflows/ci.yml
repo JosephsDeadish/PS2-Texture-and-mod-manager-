@@ -83,6 +83,12 @@ jobs:
           python -m unittest discover -v -p test_00_config_isolation.py
           python -m unittest discover -s tests -q -p test_00_config_isolation.py
 
+      - name: Run folder-card write and real workspace tests
+        if: runner.os != 'macOS'
+        run: |
+          python -m unittest -v tests.test_memory_card_folder_write
+          python -m unittest -v tests.test_memcard_folder_workspace_ui
+
       # Some other tests install Qt stubs in sys.modules. Keep real-widget
       # suites in fresh interpreters and fail if any of them are skipped.
       - name: Run real Qt widget tests in isolated processes

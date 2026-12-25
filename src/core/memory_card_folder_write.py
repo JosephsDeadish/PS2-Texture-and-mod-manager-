@@ -240,7 +240,10 @@ def _sync_tree(root: Path) -> None:
                     elif stat.S_ISREG(info.st_mode):
                         handle = _windows.open_path(
                             path,
-                            access=_windows.FILE_READ_ATTRIBUTES | _windows.FILE_READ_DATA,
+                            access=(
+                                _windows.FILE_READ_ATTRIBUTES | _windows.FILE_READ_DATA
+                                | _windows.FILE_WRITE_DATA
+                            ),
                             share=_windows.FILE_SHARE_READ,
                             flags=_windows.FILE_FLAG_OPEN_REPARSE_POINT,
                         )
@@ -254,6 +257,8 @@ def _sync_tree(root: Path) -> None:
                             _windows.flush_file(handle)
                         finally:
                             _windows.kernel32.CloseHandle(handle)
+                # Best effort only on Windows; directory-handle flushes do
+                # not establish portable directory-entry durability.
                 backend.flush_directory(opened)
 
         try:
@@ -669,6 +674,7 @@ def _delete_folder_save_windows(
                 except FileExistsError:
                     continue
                 operation_path = parent / operation_name
+                backend.flush_directory(parent_handle)
                 break
             else:
                 raise FolderMemoryCardWriteError(
@@ -716,6 +722,7 @@ def _delete_folder_save_windows(
                 export_parent.mkdir(mode=0o700)
                 exported = _export_shared_backup(root, save_name, export_parent, save)
                 _sync_tree(exported)
+                backend.flush_directory(operation_handle)
                 if folder_save_identity(root, save_name) != current:
                     raise FolderMemoryCardWriteError(
                         "Selected save changed while preparing its backup."
@@ -730,6 +737,8 @@ def _delete_folder_save_windows(
                     root / host_name, operation_handle, _SAVE_ARCHIVE, source_identity,
                 )
                 moved = True
+                backend.flush_directory(card_handle)
+                backend.flush_directory(operation_handle)
                 _windows_append_state(operation_path, "save_moved")
                 archived = operation_path / _SAVE_ARCHIVE
                 archived_info = _plain_directory(archived)
@@ -1190,6 +1199,8 @@ def _windows_restore_folder_save(
         backend.move_noreplace(
             archive, card_handle, save_name, archived_identity,
         )
+        backend.flush_directory(recovery_handle)
+        backend.flush_directory(card_handle)
         if _tree_digest(restored) != journal["tree_sha256"]:
             raise FolderMemoryCardWriteError(
                 "Restored save failed verification; preserve both recovery paths."

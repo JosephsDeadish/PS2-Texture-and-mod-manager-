@@ -228,9 +228,13 @@ class _WindowsBackend:
             raise FolderCardTransactionError(
                 "Windows folder-card transactions are supported only on local NTFS volumes."
             )
+        components = path.parts[1:]
+        access = _windows.FILE_LIST_DIRECTORY | _windows.FILE_READ_ATTRIBUTES
+        if not components:
+            access |= _windows.GENERIC_WRITE
         handle = _windows.open_path(
             path.anchor,
-            access=_windows.FILE_LIST_DIRECTORY | _windows.FILE_READ_ATTRIBUTES,
+            access=access,
             share=_windows.FILE_SHARE_READ | _windows.FILE_SHARE_WRITE,
             flags=_windows.FILE_FLAG_BACKUP_SEMANTICS | _windows.FILE_FLAG_OPEN_REPARSE_POINT,
         )
@@ -240,11 +244,14 @@ class _WindowsBackend:
                 attributes & _windows.FILE_ATTRIBUTE_REPARSE_POINT
             ):
                 raise FolderCardTransactionError("Transaction ancestor is not a plain directory.")
-            for component in path.parts[1:]:
+            for index, component in enumerate(components):
+                child_access = _windows.FILE_LIST_DIRECTORY | _windows.FILE_READ_ATTRIBUTES
+                if index == len(components) - 1:
+                    child_access |= _windows.GENERIC_WRITE
                 child = _windows.create_relative(
                     handle,
                     component,
-                    _windows.FILE_LIST_DIRECTORY | _windows.FILE_READ_ATTRIBUTES,
+                    child_access,
                     _windows.FILE_SHARE_READ | _windows.FILE_SHARE_WRITE,
                     _windows.FILE_OPEN,
                     _windows.FILE_DIRECTORY_FILE
@@ -394,6 +401,7 @@ class _WindowsBackend:
 
 class _WindowsApi:
     GENERIC_READ = 0x80000000
+    GENERIC_WRITE = 0x40000000
     FILE_LIST_DIRECTORY = 0x0001
     FILE_ADD_FILE = 0x0002
     FILE_ADD_SUBDIRECTORY = 0x0004
@@ -672,7 +680,10 @@ def folder_card_write_support(path):
         libc = ctypes.CDLL(None, use_errno=True)
         if getattr(libc, "renameat2", None) is None:
             return False, "Linux renameat2(RENAME_NOREPLACE) is unavailable."
-        return True, "Experimental folder-card writes use Linux renameat2."
+        return True, (
+            "Experimental folder-card writes use Linux renameat2; the filesystem must support "
+            "same-filesystem no-replace renames and directory synchronization."
+        )
     if os.name == "nt":
         try:
             backend = _WindowsBackend()
@@ -680,7 +691,11 @@ def folder_card_write_support(path):
                 pass
         except (OSError, FolderCardTransactionError) as exc:
             return False, str(exc)
-        return True, "Experimental folder-card writes require a local NTFS volume."
+        return True, (
+            "Experimental writes require local NTFS. File and journal flushes are checked, but "
+            "Windows does not provide a portable guarantee that directory-entry changes reached "
+            "stable storage; keep the recovery directory."
+        )
     return False, "No verified folder-card write backend exists for this platform."
 
 
@@ -765,6 +780,8 @@ class FolderCardIndexTransaction:
                     self.card_path / "_pcsx2_index", recovery, displaced,
                     original_identity, original_hash,
                 )
+                self.backend.flush_directory(card)
+                self.backend.flush_directory(recovery)
                 self._append(recovery, {"status": "displaced"})
                 if fail_install:
                     raise FolderCardTransactionError("Injected staged-index installation failure.")
@@ -773,6 +790,8 @@ class FolderCardIndexTransaction:
                     self.recovery_path / staged, card, "_pcsx2_index",
                     staged_identity, replacement_hash,
                 )
+                self.backend.flush_directory(card)
+                self.backend.flush_directory(recovery)
                 self._append(recovery, {"status": "installed"})
                 if self.backend.read_file(card, "_pcsx2_index") != replacement:
                     raise FolderCardTransactionError("Installed index failed verification.")
@@ -905,6 +924,8 @@ class FolderCardIndexTransaction:
                             self.card_path / "_pcsx2_index", recovery, staged,
                             identity, new_hash,
                         )
+                        self.backend.flush_directory(card)
+                        self.backend.flush_directory(recovery)
                         current = None
                     else:
                         raise FolderCardTransactionError(
