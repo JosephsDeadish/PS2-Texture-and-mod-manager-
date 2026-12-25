@@ -289,6 +289,178 @@ class ExistingBatchMixin:
             True, self._existing_folder_delete, single=True, folder_writes=True,
         )
 
+    def _delete_selected_folder_saves(self):
+        self._existing_batch(
+            True, self._existing_folder_delete_batch, folder_writes=True,
+        )
+
+    def _existing_folder_delete_batch(self, state, card, names):
+        started = False
+        try:
+            identities = state.phase(
+                "Verifying Selected Folder-Card Saves",
+                0,
+                lambda cancel, progress: tuple(
+                    folder_save_identity(card, name) for name in names
+                ),
+            )
+            if identities is None or state.cancelled.is_set():
+                return
+            supported, reason = folder_card_write_support(card)
+            if not supported:
+                raise RuntimeError(reason)
+            if not self._existing_matches(state, card, names, folder=True):
+                raise RuntimeError("Card or selection changed; no deletion was attempted.")
+            if not self._confirm_batch_write(
+                "Delete Selected Folder-Card Saves — Experimental",
+                f"Delete {len(names)} selected saves from:\n{card}\n\n"
+                "Each save is deleted as a separate transaction with its own verified raw "
+                "save, extracted backup, prior index and recovery journal. The batch is "
+                "not atomic; cancellation takes effect between saves. Close PCSX2 and "
+                "all other writers first. Continue?",
+                "\n".join(
+                    f"{identity.save_name}: SHA-256 {identity.tree_sha256}"
+                    for identity in identities
+                ),
+                folder_card=True,
+            ):
+                return
+            if not self._existing_matches(state, card, names, folder=True):
+                raise RuntimeError(
+                    "Card or selection changed after confirmation; no deletion was attempted."
+                )
+            confirmed = state.phase(
+                "Revalidating Selected Folder-Card Saves",
+                0,
+                lambda cancel, progress: tuple(
+                    folder_save_identity(card, name) for name in names
+                ),
+            )
+            if state.cancelled.is_set():
+                return
+            if confirmed != identities:
+                raise RuntimeError(
+                    "Card, selected save, or root index changed after confirmation; "
+                    "no deletion was attempted."
+                )
+
+            def execute(cancel, progress):
+                outcomes = []
+                expected_index = identities[0].card_index_sha256
+                for index, expected in enumerate(identities):
+                    if cancel():
+                        outcomes.extend(
+                            (remaining.save_name, "Cancelled", "")
+                            for remaining in identities[index:]
+                        )
+                        break
+                    transaction_started = False
+                    try:
+                        current = folder_save_identity(card, expected.save_name)
+                        if (
+                            current.card_path != expected.card_path
+                            or current.card_device != expected.card_device
+                            or current.card_inode != expected.card_inode
+                            or current.superblock_sha256 != expected.superblock_sha256
+                            or current.save_name != expected.save_name
+                            or current.source_relative_path != expected.source_relative_path
+                            or current.save_device != expected.save_device
+                            or current.save_inode != expected.save_inode
+                            or current.tree_sha256 != expected.tree_sha256
+                            or current.card_index_sha256 != expected_index
+                        ):
+                            raise RuntimeError(
+                                "Card, save, or expected index state changed; "
+                                "remaining saves were not deleted."
+                            )
+                        transaction_started = True
+                        result = delete_folder_save(
+                            card, expected.save_name, expected_identity=current,
+                        )
+                        recovery = folder_save_recovery_preview(result.recovery_directory)
+                        if (
+                            recovery["card_path"] != str(Path(card))
+                            or recovery["save_name"] != expected.save_name
+                            or recovery["tree_sha256"] != expected.tree_sha256
+                            or not recovery["archived_save_present"]
+                            or result.backup_sha256 != expected.tree_sha256
+                            or result.post_index_sha256 is None
+                            and current.card_index_sha256 is not None
+                        ):
+                            raise RuntimeError(
+                                "Deleted save or retained recovery failed verification; "
+                                f"preserve recovery directory: {result.recovery_directory}"
+                            )
+                        expected_index = result.post_index_sha256
+                        detail = (
+                            f"Recovery: {result.recovery_directory}\n"
+                            f"Raw backup: {result.raw_save_backup}\n"
+                            f"Extracted backup: {result.extracted_save_backup}\n"
+                            f"Verified tree SHA-256: {result.backup_sha256}\n"
+                            f"Post-delete index SHA-256: {result.post_index_sha256 or '(index absent)'}"
+                        )
+                        outcomes.append((expected.save_name, "Deleted", detail))
+                    except Exception as exc:
+                        outcomes.append((
+                            expected.save_name,
+                            "Outcome uncertain" if transaction_started else "Stopped",
+                            str(exc),
+                        ))
+                        outcomes.extend(
+                            (remaining.save_name, "Stopped", str(exc))
+                            for remaining in identities[index + 1:]
+                        )
+                        progress(outcomes[index], index + 1, len(names))
+                        break
+                    progress(outcomes[-1], len(outcomes), len(names))
+                return outcomes
+
+            started = True
+            results = state.phase(
+                "Deleting Selected Folder-Card Saves",
+                len(names),
+                execute,
+            )
+            if results is None or state.closed:
+                return
+            if self._current_card == card:
+                self._load_saves()
+            self._show_folder_batch_delete_result(card, results)
+        except Exception as exc:
+            self._existing_write_error(
+                state,
+                "Folder-Card Batch Deletion Stopped",
+                exc,
+                started,
+                card,
+                folder_card=True,
+            )
+
+    def _show_folder_batch_delete_result(self, card, results):
+        deleted = sum(status == "Deleted" for _name, status, _detail in results)
+        box = QMessageBox(self)
+        box.setWindowTitle("Folder-Card Batch Deletion Results — Experimental")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(
+            f"Deleted {deleted} of {len(results)} selected save(s).\n"
+            f"Card: {card}\n\n"
+            "Each completed save has its own retained recovery directory. The batch is "
+            "not atomic; preserve every recovery path and inspect any uncertain outcome "
+            "before retrying. Verify the card in PCSX2 before relying on it."
+        )
+        box.setIcon(
+            QMessageBox.Icon.Information
+            if deleted == len(results) and results
+            else QMessageBox.Icon.Warning
+        )
+        box.setDetailedText("\n\n".join(
+            f"{name}: {status}\n{detail}" for name, status, detail in results
+        ))
+        box.exec()
+        self.emit_status(
+            f"Folder-card batch deletion: deleted {deleted}/{len(results)} saves."
+        )
+
     def _existing_folder_delete(self, state, card, names):
         started = False
         try:

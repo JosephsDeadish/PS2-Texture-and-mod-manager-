@@ -16,6 +16,7 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
 
 from src.core.memory_card import create_formatted_memcard, discover_memcards
+from src.core.memory_card_folder_write import folder_save_recovery_preview
 from src.models.mod import AppConfig
 from src.ui import memcard_batch_existing as batch
 from tests.test_memcard_psu_ui import _load_real_memcard_panel
@@ -171,6 +172,77 @@ class FolderWorkspaceUiTests(unittest.TestCase):
             ],
         )
         self.assertTrue((recovery / "shared-save" / "SAVE").is_dir())
+
+    def test_selected_folder_card_batch_delete_keeps_verified_recovery_for_each_save(self):
+        for name, payload in (("SECOND", b"second save"), ("THIRD", b"third save")):
+            save = self.card / name
+            save.mkdir()
+            (save / "DATA").write_bytes(payload)
+        (self.card / "_pcsx2_index").write_text(
+            "$ROOT:\n  timeCreated: 1\n"
+            "SAVE:\n  timeCreated: 2\n"
+            "SECOND:\n  timeCreated: 3\n"
+            "THIRD:\n  timeCreated: 4\n",
+            encoding="ascii",
+        )
+        self.select(self.card)
+        for index in range(self.panel._saves_list.count()):
+            self.panel._saves_list.item(index).setSelected(True)
+        selected_names = self.panel._selected_save_directories()
+        self.assertEqual(
+            [label for label, _callback in self.panel._batch_save_menu_actions(3)],
+            [
+                "Back Up Selected Save Folders… (3)",
+                "Delete Selected Folder-Card Saves… (3, Experimental)",
+            ],
+        )
+        results = []
+        self.panel._show_folder_batch_delete_result = lambda card, items: results.extend(items)
+        with patch.object(self.panel, "_confirm_batch_write", return_value=True):
+            self.panel._delete_selected_folder_saves()
+        self.assertEqual(
+            [(name, status) for name, status, _detail in results],
+            [(name, "Deleted") for name in selected_names],
+        )
+        self.assertEqual(
+            set(path.name for path in self.card.iterdir()),
+            {"_pcsx2_superblock", "_pcsx2_index"},
+        )
+        remaining_index = (self.card / "_pcsx2_index").read_text(encoding="ascii")
+        self.assertNotIn("SAVE:", remaining_index)
+        self.assertNotIn("SECOND:", remaining_index)
+        self.assertNotIn("THIRD:", remaining_index)
+        recoveries = sorted(self.root.glob(".folder-card-folder-card-recovery-*"))
+        self.assertEqual(len(recoveries), 3)
+        for name, status, detail in results:
+            self.assertEqual(status, "Deleted")
+            self.assertIn(f"Verified tree SHA-256:", detail)
+            recovery = next(
+                path for path in recoveries
+                if folder_save_recovery_preview(path)["save_name"] == name
+            )
+            self.assertTrue((recovery / "save" / "DATA").is_file())
+            self.assertTrue((recovery / "shared-save" / name).is_dir())
+        self.assertFalse(self.panel._write_busy)
+
+    def test_folder_card_batch_delete_revalidates_selection_after_confirmation(self):
+        second = self.card / "SECOND"
+        second.mkdir()
+        (second / "DATA").write_bytes(b"second save")
+        self.select(self.card)
+        for index in range(self.panel._saves_list.count()):
+            self.panel._saves_list.item(index).setSelected(True)
+        (self.card / "SAVE" / "DATA").write_bytes(b"externally changed")
+        errors = []
+        self.panel._show_card_result = lambda title, message, **kwargs: errors.append(message)
+        with patch.object(self.panel, "_confirm_batch_write", return_value=True):
+            self.panel._delete_selected_folder_saves()
+        self.assertTrue(errors)
+        self.assertIn("changed after confirmation", errors[0])
+        self.assertEqual((self.card / "SAVE" / "DATA").read_bytes(), b"externally changed")
+        self.assertTrue((self.card / "SECOND" / "DATA").is_file())
+        self.assertEqual(list(self.root.glob(".folder-card-folder-card-recovery-*")), [])
+        self.assertFalse(self.panel._write_busy)
 
     def test_real_single_and_batch_folder_exports_no_overwrite(self):
         original = (self.card / "SAVE" / "DATA").read_bytes()

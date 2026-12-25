@@ -100,13 +100,18 @@ class FolderSaveIdentity:
 
 @dataclass(frozen=True)
 class FolderSaveWriteResult:
-    """Paths and verification state for a reversible save deletion."""
+    """Paths and verification state for a reversible save deletion.
+
+    ``post_index_sha256`` is the authorized root-index state after this
+    transaction and can be used to verify the next operation in a batch.
+    """
 
     recovery_directory: str
     raw_save_backup: str
     extracted_save_backup: str
     journal_path: str
     backup_sha256: str
+    post_index_sha256: str | None = None
 
 
 class FolderMemoryCardWriteError(FolderMemoryCardError):
@@ -787,6 +792,7 @@ def _delete_folder_save_windows(
                     extracted_save_backup=str(exported),
                     journal_path=str(operation_path / _JOURNAL),
                     backup_sha256=current.tree_sha256,
+                    post_index_sha256=_index_hash(updated_index),
                 )
     except (FolderMemoryCardWriteError, OSError, ValueError, TypeError) as exc:
         if operation_path is not None:
@@ -926,6 +932,7 @@ def delete_folder_save(
             extracted_save_backup=str(exported),
             journal_path=str(operation_path / _JOURNAL),
             backup_sha256=current.tree_sha256,
+            post_index_sha256=_index_hash(updated_index),
         )
     except (FolderMemoryCardWriteError, OSError, ValueError, TypeError) as exc:
         if moved and operation_fd is not None and card_fd is not None:

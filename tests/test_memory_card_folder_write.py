@@ -107,6 +107,10 @@ class FolderMemoryCardWriteTests(unittest.TestCase):
             b"$ROOT:\n  timeCreated: 1\n",
         )
         self.assertEqual(
+            result.post_index_sha256,
+            hashlib.sha256((self.card / "_pcsx2_index").read_bytes()).hexdigest(),
+        )
+        self.assertEqual(
             (Path(result.recovery_directory) / "root-index.backup").read_bytes(),
             root_index_before,
         )

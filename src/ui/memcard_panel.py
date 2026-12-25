@@ -1485,7 +1485,17 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         actions = (
             (f"Back Up Selected Save Folders… ({selected_count})", self._export_selected_save_folders),
         )
-        if not getattr(self, "_folder_card", False):
+        if getattr(self, "_folder_card", False):
+            if self._card_valid and self._current_card:
+                supported, _reason = folder_card_write_support(self._current_card)
+                if supported:
+                    actions += (
+                        (
+                            f"Delete Selected Folder-Card Saves… ({selected_count}, Experimental)",
+                            self._delete_selected_folder_saves,
+                        ),
+                    )
+        else:
             actions += (
                 (f"Delete Selected Saves… ({selected_count}, Experimental)", self._delete_selected_saves),
                 (f"Copy Selected Saves to Card… ({selected_count}, Experimental)", self._copy_selected_saves),
