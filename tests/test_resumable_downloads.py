@@ -300,6 +300,23 @@ class ResumableDownloadTests(unittest.TestCase):
         self.assertEqual(self.server.requests, 1)
         self.assertEqual(queue.entries()[0]["retry_count"], 0)
 
+    def test_completed_download_staging_detects_external_edit(self):
+        self.server.hold = False
+        queue = DownloadQueue(self.store)
+        entry_id = queue.add(self.url, str(self.dest))
+        queue.start(entry_id)
+        wait_for(lambda: queue.entries()[0]["status"] in ("completed", "failed"))
+        self.assertEqual(queue.entries()[0]["status"], "completed")
+        with tempfile.TemporaryDirectory() as staged:
+            copied = queue.stage_completed(entry_id, staged)
+            self.assertEqual(copied.read_bytes(), DATA)
+        with self.dest.open("r+b") as output:
+            output.write(b"modified")
+        with tempfile.TemporaryDirectory() as staged:
+            with self.assertRaises(DownloadError):
+                queue.stage_completed(entry_id, staged)
+        self.assertTrue(self.dest.exists())
+
     def test_download_queue_status_filter_groups_live_transfer_states(self):
         from src.ui.downloads_panel import _filter_queue_entries
 
@@ -334,6 +351,85 @@ class ResumableDownloadTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("PyQt6"), "PyQt6 is not installed")
 class ResumableDownloadUiTests(ResumableDownloadTests):
+    def test_completed_archive_review_retry_and_duplicate_prevention(self):
+        import io
+        import zipfile
+        from PyQt6.QtWidgets import QApplication, QInputDialog
+        from src.core.mod_manager import ModManager
+        from src.models.mod import AppConfig, ModInfo
+        from src.ui.downloads_panel import DownloadsPanel
+        from src.ui.import_dialog import ImportModDialog
+
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, "w") as archive:
+            archive.writestr("textures/example.png", b"sample texture")
+        app = QApplication.instance() or QApplication([])
+        self.server.hold = False
+        archive_path = self.root / "texture.zip"
+        queue = DownloadQueue(self.store)
+        with patch(__name__ + ".DATA", payload.getvalue()):
+            entry_id = queue.add(self.url, str(archive_path))
+            queue.start(entry_id)
+            wait_for(lambda: queue.entries()[0]["status"] in ("completed", "failed"))
+        self.assertEqual(queue.entries()[0]["status"], "completed")
+
+        class Database:
+            def __init__(self):
+                self.mods = []
+            def all(self):
+                return list(self.mods)
+            def add(self, mod):
+                self.mods.append(mod)
+
+        db = Database()
+        config = AppConfig(mods_storage_path=str(self.root / "storage"))
+        def accept_review(dialog):
+            dialog._gameid_edit.setText("SLUS-20062")
+            dialog._accept()
+            return dialog.DialogCode.Accepted
+
+        original_prepare = ModManager.prepare_install
+        attempts = []
+        def prepare(*args, **kwargs):
+            attempts.append(True)
+            if len(attempts) == 1:
+                raise OSError("test failure")
+            return original_prepare(*args, **kwargs)
+
+        with patch("src.core.config_manager.get_exe_dir", return_value=self.root), \
+             patch("src.ui.downloads_panel.save_config"), \
+             patch("src.core.download_history.record_event"), \
+             patch.object(QInputDialog, "getItem", return_value=("Texture pack", True)), \
+             patch.object(ImportModDialog, "exec", accept_review), \
+             patch.object(ModManager, "_fetch_thumbnail", return_value=""), \
+             patch.object(ModManager, "prepare_install", side_effect=prepare):
+            panel = DownloadsPanel(config, db=db)
+            panel.show()
+            wait_for(lambda: (app.processEvents() or True) and panel._download_queue is not None)
+            panel._download_queue = queue
+            panel._refresh_queue()
+            panel._queue_list.setCurrentCell(0, 0)
+            feedback = []
+            panel.status_message.connect(feedback.append)
+            panel._queue_review_install()
+            wait_for(lambda: (app.processEvents() or True) and any("test failure" in x for x in feedback))
+            self.assertTrue(archive_path.exists())
+            self.assertEqual(len(db.mods), 0)
+            panel._queue_review_install()
+            wait_for(lambda: (app.processEvents() or True) and bool(db.mods))
+            mod = db.mods[0]
+            self.assertFalse(mod.enabled)
+            self.assertEqual(mod.game_id, "SLUS-20062")
+            self.assertEqual(ModInfo.from_dict(mod.to_dict()).download_queue_id, entry_id)
+            self.assertTrue(archive_path.exists())
+            self.assertEqual(self.server.requests, 1)
+            panel._queue_review_install()
+            self.assertEqual(len(db.mods), 1)
+            self.assertTrue(any("already installed" in x for x in feedback))
+            panel.close()
+            panel.deleteLater()
+            app.processEvents()
+
     def test_real_qt_new_pause_and_restart_resume(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PyQt6.QtCore import Qt

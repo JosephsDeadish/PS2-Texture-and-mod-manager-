@@ -10,12 +10,13 @@ from __future__ import annotations
 import html
 import logging
 import threading as _threading
+import tempfile
 import webbrowser
 from pathlib import Path
 from typing import List
 from urllib.parse import urlparse
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -37,6 +38,83 @@ from src.ui.base_panel import BasePanel
 from src.ui.url_helpers import open_external_url
 
 logger = logging.getLogger(__name__)
+
+_queue_install_lock = _threading.Lock()
+_queue_install_inflight: set[str] = set()
+
+
+class _QueueInstallResult(QObject):
+    prepared = pyqtSignal(object, str)
+    installed = pyqtSignal()
+    finished = pyqtSignal(str)
+
+    def __init__(self, queue_id, db, config):
+        from PyQt6.QtCore import QCoreApplication
+
+        super().__init__(QCoreApplication.instance())
+        self._queue_id = queue_id
+        self._db = db
+        self._config = config
+        self.prepared.connect(self._complete)
+
+    @pyqtSlot(object, str)
+    def _complete(self, mod, error):
+        message = error
+        try:
+            if mod is not None:
+                try:
+                    if any(m.download_queue_id == self._queue_id and m.installed
+                           for m in self._db.all()):
+                        raise ValueError("This download is already registered in the mod library.")
+                    self._db.add(mod)
+                except Exception as exc:
+                    message = (
+                        f"Installation registration failed: {exc}. "
+                        f"Prepared files remain at {mod.path}; the original archive was kept."
+                    )
+                else:
+                    message = f"Installed {mod.name} disabled. Enable and deploy it in the Mod Manager."
+                    try:
+                        from src.core.download_history import record_event, STATUS_SUCCESS
+                        record_event(
+                            self._config, mod_name=mod.name, mod_type=mod.mod_type.value,
+                            serial=mod.game_id, source_url="", status=STATUS_SUCCESS,
+                            size_bytes=mod.size_bytes, note="Installed from completed download; disabled.",
+                        )
+                    except Exception:
+                        logger.exception("Could not record completed download installation")
+                        message += " Installation history could not be saved."
+                    self.installed.emit()
+            self.finished.emit(message)
+        finally:
+            with _queue_install_lock:
+                _queue_install_inflight.discard(self._queue_id)
+            self.deleteLater()
+
+
+def _prepare_queued_install(result, queue, entry_id, path, mod_type, storage, metadata):
+    try:
+        from src.core.archive import is_archive, is_multipart_archive
+        from src.core.mod_manager import ModManager
+
+        if is_multipart_archive(path):
+            raise ValueError("Multipart downloads need an explicitly verified group before installation.")
+        if not is_archive(path):
+            raise ValueError("Only supported single-file archives can be installed from the queue.")
+        with tempfile.TemporaryDirectory(prefix="ps2mm_queue_install_") as directory:
+            staged = queue.stage_completed(entry_id, directory)
+            mod = ModManager.prepare_install(
+                source_path=str(staged), mod_type=mod_type, dest_base=storage,
+                name=metadata.get("name", ""), author=metadata.get("author", ""),
+                version=metadata.get("version", ""), game_id=metadata.get("game_id", ""),
+                description=metadata.get("description", ""), source_url="",
+            )
+        mod.version = metadata.get("version", "")
+        mod.enabled = False
+        mod.download_queue_id = entry_id
+        result.prepared.emit(mod, "")
+    except Exception as exc:
+        result.prepared.emit(None, f"Installation failed: {exc}. The downloaded archive was kept.")
 
 
 def _history_summary_message(
@@ -608,10 +686,10 @@ class DownloadsPanel(BasePanel):
         content.addLayout(queue_header)
 
         queue_workspace = QSplitter(Qt.Orientation.Horizontal)
-        self._queue_list = QTableWidget(0, 5)
+        self._queue_list = QTableWidget(0, 6)
         self._queue_list.setAccessibleName("Resumable download queue")
         self._queue_list.setHorizontalHeaderLabels(
-            ["File", "Status", "Downloaded", "Speed", "ETA"]
+            ["File", "Status", "Downloaded", "Speed", "ETA", "Installation"]
         )
         self._queue_list.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows
@@ -626,7 +704,7 @@ class DownloadsPanel(BasePanel):
         self._queue_list.horizontalHeader().setSectionResizeMode(
             0, QHeaderView.ResizeMode.Stretch
         )
-        for column, width in ((1, 96), (2, 150), (3, 90), (4, 70)):
+        for column, width in ((1, 96), (2, 150), (3, 90), (4, 70), (5, 120)):
             self._queue_list.setColumnWidth(column, width)
         self._queue_list.currentCellChanged.connect(self._queue_selection_changed)
         queue_workspace.addWidget(self._queue_list)
@@ -653,6 +731,9 @@ class DownloadsPanel(BasePanel):
         more_button = QPushButton("More")
         more_button.setToolTip("Additional actions for the selected download")
         more_menu = QMenu(more_button)
+        more_menu.addAction("Review and install…", self._queue_review_install)
+        more_menu.addAction("Open archive folder", self._queue_open_folder)
+        more_menu.addSeparator()
         more_menu.addAction("Refresh source…", self._queue_refresh_source)
         more_menu.addAction("Move up", lambda: self._queue_move(-1))
         more_menu.addAction("Move down", lambda: self._queue_move(1))
@@ -1017,17 +1098,19 @@ class DownloadsPanel(BasePanel):
         self._refresh_queue()
 
     def _queue_policy_changed(self, *_):
+        concurrency = self._queue_concurrency.currentData()
+        retries = self._queue_retries.currentData()
         state = self._history_panel_bucket()
         state.update({
-            "queue_concurrency": self._queue_concurrency.currentData(),
-            "queue_retries": self._queue_retries.currentData(),
+            "queue_concurrency": concurrency,
+            "queue_retries": retries,
         })
         self._save_panel_config("updating direct-download queue policy")
         if self._download_queue is not None:
             self._queue_dispatch(
                 lambda: self._download_queue.configure(
-                    max_concurrent=self._queue_concurrency.currentData(),
-                    retry_limit=self._queue_retries.currentData(),
+                    max_concurrent=concurrency,
+                    retry_limit=retries,
                 ),
                 "Download queue policy updated.",
                 "Could not update download queue policy.",
@@ -1074,6 +1157,11 @@ class DownloadsPanel(BasePanel):
             self._download_queue.entries(),
             self._queue_status_filter.currentData() or "all",
         )
+        installed_ids = (
+            {mod.download_queue_id for mod in self._db.all()
+             if mod.download_queue_id and mod.installed}
+            if self._db is not None else set()
+        )
         self._queue_list.setSortingEnabled(False)
         self._queue_list.setRowCount(len(entries))
         for row, entry in enumerate(entries):
@@ -1088,7 +1176,15 @@ class DownloadsPanel(BasePanel):
             eta = entry.get("eta_seconds")
             speed_text = f"{_download_size(int(speed))}/s" if speed else "—"
             eta_text = self._format_eta(eta)
-            values = (path.name, entry["status"].capitalize(), downloaded, speed_text, eta_text)
+            installation = (
+                "Unknown" if self._db is None else
+                "Installed" if entry["id"] in installed_ids else
+                "Awaiting review" if entry["status"] == "completed" else "—"
+            )
+            values = (
+                path.name, entry["status"].capitalize(), downloaded, speed_text,
+                eta_text, installation,
+            )
             for column, text in enumerate(values):
                 item = QTableWidgetItem(text)
                 item.setToolTip(text)
@@ -1137,12 +1233,17 @@ class DownloadsPanel(BasePanel):
         destination = Path(entry["destination"])
         source = self._download_queue.source_host(entry_id) or "source URL must be re-entered"
         status = entry["status"].capitalize()
+        installed = self._db is not None and any(
+            mod.download_queue_id == entry_id and mod.installed for mod in self._db.all()
+        )
         lines = [
             f"<b>{html.escape(destination.name)}</b>",
             f"Status: {html.escape(status)}",
             f"Source host: {html.escape(source)}",
             f"Destination: {html.escape(str(destination))}",
-            "Downloaded file only; installation has not been reviewed.",
+            ("Installed in the mod library." if installed else
+             "Installation status unknown." if self._db is None else
+             "Not installed through this download."),
         ]
         if entry.get("total"):
             lines.append(
@@ -1172,6 +1273,82 @@ class DownloadsPanel(BasePanel):
             for index in self._queue_list.selectionModel().selectedRows()
             if self._queue_list.item(index.row(), 0)
         ]
+
+    def _queue_open_folder(self):
+        from PyQt6.QtCore import QUrl
+        from PyQt6.QtGui import QDesktopServices
+
+        entry_id = self._queue_selected()
+        if not entry_id or self._download_queue is None:
+            return
+        entry = next((e for e in self._download_queue.entries() if e["id"] == entry_id), None)
+        if not entry:
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(entry["destination"]).parent))):
+            self._notify_status("Could not open the download folder.")
+
+    def _queue_review_install(self):
+        from PyQt6.QtWidgets import QInputDialog
+        from src.ui.import_dialog import ImportModDialog
+
+        entry_id = self._queue_selected()
+        if not entry_id or self._download_queue is None:
+            return
+        entry = next((e for e in self._download_queue.entries() if e["id"] == entry_id), None)
+        if not entry or entry["status"] != "completed":
+            self._notify_status("Select a completed download to review installation.")
+            return
+        if self._db is None or not self.config.mods_storage_path:
+            self._notify_status("Configure mod storage and load the mod library before installation.")
+            return
+        if any(m.download_queue_id == entry_id and m.installed for m in self._db.all()):
+            self._notify_status("This download is already installed in the mod library.")
+            return
+        kinds = (
+            ("Texture pack", ModType.TEXTURE_PACK),
+            ("PNACH patch", ModType.PNACH),
+            ("Cover art", ModType.COVER_ART),
+            ("Game save", ModType.SAVE_FILE),
+            ("Cheat", ModType.CHEAT),
+        )
+        selected, ok = QInputDialog.getItem(
+            self, "Review installation", "Choose the mod type:", [x[0] for x in kinds], 0, False
+        )
+        if not ok:
+            return
+        mod_type = next((kind for name, kind in kinds if name == selected), None)
+        if mod_type is None:
+            return
+        dialog = ImportModDialog(mod_type, self)
+        dialog._src_edit.setText(entry["destination"])
+        dialog._name_edit.setText(Path(entry["destination"]).stem)
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+        if dialog.source_path != entry["destination"]:
+            self._notify_status("The source changed; select its own queue entry instead.")
+            return
+        with _queue_install_lock:
+            if entry_id in _queue_install_inflight:
+                self._notify_status("This download is already being installed.")
+                return
+            _queue_install_inflight.add(entry_id)
+        result = _QueueInstallResult(entry_id, self._db, self.config)
+        result.installed.connect(self.mod_installed)
+        result.finished.connect(self._queue_feedback)
+        try:
+            _threading.Thread(
+                target=_prepare_queued_install,
+                args=(result, self._download_queue, entry_id, entry["destination"], mod_type,
+                      self.config.mods_storage_path, dict(dialog.meta)),
+                daemon=True,
+            ).start()
+        except Exception:
+            with _queue_install_lock:
+                _queue_install_inflight.discard(entry_id)
+            result.deleteLater()
+            self._notify_status("Could not start installation; the archive was kept.")
+            return
+        self._notify_status("Verifying and preparing the archive in the background.")
 
     def _queue_add(self):
         from PyQt6.QtWidgets import QFileDialog, QInputDialog

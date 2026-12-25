@@ -49,6 +49,7 @@ class ModInfo:
     discovered: bool = False
     deployed_files: dict = field(default_factory=dict)
     pending_disable: bool = field(default=False, repr=False)
+    download_queue_id: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -64,6 +65,7 @@ class ModInfo:
             "thumbnail_url": self.thumbnail_url,
             "thumbnail_path": self.thumbnail_path,
             "source_url": self.source_url,
+            "download_queue_id": self.download_queue_id,
             "priority": self.priority,
             "files": self.files,
             "tags": self.tags,

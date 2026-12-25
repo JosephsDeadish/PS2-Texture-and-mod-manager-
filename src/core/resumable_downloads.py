@@ -211,6 +211,40 @@ class DownloadQueue:
         with self._lock:
             return [dict(e) for e in self._entries.values()]
 
+    def stage_completed(self, entry_id: str, directory: str) -> Path:
+        """Copy a completed download to a private staging directory after verifying its checkpoint."""
+        with self._lock:
+            entry = dict(self._entries[entry_id])
+        if entry["status"] != "completed":
+            raise DownloadError("The download has not completed.")
+        destination = Path(entry["destination"])
+        size = entry.get("checkpoint_received", 0)
+        if not size or entry.get("received") != size or entry.get("total") != size:
+            raise DownloadError("The download has no complete verified checkpoint.")
+        target = Path(directory) / destination.name
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        digest = hashlib.sha256()
+        with os.fdopen(os.open(destination, flags), "rb") as source:
+            before = os.fstat(source.fileno())
+            self._check_part(entry, before)
+            if before.st_size != size:
+                raise DownloadError("The downloaded file was modified.")
+            with open(target, "xb") as output:
+                remaining = size
+                while remaining:
+                    chunk = source.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        raise DownloadError("The downloaded file was truncated.")
+                    output.write(chunk)
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+            after = os.fstat(source.fileno())
+            if (after.st_size != size or digest.hexdigest() != entry["part_hash"]
+                    or (before.st_mtime_ns, before.st_ctime_ns) !=
+                    (after.st_mtime_ns, after.st_ctime_ns)):
+                raise DownloadError("The downloaded file was modified.")
+        return target
+
     def source_host(self, entry_id: str) -> str:
         """Return the source hostname only; never expose saved URL credentials or queries."""
         with self._lock:
