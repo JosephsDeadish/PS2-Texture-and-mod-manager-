@@ -2911,3 +2911,56 @@ Independent image-reader check (2026-12-25)
   The build requirements now include the runtime requirements rather than
   maintaining a stale partial duplicate; installing them and `pip check`
   also succeeded. This is not a Windows packaged-application test.
+
+Current save-format and image compatibility update (2026-12-25)
+---------------------------------------------------------------
+
+This supersedes the corresponding rows of the initial matrix above. Each
+column records actual implemented behavior or evidence, not inferred support.
+
+Format | Detection and inspection | Create, import, export, modification and conversion | Independent interoperability | Runtime verification
+--- | --- | --- | --- | ---
+PS2 image 8/16/32/64 MiB | Header, filesystem and present ECC validation; inspection and capacity reporting | ECC-backed image creation; experimental staged folder/PSU import, complete-save copy and export; full-card backup before destination replacement | ps2mcd read one imported file at each capacity and one copied file at 8 MiB; also read an imported file on an upstream 8 MiB fixture. No independent ECC or comprehensive integrity check | Real Qt offscreen tests; PCSX2, hardware and Windows package not verified
+PS2 PSU | Content-based validation and inspection | Flat-save import/export and conversion with extracted save folders; experimental staged card writes | Prior pypsu package interoperability check; no broad device corpus | Qt PSU workflows tested; PCSX2 and Windows package not verified
+PS2 XPS/SPS | SharkPort content header, structure and optional checksum validation; flat uncompressed save inspection | API-only extraction and experimental staged card import, using the existing PSU/extracted-folder path. No XPS/SPS encoding or export and no workspace action | Synthetic constructed packages only; no independently generated device package tested | No PCSX2 or Windows runtime verification
+PS2 MAX/CBS/PSV/PWS and other verified formats | No parser or validated detection | No package operations | Not verified | Not verified
+PS2 folder cards and PS1 card/save formats | Not implemented | No operations or conversion | Not verified | Not verified
+Extracted save folder | Versioned sidecar, host tree and hashes validated | Export without overwriting; experimental staged import and conversion to/from PSU; XPS/SPS extraction | No independent extracted-folder consumer | Qt workflows tested; no PCSX2 or Windows verification
+
+The XPS/SPS adapter references PS2SaveUtility (MIT) and Apollo PS2 (GPL-3.0)
+as format documentation; it incorporates no source from either project or new
+dependency. It warns that attributes default to zero and descriptive titles
+and comments are not preserved, and rejects nested saves. Missing creation
+times are also warned. Those limitations and synthetic-only package tests
+preclude claiming faithful round-trip or device interoperability. MAX, CBS,
+additional package variants, PS1 and folder-card support, conversion, batch
+operations and the remaining comprehensive roadmap remain required.
+
+The adapter's focused XPS and PSU suites passed 14 tests, followed by five
+XPS tests in a separate final run; four offscreen PSU UI tests also passed.
+These runs overlap and are not an integrated full-regression result. The
+4,851-test run above describes the previous checkpoint, not this new tree.
+
+Individual-save backup and restore update
+-----------------------------------------
+
+* The existing extracted-folder export is now explicitly labeled as an
+  individual-save backup. The workspace can restore a matching selected save
+  from such a folder after a default-No confirmation. Restoration stages the
+  change, requires a verified full-card backup, checks card and selection
+  identity, and binds the actual parsed source plan and save ID to the
+  confirmed preview. It remains experimental and requires PCSX2 to be closed.
+* Focused validation passed 56 offscreen Qt/panel tests and 28 backend tests.
+  Separate XPS results are recorded above. No full regression was run for
+  this combined checkpoint. The earlier Recovery Center segmentation fault
+  and queued-download abort did not recur in the previous checkpoint; their
+  underlying causes are not established.
+* Synthetic offscreen screenshots are in `.artifacts/save-restore-ui/`.
+  The compact panel clips save details, and the screenshot fixture populates
+  the save list without selecting the card in the combo box; it must not be
+  mistaken for a successful end-to-end card-selection screenshot. Import,
+  export, conversion and conflict-dialog screenshots remain outstanding.
+* Move, delete, batch save management, durable multi-card recovery, XPS/SPS
+  workspace actions and the unified conversion workflow remain unimplemented.
+  Independent reader checks above did not validate the restore operation,
+  metadata preservation, or complete filesystem integrity.

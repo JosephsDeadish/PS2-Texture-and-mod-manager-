@@ -36,6 +36,7 @@ from src.core.memory_card import (
     export_save,
     export_save_directory,
     export_psu_save,
+    extracted_save_identity,
     extract_psu_save,
     get_psu_source_identity,
     import_extracted_save_directory,
@@ -348,6 +349,8 @@ class MemoryCardPanel(BasePanel):
         self._export_btn.setEnabled(self._card_valid and selected and not busy)
         if hasattr(self, "_export_folder_btn"):
             self._export_folder_btn.setEnabled(self._card_valid and selected and not busy)
+        if hasattr(self, "_restore_save_btn"):
+            self._restore_save_btn.setEnabled(self._card_valid and selected and not busy)
         if hasattr(self, "_export_psu_btn"):
             self._export_psu_btn.setEnabled(self._card_valid and selected and not busy)
         self._copy_btn.setEnabled(self._card_valid and selected and not busy)
@@ -681,10 +684,11 @@ class MemoryCardPanel(BasePanel):
         right_layout.addWidget(self._label_btn)
 
         save_actions = QHBoxLayout()
-        export_folder_btn = QPushButton("Export Save Folder…")
+        export_folder_btn = QPushButton("Back Up / Export Save Folder…")
         export_folder_btn.setToolTip(
             "Extract all save files and preserve PS2 metadata in a hidden sidecar; "
-            "existing folders are never replaced."
+            "existing folders are never replaced. Keep the entire folder, including the sidecar, "
+            "to restore it later."
         )
         self._export_folder_btn = export_folder_btn
         export_folder_btn.clicked.connect(self._export_save_folder)
@@ -718,6 +722,14 @@ class MemoryCardPanel(BasePanel):
         )
         self._copy_filesystem_btn.clicked.connect(self._copy_filesystem_save)
         right_layout.addWidget(self._copy_filesystem_btn)
+
+        self._restore_save_btn = QPushButton("Restore Selected Save from Folder… (Experimental)")
+        self._restore_save_btn.setToolTip(
+            "Replace only the selected save with a matching exported save folder. "
+            "A verified full-card backup is required."
+        )
+        self._restore_save_btn.clicked.connect(self._restore_selected_save_folder)
+        right_layout.addWidget(self._restore_save_btn)
 
         self._export_shown_btn = QPushButton("Export Shown (0)")
         self._export_shown_btn.setToolTip("Export only saves matching the current search; existing dumps are never overwritten")
@@ -1553,6 +1565,93 @@ class MemoryCardPanel(BasePanel):
         except (MemoryCardError, MemoryCardBackendError, OSError, RuntimeError) as exc:
             logger.warning("PSU import failed: %s", exc)
             self._show_card_result("PSU Import Failed", str(exc), failed=True)
+        finally:
+            self._write_busy = False
+            self._update_save_actions()
+            if self._card_valid and self._current_card == card:
+                self._load_saves()
+
+    def _restore_selected_save_folder(self):
+        if self._write_busy or self._export_busy or not self._card_valid or not self._current_card:
+            return
+        save = self._selected_save()
+        if save is None:
+            return
+        card, save_name = self._current_card, save.dir_name
+        self._write_busy = True
+        self._update_save_actions()
+        try:
+            identity = card_file_identity(card)
+            source = QFileDialog.getExistingDirectory(
+                self, "Select Backed-up Save Folder",
+                self._last_paths_bucket().get(
+                    "memcard_import_folder_dir", self.config.memcards_path or "",
+                ),
+            )
+            if not source:
+                return
+
+            def check_target():
+                selected = self._selected_save()
+                if (
+                    self._current_card != card or not self._card_valid
+                    or selected is None or selected.dir_name != save_name
+                    or card_file_identity(card) != identity
+                ):
+                    raise MemoryCardError(
+                        "Card or save selection changed; no restore was attempted."
+                    )
+
+            check_target()
+            source_identity = extracted_save_identity(source)
+            preview = preview_extracted_save_import(source, card)
+            if extracted_save_identity(source) != source_identity:
+                raise MemoryCardError("Backup folder changed during preview; no restore was attempted.")
+            check_target()
+            if preview.directory_id != save_name or not preview.replaces_existing:
+                raise MemoryCardError(
+                    f"Backup folder must match the selected existing save {save_name!r}; "
+                    "no restore was attempted. Use Import Extracted Save Folder for other saves."
+                )
+            self._remember_last_path("memcard_import_folder_dir", str(Path(source).parent))
+            warnings = (
+                "\n\nMetadata warnings:\n• " + "\n• ".join(preview.metadata_warnings)
+                if preview.metadata_warnings else ""
+            )
+            question = QMessageBox(self)
+            question.setWindowTitle("Restore Selected Save — Experimental")
+            question.setTextFormat(Qt.TextFormat.PlainText)
+            question.setIcon(QMessageBox.Icon.Warning)
+            question.setText(
+                f"Backup folder: {source}\nSave to replace: {save_name}\n"
+                f"Files: {preview.file_count} · data: {preview.total_size_bytes:,} bytes\n"
+                f"Destination card: {card}{warnings}\n\n"
+                "The selected save will be replaced. A verified full-card backup is required "
+                "before the staged card is installed. Close PCSX2 first. This operation is "
+                "experimental; verify the restored save in PCSX2 before relying on it.\n\n"
+                "Restore this save?"
+            )
+            question.setStandardButtons(QMessageBox.StandardButton(
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            ))
+            question.setDefaultButton(QMessageBox.StandardButton.No)
+            if question.exec() != QMessageBox.StandardButton.Yes:
+                return
+            check_target()
+            backup = import_extracted_save_directory(
+                source, card, replace_existing=True, expected_destination_identity=identity,
+                expected_source_identity=source_identity, expected_save_id=save_name,
+            )
+            self._show_card_result(
+                "Experimental Save Restore Finished",
+                f"Restored {save_name} on:\n{card}\n\n"
+                f"Verified pre-restore full-card backup:\n{backup}\n\n"
+                "Verify the restored save in PCSX2 before relying on it.",
+            )
+            self.emit_status(f"Experimental save restore finished; backup: {backup}")
+        except (MemoryCardCopyError, MemoryCardError, MemoryCardBackendError, OSError, RuntimeError) as exc:
+            logger.warning("Save restore failed: %s", exc)
+            self._show_card_result("Save Restore Failed", str(exc), failed=True)
         finally:
             self._write_busy = False
             self._update_save_actions()

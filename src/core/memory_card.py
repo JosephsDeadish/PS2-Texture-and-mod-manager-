@@ -1101,6 +1101,11 @@ def _read_extracted_save(source_directory):
         raise MemoryCardError(f"Could not validate extracted save: {exc}") from exc
 
 
+def extracted_save_identity(source_directory: str):
+    """Return an opaque, validated snapshot for a later confirmed import."""
+    return _read_extracted_save(source_directory)
+
+
 def preview_extracted_save_import(source_directory: str, memcard_path: str) -> SaveImportPreview:
     """Return a validated save summary and target-card capacity/conflict state."""
     from src.core.memory_card_backend import inspect_memory_card
@@ -1224,6 +1229,8 @@ def import_extracted_save_directory(
     *,
     replace_existing: bool = False,
     expected_destination_identity: tuple | None = None,
+    expected_source_identity=None,
+    expected_save_id: str | None = None,
 ) -> str:
     """Import one validated extracted save through a staged mymc filesystem write.
 
@@ -1231,12 +1238,20 @@ def import_extracted_save_directory(
     backup is required before the staged, filesystem/ECC-checked image is
     atomically installed. This operation remains unverified for independent
     interoperability and must not be presented as production-validated.
+
+    For a confirmed restore, pass the snapshot from extracted_save_identity
+    and the confirmed directory ID. The parsed plan must match both, and that
+    exact save must still exist and be explicitly authorized for replacement.
     """
     from src.core.memory_card_backend import inspect_memory_card
     from mymc_py.ps2mc import ps2mc
     from mymc_py.ps2mc_dir import DF_EXISTS, mode_is_dir, mode_is_file
 
     plan = _read_extracted_save(source_directory)
+    if expected_source_identity is not None and plan != expected_source_identity:
+        raise MemoryCardError("Extracted save changed after preview; no import was attempted.")
+    if expected_save_id is not None and plan.directory_id != expected_save_id:
+        raise MemoryCardError("Extracted save ID does not match the confirmed save.")
     destination = Path(memcard_path).expanduser()
     try:
         initial_info = destination.lstat()
@@ -1273,6 +1288,8 @@ def import_extracted_save_directory(
             raise MemoryCardError(
                 "Destination contains a case-colliding save ID; import is unsafe."
             )
+        if expected_save_id is not None and (not matches or not replace_existing):
+            raise MemoryCardError("Confirmed save no longer exists or replacement was not authorized.")
         if matches and not replace_existing:
             raise MemoryCardError(
                 f"Save {plan.directory_id} already exists; review the replacement before continuing."
@@ -1649,6 +1666,10 @@ def import_extracted_save_directory(
 from src.core.memory_card_psu import (
     export_extracted_save_to_psu, export_psu_save, extract_psu_save,
     get_psu_source_identity, import_psu_save, inspect_psu_save, preview_psu_import,
+)
+from src.core.memory_card_xps import (
+    extract_xps_save, get_xps_source_identity, import_xps_save,
+    inspect_xps_save, preview_xps_import,
 )
 
 
