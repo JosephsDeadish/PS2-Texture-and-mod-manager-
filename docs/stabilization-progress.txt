@@ -2296,4 +2296,5 @@ interoperability, Windows, and emulator roadmap. Real-library restart checks,
 live official sources, bulk-cover retrieval, Windows packaging/Pillow, and
 PCSX2 runtime remain environmental acceptance items. CodeQL was not rerun:
 the prior request was explicitly cancelled and must not be retried without
-authorization. The final changed-file secret scan is pending.
+authorization. Final secret scanning found no secrets. Implementation commits:
+25df31f, 3d0667d, 2b01be5, c4e45db, 01f6d2f.
