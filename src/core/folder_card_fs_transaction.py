@@ -1,7 +1,7 @@
 """Small handle-oriented filesystem transaction proof of concept for folder cards.
 
-Windows moves use SetFileInformationByHandle(FileRenameInfo) with a destination
-directory handle and ReplaceIfExists disabled. Windows file creation is
+Windows moves use SetFileInformationByHandle(FileRenameInfoEx) with a
+destination directory handle and replacement flags disabled. Windows file creation is
 relative to an open directory handle via NtCreateFile. Directory-entry
 durability is not claimed on Windows: FlushFileBuffers on a directory handle
 is best-effort and filesystem/driver dependent. This module is not yet a
@@ -364,7 +364,7 @@ class _WindowsApi:
     FILE_OPEN_REPARSE_POINT = 0x00200000
     FILE_ATTRIBUTE_TAG_INFO_CLASS = 9
     FILE_ID_INFO_CLASS = 18
-    FILE_RENAME_INFO_CLASS = 3
+    FILE_RENAME_INFO_EX_CLASS = 22
 
     def __init__(self):
         self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -527,7 +527,7 @@ class _WindowsApi:
         encoded = name.encode("utf-16-le")
         class RenameInfo(ctypes.Structure):
             _fields_ = [
-                ("ReplaceIfExists", ctypes.c_ubyte),
+                ("Flags", ctypes.c_uint32),
                 ("RootDirectory", ctypes.c_void_p),
                 ("FileNameLength", ctypes.c_uint32),
                 ("FileName", ctypes.c_wchar * 1),
@@ -536,12 +536,12 @@ class _WindowsApi:
         offset = RenameInfo.FileName.offset
         storage = ctypes.create_string_buffer(offset + len(encoded))
         info = ctypes.cast(storage, ctypes.POINTER(RenameInfo)).contents
-        info.ReplaceIfExists = 0
+        info.Flags = 0
         info.RootDirectory = destination_directory
         info.FileNameLength = len(encoded)
         ctypes.memmove(ctypes.addressof(storage) + offset, encoded, len(encoded))
         if not self.kernel32.SetFileInformationByHandle(
-            source_handle, self.FILE_RENAME_INFO_CLASS, storage, len(storage)
+            source_handle, self.FILE_RENAME_INFO_EX_CLASS, storage, len(storage)
         ):
             self._raise_last_error()
 

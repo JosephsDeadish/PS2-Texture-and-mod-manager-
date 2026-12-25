@@ -3396,8 +3396,8 @@ Windows semantics and limitations assessed for this milestone:
   directory handle, and relative `NtCreateFile` prevents the final held parent
   from being substituted during staged-file creation. Ancestor path resolution
   still needs a full production audit.
-* `FILE_RENAME_INFO.RootDirectory` supports a destination path relative to a
-  directory handle, and `ReplaceIfExists = FALSE` requests no replacement.
+* `FILE_RENAME_INFO_EX.RootDirectory` supports a destination path relative to a
+  directory handle; zero flags omit `FILE_RENAME_FLAG_REPLACE_IF_EXISTS`.
   This is not equivalent to every behavior or durability property of Linux
   `renameat2`; the component performs a two-step, journaled index swap, so the
   index can be temporarily absent. Collisions fail closed and keep recovery
@@ -3431,6 +3431,18 @@ installation in the CI matrix, including `windows-latest`. Linux validation
 reported 16 proof-of-concept tests and 37 existing folder-card inspection/write
 tests passing. This is not Windows verification. The hosted workflow must
 complete successfully before any Windows claim or phase-3 integration.
+
+The first hosted Windows run
+(https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/actions/runs/51772529655)
+failed at the focused test step on a `UNICODE_STRING.Buffer` ctypes conversion;
+the pointer conversion was fixed. The next run
+(https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/actions/runs/51772943457)
+ran the 16 tests on Windows but failed the handle-relative rename call with
+`WinError 87` (`ERROR_INVALID_PARAMETER`). The move now uses
+`FileRenameInfoEx` with zero flags, but that change has not yet run on Windows.
+The same workflow's Python 3.10 job also stopped during dependency installation:
+the declared `Pillow>=13.0.0` requires Python 3.11; this unrelated environment/
+dependency compatibility issue was not changed here.
 
 No memory-card UI actions were exposed, and existing Linux folder-card code
 was not redirected through the proof-of-concept backend. Actual Qt actions,
