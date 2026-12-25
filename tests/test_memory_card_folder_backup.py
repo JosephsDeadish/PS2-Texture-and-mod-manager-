@@ -414,6 +414,28 @@ class WindowsFolderCardBackupTests(unittest.TestCase):
         (nested / "DATA.BIN").write_bytes(self.payload)
         (self.card / "opaque-native-file").write_bytes(b"native data")
 
+    def test_walk_borrows_stage_when_reopening_parent_would_violate_sharing(self):
+        backend = backup_module._WindowsBackend()
+        with backend.open_directory(self.root) as parent:
+            with backend.create_directory_exclusive(parent, "stage", moveable=True) as stage:
+                card = stage.path / "card"
+                card.mkdir()
+                (card / "data").write_bytes(self.payload)
+                with self.assertRaises(PermissionError) as conflict:
+                    with backend.open_directory(stage.path):
+                        pass
+                self.assertEqual(conflict.exception.winerror, 32)
+
+                records, size = backup_module._win_walk(card, parent=stage)
+                self.assertEqual(size, len(self.payload))
+                self.assertEqual(records[1]["parts"], ("data",))
+                self.assertEqual(backend.identity(stage), stage.identity)
+                records, size = backup_module._win_walk(
+                    stage.path, parent=parent, pinned_stage=stage
+                )
+                self.assertEqual(records[0]["identity"], stage.identity)
+                self.assertEqual(size, len(self.payload))
+
     def test_backup_restore_and_existing_destination_collision(self):
         bundle = self.root / "backup.bundle"
         backup = backup_folder_card(
