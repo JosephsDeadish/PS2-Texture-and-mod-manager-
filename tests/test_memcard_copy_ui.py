@@ -145,6 +145,20 @@ class SaveCopyUiTests(unittest.TestCase):
         self.panel._saves_list.setCurrentRow(0)
         self.assertTrue(self.panel._copy_filesystem_btn.isEnabled())
 
+    def _accept_move_confirmation(self):
+        prompts = []
+
+        def respond():
+            box = self.app.activeModalWidget()
+            if not isinstance(box, QMessageBox):
+                QTimer.singleShot(0, respond)
+                return
+            prompts.append((box.text(), box.standardButton(box.defaultButton())))
+            box.done(QMessageBox.StandardButton.Yes)
+
+        QTimer.singleShot(0, respond)
+        return prompts
+
     def test_image_to_folder_copy_uses_real_workspace_ui(self):
         save = self.root / "saves" / "BESLES-COPY00001"
         save.mkdir(parents=True)
@@ -216,6 +230,85 @@ class SaveCopyUiTests(unittest.TestCase):
             [item.name for item in inspect_folder_memory_card(destination).saves],
             ["EXISTING", "SAVE"],
         )
+
+    def test_image_to_folder_move_uses_real_workspace_ui(self):
+        save = self.root / "move-saves" / "BESLES-MOVE0001"
+        save.mkdir(parents=True)
+        (save / "DATA.BIN").write_bytes(b"move from image")
+        source = self.root / "image-source.ps2"
+        build_card(str(save.parent), str(source), size_mb=8)
+        destination = _folder_card(
+            self.root, "folder-destination", {"KEEP": b"keep"},
+        )
+        self._select_source_save(source)
+
+        with patch.object(
+            QInputDialog, "getItem", return_value=("PCSX2 folder card", True),
+        ), patch.object(
+            QFileDialog, "getExistingDirectory", return_value=str(destination),
+        ):
+            prompts = self._accept_move_confirmation()
+            self.panel._move_filesystem_btn.click()
+
+        self.assertEqual(prompts[0][1], QMessageBox.StandardButton.No)
+        self.assertIn("Move this save?", prompts[0][0])
+        self.assertEqual(self.results[-1][0][0], "Experimental Save Move Finished")
+        self.assertEqual(inspect_memory_card(source).saves, ())
+        self.assertEqual(
+            {item.name for item in inspect_folder_memory_card(destination).saves},
+            {"KEEP", "BESLES-MOVE0001"},
+        )
+        self.assertIn("Destination recovery record:", self.results[-1][0][1])
+
+    def test_folder_to_image_move_uses_real_workspace_ui(self):
+        source = _folder_card(
+            self.root, "folder-source", {"SAVE": b"move from folder"},
+        )
+        destination = self.root / "image-destination.ps2"
+        create_formatted_memcard(str(destination), 8)
+        self._select_source_save(source)
+
+        with patch.object(
+            QInputDialog, "getItem", return_value=("Image memory card", True),
+        ), patch.object(
+            QFileDialog, "getOpenFileName", return_value=(str(destination), ""),
+        ):
+            prompts = self._accept_move_confirmation()
+            self.panel._move_filesystem_btn.click()
+
+        self.assertEqual(prompts[0][1], QMessageBox.StandardButton.No)
+        self.assertIn("Move this save?", prompts[0][0])
+        self.assertEqual(self.results[-1][0][0], "Experimental Save Move Finished")
+        self.assertEqual(inspect_folder_memory_card(source).saves, ())
+        self.assertEqual(
+            [item.dir_name for item in inspect_memory_card(destination).saves], ["SAVE"],
+        )
+        self.assertIn("Source recovery record:", self.results[-1][0][1])
+
+    def test_folder_to_folder_move_uses_real_workspace_ui(self):
+        source = _folder_card(self.root, "folder-source", {"SAVE": b"move save"})
+        destination = _folder_card(
+            self.root, "folder-destination", {"KEEP": b"keep"},
+        )
+        self._select_source_save(source)
+
+        with patch.object(
+            QInputDialog, "getItem", return_value=("PCSX2 folder card", True),
+        ), patch.object(
+            QFileDialog, "getExistingDirectory", return_value=str(destination),
+        ):
+            prompts = self._accept_move_confirmation()
+            self.panel._move_filesystem_btn.click()
+
+        self.assertEqual(prompts[0][1], QMessageBox.StandardButton.No)
+        self.assertEqual(self.results[-1][0][0], "Experimental Save Move Finished")
+        self.assertEqual(inspect_folder_memory_card(source).saves, ())
+        self.assertEqual(
+            {item.name for item in inspect_folder_memory_card(destination).saves},
+            {"KEEP", "SAVE"},
+        )
+        self.assertIn("Destination recovery record:", self.results[-1][0][1])
+        self.assertIn("Source recovery record:", self.results[-1][0][1])
 
 
 if __name__ == "__main__":

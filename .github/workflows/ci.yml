@@ -114,6 +114,9 @@ jobs:
           python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_folder_backup
           python -m tests.ci_unittest_shard --timed-module tests.test_memcard_folder_backup_qt
           python -m tests.ci_unittest_shard --timed-module tests.test_memcard_folder_workspace_ui
+          python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_copy
+          python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_operations
+          python -m tests.ci_unittest_shard --timed-module tests.test_memcard_copy_ui
 
       - name: Run full test suite
         if: inputs.test_scope != 'folder-card-focused'

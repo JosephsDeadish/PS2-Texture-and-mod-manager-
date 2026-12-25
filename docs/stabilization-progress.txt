@@ -4003,3 +4003,42 @@ The complete application roadmap remains mandatory: conversions and remaining
 memory-card formats, independent PCSX2 interoperability, texture database
 integration, advanced conflict resolution, LOD grouping, remaining Settings
 and Recovery Center work, UI polish, and final Windows/release testing.
+
+Cross-format individual save transfers
+--------------------------------------
+Complete-save copying now uses the shared extracted-save representation for
+folder-to-folder, image-to-folder, and folder-to-image transfers. The source is
+revalidated and never written. Destination conflict/capacity previews, verified
+backups, transaction journals, and post-write checks are reused; folder-card
+conflicts are refused, while image-card replacement requires explicit user
+authorization. Folder-card roots that overlap are rejected so a destination
+cannot mutate the source tree.
+
+Individual moves use the same transfer preview and import path. The destination
+save is exported and independently compared against the shared representation
+before source deletion. Image-card deletion retains the existing full-image
+backup and staged atomic replacement; folder-card deletion reuses its native
+verified recovery transaction. A durable move journal records copy, destination
+verification, source backup/deletion and completion states. Cancellation before
+source deletion leaves both saves; after deletion starts, the operation runs to
+a recoverable outcome. The Memory Cards workspace now selects either card
+type, runs preview and move work in the background with progress/cancellation,
+and reports destination/source backup and recovery paths.
+
+Transfer verification exposed and fixed a shared-manifest reader defect: parsed
+file-order values had been replaced by the last file's value. The reader now
+retains per-file ordering so folder-card index order can be checked and carried
+through folder-to-folder transfers.
+
+Local validation: `tests.test_memory_card_copy` and
+`tests.test_memory_card_operations` passed all 36 tests. Existing
+`tests.test_memory_card_folder_write` and
+`tests.test_memory_card_folder_import` passed 31 tests with 4 Windows-only
+cases skipped on Linux. Real-Qt cross-format move tests are included in the
+focused CI workflow; the local sandbox lacks `libEGL.so.1`, so those UI tests
+could not run locally. Focused hosted Windows and Ubuntu validation is pending.
+
+This transfer milestone does not complete the application roadmap above.
+Remaining work includes batch cross-format transfers, other memory-card formats
+and conversions, independent PCSX2 interoperability, and all unrelated
+deployment, archive, texture, library, recovery, UI, and release items.

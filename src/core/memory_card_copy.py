@@ -129,6 +129,16 @@ def _same_card(source_kind, source_identity, destination_kind, destination_ident
     return source_identity[:2] == destination_identity[:2]
 
 
+def _folder_cards_overlap(source, destination):
+    source = Path(source)
+    destination = Path(destination)
+    return (
+        source == destination
+        or source in destination.parents
+        or destination in source.parents
+    )
+
+
 def _export_identity(root):
     """Fingerprint the exported tree so a dialog cannot substitute its input."""
     root = Path(root)
@@ -214,6 +224,13 @@ def prepare_single_save_copy(
     )
     if _same_card(source_kind, source_identity, destination_kind, destination_identity):
         raise MemoryCardCopyError("Source and destination are the same card.")
+    if (
+        source_kind == destination_kind == "folder"
+        and _folder_cards_overlap(source, destination)
+    ):
+        raise MemoryCardCopyError(
+            "Folder cards cannot be copied when one is inside the other."
+        )
     if _copy_cancelled(cancel):
         raise MemoryCardCopyCancelled("Copy preview cancelled before save export.")
 
@@ -283,6 +300,13 @@ def copy_single_save(
     )
     if _same_card(source_kind, source_identity, destination_kind, destination_identity):
         raise MemoryCardCopyError("Source and destination are the same card.")
+    if (
+        source_kind == destination_kind == "folder"
+        and _folder_cards_overlap(source, destination)
+    ):
+        raise MemoryCardCopyError(
+            "Folder cards cannot be copied when one is inside the other."
+        )
     if (
         source_kind != preview.source_kind
         or destination_kind != preview.destination_kind

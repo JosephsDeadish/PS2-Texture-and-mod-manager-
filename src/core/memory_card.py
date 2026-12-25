@@ -979,7 +979,7 @@ def _read_extracted_save(source_directory):
                 _manifest_int(record["mode"], "file mode", maximum=0xFFFF),
                 _manifest_datetime(record.get("created_at"), "creation"),
                 _manifest_datetime(record["modified_at"], "modification"),
-                digest.lower(),
+                digest.lower(), order,
             )
 
         directories_by_key = {}
@@ -1070,7 +1070,9 @@ def _read_extracted_save(source_directory):
             raise MemoryCardError("Extracted save contents do not match the metadata manifest.")
 
         import_files = []
-        for key, (components, size, attributes, mode, created, modified, expected_hash) in files_by_key.items():
+        for key, (
+            components, size, attributes, mode, created, modified, expected_hash, order,
+        ) in files_by_key.items():
             relative, path, info = actual_files[key]
             if relative != "/".join(components) or info.st_size != size:
                 raise MemoryCardError(f"Save file {relative!r} does not match its manifest.")

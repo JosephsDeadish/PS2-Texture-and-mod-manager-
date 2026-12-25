@@ -12,7 +12,7 @@ import secrets
 import shutil
 import stat
 import tempfile
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 
 from src.core.memory_card import (
@@ -26,9 +26,25 @@ from src.core.memory_card import (
     _sync_directory,
     backup_memcard,
     card_file_identity,
+    export_save_directory,
+    extracted_save_identity,
 )
 from src.core.memory_card_backend import MemoryCardSave, inspect_memory_card
-from src.core.memory_card_copy import MemoryCardCopyError, _resolve_card
+from src.core.memory_card_copy import (
+    MemoryCardCopyCancelled,
+    MemoryCardCopyError,
+    _resolve_card,
+    copy_single_save,
+)
+from src.core.memory_card_folder import (
+    export_folder_save_directory,
+    inspect_folder_memory_card,
+)
+from src.core.memory_card_folder_import import FolderSaveImportResult
+from src.core.memory_card_folder_write import (
+    delete_folder_save,
+    folder_save_identity,
+)
 
 
 @dataclass(frozen=True)
@@ -45,11 +61,18 @@ class SingleSaveMoveResult:
     source_backup: str
     deletion_backup: str
     recovery_record: str
+    destination_recovery_record: str = ""
+    source_recovery_record: str = ""
 
 
 def _resolve_delete_card(path):
     try:
-        return _resolve_card(path)
+        card, kind, identity = _resolve_card(path)
+        if kind != "image":
+            raise MemoryCardError("Single-save image deletion requires a memory-card image.")
+        return card, identity
+    except MemoryCardError:
+        raise
     except MemoryCardCopyError as exc:
         raise MemoryCardError(str(exc)) from exc
 
@@ -331,21 +354,442 @@ def _write_move_recovery_record(path, payload, expected_identity=None):
 
 
 def _identity_for_recovery(identity):
+    if is_dataclass(identity):
+        identity = asdict(identity)
     if isinstance(identity, bytes):
         return identity.hex()
+    if isinstance(identity, dict):
+        return {
+            str(key): _identity_for_recovery(value)
+            for key, value in identity.items()
+        }
     if isinstance(identity, (tuple, list)):
         return [_identity_for_recovery(value) for value in identity]
     return identity
 
 
-def move_single_save(copy_preview, *, confirm: bool) -> SingleSaveMoveResult:
+def _move_progress(progress, done, total, message):
+    if progress is not None:
+        progress(done, total, message)
+
+
+def _transfer_signature(directory):
+    """Compare supported save data/metadata, excluding staging filesystem identities."""
+    plan = extracted_save_identity(str(directory))
+    return (
+        plan.directory_id,
+        plan.attributes,
+        plan.mode,
+        plan.created_at,
+        plan.modified_at,
+        tuple(
+            (
+                item.relative_path, item.attributes, item.mode,
+                item.created_at, item.modified_at,
+            )
+            for item in plan.directories
+        ),
+        tuple(
+            (
+                item.relative_path, item.size_bytes, item.attributes, item.mode,
+                item.created_at, item.modified_at, item.sha256, item.order,
+            )
+            for item in plan.files
+        ),
+    )
+
+
+def _transfer_signatures_match(expected, actual, *, check_order):
+    if expected[:3] != actual[:3] or len(expected[5]) != len(actual[5]) \
+            or len(expected[6]) != len(actual[6]):
+        return False
+    if expected[4] is not None and expected[4] != actual[4]:
+        return False
+    if expected[3] is not None and expected[3] != actual[3]:
+        return False
+    for expected_directory, actual_directory in zip(expected[5], actual[5]):
+        if expected_directory[0] != actual_directory[0]:
+            return False
+        if any(
+            wanted is not None and wanted != found
+            for wanted, found in zip(expected_directory[1:], actual_directory[1:])
+        ):
+            return False
+    for expected_file, actual_file in zip(expected[6], actual[6]):
+        if expected_file[:2] != actual_file[:2] or expected_file[6] != actual_file[6]:
+            return False
+        if any(
+            wanted is not None and wanted != found
+            for wanted, found in zip(expected_file[2:6], actual_file[2:6])
+        ):
+            return False
+        if (
+            check_order and expected_file[7] is not None
+            and expected_file[7] != actual_file[7]
+        ):
+            return False
+    return True
+
+
+def _export_card_save(card, kind, save_name, destination, *, progress=None, cancel=None):
+    if kind == "folder":
+        return export_folder_save_directory(
+            str(card), save_name, str(destination), progress=progress, cancel=cancel,
+        )
+    return export_save_directory(
+        str(card), save_name, str(destination), progress=progress, cancel=cancel,
+    )
+
+
+def _verify_card_save(
+    card, kind, save_name, expected_signature, *, progress=None, cancel=None,
+):
+    with tempfile.TemporaryDirectory(prefix=".ps2mm-move-verify-") as staging:
+        exported = _export_card_save(
+            card, kind, save_name, staging, progress=progress, cancel=cancel,
+        )
+        actual_signature = _transfer_signature(exported)
+    if not _transfer_signatures_match(
+        expected_signature,
+        actual_signature,
+        check_order=kind == "folder",
+    ):
+        raise MemoryCardError(
+            "Source or destination save data, metadata, or supported file ordering changed."
+        )
+
+
+def _folder_move_recovery_record(source, save_name):
+    prefix = f".{source.name}-folder-card-recovery-"
+    try:
+        entries = tuple(source.parent.iterdir())
+    except OSError:
+        return ""
+    for directory in entries:
+        if not directory.name.startswith(prefix):
+            continue
+        try:
+            directory_info = directory.lstat()
+            journal = directory / "journal.json"
+            journal_info = journal.lstat()
+            if (
+                not stat.S_ISDIR(directory_info.st_mode)
+                or _is_reparse_point(directory_info)
+                or not stat.S_ISREG(journal_info.st_mode)
+                or _is_reparse_point(journal_info)
+                or journal_info.st_size > 64 * 1024
+            ):
+                continue
+            record = json.loads(journal.read_text(encoding="utf-8"))
+            if (
+                record.get("card_path") == str(source)
+                and record.get("save_name") == save_name
+            ):
+                return str(journal)
+        except (OSError, ValueError, TypeError):
+            continue
+    return ""
+
+
+def _move_cross_format_save(copy_preview, *, cancel=None, progress=None):
+    """Move when either endpoint is a native PCSX2 folder card."""
+    from src.core.memory_card_copy import (
+        SingleSaveCopyPreview,
+        _assert_card_unchanged,
+        copy_single_save,
+    )
+
+    if not isinstance(copy_preview, SingleSaveCopyPreview):
+        raise TypeError("copy_preview must be a SingleSaveCopyPreview.")
+    source = Path(copy_preview.source_card_path)
+    destination = Path(copy_preview.destination_card_path)
+    source_path, source_kind, source_identity = _resolve_card(source)
+    destination_path, destination_kind, destination_identity = _resolve_card(
+        destination, destination=True,
+    )
+    if source_path != source or destination_path != destination:
+        raise MemoryCardError("Source or destination card path changed.")
+    if (
+        source_kind != copy_preview.source_kind
+        or destination_kind != copy_preview.destination_kind
+        or source_identity != copy_preview.source_identity
+        or destination_identity != copy_preview.destination_identity
+    ):
+        raise MemoryCardError("Source or destination card changed after the move preview.")
+    if destination_kind == "folder" and copy_preview.conflicts:
+        raise MemoryCardError("; ".join(copy_preview.conflicts))
+
+    expected_save = _transfer_signature(copy_preview.exported_directory)
+    image_source_save = None
+    folder_source_save = None
+    if source_kind == "image":
+        source_inspection = inspect_memory_card(source)
+        image_source_save = _selected_save(source_inspection, copy_preview.save_name)
+        image_source_snapshot = _save_snapshots(source, (image_source_save,))
+        if card_file_identity(str(source)) != source_identity:
+            raise MemoryCardError("Source card changed while validating the move preview.")
+    else:
+        folder_source_save = folder_save_identity(source, copy_preview.save_name)
+
+    if cancel is not None and cancel():
+        raise MemoryCardCopyCancelled("Move cancelled before destination staging.")
+
+    state = {
+        "operation": "single-save-move",
+        "version": 2,
+        "status": "copy-in-progress",
+        "save_directory": copy_preview.save_name,
+        "source_card": str(source),
+        "destination_card": str(destination),
+        "source_identity": _identity_for_recovery(copy_preview.source_identity),
+        "destination_identity": _identity_for_recovery(copy_preview.destination_identity),
+        "export_identity": _identity_for_recovery(copy_preview.export_identity),
+        "destination_backup": "",
+        "destination_recovery_record": "",
+        "source_backup": "",
+        "source_recovery_record": "",
+        "deletion_backup": "",
+    }
+    journal_path = source.parent / f".ps2mm-save-move-{secrets.token_hex(16)}.json"
+    journal_inode = _write_move_recovery_record(journal_path, state)
+    destination_descriptor = None
+    destination_backup = source_backup = deletion_backup = ""
+    destination_recovery_record = source_recovery_record = ""
+    try:
+        destination_result = copy_single_save(
+            copy_preview,
+            replace_existing=bool(getattr(
+                copy_preview.import_preview, "replaces_existing", False,
+            )),
+            progress=lambda done, total, message: _move_progress(
+                progress, min(2, 1 + done / max(1, total)), 4, message,
+            ),
+            cancel=cancel,
+        )
+        if isinstance(destination_result, FolderSaveImportResult):
+            destination_backup = destination_result.verified_backup
+            destination_recovery_record = destination_result.journal_path
+        else:
+            destination_backup = str(destination_result)
+        resolved_destination, current_kind, post_copy_destination_identity = _resolve_card(
+            destination, destination=True,
+        )
+        if resolved_destination != destination or current_kind != destination_kind:
+            raise MemoryCardError("Destination card changed after the copy.")
+        state.update({
+            "status": "destination-copy-created",
+            "destination_backup": destination_backup,
+            "destination_recovery_record": destination_recovery_record,
+            "post_copy_destination_identity": _identity_for_recovery(
+                post_copy_destination_identity,
+            ),
+        })
+        journal_inode = _write_move_recovery_record(
+            journal_path, state, journal_inode,
+        )
+
+        if destination_kind == "image":
+            destination_descriptor = _open_exclusive_card_access(destination)
+            descriptor_info = os.fstat(destination_descriptor)
+            path_info = destination.lstat()
+            if (descriptor_info.st_dev, descriptor_info.st_ino) != (
+                path_info.st_dev, path_info.st_ino
+            ):
+                raise MemoryCardError("Destination path changed while acquiring its lock.")
+
+        _assert_card_unchanged(source, source_kind, copy_preview.source_identity)
+        _verify_card_save(
+            destination, destination_kind, copy_preview.save_name, expected_save,
+            progress=lambda done, total, message: _move_progress(
+                progress, 1.5 + min(.5, .5 * done / max(1, total)), 4, message,
+            ),
+            cancel=cancel,
+        )
+        if source_kind == "image":
+            if (
+                card_file_identity(str(source)) != copy_preview.source_identity
+                or _save_snapshots(source, (image_source_save,)) != image_source_snapshot
+            ):
+                raise MemoryCardError("Source save changed after the destination copy.")
+        elif folder_save_identity(source, copy_preview.save_name) != folder_source_save:
+            raise MemoryCardError("Source folder-card save changed after the destination copy.")
+
+        state.update({"status": "destination-verified"})
+        journal_inode = _write_move_recovery_record(
+            journal_path, state, journal_inode,
+        )
+        _move_progress(progress, 2, 4, "Destination save independently verified")
+        if cancel is not None and cancel():
+            raise MemoryCardCopyCancelled(
+                "Move cancelled after copy verification; the source save remains."
+            )
+
+        source_delete_preview = None
+        if source_kind == "image":
+            source_delete_preview = prepare_single_save_delete(
+                str(source), copy_preview.save_name,
+            )
+            if (
+                source_delete_preview.card_identity != copy_preview.source_identity
+                or source_delete_preview.save != image_source_save
+            ):
+                raise MemoryCardError("Source changed before move deletion; source remains.")
+            source_backup = backup_memcard(
+                str(source), str(source.parent / "backups"),
+            )
+            backup_identity = card_file_identity(source_backup)
+            aliased_card_identities = [copy_preview.source_identity[:2]]
+            if destination_kind == "image":
+                aliased_card_identities.append(copy_preview.destination_identity[:2])
+            if (
+                backup_identity[:2] in aliased_card_identities
+                or not _card_copies_match(source, Path(source_backup))
+                or card_file_identity(source_backup) != backup_identity
+                or card_file_identity(str(source)) != copy_preview.source_identity
+            ):
+                raise MemoryCardError("Could not verify source backup; source was not removed.")
+        else:
+            if folder_save_identity(source, copy_preview.save_name) != folder_source_save:
+                raise MemoryCardError("Source changed before move deletion; source remains.")
+
+        state.update({
+            "status": "destination-verified-source-backed-up",
+            "source_backup": source_backup,
+        })
+        journal_inode = _write_move_recovery_record(
+            journal_path, state, journal_inode,
+        )
+        if cancel is not None and cancel():
+            raise MemoryCardCopyCancelled(
+                "Move cancelled before source deletion; both saves are retained."
+            )
+
+        state["status"] = "source-deletion-in-progress"
+        journal_inode = _write_move_recovery_record(
+            journal_path, state, journal_inode,
+        )
+        _move_progress(progress, 3, 4, "Revalidating destination before source deletion")
+        if cancel is not None and cancel():
+            raise MemoryCardCopyCancelled(
+                "Move cancelled before source deletion; both saves are retained."
+            )
+
+        if destination_kind == "image":
+            descriptor_info = os.fstat(destination_descriptor)
+            path_info = destination.lstat()
+            if (descriptor_info.st_dev, descriptor_info.st_ino) != (
+                path_info.st_dev, path_info.st_ino
+            ):
+                raise MemoryCardError("Destination card path changed before source deletion.")
+        current_destination = _resolve_card(destination, destination=True)
+        if (
+            current_destination[0] != destination
+            or current_destination[1] != destination_kind
+            or current_destination[2] != post_copy_destination_identity
+        ):
+            raise MemoryCardError("Destination card changed before source deletion.")
+        _verify_card_save(
+            destination, destination_kind, copy_preview.save_name, expected_save,
+            progress=lambda done, total, message: _move_progress(
+                progress, 2.5 + min(.5, .5 * done / max(1, total)), 4, message,
+            ),
+            cancel=cancel,
+        )
+        _assert_card_unchanged(source, source_kind, copy_preview.source_identity)
+        if source_kind == "image":
+            if (
+                card_file_identity(str(source)) != copy_preview.source_identity
+                or _save_snapshots(source, (image_source_save,)) != image_source_snapshot
+            ):
+                raise MemoryCardError("Source changed before move deletion; source remains.")
+        elif folder_save_identity(source, copy_preview.save_name) != folder_source_save:
+            raise MemoryCardError("Source changed before move deletion; source remains.")
+
+        if source_kind == "folder":
+            folder_delete_result = delete_folder_save(
+                source,
+                copy_preview.save_name,
+                expected_identity=folder_source_save,
+            )
+            source_backup = folder_delete_result.extracted_save_backup
+            deletion_backup = folder_delete_result.raw_save_backup
+            source_recovery_record = folder_delete_result.journal_path
+        else:
+            deletion_backup = delete_single_save(source_delete_preview, confirm=True)
+
+        if source_kind == "folder":
+            remaining = inspect_folder_memory_card(source).saves
+            if any(save.name == copy_preview.save_name for save in remaining):
+                raise MemoryCardError("Source save remains after its folder-card deletion.")
+        else:
+            remaining = inspect_memory_card(source).saves
+            if any(save.dir_name == copy_preview.save_name for save in remaining):
+                raise MemoryCardError("Source save remains after its image-card deletion.")
+
+        state.update({
+            "status": "complete",
+            "destination_backup": destination_backup,
+            "destination_recovery_record": destination_recovery_record,
+            "source_backup": source_backup,
+            "source_recovery_record": source_recovery_record,
+            "deletion_backup": deletion_backup,
+        })
+        journal_inode = _write_move_recovery_record(
+            journal_path, state, journal_inode,
+        )
+        _move_progress(progress, 4, 4, "Move complete; recovery data retained")
+        return SingleSaveMoveResult(
+            destination_backup,
+            source_backup,
+            deletion_backup,
+            str(journal_path),
+            destination_recovery_record,
+            source_recovery_record,
+        )
+    except Exception as exc:
+        if source_kind == "folder" and not source_recovery_record:
+            source_recovery_record = _folder_move_recovery_record(
+                source, copy_preview.save_name,
+            )
+        state["status"] = "partial-or-recovery-required"
+        state.update({
+            "destination_backup": destination_backup,
+            "destination_recovery_record": destination_recovery_record,
+            "source_backup": source_backup,
+            "source_recovery_record": source_recovery_record,
+            "deletion_backup": deletion_backup,
+        })
+        try:
+            journal_inode = _write_move_recovery_record(
+                journal_path, state, journal_inode,
+            )
+        except Exception:
+            pass
+        details = [
+            f"Move did not complete safely: {exc}",
+            *([f"Destination backup: {destination_backup}"] if destination_backup else []),
+            *([f"Source backup: {source_backup}"] if source_backup else []),
+            *([f"Source recovery record: {source_recovery_record}"]
+              if source_recovery_record else []),
+            f"Recovery record: {journal_path}",
+        ]
+        raise MemoryCardError("\n".join(details)) from exc
+    finally:
+        if destination_descriptor is not None:
+            _close_exclusive_card_access(destination_descriptor)
+
+
+def move_single_save(
+    copy_preview, *, confirm: bool, progress=None, cancel=None,
+) -> SingleSaveMoveResult:
     """Copy, independently verify, then delete a save with durable recovery state.
 
     The operation is deliberately non-atomic across cards. Any failure after
     destination installation leaves a clearly journaled duplicate rather than
-    removing the only verified copy. The cooperative destination lock remains
-    held through source deletion and the destination is rechecked immediately
-    beforehand; uncooperative writers are not excluded and can still race it.
+    removing the only verified copy. Image-card destinations remain locked
+    through source deletion; folder destinations are snapshot- and
+    content-revalidated immediately beforehand. Uncooperative writers can
+    still race folder-card checks.
     """
     from src.core.memory_card_copy import SingleSaveCopyPreview, copy_single_save
 
@@ -353,6 +797,16 @@ def move_single_save(copy_preview, *, confirm: bool) -> SingleSaveMoveResult:
         raise TypeError("copy_preview must be a SingleSaveCopyPreview.")
     if confirm is not True:
         raise MemoryCardError("Moving a save requires explicit confirmation.")
+    if progress is not None and not callable(progress):
+        raise TypeError("progress must be callable.")
+    if cancel is not None and not callable(cancel):
+        raise TypeError("cancel must be callable.")
+    if copy_preview.source_kind != "image" or copy_preview.destination_kind != "image":
+        return _move_cross_format_save(
+            copy_preview, cancel=cancel, progress=progress,
+        )
+    if cancel is not None and cancel():
+        raise MemoryCardCopyCancelled("Move cancelled before destination staging.")
     source = Path(copy_preview.source_card_path)
     destination = Path(copy_preview.destination_card_path)
     if _resolve_delete_card(source)[0] == _resolve_delete_card(destination)[0]:
@@ -394,6 +848,10 @@ def move_single_save(copy_preview, *, confirm: bool) -> SingleSaveMoveResult:
         destination_backup = copy_single_save(
             copy_preview,
             replace_existing=copy_preview.import_preview.replaces_existing,
+            progress=lambda done, total, message: _move_progress(
+                progress, min(1.5, 1.5 * done / max(1, total)), 4, message,
+            ),
+            cancel=cancel,
         )
         state.update({
             "status": "destination-copy-created",
@@ -433,6 +891,11 @@ def move_single_save(copy_preview, *, confirm: bool) -> SingleSaveMoveResult:
             "destination_backup": destination_backup,
         })
         journal_inode = _write_move_recovery_record(journal_path, state, journal_inode)
+        _move_progress(progress, 2, 4, "Destination save independently verified")
+        if cancel is not None and cancel():
+            raise MemoryCardCopyCancelled(
+                "Move cancelled after copy verification; the source save remains."
+            )
         source_backup = backup_memcard(str(source), str(source.parent / "backups"))
         backup_identity = card_file_identity(source_backup)
         if (not _card_copies_match(source, Path(source_backup))
@@ -450,6 +913,10 @@ def move_single_save(copy_preview, *, confirm: bool) -> SingleSaveMoveResult:
         if (delete_preview.card_identity != copy_preview.source_identity
                 or delete_preview.save != selected):
             raise MemoryCardError("Source changed before move deletion; source remains.")
+        if cancel is not None and cancel():
+            raise MemoryCardCopyCancelled(
+                "Move cancelled before source deletion; both saves are retained."
+            )
         state.update({
             "status": "source-deletion-in-progress",
             "source_backup": source_backup,
@@ -473,12 +940,14 @@ def move_single_save(copy_preview, *, confirm: bool) -> SingleSaveMoveResult:
             raise MemoryCardError(
                 "Destination save changed before source deletion; source remains."
             )
+        _move_progress(progress, 3, 4, "Destination verified; removing source save")
         deletion_backup = delete_single_save(delete_preview, confirm=True)
         state.update({
             "status": "complete",
             "deletion_backup": deletion_backup,
         })
         journal_inode = _write_move_recovery_record(journal_path, state, journal_inode)
+        _move_progress(progress, 4, 4, "Move complete; recovery data retained")
         return SingleSaveMoveResult(
             destination_backup, source_backup, deletion_backup, str(journal_path),
         )
