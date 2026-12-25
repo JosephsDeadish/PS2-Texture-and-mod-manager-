@@ -3209,3 +3209,60 @@ interoperability, metadata-aware texture conflicts, large-scale conflict
 grouping and bulk preferences, automatic LOD relationships, final UI/UX
 polish, screenshots of the current full-window design, and Windows/PCSX2
 runtime acceptance.
+
+Folder inspection, recovery and background export checkpoint
+----------------------------------------------------------
+
+Started at clean commit 5b217efefe7be484655539479784a1a50487b622, matching
+the branch's remote-tracking ref. Implementation commit:
+891b35a7b0c35b0c9ee29022022a71a77e0c9af4.
+
+* The existing experimental Linux folder-delete recovery can now resume a
+  missing-index interruption only when its journal, retained save and exactly
+  one matching displaced/staged index pair validate. It restores without
+  overwriting a newly created index. Other ambiguous states still require
+  manual inspection and preservation of the recovery directory.
+* Folder-card inspection interprets file ordering for a conservative ASCII
+  block-mapping subset of `_pcsx2_index`. Unsupported, malformed,
+  incomplete, duplicate or ambiguous metadata falls back to deterministic
+  host-name ordering with a diagnostic. Numeric-leading and non-ASCII index
+  keys are among the unsupported cases. Directory order remains deterministic
+  host-name order rather than PCSX2 host enumeration order. Index timestamps
+  are not interpreted; without binary entry metadata, timestamps remain
+  unknown when a parent index exists, including unsupported indexes. Existing
+  conservative rejection of unmatched `_pcsx2_meta` records is unchanged.
+* The existing workspace's individual folder-save export now uses its bounded
+  background batch workflow, including selection/source/destination checks,
+  progress, cancellation between saves and result reporting. This does not
+  enable folder-card writes, and a single save already in progress is not
+  cancelled mid-copy.
+
+Focused synthetic-fixture runs reported 30 folder-write/inspection tests and
+42 folder-inspection/write tests passing. On implementation commit 891b35a,
+a combined run of the folder inspection, folder-write, folder workspace,
+asynchronous batch and workspace-layout suites reported 86 tests passed in
+52.030 seconds, with no failures or skips. Real Qt interactions were used for
+the workspace export tests; no new full-window screenshots or PCSX2 runtime
+checks were performed. The declared Python requirements were installed
+in an isolated environment, `pip check` passed, and Qt offscreen mode was
+verified with the CI-listed Linux libraries. The application `config.json`
+SHA-256 remained
+53f61b5d85442426608d0355ad22d1a05f11fce815d4cf573cab36c59c8f7c62.
+CodeQL reported zero Python and Actions alerts. Secret scanning reported no
+secrets in the changed implementation and test files.
+
+No Windows or PCSX2 runtime was available. Cross-platform native folder-card
+writes are not implemented or independently verified. Whole-card backup was
+not added: the inspector does not recursively validate all ignored metadata,
+and a path-based copy cannot establish equivalent protection from link-swap
+races on both platforms. Do not treat synthetic Linux tests as Windows or
+emulator interoperability evidence. Creation, import, copy, move, deletion,
+restoration, batch writes, whole-card backup/restore and image/folder transfers
+remain outstanding as cross-platform, application-integrated features.
+Existing Linux deletion/restoration remains experimental and backend-only.
+
+All prior roadmap requirements remain mandatory, including PS1 support, MAX
+export, PSV/PWS, additional compatible formats, resizing/merging, archives,
+PCSX2 assignments, Game Library integration, Settings and Recovery Center,
+PS2 Texture Database interoperability, advanced texture conflicts and LOD
+grouping, final UI polish, Windows release and PCSX2 runtime verification.
