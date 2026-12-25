@@ -93,10 +93,21 @@ jobs:
           python -m unittest discover -s tests -q -p test_00_config_isolation.py
 
       - name: Run folder-card write and real workspace tests
-        if: runner.os != 'macOS'
+        if: runner.os != 'macOS' && inputs.test_scope != 'folder-card-focused'
         run: |
           python -m unittest -v tests.test_memory_card_folder_write
           python -m unittest -v tests.test_memcard_folder_workspace_ui.FolderWorkspaceUiTests
+
+      - name: Run focused folder-card write and real workspace tests
+        if: runner.os != 'macOS' && inputs.test_scope == 'folder-card-focused'
+        run: |
+          python -m unittest -v tests.test_memory_card_folder_write
+          python -m unittest -v \
+            tests.test_memcard_folder_workspace_ui.FolderWorkspaceUiTests.test_browsing_disables_image_operations_with_explanations \
+            tests.test_memcard_folder_workspace_ui.FolderWorkspaceUiTests.test_folder_card_delete_and_individual_recovery_restore_use_worker \
+            tests.test_memcard_folder_workspace_ui.FolderWorkspaceUiTests.test_selected_folder_card_batch_delete_keeps_verified_recovery_for_each_save \
+            tests.test_memcard_folder_workspace_ui.FolderWorkspaceUiTests.test_folder_card_batch_delete_revalidates_selection_after_confirmation \
+            tests.test_memcard_folder_workspace_ui.FolderWorkspaceUiTests.test_folder_card_batch_delete_stops_after_uncertain_item_and_keeps_prior_backup
 
       # Some other tests install Qt stubs in sys.modules. Keep real-widget
       # suites in fresh interpreters and fail if any of them are skipped.

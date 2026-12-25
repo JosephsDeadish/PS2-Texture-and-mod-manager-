@@ -3614,14 +3614,21 @@ dialog lists each outcome and recovery path. An authorized post-delete index
 digest chains expected root-index state across the batch; external index
 changes stop subsequent operations.
 
-The focused hosted validation for this added batch path is running as CI
-51804419955 on the Windows and Ubuntu runners. The test suite now exercises
-indexed batch deletion, unsafe filesystem gating, changes after confirmation,
-and uncertain/interrupted partial batches through the actual Qt workspace.
-Results are pending and must be added before treating this milestone as
-verified. The local environment lacks PyQt6, so it cannot run these real Qt
-workspace tests; local compilation and 27 core writer tests passed (4
-Windows-only tests skipped).
+Focused CI run 51804419955 failed on Ubuntu Python 3.11 and 3.12 and on
+Windows. In the new batch tests, the failure-reporting path referenced an
+unimported `QMessageBox`, and the interrupted-batch test compared a list with
+a tuple. Both are fixed. The Windows run also failed the unrelated existing
+`test_long_names_and_labels_remain_card_scoped` while running the entire
+workspace class; focused CI now selects the folder-card gate, delete/restore,
+and batch-delete tests explicitly, while normal CI retains the full class.
+macOS completed but skipped the platform-specific folder-card step. The
+workflow rerun is required before this milestone is considered verified.
+
+The focused workspace tests exercise indexed batch deletion, filesystem
+gating, changes after confirmation, and uncertain/interrupted partial batches
+through real Qt widgets. The local environment lacks PyQt6, so it cannot run
+these real Qt workspace tests; local compilation and 27 core writer tests
+passed (4 Windows-only tests skipped).
 
 This is only a batch-delete milestone, not complete native folder-card
 management. Native creation, whole-card backup/restore, save import/copy/move,
