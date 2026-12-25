@@ -6155,7 +6155,9 @@ class TestManagedConflictReview(unittest.TestCase):
         for name in ("_current_pair", "_apply_filters", "_on_pair_selected", "_clear_filters",
                      "_apply_action", "_open_texture_picker", "_open_code_picker"):
             setattr(d, name, MethodType(getattr(module.ConflictDialog, name), d))
-        module.QMessageBox.StandardButton = SimpleNamespace(Yes=1, No=2)
+        stack.enter_context(patch.object(
+            module.QMessageBox, "StandardButton", SimpleNamespace(Yes=1, No=2), create=True
+        ))
         d.manager.set_priority.return_value = (2, [])
         d.manager.set_enabled_many.return_value = (1, [])
 
@@ -9887,6 +9889,23 @@ class TestSaveFileCatalogueEntries(unittest.TestCase):
 class TestScraperDialogClassifier(unittest.TestCase):
     """Tests for GBATempScraperDialog._classify_url() (static, no Qt needed)."""
 
+    def _fresh_browse_panel(self):
+        import importlib
+        import src.ui
+
+        missing = object()
+        original = vars(src.ui).get("browse_panel", missing)
+
+        def restore_parent():
+            if original is missing:
+                vars(src.ui).pop("browse_panel", None)
+            else:
+                src.ui.browse_panel = original
+
+        self.addCleanup(restore_parent)
+        sys.modules.pop("src.ui.browse_panel", None)
+        return importlib.import_module("src.ui.browse_panel")
+
     def _classify(self, url: str) -> str:
         """Replicate the production _classify_url logic using proper domain matching."""
         import urllib.parse as _up
@@ -9976,7 +9995,7 @@ class TestScraperDialogClassifier(unittest.TestCase):
                 "PyQt6.QtGui": qtgui,
             },
         ):
-            from src.ui.browse_panel import GBATempScraperDialog
+            GBATempScraperDialog = self._fresh_browse_panel().GBATempScraperDialog
 
             with patch("urllib.parse.urlparse", side_effect=ValueError("boom")):
                 with self.assertLogs("src.ui.browse_panel", level="WARNING") as logs:
@@ -10030,7 +10049,7 @@ class TestScraperDialogClassifier(unittest.TestCase):
                 "PyQt6.QtGui": qtgui,
             },
         ):
-            from src.ui.browse_panel import CatalogueCard
+            CatalogueCard = self._fresh_browse_panel().CatalogueCard
 
             card = CatalogueCard.__new__(CatalogueCard)
             card._cover_lbl = types.SimpleNamespace(
@@ -10092,7 +10111,7 @@ class TestScraperDialogClassifier(unittest.TestCase):
                 "PyQt6.QtGui": qtgui,
             },
         ):
-            from src.ui.browse_panel import CatalogueCard
+            CatalogueCard = self._fresh_browse_panel().CatalogueCard
 
             card = CatalogueCard.__new__(CatalogueCard)
             card._cover_lbl = types.SimpleNamespace(
@@ -10168,12 +10187,9 @@ class TestScraperDialogClassifier(unittest.TestCase):
                 "PyQt6.QtGui": qtgui,
             },
         ):
-            import importlib
-            from src.ui import browse_panel
-            sys.modules["src.ui.browse_panel"] = browse_panel
-            browse_panel = importlib.reload(browse_panel)
+            browse_panel = self._fresh_browse_panel()
             browse_panel._fetch_browse_cover_art_data.cache_clear()
-            from src.ui.browse_panel import CatalogueCard
+            CatalogueCard = browse_panel.CatalogueCard
 
             card = CatalogueCard.__new__(CatalogueCard)
             card._cover_lbl = types.SimpleNamespace(
@@ -10232,7 +10248,7 @@ class TestScraperDialogClassifier(unittest.TestCase):
                 "PyQt6.QtGui": qtgui,
             },
         ):
-            from src.ui.browse_panel import _entry_matches_query
+            _entry_matches_query = self._fresh_browse_panel()._entry_matches_query
 
         class DummySerialDB:
             def title_matches_query(self, title, query):
@@ -14042,7 +14058,11 @@ class TestDownloadsPanelHistoryHandling(unittest.TestCase):
 
         downloads_panel = self._import_downloads_panel()
         DownloadsPanel = downloads_panel.DownloadsPanel
-        downloads_panel.QMessageBox.StandardButton = types.SimpleNamespace(Yes=1, No=0)
+        buttons = patch.object(
+            downloads_panel.QMessageBox, "StandardButton", types.SimpleNamespace(Yes=1, No=0), create=True
+        )
+        buttons.start()
+        self.addCleanup(buttons.stop)
 
         panel = self._make_panel(downloads_panel)
         panel.config = AppConfig()
@@ -14063,7 +14083,11 @@ class TestDownloadsPanelHistoryHandling(unittest.TestCase):
 
         downloads_panel = self._import_downloads_panel()
         DownloadsPanel = downloads_panel.DownloadsPanel
-        downloads_panel.QMessageBox.StandardButton = types.SimpleNamespace(Yes=1, No=0)
+        buttons = patch.object(
+            downloads_panel.QMessageBox, "StandardButton", types.SimpleNamespace(Yes=1, No=0), create=True
+        )
+        buttons.start()
+        self.addCleanup(buttons.stop)
 
         panel = self._make_panel(downloads_panel)
         panel.config = AppConfig()

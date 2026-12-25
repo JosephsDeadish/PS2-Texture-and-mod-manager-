@@ -2668,15 +2668,16 @@ not inferred compatibility. A filename extension alone never selects a codec.
 
 Format/type | Detection / validation / inspection | Create / import / export / modify / convert | Independent / Windows / PCSX2
 --- | --- | --- | ---
-PS2 image, 8 MiB | Header, declared geometry, exact size, filesystem chains and all present ECC checked; inspection/capacity/save enumeration supported | Formatted ECC card creation and extracted-directory export; experimental staged extracted-save import with backup and post-write filesystem/ECC checks; no production-validated writes, packages or conversion; raw-page operations remain experimental | Synthetic mymc-py fixtures only / not run / not run
-PS2 image, 16 MiB | Same checks; supported | Same experimental staged extracted-save import; no production-validated writes, packages or conversion | Synthetic fixtures only / not run / not run
-PS2 image, 32 and 64 MiB | Same geometry and data-only/raw-spare structures accepted; tests use synthetic cards formatted by pinned mymc-py | Same experimental staged extracted-save import; no production-validated writes, packages or conversion | Synthetic same-implementation fixtures only / not run / not run
+PS2 image, 8 MiB | Header, declared geometry, exact size, filesystem chains and all present ECC checked; inspection/capacity/save enumeration supported | Formatted ECC card creation, extracted-directory and PSU export; experimental staged folder/PSU import and complete-save copy with backup and post-write filesystem/ECC checks; no production-validated writes; raw-page operations remain experimental | Synthetic mymc-py cards and independent pypsu package check; card filesystem not independently checked / not run / not run
+PS2 image, 16 MiB | Same checks; supported | Same experimental staged folder/PSU import, export and copy; no production-validated writes | Synthetic fixtures only / not run / not run
+PS2 image, 32 and 64 MiB | Same geometry and data-only/raw-spare structures accepted; tests use synthetic cards formatted by pinned mymc-py | Same experimental staged folder/PSU import, export and copy; no production-validated writes | Synthetic same-implementation fixtures only / not run / not run
 Legacy/alternate PS2 image names (`.mcd`, `.mc2`, `.bin`) | Discovery accepts these extensions; actual PS2 filesystem/size/ECC validation, not extension, determines accepted image cards | Operations follow validated PS2 image row; `.mc2` tool-specific variants not structurally identified beyond supported PS2 image layout | No independent tool fixture / not run / not run
 PS2 folder card | Not implemented; candidate directories are reported unsupported. Requires PCSX2 `_pcsx2_superblock` and associated metadata validation | No create, import/export, modification, backup conversion or restore operations | Not run / not run / not run
 PS1 native PCSX2 `.mcr` 128 KiB | Not implemented; no PS1 signature/block-chain parser | No operations | Not run / not run / not run
 PS1 MCR/MCD whole-card interchange | Distinct from PS2 images; not implemented. `.mcd` is ambiguous and requires internal parsing | No operations or conversions | Not run / not run / not run
 PS1 MCS individual save; GME/DexDrive, VGS, MEM, VMP and other tool/device variants | Format-specific signatures/wrappers and variants not implemented or independently verified | No operations or conversions | Not run / not run / not run
-PS2 PSU, MAX, CBS, XPS, SPS, PSV, PWS individual packages | No package validation/parser implemented. Pinned mymc-py package methods raise `NotImplementedError` without the unbundled `ps2save` module | No supported package import/export/conversion; preserve raw-page operations as experimental only | No independent package fixture / not run / not run
+PS2 PSU individual package | Structure and safe names validated from content, not filename; package inspection supported | Experimental flat-save import/export and conversion with extracted folders; staged card import uses the existing verified full-card backup and validation; nested save directories are rejected | Synthetic pypsu-produced package decoded and re-encoded package read by pypsu; card interoperability not independently verified / Windows not tested / PCSX2 not tested
+PS2 MAX, CBS, XPS, SPS, PSV, PWS individual packages | No package validation/parser implemented. Pinned mymc-py package methods raise `NotImplementedError` without the unbundled `ps2save` module | No supported package import/export/conversion; preserve raw-page operations as experimental only | No independent package fixture / not run / not run
 Extracted PS2 save directory | Produced by this app after validated card inspection and full file reads; import validates the versioned manifest, exact host tree, safe regular files, and SHA-256 contents | Single-save export is non-overwriting; experimental single-save import stages a filesystem rebuild, verifies metadata/content/ECC, makes a verified full-card backup, and atomically replaces only after review; no conversion | Synthetic same-backend tests only; no independent consumer fixture / not run / not run
 Archived card/save packages (ZIP/7z/RAR) | Generic archive member parsing is not memory-card/package validation; no save/card adapter | No semantic import/export or conversion | Not run / not run / not run
 
@@ -2815,3 +2816,55 @@ Follow-up verification (2026-12-25)
 * Commits for this milestone: `75c5ea7` (test configuration isolation),
   `ef7d8e5` (staged extracted-save import), and `7fb6857` (backup metadata
   preservation and regression-fixture corrections).
+
+PSU package and complete-save copy milestone (2026-12-25)
+--------------------------------------------------------
+
+* Added structure-based PSU inspection, decoding and encoding, experimental
+  staged card import/export, and non-overwriting conversions between PSU and
+  this application's extracted save-folder representation. The existing card
+  writer, conflict and capacity review, content/ECC validation, verified
+  full-card backup and source/destination identity checks are reused.
+* PSU support currently covers flat saves only. Nested directories, unsafe or
+  case-colliding names, malformed structures and unsupported entry types are
+  rejected. Inspection and import preview warn about missing timestamps and
+  regenerated dot-entry metadata, allocation pointers and reserved bytes.
+  Export rejects missing or sub-second timestamps rather than silently losing
+  them. Import, export, inspection, conversion and full-save card-to-card
+  copy are exposed as experimental in the workspace; raw-page copying remains
+  a separate experimental action.
+* Independent package interoperability: pypsu, MIT license, commit
+  `97c473cc25ea57b6084c8e5e125e085b71931b48`
+  (https://github.com/McCaulay/pypsu), generated a synthetic 4,608-byte PSU,
+  SHA-256 `5e4c307a4051120256e73756f8c6a5beac51b16f683d13a0a10493e9c891913a`.
+  The application imported it into a freshly formatted 8 MiB test card and
+  exported it; pypsu read the result and matched a 1,283-byte DATA.BIN, an
+  empty EMPTY file, creation/modification timestamps and raw attribute bytes
+  for the directory and both files. The application backend checked the
+  modified card's 16,384 ECC pages with zero corrections. The fixture was
+  generated for this check and is not included; pypsu was not bundled.
+  pypsu only accepts certain mode values, so this is not comprehensive format
+  evidence. The card filesystem was not independently inspected, and no
+  console, PCSX2 or Windows runtime interoperability is established.
+* Complete-save copy uses a caller-owned temporary extraction and the same
+  staged destination import. Source and destination identity checks, explicit
+  conflict confirmation and a verified destination-card backup are required.
+  Move, deletion, individual-save restore, batch operations and durable
+  multi-card recovery remain unimplemented roadmap items.
+* With the Qt runtime and declared Python dependencies installed, an
+  integrated full-discovery attempt terminated with SIGSEGV at the
+  complete-save copy confirmation's `setStandardButtons` call. No complete
+  suite result was produced; preceding test failures/errors require separate
+  investigation. A crash stack was captured. The crash location alone does
+  not establish its cause or resolve the previously reported Recovery Center
+  and queued-download crashes.
+* After isolating shared-process Qt stubs and module imports, a subsequent
+  Qt-enabled full discovery completed: 4,851 tests passed, with 6 skipped,
+  in 316.660 seconds. The application config.json hash was unchanged.
+  The earlier crash did not recur, but its underlying cause is unconfirmed.
+* MAX, CBS, XPS, SPS, PSV, PWS and other verified formats, PCSX2 folder cards,
+  PS1 formats, resizing, merging, archives, assignments, Game Library
+  integration and the unified workspace remain required work. The broader
+  texture database, metadata identification, texture conflicts and LOD
+  grouping, Recovery Center, Windows packaging and runtime/release roadmap
+  remains unchanged.

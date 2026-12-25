@@ -69,6 +69,20 @@ class SaveImportPreview:
 
 
 @dataclass(frozen=True)
+class PsuImportPreview(SaveImportPreview):
+    source_identity: tuple = ()
+
+
+@dataclass(frozen=True)
+class PsuPackageInspection:
+    directory_id: str
+    file_count: int
+    total_size_bytes: int
+    metadata_warnings: tuple[str, ...]
+    source_identity: tuple
+
+
+@dataclass(frozen=True)
 class _SaveImportFile:
     relative_path: str
     source_path: Path
@@ -1630,6 +1644,12 @@ def import_extracted_save_directory(
                     )
             except OSError as exc:
                 logger.warning("Could not remove staged save import %s: %s", staged_path, exc)
+
+
+from src.core.memory_card_psu import (
+    export_extracted_save_to_psu, export_psu_save, extract_psu_save,
+    get_psu_source_identity, import_psu_save, inspect_psu_save, preview_psu_import,
+)
 
 
 def export_save(

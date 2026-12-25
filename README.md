@@ -290,7 +290,7 @@
 | Python | 3.10 + |
 | PyQt6 | ≥ 6.6.0 |
 | requests | ≥ 2.31.0 |
-| Pillow | ≥ 10.0.0 |
+| Pillow | ≥ 13.0.0 |
 | py7zr | ≥ 0.20.0 |
 | rarfile | ≥ 4.0 |
 
@@ -328,7 +328,7 @@ Download and extract `PS2ModManager-Windows.zip`, then run
 To build locally:
 
 ```bash
-pip install -r requirements-build.txt   # adds pyinstaller
+python -m pip install -r requirements.txt -r requirements-build.txt  # adds pyinstaller
 python assets/generate_icons.py         # regenerate icon files
 pyinstaller PS2ModManager.spec --noconfirm
 # Output: dist/PS2ModManager/PS2ModManager.exe
@@ -376,11 +376,57 @@ Check the specific run to confirm the smoke test and artifact succeeded.
 ## 🧪 Running Tests
 
 ```bash
-pip install -r requirements.txt
+python -m venv .venv
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
+python -m pip install -r requirements.txt
+python -m pip check
+export QT_QPA_PLATFORM=offscreen  # PowerShell: $env:QT_QPA_PLATFORM = "offscreen"
 python -m unittest discover -q
 ```
 
-CI runs this suite on Python 3.10, 3.11, and 3.12 with Qt's offscreen platform.
+On minimal Ubuntu/Debian installations, install the same Qt runtime libraries as
+CI before starting Qt (offscreen still needs EGL):
+
+```bash
+sudo apt-get update
+sudo apt-get install -y libdbus-1-3 libegl1 libgl1 libxkbcommon-x11-0 \
+  libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-randr0 \
+  libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libxcb-xfixes0
+python -c "from PIL import Image; from PyQt6.QtWidgets import QApplication; app = QApplication([]); assert app.platformName() == 'offscreen'; print('Qt:', app.platformName(), 'Pillow:', Image.__version__)"
+```
+
+For focused real-widget checks, run these in **separate processes**; other
+tests install Qt stubs and can contaminate a shared interpreter:
+
+```bash
+python -m unittest -v tests.test_setup_progress_ui.SetupProgressUiTests
+python -m unittest -v tests.test_installed_scanner_lightweight.InstalledScannerLightweightTests
+python -m unittest -v tests.test_navigation_focus_ui.NavigationFocusUiTests
+```
+
+CI checks that these suites run without skips. `tests/test_00_config_isolation.py`
+is deliberately first in unittest discovery: it imports the shared test setup
+even with `python -m unittest discover -s tests`, which otherwise imports test
+modules as top-level modules. Keep it first so test configuration does not
+point at the application's `config.json`. When using a custom `-p` pattern
+with `-s tests`, include this bootstrap module or use package-qualified test
+names instead.
+
+For discovery diagnostics without executing the suite:
+
+```bash
+python -c "import unittest; loader = unittest.TestLoader(); suite = loader.discover('tests', top_level_dir='.'); print('discovered:', suite.countTestCases(), 'import errors:', len(loader.errors)); print('\n'.join(loader.errors))"
+```
+
+An import failure is represented by one failed test instead of the tests in
+that module; class setup failures can also affect the number actually run.
+For example, one Linux/Python 3.12 comparison found 4,826 discovered with Qt
+working versus 4,751 with a deliberately broken EGL library, including 12
+failed-import placeholders. This explains why counts can change when Qt is
+unavailable, but does not establish an exact reconciliation of earlier 4,814
+and 4,740 test runs made under different conditions and revisions.
+
+CI targets Python 3.10, 3.11, and 3.12 with Qt's offscreen platform.
 Unit tests covering core logic, catalogue integrity, multi-part archive detection,
 texture structure normalization, PNACH merging, memory card operations, and more.
 
