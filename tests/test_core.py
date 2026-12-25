@@ -14420,6 +14420,7 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
         import sys
         import types
 
+        sys.modules.pop("src.ui.memcard_panel", None)
         pyqt_pkg = types.ModuleType("PyQt6")
         pyqt_pkg.__path__ = []  # type: ignore[attr-defined]
         qtcore = types.ModuleType("PyQt6.QtCore")
@@ -14429,6 +14430,10 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
             TextFormat=types.SimpleNamespace(PlainText=object()),
         )
         qtcore.QTimer = type("QTimer", (), {})
+        qtcore.QObject = type(
+            "QObject", (), {"__init__": lambda self, *args, **kwargs: None}
+        )
+        qtcore.pyqtSlot = lambda *args, **kwargs: lambda function: function
         qtwidgets = types.ModuleType("PyQt6.QtWidgets")
         class FakeQListWidgetItem:
             def __init__(self, text=""):
@@ -14453,7 +14458,7 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
             "QAbstractItemView", "QComboBox", "QFileDialog", "QFrame", "QGridLayout",
             "QHBoxLayout", "QInputDialog",
             "QLabel", "QLineEdit", "QListWidget", "QListWidgetItem", "QMessageBox", "QPushButton",
-            "QScrollArea", "QSplitter", "QVBoxLayout", "QWidget",
+            "QProgressDialog", "QScrollArea", "QSplitter", "QVBoxLayout", "QWidget",
         ):
             setattr(qtwidgets, name, type(name, (), {}))
         qtwidgets.QListWidgetItem = FakeQListWidgetItem

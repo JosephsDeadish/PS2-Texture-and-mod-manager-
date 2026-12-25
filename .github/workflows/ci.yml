@@ -109,11 +109,11 @@ jobs:
           python -m unittest -v tests.test_memcard_folder_create_qt
           if [ "$RUNNER_OS" = Linux ]; then
             python -m unittest -v tests.test_memory_card_folder_backup
-            python -m unittest -v tests.test_memcard_folder_backup_qt
           else
             python -m unittest -v \
               tests.test_memory_card_folder_backup.WindowsFolderCardBackupTests
           fi
+          python -m unittest -v tests.test_memcard_folder_backup_qt
           python -m unittest -v \
             tests.test_memcard_folder_workspace_ui.FolderWorkspaceUiTests.test_browsing_disables_image_operations_with_explanations \
             tests.test_memcard_folder_workspace_ui.FolderWorkspaceUiTests.test_folder_card_delete_and_individual_recovery_restore_use_worker \

@@ -3751,3 +3751,68 @@ https://github.com/JosephsDeadish/PS2-Texture-and-mod-manager-/actions/runs/5181
 The backend agent's CodeQL request timed out; the final post-commit request
 could not start because the CodeQL budget was exhausted. Security scanning
 therefore remains outstanding.
+
+CI timeout diagnosis and sharding checkpoint
+--------------------------------------------
+
+Run 51811237209 did not show normal suite progress on Ubuntu Python 3.11/3.12
+or Windows. Those jobs stopped advancing at
+`test_folder_card_batch_delete_revalidates_selection_after_confirmation` and
+were cancelled after the 30-minute limit. A local faulthandler trace identified
+the GUI thread waiting in `_show_folder_batch_delete_result`: the test changed
+the save before confirmation, so the operation succeeded and opened an
+unpatched modal success dialog. The test now mutates during confirmation and
+fails if success is unexpectedly reported; its local focused run completed in
+0.039 seconds. The macOS folder-backup Qt test was also incorrectly invoking a
+Linux-only path and waiting on an unsupported-platform warning; it is now
+skipped outside Linux and Windows.
+
+The CI full suite now deterministically assigns all discovered test classes
+and isolated UI modules across four shards. Per-test durations are logged, a
+stack trace is emitted after 120 seconds in one test, and an isolated module
+has a 600-second subprocess limit. Each job has a 25-minute limit. No tests
+were removed or filtered from the full-suite discovery. A first local
+discovery without the runner's private Qt runtime reported only 4,989 tests
+and exposed import/test state assumptions; it is not counted. With the CI Qt
+runtime configured, discovery found 5,176 unique tests, assigned exactly once
+in four equal shards of 1,294. The memory-card panel state and image-restore
+test modules share a fixture that depends on a cached panel module; the shard
+runner keeps those tests together and isolates the Qt-sensitive cases. Shard 0
+then passed all 1,294 tests locally. This is one Linux shard, not a full-suite
+or hosted matrix result.
+
+Experimental Windows local-NTFS folder-card backup checkpoint
+-------------------------------------------------------------
+
+The whole-folder backend now has a Windows local-NTFS path using the existing
+Windows transaction component for staging and no-replace publication.
+Relative NT native opens reject reparse points; hard-linked files and unsafe
+Windows names are rejected. Robocopy is invoked by its System32 absolute path
+to stage opaque native files. NTFS DACL descriptors, alternate/native streams,
+file attributes and modification times are included in verification; copy
+results are re-read and compared before no-overwrite publication. Cancellation
+terminates the copy process and retains staging. Existing output collisions
+remain protected.
+
+Windows support is experimental and not yet validated by the hosted Windows
+runner in this checkpoint. It does not preserve file owner or SACL/audit data,
+birth/access times, or unrelated host metadata, and fails closed if protected
+metadata cannot be read or compared. Recovery consists of retained staging
+and explicit uncertain-output errors; no automatic interrupted restore is
+claimed. The UI exposes the existing background preview/confirmation/
+progress/cancellation/result flow on Windows and discloses local-NTFS and
+metadata limits. Independent PCSX2 reopening remains unverified.
+
+Local validation: the Linux folder-backup backend class passed 20 tests in
+0.224 seconds; the real offscreen Qt backup-and-restore workspace test passed
+in 0.148 seconds. The coupled memory-card fixture group passed 85 tests, and
+the final representative shard passed 1,294 tests. Python syntax, workflow
+YAML parsing, secret scanning and exactly-once shard assignment passed. Hosted
+Windows/Linux workflow validation and post-commit CodeQL remain outstanding.
+
+The complete roadmap above remains open, including save import/export/copy/
+move and batch operations, folder/image conversion, PS1/MAX/PSV/PWS and other
+verified formats, capacity resizing/merging/archive support, PCSX2 assignments,
+Game Library integration, persistent texture metadata imports, grouped bulk
+conflict decisions, LOD relationships, remaining Settings/Recovery Center
+work, final UI polish and Windows release verification.

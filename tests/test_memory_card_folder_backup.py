@@ -450,6 +450,32 @@ class WindowsFolderCardBackupTests(unittest.TestCase):
             )
         self.assertEqual(marker.read_bytes(), b"existing destination")
 
+    def test_alternate_data_streams_survive_verified_backup_and_restore(self):
+        native_file = self.card / "opaque-native-file"
+        stream_path = Path(f"{native_file}:folder-card-test-stream")
+        stream_payload = b"NTFS alternate stream payload"
+        stream_path.write_bytes(stream_payload)
+
+        bundle = self.root / "stream-backup"
+        backup = backup_folder_card(
+            self.card, bundle,
+            expected_snapshot=preview_folder_card_backup(self.card),
+        )
+        copied_stream = Path(
+            f"{Path(backup.card_path) / 'opaque-native-file'}:folder-card-test-stream"
+        )
+        self.assertEqual(copied_stream.read_bytes(), stream_payload)
+
+        restored = self.root / "stream-restored"
+        restore_folder_card_backup(
+            bundle, restored,
+            expected_snapshot=preview_folder_card_restore(bundle),
+        )
+        self.assertEqual(
+            Path(f"{restored / 'opaque-native-file'}:folder-card-test-stream").read_bytes(),
+            stream_payload,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

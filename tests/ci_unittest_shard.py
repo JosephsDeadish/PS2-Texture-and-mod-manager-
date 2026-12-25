@@ -15,6 +15,7 @@ from pathlib import Path
 
 _ISOLATED_MODULES = {
     "tests.test_memcard_creation_safety",
+    "tests.test_memcard_qt_lifecycle",
     "tests.test_memcard_folder_backup_qt",
     "tests.test_memcard_folder_create_qt",
     "tests.test_memcard_folder_workspace_ui",
@@ -55,6 +56,10 @@ def _flatten(suite):
 
 def _group_key(test):
     module = test.__class__.__module__
+    if (module == "tests.test_memcard_restore"
+            or (module == "tests.test_core"
+                and test.__class__.__qualname__ == "TestMemoryCardPanelStatePersistence")):
+        return "memcard-restore-coupled",
     if module in _ISOLATED_MODULES:
         return "module", module
     return "class", module, test.__class__.__qualname__
@@ -116,6 +121,24 @@ def _run_module(module):
     )
 
 
+def _run_classes(class_names):
+    suite = unittest.TestSuite(
+        unittest.defaultTestLoader.loadTestsFromName(name)
+        for name in class_names
+    )
+    return _run(suite, "Isolated test-core classes")
+
+
+def _run_memcard_restore_coupled():
+    suite = unittest.TestSuite([
+        unittest.defaultTestLoader.loadTestsFromName(
+            "tests.test_core.TestMemoryCardPanelStatePersistence"
+        ),
+        unittest.defaultTestLoader.loadTestsFromName("tests.test_memcard_restore"),
+    ])
+    return _run(suite, "Coupled memory-card UI tests")
+
+
 def _run_shard(shard_index, shard_count):
     if shard_count < 1 or not 0 <= shard_index < shard_count:
         raise ValueError("shard index must be in range [0, shard count)")
@@ -147,6 +170,8 @@ def _run_shard(shard_index, shard_count):
         case for case in tests
         if _group_key(case) in assigned
         and case.__class__.__module__ not in _ISOLATED_MODULES
+        and case.__class__.__module__ != "tests.test_core"
+        and _group_key(case)[0] != "memcard-restore-coupled"
     ]
     successful = _run(unittest.TestSuite(ordinary), "Class-balanced shard")
 
@@ -172,6 +197,52 @@ def _run_shard(shard_index, shard_count):
             successful = False
         else:
             successful = successful and completed.returncode == 0
+    core_classes = sorted(
+        key[2] for key in assigned
+        if key[0] == "class" and key[1] == "tests.test_core"
+    )
+    if core_classes:
+        command = [
+            sys.executable, "-m", "tests.ci_unittest_shard",
+            "--isolated-classes",
+            *(f"tests.test_core.{name}" for name in core_classes),
+        ]
+        print(
+            f"Starting isolated tests.test_core classes: {len(core_classes)}",
+            flush=True,
+        )
+        try:
+            completed = subprocess.run(
+                command, check=False, timeout=_ISOLATED_MODULE_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            print(
+                f"Isolated test-core classes exceeded "
+                f"{_ISOLATED_MODULE_TIMEOUT_SECONDS}s",
+                file=sys.stderr, flush=True,
+            )
+            successful = False
+        else:
+            successful = successful and completed.returncode == 0
+    if ("memcard-restore-coupled",) in assigned:
+        command = [
+            sys.executable, "-m", "tests.ci_unittest_shard",
+            "--memcard-restore-coupled",
+        ]
+        print("Starting coupled memory-card UI tests", flush=True)
+        try:
+            completed = subprocess.run(
+                command, check=False, timeout=_ISOLATED_MODULE_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            print(
+                f"Coupled memory-card UI tests exceeded "
+                f"{_ISOLATED_MODULE_TIMEOUT_SECONDS}s",
+                file=sys.stderr, flush=True,
+            )
+            successful = False
+        else:
+            successful = successful and completed.returncode == 0
     return successful
 
 
@@ -180,11 +251,17 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--shard-index", type=int)
     mode.add_argument("--isolated-module")
+    mode.add_argument("--isolated-classes", nargs="+")
+    mode.add_argument("--memcard-restore-coupled", action="store_true")
     parser.add_argument("--shard-count", type=int)
     args = parser.parse_args()
 
     if args.isolated_module:
         successful = _run_module(args.isolated_module)
+    elif args.isolated_classes:
+        successful = _run_classes(args.isolated_classes)
+    elif args.memcard_restore_coupled:
+        successful = _run_memcard_restore_coupled()
     else:
         if args.shard_count is None:
             parser.error("--shard-count is required with --shard-index")

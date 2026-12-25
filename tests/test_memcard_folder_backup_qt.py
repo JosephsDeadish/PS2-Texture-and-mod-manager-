@@ -77,7 +77,8 @@ class FolderCardBackupQtTests(unittest.TestCase):
 
         self.assertEqual((bundle / "card" / "opaque-native-data").read_bytes(), b"folder-card payload")
         self.assertIn("retains any exclusive staging output", confirmations[0][1])
-        self.assertIn("Linux only", confirmations[0][1])
+        platform_notice = "local NTFS" if os.name == "nt" else "Linux only"
+        self.assertIn(platform_notice, confirmations[0][1])
         self.assertIn("Manifest SHA-256", confirmations[0][2])
         self.assertIn(str(bundle), results[-1][1])
 

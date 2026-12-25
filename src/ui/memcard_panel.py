@@ -786,7 +786,8 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         folder_backup_btn.setObjectName("folder_card_backup_button")
         folder_backup_btn.setToolTip(
             "Create a verified, non-overwriting whole-tree backup of the selected PCSX2 folder card. "
-            "Linux only; failures and cancellation retain any exclusive staging output."
+            "Experimental; Linux or local NTFS only. Failures and cancellation retain any "
+            "exclusive staging output."
         )
         folder_backup_btn.clicked.connect(self._backup_folder_card)
         self._folder_backup_btn = folder_backup_btn
@@ -796,7 +797,7 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         folder_restore_btn.setObjectName("folder_card_restore_button")
         folder_restore_btn.setToolTip(
             "Verify a folder-card backup and restore it to a new, non-existing path. "
-            "Existing cards are never replaced. Linux only."
+            "Existing cards are never replaced. Experimental; Linux or local NTFS only."
         )
         folder_restore_btn.clicked.connect(self._restore_folder_card_backup)
         self._folder_restore_btn = folder_restore_btn
@@ -1828,14 +1829,29 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
 
     @staticmethod
     def _folder_backup_linux_only():
-        if sys.platform == "linux":
+        if sys.platform.startswith("linux") or os.name == "nt":
             return True
         QMessageBox.warning(
             None, "Folder-Card Backup Unavailable",
-            "Whole-folder backup and restore are currently supported only on Linux. "
-            "No source or destination was changed.",
+            "Whole-folder backup and restore are supported only on Linux and experimental "
+            "Windows local NTFS. No source or destination was changed.",
         )
         return False
+
+    @staticmethod
+    def _folder_backup_limitations():
+        if os.name == "nt":
+            return (
+                "Experimental Windows support requires local NTFS. DACLs, alternate data "
+                "streams, file attributes and modification times are verified. Reparse points, "
+                "hard links and unsafe Windows names are rejected. Owner, auditing, creation/"
+                "access times and other host-specific metadata are not preserved."
+            )
+        return (
+            "Linux only. Extended attributes/ACLs and filesystem flags are rejected rather than "
+            "preserved; alternate-stream preservation is not claimed. Ownership, birth/access "
+            "times and other host-specific metadata are not preserved."
+        )
 
     @staticmethod
     def _folder_backup_details(snapshot):
@@ -1923,10 +1939,8 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
                 "The preview snapshot is bound to this source and is rechecked before and "
                 "during copying. Existing destinations are never replaced. Cancellation or "
                 "failure retains any exclusive staging output for manual review; it is not "
-                "automatically cleaned up. Linux only. Ownership, birth/access times and other "
-                "host-specific metadata are not preserved. Extended attributes/ACL metadata and "
-                "filesystem flags are rejected rather than preserved; alternate-stream "
-                "preservation is not claimed. No independent emulator validation is claimed."
+                "automatically cleaned up. "
+                f"{self._folder_backup_limitations()} No independent emulator validation is claimed."
             )
             if not self._workspace_confirmation(
                 "Back Up Folder Card — Experimental",
@@ -1967,10 +1981,8 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
                 f"Verified backup bundle:\n{result.bundle_path}\n"
                 f"Entries: {result.entry_count:,}; file bytes: {result.total_bytes:,}\n"
                 f"Manifest SHA-256: {result.manifest_sha256}\n\n"
-                "The source card was not modified. Retain the complete bundle. Ownership, "
-                "birth/access times and other host-specific metadata are not preserved. Extended "
-                "attributes/ACL metadata and filesystem flags are rejected rather than preserved; "
-                "alternate-stream preservation is not claimed. This experimental format has not "
+                "The source card was not modified. Retain the complete bundle. "
+                f"{self._folder_backup_limitations()} This experimental format has not "
                 "been independently validated in an emulator.",
             )
         except (FolderCardBackupCancelled, FolderCardBackupError, OSError, RuntimeError) as exc:
@@ -2040,11 +2052,8 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
                 f"New card path: {destination}\n\n"
                 "Existing files and cards are never overwritten. The bundle is rechecked against "
                 "this preview before restore. Cancellation or failure retains any exclusive "
-                "staging output for manual review; it is not automatically cleaned up. Linux only. "
-                "Ownership, birth/access times and other host-specific metadata are not preserved. "
-                "Extended attributes/ACL metadata and filesystem flags are rejected rather than "
-                "preserved; alternate-stream preservation is not claimed. No independent emulator "
-                "validation is claimed."
+                "staging output for manual review; it is not automatically cleaned up. "
+                f"{self._folder_backup_limitations()} No independent emulator validation is claimed."
             )
             if not self._workspace_confirmation(
                 "Restore Folder-Card Backup — New Card Only",
