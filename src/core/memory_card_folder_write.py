@@ -132,6 +132,29 @@ def _identity(info: os.stat_result) -> tuple[int, int]:
 
 
 def _hash_file(path: Path, expected: os.stat_result) -> str:
+    try:
+        named_before = path.lstat()
+    except OSError as exc:
+        raise FolderMemoryCardWriteError(
+            f"Could not inspect save while verifying it: {exc}"
+        ) from exc
+    if not stat.S_ISREG(named_before.st_mode) or _is_reparse_point(named_before):
+        raise FolderMemoryCardWriteError("Save changed while it was being verified.")
+    differences = [
+        field for field in ("st_size", "st_mtime_ns")
+        if getattr(named_before, field) != getattr(expected, field)
+    ]
+    if expected.st_ino and _identity(named_before) != _identity(expected):
+        differences.extend(("st_dev", "st_ino"))
+    if differences:
+        raise FolderMemoryCardWriteError(
+            "Save changed while it was being verified "
+            f"(directory entry differs in: {', '.join(differences)})."
+        )
+    if not named_before.st_ino:
+        raise FolderMemoryCardWriteError(
+            "Filesystem does not provide a stable identity for the save file."
+        )
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         descriptor = os.open(path, flags)
@@ -141,9 +164,9 @@ def _hash_file(path: Path, expected: os.stat_result) -> str:
             if (
                 not stat.S_ISREG(opened.st_mode)
                 or _is_reparse_point(opened)
-                or _identity(opened) != _identity(expected)
-                or opened.st_size != expected.st_size
-                or opened.st_mtime_ns != expected.st_mtime_ns
+                or _identity(opened) != _identity(named_before)
+                or opened.st_size != named_before.st_size
+                or opened.st_mtime_ns != named_before.st_mtime_ns
             ):
                 raise FolderMemoryCardWriteError("Save changed while it was being verified.")
             while True:
@@ -154,10 +177,10 @@ def _hash_file(path: Path, expected: os.stat_result) -> str:
             final = os.fstat(stream.fileno())
             named = path.lstat()
             if (
-                _identity(final) != _identity(expected)
-                or final.st_size != expected.st_size
-                or final.st_mtime_ns != expected.st_mtime_ns
-                or _identity(named) != _identity(expected)
+                _identity(final) != _identity(named_before)
+                or final.st_size != named_before.st_size
+                or final.st_mtime_ns != named_before.st_mtime_ns
+                or _identity(named) != _identity(named_before)
             ):
                 raise FolderMemoryCardWriteError("Save changed while it was being verified.")
         return digest.hexdigest()
