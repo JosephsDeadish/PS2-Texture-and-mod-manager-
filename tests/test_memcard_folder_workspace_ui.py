@@ -125,7 +125,7 @@ class FolderWorkspaceUiTests(unittest.TestCase):
                      "_export_psu_btn", "_export_btn"):
             button = getattr(self.panel, name)
             self.assertFalse(button.isEnabled(), name)
-            self.assertIn("read-only folder cards", button.toolTip())
+            self.assertIn("Unsupported for experimental folder cards", button.toolTip())
         with patch.object(self.module, "folder_card_write_support", return_value=(False, "unsupported")):
             self.assertEqual(
                 [label for label, _callback in self.panel._batch_save_menu_actions(2)],

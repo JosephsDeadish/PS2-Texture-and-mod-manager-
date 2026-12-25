@@ -471,8 +471,9 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
                     button._image_tooltip = button.toolTip()
                 button.setEnabled(False)
                 button.setToolTip(
-                    "Unavailable for experimental read-only folder cards. "
-                    "Only browsing, local display labels and complete save-folder export are supported."
+                    "Unsupported for experimental folder cards. Browsing, local display "
+                    "labels and complete save-folder export are available; save deletion "
+                    "and recovery require a verified filesystem backend."
                 )
             elif hasattr(button, "_image_tooltip"):
                 button.setToolTip(button._image_tooltip)
@@ -1147,7 +1148,7 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
 
     def _browse_folder_card(self):
         path = QFileDialog.getExistingDirectory(
-            self, "Open PCSX2 Folder Card (Read-only Experimental)",
+            self, "Open PCSX2 Folder Card (Experimental)",
             self._last_paths_bucket().get("memcard_card_dir", self.config.memcards_path or ""),
         )
         if path:
@@ -1290,8 +1291,9 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             "Selected-save deletion and individual recovery are available only on verified "
             "filesystem backends. Other folder writes, imports, raw-page operations and "
             "whole-card backup/restore are unavailable.\n"
-            "No independent guest filesystem validation. Index ordering is not preserved; "
-            "index-controlled timestamps may be unknown. Compatibility is not emulator-verified.\n"
+            "No independent guest filesystem validation. Unsupported or ambiguous ordering "
+            "metadata falls back to deterministic host-name order; index-controlled timestamps "
+            "may be unknown. Compatibility is not emulator-verified.\n"
             + "\n".join(inspection.diagnostics)
         )
         self._apply_save_filters()
@@ -1407,12 +1409,13 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
     def _export_save_folder(self):
         if self._export_busy or self._write_busy or not self._card_valid:
             return
+        folder_card = getattr(self, "_folder_card", False)
         save = self._selected_save()
         if save is None:
             QMessageBox.information(self, "No Selection", "Select a save folder to export.")
             return
 
-        if self._folder_card:
+        if folder_card:
             self._export_single_folder_card_save()
             return
 
@@ -1422,7 +1425,7 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         self._update_save_actions()
         try:
             identity = (
-                self._save_export_identity(card) if getattr(self, "_folder_card", False) else None
+                self._save_export_identity(card) if folder_card else None
             )
             destination = QFileDialog.getExistingDirectory(
                 self, "Export Complete Save Folder",

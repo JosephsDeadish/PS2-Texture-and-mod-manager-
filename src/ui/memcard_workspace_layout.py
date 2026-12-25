@@ -234,8 +234,7 @@ class MemoryCardWorkspaceLayout(QObject):
         ) if self.panel._card_valid and not self.panel._folder_card else None
         folder = re.search(
             rf"^Declared virtual capacity: {number} bytes\n"
-            rf"Stored save files: {number} bytes\n"
-            r"Only browsing, local labels and complete save-folder exports are supported\.",
+            rf"Stored save files: {number} bytes",
             text, re.MULTILINE,
         ) if self.panel._card_valid and self.panel._folder_card else None
         self.usage_bar.hide()
