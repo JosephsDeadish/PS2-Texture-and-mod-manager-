@@ -446,6 +446,29 @@ class WindowsFolderCardBackupTests(unittest.TestCase):
                 self.assertEqual(backend.identity(stage), stage.identity)
                 self.assertEqual(backend.identity(parent), parent.identity)
 
+    def test_restore_copy_keeps_a_nondelete_stage_pin(self):
+        expected_records, expected_bytes = backup_module._win_walk(self.card)
+        expected_manifest, _ = backup_module._win_manifest(expected_records)
+        backend, parent, _, stage_path, stage_identity, stage = backup_module._win_stage(
+            self.root, "restore-copy", moveable=False
+        )
+        try:
+            backup_module._win_robocopy(
+                self.card, stage_path, total=expected_bytes,
+                destination_identity=(
+                    stage_identity[0], int.from_bytes(stage_identity[1], "big")
+                ),
+            )
+            records, size = backup_module._win_walk(
+                stage_path, parent=parent, pinned_stage=stage
+            )
+            self.assertEqual(size, expected_bytes)
+            self.assertEqual(backup_module._win_manifest(records)[0], expected_manifest)
+            self.assertEqual(backend.identity(stage), stage_identity)
+        finally:
+            stage.close()
+            parent.close()
+
     def test_backup_restore_and_existing_destination_collision(self):
         bundle = self.root / "backup.bundle"
         backup = backup_folder_card(

@@ -1295,12 +1295,12 @@ def _win_robocopy(
     command = [
         os.fspath(robocopy), os.fspath(source), os.fspath(destination),
         "/E", "/COPY:DATS", "/DCOPY:DAT", "/XJ", "/SL", "/R:0", "/W:0",
-        "/NFL", "/NDL", "/NP",
+        "/NFL", "/NDL", "/NJH", "/NJS", "/NP",
     ]
     _notify(progress, 0, total, "Copying native folder-card tree")
     try:
         process = subprocess.Popen(
-            command,
+            command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
     except OSError as exc:
         raise FolderCardBackupError(f"Could not start Windows Robocopy: {exc}") from exc
@@ -1331,7 +1331,7 @@ def _win_robocopy(
     _notify(progress, total, total, "Verified copy staged")
 
 
-def _win_stage(parent, destination_name):
+def _win_stage(parent, destination_name, *, moveable=True):
     backend = _WindowsBackend()
     parent_handle = backend.open_directory(parent)
     stage_handle = None
@@ -1339,7 +1339,7 @@ def _win_stage(parent, destination_name):
         parent_identity = backend.identity(parent_handle)
         name = f".{destination_name}.staging-{secrets.token_hex(12)}"
         stage_handle = backend.create_directory_exclusive(
-            parent_handle, name, moveable=True
+            parent_handle, name, moveable=moveable
         )
         stage_identity = backend.identity(stage_handle)
         return (
@@ -1514,7 +1514,7 @@ def _win_restore_folder_card(backup, destination, *, expected_snapshot, progress
     (
         backend, parent_handle, parent_identity, stage_path,
         stage_identity, stage_handle,
-    ) = _win_stage(parent_path, final_path.name)
+    ) = _win_stage(parent_path, final_path.name, moveable=False)
     published = False
     try:
         if backend.identity(stage_handle) != stage_identity:
@@ -1561,15 +1561,20 @@ def _win_restore_folder_card(backup, destination, *, expected_snapshot, progress
             stage_path = final_path
             published = True
 
+        # Robocopy cannot open a destination with a retained DELETE handle.
+        # Keep the non-delete pin through verification, then let publication
+        # acquire its identity-checked, exclusive rename handle.
+        stage_handle.close()
         _win_publish(
             stage_path, final_path, backend, parent_handle,
             parent_identity, stage_identity, cancel=cancel,
-            on_published=mark_published, source_handle=stage_handle,
+            on_published=mark_published,
         )
         final_records, final_bytes = _win_walk(
-            final_path, cancel=cancel, parent=parent_handle, pinned_stage=stage_handle
+            final_path, cancel=cancel, parent=parent_handle
         )
-        if (_win_manifest(final_records)[0] != expected_manifest
+        if (final_records[0]["identity"] != stage_identity
+                or _win_manifest(final_records)[0] != expected_manifest
                 or final_bytes != total):
             raise FolderCardBackupError(
                 f"Restored card is uncertain; preserve it for review: {final_path}"
