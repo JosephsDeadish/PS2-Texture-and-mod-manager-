@@ -103,10 +103,11 @@ jobs:
           python -m unittest discover -v -p test_00_config_isolation.py
           python -m unittest discover -s tests -q -p test_00_config_isolation.py
 
-      - name: Run focused folder-card backend and real workspace tests
+      - name: Run focused card backend, batch transfer, and real Qt workspace tests
         if: runner.os != 'macOS' && matrix.shard == 0
         shell: bash
         run: |
+          python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_backend
           python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_folder_write
           python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_folder_import
           python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_folder_create
@@ -116,6 +117,8 @@ jobs:
           python -m tests.ci_unittest_shard --timed-module tests.test_memcard_folder_workspace_ui
           python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_copy
           python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_operations
+          python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_batch_copy
+          python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_batch_move
           python -m tests.ci_unittest_shard --timed-module tests.test_memcard_copy_ui
 
       - name: Run full test suite
