@@ -65,6 +65,7 @@ class SingleSaveMoveResult:
     recovery_record: str
     destination_recovery_record: str = ""
     source_recovery_record: str = ""
+    deletion_recovery_record: str = ""
 
 
 def _resolve_delete_card(path):
@@ -174,7 +175,525 @@ def _new_staged_file(card):
     raise MemoryCardError("Could not allocate a unique staged card path.")
 
 
-def delete_single_save(preview: SingleSaveDeletePreview, *, confirm: bool) -> str:
+def _windows_stable_identity(identity):
+    if len(identity) == 5:
+        return identity
+    return identity[:4] + (identity[5],)
+
+
+def _windows_identity_to_json(identity):
+    return [*identity[:4], identity[4].hex()]
+
+
+def _windows_identity_from_json(value):
+    if (
+        not isinstance(value, list) or len(value) != 5
+        or any(type(item) is not int for item in value[:4])
+        or not isinstance(value[4], str)
+    ):
+        raise MemoryCardError("Image deletion recovery identity is malformed.")
+    try:
+        digest = bytes.fromhex(value[4])
+    except ValueError as exc:
+        raise MemoryCardError("Image deletion recovery digest is malformed.") from exc
+    if len(digest) != hashlib.sha256().digest_size:
+        raise MemoryCardError("Image deletion recovery digest has an invalid length.")
+    return (*value[:4], digest)
+
+
+def _windows_card_path_identity(path):
+    path = Path(path)
+    before = path.lstat()
+    if (
+        not stat.S_ISREG(before.st_mode) or stat.S_ISLNK(before.st_mode)
+        or _is_reparse_point(before)
+    ):
+        raise MemoryCardError(f"Refusing a non-regular image transaction path: {path}")
+    identity = card_file_identity(str(path))
+    after = path.lstat()
+    if (
+        _is_reparse_point(after)
+        or (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
+        or (after.st_dev, after.st_ino) != identity[:2]
+    ):
+        raise MemoryCardError(f"Image transaction path changed during inspection: {path}")
+    return identity
+
+
+def _windows_open_image_parent(path):
+    from src.core.folder_card_fs_transaction import _windows
+
+    parent = Path(path).parent
+    handle = _windows.open_path(
+        parent,
+        access=(
+            _windows.FILE_LIST_DIRECTORY | _windows.FILE_ADD_FILE
+            | _windows.FILE_DELETE_CHILD | _windows.FILE_READ_ATTRIBUTES
+        ),
+        share=(
+            _windows.FILE_SHARE_READ | _windows.FILE_SHARE_WRITE
+            | _windows.FILE_SHARE_DELETE
+        ),
+        flags=(
+            _windows.FILE_FLAG_BACKUP_SEMANTICS
+            | _windows.FILE_FLAG_OPEN_REPARSE_POINT
+        ),
+    )
+    try:
+        identity, attributes = _windows.identity(handle)
+        if (
+            not attributes & _windows.FILE_ATTRIBUTE_DIRECTORY
+            or attributes & _windows.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise MemoryCardError("Image-card parent is not a plain directory.")
+        return handle, identity
+    except BaseException:
+        _windows.kernel32.CloseHandle(handle)
+        raise
+
+
+def _windows_assert_parent_identity(path, expected_identity):
+    from src.core.folder_card_fs_transaction import _windows
+
+    handle = _windows.open_path(
+        Path(path).parent,
+        access=_windows.FILE_READ_ATTRIBUTES,
+        share=(
+            _windows.FILE_SHARE_READ | _windows.FILE_SHARE_WRITE
+            | _windows.FILE_SHARE_DELETE
+        ),
+        flags=(
+            _windows.FILE_FLAG_BACKUP_SEMANTICS
+            | _windows.FILE_FLAG_OPEN_REPARSE_POINT
+        ),
+    )
+    try:
+        identity, attributes = _windows.identity(handle)
+        if (
+            identity != expected_identity
+            or not attributes & _windows.FILE_ATTRIBUTE_DIRECTORY
+            or attributes & _windows.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise MemoryCardError("Image-card parent changed during its transaction.")
+    finally:
+        _windows.kernel32.CloseHandle(handle)
+
+
+def _windows_move_image_noreplace(
+    source, parent_handle, destination_name, expected_identity, *, descriptor=None,
+):
+    """Move a verified image by handle, without replacing any directory entry."""
+    import msvcrt
+    from src.core.folder_card_fs_transaction import _windows
+
+    source = Path(source)
+    destination = source.parent / destination_name
+    if source.parent != destination.parent:
+        raise MemoryCardError("Image recovery moves must remain in the same directory.")
+    if os.path.lexists(destination):
+        raise MemoryCardError(f"Refusing to overwrite unexpected image path: {destination}")
+    owned_descriptor = descriptor is None
+    if descriptor is None:
+        descriptor = _open_exclusive_card_access(source)
+    try:
+        actual = card_file_identity(str(source), descriptor=descriptor)
+        info = os.fstat(descriptor)
+        if (
+            _windows_stable_identity(actual) != _windows_stable_identity(expected_identity)
+            or (info.st_dev, info.st_ino) != actual[:2]
+        ):
+            raise MemoryCardError(f"Image changed before no-replace move: {source}")
+        named = source.lstat()
+        if (
+            (named.st_dev, named.st_ino) != actual[:2]
+            or stat.S_ISLNK(named.st_mode)
+            or _is_reparse_point(named)
+        ):
+            raise MemoryCardError(f"Image path was substituted before move: {source}")
+        file_handle = msvcrt.get_osfhandle(descriptor)
+        file_identity, attributes = _windows.identity(file_handle)
+        if attributes & _windows.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise MemoryCardError("Refusing to move a reparse-point image.")
+        _windows.rename_handle_noreplace(
+            file_handle, parent_handle, destination_name,
+        )
+        if (
+            _windows.identity(file_handle)[0] != file_identity
+            or card_file_identity(str(destination), descriptor=descriptor)[:2]
+            != expected_identity[:2]
+            or _windows_stable_identity(
+                card_file_identity(str(destination), descriptor=descriptor)
+            ) != _windows_stable_identity(expected_identity)
+        ):
+            raise MemoryCardError(
+                f"Image identity changed during no-replace move to {destination}."
+            )
+        return descriptor
+    except BaseException:
+        if owned_descriptor:
+            _close_exclusive_card_access(descriptor)
+        raise
+
+
+def _windows_delete_journal(card, stage, state):
+    prefix = f".{card.name}.save-delete-"
+    token = stage.name[len(prefix):-len(".tmp")]
+    if len(token) != 32 or any(char not in "0123456789abcdef" for char in token):
+        raise MemoryCardError("Staged image has an invalid transaction name.")
+    displaced = card.parent / f"{prefix}{token}.original"
+    journal = card.parent / f".ps2mm-save-delete-{token}.json"
+    if os.path.lexists(displaced) or os.path.lexists(journal):
+        raise MemoryCardError("Image deletion recovery path unexpectedly exists.")
+    state.update({
+        "operation": "single-save-image-delete",
+        "version": 1,
+        "status": "prepared",
+        "card_path": str(card),
+        "stage_name": stage.name,
+        "displaced_name": displaced.name,
+    })
+    inode = _write_move_recovery_record(journal, state)
+    return displaced, journal, inode
+
+
+def recover_single_save_delete(journal_path, *, _locked_descriptors=None):
+    """Conservatively restore an interrupted Windows image-card deletion.
+
+    Recovery never replaces a path. Complete deletions are verified and left
+    intact; interrupted states restore the original image when its identity is
+    unambiguous. Unexpected paths and incomplete evidence are preserved.
+    """
+    if os.name != "nt":
+        raise MemoryCardError("Image deletion recovery is available only on Windows.")
+    from src.core.folder_card_fs_transaction import _windows
+
+    journal = Path(journal_path)
+    journal_info = journal.lstat()
+    if (
+        not stat.S_ISREG(journal_info.st_mode) or stat.S_ISLNK(journal_info.st_mode)
+        or _is_reparse_point(journal_info) or journal_info.st_size > 64 * 1024
+    ):
+        raise MemoryCardError("Image deletion recovery journal is not a safe regular file.")
+    try:
+        state = json.loads(journal.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise MemoryCardError(f"Could not read image deletion recovery journal: {exc}") from exc
+    after_read = journal.lstat()
+    if (after_read.st_dev, after_read.st_ino) != (
+        journal_info.st_dev, journal_info.st_ino,
+    ):
+        raise MemoryCardError("Image deletion recovery journal changed while being read.")
+    if (
+        not isinstance(state, dict)
+        or state.get("operation") != "single-save-image-delete"
+        or state.get("version") != 1
+        or not isinstance(state.get("card_path"), str)
+        or not isinstance(state.get("status"), str)
+    ):
+        raise MemoryCardError("Image deletion recovery journal is malformed.")
+    card = Path(state["card_path"])
+    if journal.parent != card.parent or not card.is_absolute():
+        raise MemoryCardError("Image deletion recovery paths do not share a parent.")
+    prefix = f".{card.name}.save-delete-"
+    stage_name = state.get("stage_name")
+    displaced_name = state.get("displaced_name")
+    token = (
+        stage_name[len(prefix):-len(".tmp")]
+        if isinstance(stage_name, str) and stage_name.startswith(prefix)
+        and stage_name.endswith(".tmp") else ""
+    )
+    if (
+        not isinstance(stage_name, str) or not isinstance(displaced_name, str)
+        or len(token) != 32
+        or any(char not in "0123456789abcdef" for char in token)
+        or displaced_name != f"{prefix}{token}.original"
+        or journal.name != f".ps2mm-save-delete-{token}.json"
+        or Path(stage_name).name != stage_name or Path(displaced_name).name != displaced_name
+    ):
+        raise MemoryCardError("Image deletion recovery names are invalid.")
+    stage = card.parent / stage_name
+    displaced = card.parent / displaced_name
+    original_identity = _windows_identity_from_json(state.get("original_identity"))
+    staged_identity = _windows_identity_from_json(state.get("staged_identity"))
+    backup_identity = _windows_identity_from_json(state.get("backup_identity"))
+    backup_value = state.get("backup_path")
+    if not isinstance(backup_value, str):
+        raise MemoryCardError("Image deletion recovery backup path is malformed.")
+    backup = Path(backup_value)
+    if backup.parent != card.parent / "backups":
+        raise MemoryCardError("Image deletion recovery backup path is invalid.")
+    parent_identity_value = state.get("parent_identity")
+    if (
+        not isinstance(parent_identity_value, list) or len(parent_identity_value) != 2
+        or type(parent_identity_value[0]) is not int
+        or not isinstance(parent_identity_value[1], str)
+    ):
+        raise MemoryCardError("Image deletion recovery parent identity is malformed.")
+    try:
+        parent_identity = (parent_identity_value[0], bytes.fromhex(parent_identity_value[1]))
+    except ValueError as exc:
+        raise MemoryCardError("Image deletion recovery parent identity is malformed.") from exc
+    if len(parent_identity[1]) != 16:
+        raise MemoryCardError("Image deletion recovery parent identity has an invalid length.")
+
+    parent_handle, opened_parent_identity = _windows_open_image_parent(card)
+    locked = dict(_locked_descriptors or {})
+    owned = set()
+    try:
+        if opened_parent_identity != parent_identity:
+            raise MemoryCardError("Image-card parent was substituted; recovery was refused.")
+        _windows_assert_parent_identity(card, parent_identity)
+        if _windows_stable_identity(_windows_card_path_identity(backup)) != backup_identity:
+            raise MemoryCardError("Verified original backup changed; recovery was refused.")
+
+        def current_identity(path):
+            if not os.path.lexists(path):
+                return None
+            return _windows_card_path_identity(path)
+
+        card_identity = current_identity(card)
+        stage_identity = current_identity(stage)
+        displaced_identity = current_identity(displaced)
+
+        def matches(actual, expected):
+            return actual is not None and (
+                _windows_stable_identity(actual) == _windows_stable_identity(expected)
+            )
+
+        if card_identity is not None and not (
+            matches(card_identity, original_identity)
+            or matches(card_identity, staged_identity)
+        ):
+            raise MemoryCardError("Unexpected card image found; all recovery data was preserved.")
+        if stage_identity is not None and not matches(stage_identity, staged_identity):
+            raise MemoryCardError("Unexpected staged image found; all recovery data was preserved.")
+        if displaced_identity is not None and not matches(
+            displaced_identity, original_identity,
+        ):
+            raise MemoryCardError(
+                "Unexpected displaced image found; all recovery data was preserved."
+            )
+
+        status = state["status"]
+        if status not in {
+            "prepared", "displace-started", "original-displaced",
+            "publish-started", "replacement-published", "complete", "rolled-back",
+        }:
+            raise MemoryCardError("Image deletion recovery state is unknown.")
+        if status == "complete":
+            if not matches(card_identity, staged_identity) or not matches(
+                displaced_identity, original_identity,
+            ):
+                raise MemoryCardError(
+                    "Completed deletion no longer matches its journal; data was preserved."
+                )
+            descriptor = locked.get(str(card))
+            if descriptor is None:
+                descriptor = _open_exclusive_card_access(card)
+                owned.add(descriptor)
+                locked[str(card)] = descriptor
+            installed_identity = card_file_identity(str(card), descriptor=descriptor)
+            if not matches(installed_identity, staged_identity):
+                raise MemoryCardError(
+                    "Published image changed while acquiring recovery access."
+                )
+            with _card_reader(card, descriptor) as stream:
+                installed = inspect_memory_card(card, stream=stream)
+            if (
+                not installed.filesystem_valid
+                or card_file_identity(str(card), descriptor=descriptor)
+                != installed_identity
+            ):
+                raise MemoryCardError(
+                    "Published card no longer matches the completed deletion journal."
+                )
+            return str(card)
+        if status == "rolled-back":
+            if not matches(card_identity, original_identity) or displaced_identity is not None:
+                raise MemoryCardError("Rolled-back image state changed; recovery was refused.")
+            return str(card)
+
+        if displaced_identity is not None and not matches(displaced_identity, original_identity):
+            raise MemoryCardError("Original image identity is uncertain; recovery was refused.")
+        if matches(card_identity, original_identity):
+            if displaced_identity is not None:
+                raise MemoryCardError(
+                    "Original image has multiple names; recovery was refused."
+                )
+            if stage_identity is not None and not matches(stage_identity, staged_identity):
+                raise MemoryCardError("Staged image is uncertain; recovery was refused.")
+            state["status"] = "rolled-back"
+            _write_move_recovery_record(journal, state, (
+                journal_info.st_dev, journal_info.st_ino,
+            ))
+            return str(card)
+        if displaced_identity is None or not matches(
+            displaced_identity, original_identity,
+        ):
+            raise MemoryCardError(
+                "A verified displaced original is unavailable; backup and journal were preserved."
+            )
+
+        if matches(card_identity, staged_identity):
+            descriptor = locked.get(str(card))
+            if descriptor is None:
+                descriptor = _open_exclusive_card_access(card)
+                owned.add(descriptor)
+                locked[str(card)] = descriptor
+            moved = _windows_move_image_noreplace(
+                card, parent_handle, stage.name, staged_identity, descriptor=descriptor,
+            )
+            locked.pop(str(card), None)
+            locked[str(stage)] = moved
+        elif card_identity is not None:
+            raise MemoryCardError("Card path is occupied by an unexpected image.")
+
+        _windows_assert_parent_identity(card, parent_identity)
+        original_descriptor = locked.get(str(displaced))
+        if original_descriptor is None:
+            original_descriptor = _open_exclusive_card_access(displaced)
+            owned.add(original_descriptor)
+            locked[str(displaced)] = original_descriptor
+        moved = _windows_move_image_noreplace(
+            displaced, parent_handle, card.name, original_identity,
+            descriptor=original_descriptor,
+        )
+        locked.pop(str(displaced), None)
+        locked[str(card)] = moved
+        restored = card_file_identity(str(card), descriptor=moved)
+        if _windows_stable_identity(restored) != _windows_stable_identity(original_identity):
+            raise MemoryCardError("Restored original image failed identity verification.")
+        state["status"] = "rolled-back"
+        _write_move_recovery_record(journal, state, (
+            journal_info.st_dev, journal_info.st_ino,
+        ))
+        return str(card)
+    finally:
+        for descriptor in owned:
+            _close_exclusive_card_access(descriptor)
+        _windows.kernel32.CloseHandle(parent_handle)
+
+
+def _commit_windows_image_delete(
+    card, descriptor, original_identity, stage, staged_identity, backup,
+    backup_identity, inspection, remaining_saves, snapshots, *, recovery_callback=None,
+):
+    from src.core.folder_card_fs_transaction import _windows
+
+    parent_handle, parent_identity = _windows_open_image_parent(card)
+    published_descriptor = None
+    journal = None
+    journal_inode = None
+    try:
+        _windows_assert_parent_identity(card, parent_identity)
+        state = {
+            "original_identity": _windows_identity_to_json(
+                _windows_stable_identity(original_identity),
+            ),
+            "staged_identity": _windows_identity_to_json(
+                _windows_stable_identity(staged_identity),
+            ),
+            "backup_identity": _windows_identity_to_json(
+                _windows_stable_identity(backup_identity),
+            ),
+            "backup_path": str(backup),
+            "parent_identity": [parent_identity[0], parent_identity[1].hex()],
+        }
+        displaced, journal, journal_inode = _windows_delete_journal(card, stage, state)
+        if recovery_callback is not None:
+            recovery_callback(str(journal))
+        if card_file_identity(str(card), descriptor=descriptor) != original_identity:
+            raise MemoryCardError("Original image changed before Windows publication.")
+        if _windows_card_path_identity(backup) != backup_identity:
+            raise MemoryCardError("Verified original backup changed before publication.")
+        if _windows_card_path_identity(stage) != staged_identity:
+            raise MemoryCardError("Staged replacement changed before publication.")
+
+        state["status"] = "displace-started"
+        journal_inode = _write_move_recovery_record(journal, state, journal_inode)
+        _windows_move_image_noreplace(
+            card, parent_handle, displaced.name, original_identity,
+            descriptor=descriptor,
+        )
+        _windows_assert_parent_identity(card, parent_identity)
+        if _windows_card_path_identity(displaced)[:2] != original_identity[:2]:
+            raise MemoryCardError("Displaced original image failed identity verification.")
+        state["status"] = "original-displaced"
+        journal_inode = _write_move_recovery_record(journal, state, journal_inode)
+
+        state["status"] = "publish-started"
+        journal_inode = _write_move_recovery_record(journal, state, journal_inode)
+        published_descriptor = _windows_move_image_noreplace(
+            stage, parent_handle, card.name, staged_identity,
+        )
+        _windows_assert_parent_identity(card, parent_identity)
+        state["status"] = "replacement-published"
+        journal_inode = _write_move_recovery_record(journal, state, journal_inode)
+
+        installed_identity = card_file_identity(
+            str(card), descriptor=published_descriptor,
+        )
+        if _windows_stable_identity(installed_identity) != _windows_stable_identity(
+            staged_identity,
+        ):
+            raise MemoryCardError("Newly published image failed identity verification.")
+        with _card_reader(card, published_descriptor) as stream:
+            installed = inspect_memory_card(card, stream=stream)
+        if (
+            installed.saves != tuple(remaining_saves)
+            or _save_snapshots(card, installed.saves, descriptor=published_descriptor)
+            != snapshots
+            or card_file_identity(str(card), descriptor=published_descriptor)
+            != installed_identity
+        ):
+            raise MemoryCardError("Newly published image failed save verification.")
+        if (
+            _windows_stable_identity(_windows_card_path_identity(displaced))
+            != _windows_stable_identity(original_identity)
+            or _windows_stable_identity(_windows_card_path_identity(backup))
+            != _windows_stable_identity(backup_identity)
+        ):
+            raise MemoryCardError(
+                "Displaced original or verified backup changed after publication."
+            )
+        _sync_directory(card.parent)
+        state["status"] = "complete"
+        journal_inode = _write_move_recovery_record(journal, state, journal_inode)
+        return str(backup)
+    except Exception as exc:
+        if journal is not None:
+            try:
+                displaced_path = locals().get("displaced")
+                recover_single_save_delete(
+                    journal,
+                    _locked_descriptors={
+                        str(card): descriptor,
+                        **({str(card): published_descriptor}
+                           if published_descriptor is not None else {}),
+                        **({str(displaced_path): descriptor}
+                           if displaced_path is not None else {}),
+                    },
+                )
+            except Exception as recovery_error:
+                raise MemoryCardError(
+                    f"Windows image deletion stopped safely ({exc}); automatic recovery "
+                    f"could not be confirmed ({recovery_error}). Recovery record: {journal}. "
+                    f"Verified original backup: {backup}"
+                ) from recovery_error
+            raise MemoryCardError(
+                f"Windows image deletion failed and the original was restored: {exc}. "
+                f"Recovery record: {journal}. Verified original backup: {backup}"
+            ) from exc
+        raise
+    finally:
+        if published_descriptor is not None:
+            _close_exclusive_card_access(published_descriptor)
+        _windows.kernel32.CloseHandle(parent_handle)
+
+
+def delete_single_save(
+    preview: SingleSaveDeletePreview, *, confirm: bool, _recovery_callback=None,
+) -> str:
     """Delete the previewed save and return the verified full-card backup path.
 
     The operation holds the existing cooperative card lock through validation,
@@ -275,6 +794,13 @@ def delete_single_save(preview: SingleSaveDeletePreview, *, confirm: bool) -> st
                 or card_file_identity(str(stage)) != staged_identity):
             raise MemoryCardError("Card, staged image, or backup changed before commit.")
 
+        if os.name == "nt":
+            stage_inode = None
+            return _commit_windows_image_delete(
+                card, descriptor, identity, stage, staged_identity, Path(backup),
+                backup_identity, inspection, others, snapshots,
+                recovery_callback=_recovery_callback,
+            )
         if not _exchange_card_paths(stage, card):
             raise MemoryCardError("Atomic card exchange is unavailable; deletion was not committed.")
         stage_inode = identity[:2]
@@ -561,6 +1087,7 @@ def _move_cross_format_save(copy_preview, *, cancel=None, progress=None):
         "source_backup": "",
         "source_recovery_record": "",
         "deletion_backup": "",
+        "deletion_recovery_record": "",
     }
     journal_path = source.parent / f".ps2mm-save-move-{secrets.token_hex(16)}.json"
     journal_inode = _write_move_recovery_record(journal_path, state)
@@ -729,7 +1256,18 @@ def _move_cross_format_save(copy_preview, *, cancel=None, progress=None):
             deletion_backup = folder_delete_result.raw_save_backup
             source_recovery_record = folder_delete_result.journal_path
         else:
-            deletion_backup = delete_single_save(source_delete_preview, confirm=True)
+            def record_deletion_journal(path):
+                nonlocal journal_inode
+                state["deletion_recovery_record"] = path
+                journal_inode = _write_move_recovery_record(
+                    journal_path, state, journal_inode,
+                )
+
+            deletion_backup = delete_single_save(
+                source_delete_preview,
+                confirm=True,
+                _recovery_callback=record_deletion_journal,
+            )
 
         if source_kind == "folder":
             remaining = inspect_folder_memory_card(source).saves
@@ -747,6 +1285,7 @@ def _move_cross_format_save(copy_preview, *, cancel=None, progress=None):
             "source_backup": source_backup,
             "source_recovery_record": source_recovery_record,
             "deletion_backup": deletion_backup,
+            "deletion_recovery_record": state["deletion_recovery_record"],
         })
         journal_inode = _write_move_recovery_record(
             journal_path, state, journal_inode,
@@ -759,6 +1298,7 @@ def _move_cross_format_save(copy_preview, *, cancel=None, progress=None):
             str(journal_path),
             destination_recovery_record,
             source_recovery_record,
+            state["deletion_recovery_record"],
         )
     except Exception as exc:
         if source_kind == "folder" and not source_recovery_record:
@@ -772,6 +1312,7 @@ def _move_cross_format_save(copy_preview, *, cancel=None, progress=None):
             "source_backup": source_backup,
             "source_recovery_record": source_recovery_record,
             "deletion_backup": deletion_backup,
+            "deletion_recovery_record": state["deletion_recovery_record"],
         })
         try:
             journal_inode = _write_move_recovery_record(
@@ -861,6 +1402,7 @@ def move_single_save(
         "destination_backup": "",
         "source_backup": "",
         "deletion_backup": "",
+        "deletion_recovery_record": "",
     }
     try:
         # A durable record must predate the first operation that can replace the
@@ -973,15 +1515,31 @@ def move_single_save(
                 "Destination save changed before source deletion; source remains."
             )
         _move_progress(progress, 3, 4, "Destination verified; removing source save")
-        deletion_backup = delete_single_save(delete_preview, confirm=True)
+        def record_deletion_journal(path):
+            nonlocal journal_inode
+            state["deletion_recovery_record"] = path
+            journal_inode = _write_move_recovery_record(
+                journal_path, state, journal_inode,
+            )
+
+        deletion_backup = delete_single_save(
+            delete_preview,
+            confirm=True,
+            _recovery_callback=record_deletion_journal,
+        )
         state.update({
             "status": "complete",
             "deletion_backup": deletion_backup,
+            "deletion_recovery_record": state["deletion_recovery_record"],
         })
         journal_inode = _write_move_recovery_record(journal_path, state, journal_inode)
         _move_progress(progress, 4, 4, "Move complete; recovery data retained")
         return SingleSaveMoveResult(
-            destination_backup, source_backup, deletion_backup, str(journal_path),
+            destination_backup,
+            source_backup,
+            deletion_backup,
+            str(journal_path),
+            deletion_recovery_record=state["deletion_recovery_record"],
         )
     except Exception as exc:
         if journal_path is not None:

@@ -21,6 +21,7 @@ from src.core.memory_card_operations import (
     delete_single_save,
     move_single_save,
     prepare_single_save_delete,
+    recover_single_save_delete,
 )
 from src.core.memory_card_copy import prepare_single_save_copy
 from src.core.memory_card_copy import MemoryCardCopyCancelled
@@ -62,6 +63,12 @@ class SingleSaveDeleteTests(unittest.TestCase):
         after = inspect_memory_card(self.card)
         self.assertEqual(after.saves, (kept,))
         self.assertEqual(after.ecc_pages_checked, 16384)
+        if os.name == "nt":
+            journal, = self.root.glob(".ps2mm-save-delete-*.json")
+            displaced, = self.root.glob(".card.ps2.save-delete-*.original")
+            self.assertEqual(__import__("json").loads(journal.read_text())["status"], "complete")
+            self.assertEqual(displaced.read_bytes(), original)
+            self.assertEqual(recover_single_save_delete(journal), str(self.card))
         with self.card.open("rb") as stream:
             mc = ps2mc(stream, ignore_ecc=False)
             output = mc.open(b"/BESLES-KEEP00001/nested/EXTRA", "rb")
@@ -137,6 +144,7 @@ class SingleSaveDeleteTests(unittest.TestCase):
                 delete_single_save(preview, confirm=True)
         self.assertTrue(self.card.read_bytes().endswith(b"external change"))
 
+    @unittest.skipIf(os.name == "nt", "Windows uses its journaled no-replace transaction")
     def test_unsupported_exchange_leaves_original_and_backup(self):
         preview = self.preview()
         original = self.card.read_bytes()
@@ -156,6 +164,7 @@ class SingleSaveDeleteTests(unittest.TestCase):
         self.assertEqual(self.card.read_bytes(), original)
         self.assertEqual(next((self.root / "backups").iterdir()).read_bytes(), original)
 
+    @unittest.skipIf(os.name == "nt", "Linux-only atomic exchange rollback")
     def test_failed_rollback_retains_displaced_original_and_backup(self):
         preview = self.preview()
         original = self.card.read_bytes()
@@ -174,6 +183,130 @@ class SingleSaveDeleteTests(unittest.TestCase):
         staged, = self.root.glob(".card.ps2.save-delete-*.tmp")
         self.assertEqual(staged.read_bytes(), original)
         self.assertEqual(next((self.root / "backups").iterdir()).read_bytes(), original)
+
+    @unittest.skipUnless(os.name == "nt", "Windows handle-relative recovery")
+    def test_windows_recovery_restores_original_after_displacement(self):
+        preview = self.preview()
+        original = self.card.read_bytes()
+        from src.core.memory_card_operations import _write_move_recovery_record
+
+        real_write = _write_move_recovery_record
+
+        def interrupt_after_displacement(path, state, expected_identity=None):
+            result = real_write(path, state, expected_identity)
+            if state.get("status") == "original-displaced":
+                raise SystemExit("simulated process interruption")
+            return result
+
+        with patch(
+            "src.core.memory_card_operations._write_move_recovery_record",
+            side_effect=interrupt_after_displacement,
+        ), self.assertRaises(SystemExit):
+            delete_single_save(preview, confirm=True)
+
+        journal, = self.root.glob(".ps2mm-save-delete-*.json")
+        displaced, = self.root.glob(".card.ps2.save-delete-*.original")
+        self.assertFalse(self.card.exists())
+        self.assertEqual(displaced.read_bytes(), original)
+        self.assertEqual(recover_single_save_delete(journal), str(self.card))
+        self.assertEqual(self.card.read_bytes(), original)
+        self.assertEqual(__import__("json").loads(journal.read_text())["status"], "rolled-back")
+        self.assertTrue(next((self.root / "backups").iterdir()).is_file())
+
+    @unittest.skipUnless(os.name == "nt", "Windows handle-relative recovery")
+    def test_windows_recovery_refuses_card_collision_without_losing_original(self):
+        preview = self.preview()
+        original = self.card.read_bytes()
+        from src.core.memory_card_operations import _write_move_recovery_record
+
+        real_write = _write_move_recovery_record
+
+        def interrupt_after_displacement(path, state, expected_identity=None):
+            result = real_write(path, state, expected_identity)
+            if state.get("status") == "original-displaced":
+                raise SystemExit("simulated process interruption")
+            return result
+
+        with patch(
+            "src.core.memory_card_operations._write_move_recovery_record",
+            side_effect=interrupt_after_displacement,
+        ), self.assertRaises(SystemExit):
+            delete_single_save(preview, confirm=True)
+
+        journal, = self.root.glob(".ps2mm-save-delete-*.json")
+        displaced, = self.root.glob(".card.ps2.save-delete-*.original")
+        unexpected = b"external replacement"
+        self.card.write_bytes(unexpected)
+        with self.assertRaisesRegex(MemoryCardError, "Unexpected card image"):
+            recover_single_save_delete(journal)
+        self.assertEqual(self.card.read_bytes(), unexpected)
+        self.assertEqual(displaced.read_bytes(), original)
+        self.assertTrue(next((self.root / "backups").iterdir()).is_file())
+
+    @unittest.skipUnless(os.name == "nt", "Windows no-replace publication")
+    def test_windows_publication_collision_preserves_all_images(self):
+        preview = self.preview()
+        original = self.card.read_bytes()
+        from src.core.memory_card_operations import _windows_move_image_noreplace
+
+        real_move = _windows_move_image_noreplace
+        calls = 0
+
+        def create_collision(source, parent_handle, name, identity, *, descriptor=None):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.card.write_bytes(b"external card replacement")
+            return real_move(
+                source, parent_handle, name, identity, descriptor=descriptor,
+            )
+
+        with patch(
+            "src.core.memory_card_operations._windows_move_image_noreplace",
+            side_effect=create_collision,
+        ), self.assertRaisesRegex(MemoryCardError, "automatic recovery"):
+            delete_single_save(preview, confirm=True)
+
+        displaced, = self.root.glob(".card.ps2.save-delete-*.original")
+        staged, = self.root.glob(".card.ps2.save-delete-*.tmp")
+        journal, = self.root.glob(".ps2mm-save-delete-*.json")
+        self.assertEqual(self.card.read_bytes(), b"external card replacement")
+        self.assertEqual(displaced.read_bytes(), original)
+        self.assertTrue(staged.is_file())
+        self.assertTrue(next((self.root / "backups").iterdir()).is_file())
+        self.assertIn(
+            __import__("json").loads(journal.read_text())["status"],
+            {"original-displaced", "publish-started"},
+        )
+
+    @unittest.skipUnless(os.name == "nt", "Windows handle-relative recovery")
+    def test_windows_recovery_rolls_back_published_replacement(self):
+        preview = self.preview()
+        original = self.card.read_bytes()
+        from src.core.memory_card_operations import _write_move_recovery_record
+
+        real_write = _write_move_recovery_record
+
+        def interrupt_after_publication(path, state, expected_identity=None):
+            result = real_write(path, state, expected_identity)
+            if state.get("status") == "replacement-published":
+                raise SystemExit("simulated process interruption")
+            return result
+
+        with patch(
+            "src.core.memory_card_operations._write_move_recovery_record",
+            side_effect=interrupt_after_publication,
+        ), self.assertRaises(SystemExit):
+            delete_single_save(preview, confirm=True)
+
+        journal, = self.root.glob(".ps2mm-save-delete-*.json")
+        displaced, = self.root.glob(".card.ps2.save-delete-*.original")
+        self.assertNotEqual(self.card.read_bytes(), original)
+        self.assertEqual(displaced.read_bytes(), original)
+        self.assertEqual(recover_single_save_delete(journal), str(self.card))
+        self.assertEqual(self.card.read_bytes(), original)
+        staged, = self.root.glob(".card.ps2.save-delete-*.tmp")
+        self.assertNotEqual(staged.read_bytes(), original)
 
     def test_no_ecc_card_and_corrupt_ecc_input(self):
         raw = self.card.read_bytes()
