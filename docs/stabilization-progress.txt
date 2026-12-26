@@ -4104,3 +4104,33 @@ memory-card formats and conversions, independent PCSX2 interoperability,
 texture database integration, advanced conflict resolution, LOD grouping,
 remaining Settings and Recovery Center work, UI polish, and final Windows and
 release testing.
+
+Windows locked-card read compatibility follow-up
+-------------------------------------------------
+Root cause in hosted runs 51906117728 and 51904831330 was Windows' reciprocal
+share-mode check: while the transaction retained the write/delete-capable,
+write-excluding destination handle, ordinary path-based readers for backend
+inspection, staging, identity fingerprints, and the verified full-card backup
+could not open that same image. The transaction no longer drops its handle to
+make those reads; it duplicates and reuses the already-validated descriptor.
+Inspection accepts that stream, the staged copy reads through a duplicate, and
+identity/backup verification hashes the same handle while checking that the
+destination path still names its file identity. Backup publication remains
+exclusive and collision-safe. The original protection remains held through
+staging, backup verification, publication, and recovery handling. This
+preserves write exclusion and path/content change detection without adding an
+unprotected interval; move source deletion still depends on verified
+destination content and its existing recovery journal.
+
+Added `test_import_inspects_and_backs_up_with_the_exclusive_destination_handle`
+as an end-to-end regression for the hosted failure. Local verification:
+`tests.test_memory_card_backend.MemoryCardBackendTests.test_import_inspects_and_backs_up_with_the_exclusive_destination_handle`
+plus `tests.test_memory_card_copy`: 12 passed. Batch copy and move regression
+suites: 24 passed. Compilation and `git diff --check` passed. Local real-Qt
+validation could not start because PyQt6 is unavailable in the sandbox.
+Hosted focused Windows backend and real Memory Cards workspace validation,
+and hosted Ubuntu rerun, are pending for this correction; no result should be
+inferred from the earlier failing runs. Windows support remains unvalidated
+until that focused workflow passes. All prior application roadmap items,
+including the Smart PCSX2 setup/discovery requirements and acceptance
+scenario above, remain mandatory and unchanged.
