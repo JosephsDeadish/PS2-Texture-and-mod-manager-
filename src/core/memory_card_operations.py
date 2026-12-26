@@ -597,6 +597,9 @@ def recover_single_save_delete(journal_path, *, _locked_descriptors=None):
             )
             locked.pop(str(card), None)
             locked[str(stage)] = moved
+            stage_identity = card_file_identity(
+                str(stage), descriptor=moved,
+            )
         elif card_identity is not None:
             raise MemoryCardError("Card path is occupied by an unexpected image.")
 

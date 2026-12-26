@@ -158,8 +158,24 @@ class SingleSaveDeleteTests(unittest.TestCase):
     def test_directory_sync_failure_rolls_back(self):
         preview = self.preview()
         original = self.card.read_bytes()
-        with patch("src.core.memory_card_operations._sync_directory",
-                   side_effect=[OSError("sync failed"), None]):
+
+        if os.name == "nt":
+            sync_calls = 0
+
+            def fail_after_publication(_path):
+                nonlocal sync_calls
+                sync_calls += 1
+                if sync_calls == 6:
+                    raise OSError("sync failed")
+
+            sync_side_effect = fail_after_publication
+        else:
+            sync_side_effect = [OSError("sync failed"), None]
+
+        with patch(
+            "src.core.memory_card_operations._sync_directory",
+            side_effect=sync_side_effect,
+        ):
             with self.assertRaisesRegex(MemoryCardError, "original restored"):
                 delete_single_save(preview, confirm=True)
         self.assertEqual(self.card.read_bytes(), original)
