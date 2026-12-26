@@ -57,6 +57,10 @@ QPushButton#nav_btn:checked {
     font-weight: bold;
 }
 
+QPushButton#nav_btn:focus {
+    border: 2px solid #ffffff;
+}
+
 /* ===== Content area ===== */
 #content_area {
     background-color: #1a1a2e;
@@ -243,6 +247,10 @@ QComboBox {
     border-radius: 6px;
     padding: 6px 12px;
     min-width: 120px;
+}
+
+QComboBox:focus {
+    border: 1px solid #e94560;
 }
 
 QComboBox::drop-down {
@@ -524,6 +532,14 @@ QPushButton#nav_btn:checked {
     font-weight: bold;
 }
 
+QPushButton#nav_btn:focus {
+    border: 2px solid #ffffff;
+}
+
+QPushButton#nav_btn:focus:checked {
+    border-color: #010409;
+}
+
 /* ===== Content area ===== */
 #content_area {
     background-color: #0d1117;
@@ -709,6 +725,10 @@ QComboBox {
     border-radius: 6px;
     padding: 6px 12px;
     min-width: 120px;
+}
+
+QComboBox:focus {
+    border: 1px solid #00b8d4;
 }
 
 QComboBox::drop-down {
@@ -990,6 +1010,14 @@ QPushButton#nav_btn:checked {
     font-weight: bold;
 }
 
+QPushButton#nav_btn:focus {
+    border: 2px solid #ffffff;
+}
+
+QPushButton#nav_btn:focus:checked {
+    border-color: #050805;
+}
+
 /* ===== Content area ===== */
 #content_area {
     background-color: #0a0e0a;
@@ -1175,6 +1203,10 @@ QComboBox {
     border-radius: 6px;
     padding: 6px 12px;
     min-width: 120px;
+}
+
+QComboBox:focus {
+    border: 1px solid #4caf50;
 }
 
 QComboBox::drop-down {
@@ -1456,6 +1488,10 @@ QPushButton#nav_btn:checked {
     font-weight: bold;
 }
 
+QPushButton#nav_btn:focus {
+    border: 2px solid #ffffff;
+}
+
 /* ===== Content area ===== */
 #content_area {
     background-color: #120d1a;
@@ -1641,6 +1677,10 @@ QComboBox {
     border-radius: 6px;
     padding: 6px 12px;
     min-width: 120px;
+}
+
+QComboBox:focus {
+    border: 1px solid #9c27b0;
 }
 
 QComboBox::drop-down {
@@ -1919,6 +1959,14 @@ QPushButton#nav_btn:checked {
     background-color: #d63550;
     color: #ffffff;
     font-weight: bold;
+}
+
+QPushButton#nav_btn:focus {
+    border: 2px solid #0f0f2a;
+}
+
+QPushButton#nav_btn:focus:checked {
+    border-color: #ffffff;
 }
 
 /* ===== Content area ===== */
@@ -2224,6 +2272,10 @@ QPushButton#nav_btn:checked {
     font-weight: bold;
 }
 
+QPushButton#nav_btn:focus {
+    border: 2px solid #ffffff;
+}
+
 /* ===== Content area ===== */
 #content_area {
     background-color: #0d1b2a;
@@ -2472,13 +2524,47 @@ QToolTip {
 # ---------------------------------------------------------------------------
 
 #: Map of display name → stylesheet string for all available themes.
+_FOCUS_COLORS = {
+    "Dark": "#ffffff",
+    "Midnight": "#ffffff",
+    "Retro Green": "#afff00",
+    "Purple": "#e0b0ff",
+    "Light": "#202020",
+    "Ocean Blue": "#00c8f8",
+}
+
+_THEME_STYLES = {
+    "Dark": DARK_THEME,
+    "Midnight": MIDNIGHT_THEME,
+    "Retro Green": RETRO_GREEN_THEME,
+    "Purple": PURPLE_THEME,
+    "Light": LIGHT_THEME,
+    "Ocean Blue": OCEAN_BLUE_THEME,
+}
+
 THEMES = {
-    "Dark":         DARK_THEME,
-    "Midnight":     MIDNIGHT_THEME,
-    "Retro Green":  RETRO_GREEN_THEME,
-    "Purple":       PURPLE_THEME,
-    "Light":        LIGHT_THEME,
-    "Ocean Blue":   OCEAN_BLUE_THEME,
+    name: (
+        stylesheet
+        + f"""
+QLabel {{
+    background-color: transparent;
+}}
+
+QPushButton[compactIcon="true"] {{
+    padding: 0px;
+}}
+
+QPushButton:focus {{
+    border: 2px solid {_FOCUS_COLORS[name]};
+}}
+
+QCheckBox:focus {{
+    border: 1px solid {_FOCUS_COLORS[name]};
+    border-radius: 3px;
+}}
+"""
+    )
+    for name, stylesheet in _THEME_STYLES.items()
 }
 
 #: Internal config key → display name mapping (lowercase keys stored in config).

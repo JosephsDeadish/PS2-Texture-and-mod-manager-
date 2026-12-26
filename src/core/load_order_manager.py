@@ -51,11 +51,38 @@ Public API::
 
 from __future__ import annotations
 
+import errno
+import logging
 import json
 import os
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional
+
+logger = logging.getLogger(__name__)
+
+
+def _sync_directory(path: Path) -> None:
+    """Persist directory entries where POSIX directory fsync is supported."""
+    if os.name != "posix":
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        unsupported = {
+            errno.EINVAL,
+            getattr(errno, "ENOTSUP", errno.EINVAL),
+            getattr(errno, "EOPNOTSUPP", errno.EINVAL),
+            getattr(errno, "ENOSYS", errno.EINVAL),
+        }
+        if exc.errno not in unsupported:
+            raise
+        logger.warning("Directory sync is not supported for %s: %s", path, exc)
 
 
 class LoadOrderManager:
@@ -74,6 +101,7 @@ class LoadOrderManager:
         self._path = Path(order_file)
         #: serial → ordered list of pack_ids (first = lowest priority)
         self._orders: Dict[str, List[str]] = {}
+        self._load_failed = False
         self._load()
 
     # ------------------------------------------------------------------
@@ -85,34 +113,110 @@ class LoadOrderManager:
             return
         try:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                logger.warning(
+                    "Failed to load load-order file %s: expected JSON object, got %s",
+                    self._path,
+                    type(raw).__name__,
+                )
+                self._load_failed = True
+                return
             orders = raw.get("orders", {})
-            if isinstance(orders, dict):
-                for serial, lst in orders.items():
-                    if isinstance(lst, list):
-                        self._orders[serial] = [str(x) for x in lst]
-        except (json.JSONDecodeError, TypeError):
-            pass
+            if not isinstance(orders, dict):
+                logger.warning(
+                    "Failed to load load-order file %s: expected 'orders' object, got %s",
+                    self._path,
+                    type(orders).__name__,
+                )
+                self._load_failed = True
+                return
+            for serial, lst in orders.items():
+                if isinstance(lst, list):
+                    self._orders[serial] = [str(x) for x in lst]
+                else:
+                    logger.warning(
+                        "Invalid load order for %s in %s: expected a list",
+                        serial,
+                        self._path,
+                    )
+                    self._load_failed = True
+        except (OSError, UnicodeError, json.JSONDecodeError, TypeError) as exc:
+            logger.warning("Failed to load load-order file %s: %s", self._path, exc)
+            self._load_failed = True
+
+    def _backup_unreadable_file(self) -> None:
+        if not self._load_failed or not self._path.exists():
+            return
+        suffix = 0
+        while True:
+            extra = "" if suffix == 0 else f".{suffix}"
+            backup = self._path.with_name(f"{self._path.name}.corrupt{extra}")
+            created = False
+            try:
+                with self._path.open("rb") as source:
+                    with backup.open("xb") as destination:
+                        created = True
+                        shutil.copyfileobj(source, destination)
+                        destination.flush()
+                        os.fsync(destination.fileno())
+                logger.warning(
+                    "Preserved unreadable load-order file as %s before replacing it",
+                    backup,
+                )
+                return
+            except FileExistsError:
+                suffix += 1
+            except OSError:
+                if created:
+                    try:
+                        backup.unlink(missing_ok=True)
+                    except OSError as cleanup_exc:
+                        logger.warning(
+                            "Could not remove incomplete load-order recovery file %s: %s",
+                            backup,
+                            cleanup_exc,
+                        )
+                raise
 
     def save(self) -> None:
-        """Persist the current load orders to disk atomically."""
+        """Persist the current load orders atomically and sync them to disk."""
         payload = json.dumps(
             {"version": self._VERSION, "orders": self._orders},
             indent=2,
         )
         self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._backup_unreadable_file()
         fd, tmp = tempfile.mkstemp(
             dir=str(self._path.parent),
             prefix=".loadorder_tmp_",
         )
+        replaced = False
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp, str(self._path))
-        except Exception:
+            replaced = True
+            self._load_failed = False
+            _sync_directory(self._path.parent)
+        except Exception as exc:
+            if replaced:
+                message = (
+                    f"Load-order file {self._path} was updated, but its directory "
+                    f"entry could not be confirmed durable: {exc}"
+                )
+                logger.error(message)
+                raise OSError(message) from exc
+            logger.warning("Failed to save load-order file %s: %s", self._path, exc)
             try:
                 os.unlink(tmp)
-            except OSError:
-                pass
+            except OSError as cleanup_exc:
+                logger.warning(
+                    "Could not remove temporary load-order file %s after save failure: %s",
+                    tmp,
+                    cleanup_exc,
+                )
             raise
 
     # ------------------------------------------------------------------
@@ -130,15 +234,29 @@ class LoadOrderManager:
     def set_order(self, serial: str, order: List[str]) -> None:
         """Replace the load order for *serial* with *order*.
 
-        Duplicate pack IDs in *order* are silently deduplicated while
-        preserving the first occurrence.
+        Duplicate pack IDs in *order* are deduplicated while preserving the
+        first occurrence. A warning is logged when duplicates are dropped so
+        the caller can surface the correction if needed.
         """
         seen: set = set()
         deduped: List[str] = []
+        dropped: List[str] = []
         for item in order:
             if item not in seen:
                 seen.add(item)
                 deduped.append(item)
+            else:
+                dropped.append(item)
+        if dropped:
+            preview = ", ".join(repr(item) for item in dropped[:5])
+            if len(dropped) > 5:
+                preview += ", ..."
+            logger.warning(
+                "Ignored %d duplicate pack id(s) while setting load order for %s: %s",
+                len(dropped),
+                serial,
+                preview,
+            )
         self._orders[serial] = deduped
 
     def add_pack(self, serial: str, pack_id: str) -> None:

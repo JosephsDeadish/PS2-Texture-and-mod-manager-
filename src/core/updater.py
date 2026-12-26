@@ -11,25 +11,35 @@ home on its own.
 
 from __future__ import annotations
 
+import logging
+import re
 import threading
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 from src.core.mod_manager import ModDatabase
 from src.models.mod import ModInfo
 
+logger = logging.getLogger(__name__)
 
-def _check_single_mod(mod: ModInfo) -> Tuple[str, bool]:
-    """
-    Return ``(mod_id, has_update)`` for a single mod.
 
-    Currently uses a simple heuristic:
-    - If the mod has no source_url, no update can be checked → False.
-    - If the source is a GitHub Releases URL we try to fetch the latest
-      release tag and compare against mod.version.
-    - For all other sources we fall back to False (cannot determine).
+def _numeric_version(version: str) -> Optional[Tuple[int, ...]]:
+    if not isinstance(version, str):
+        return None
+    version = version.strip()
+    if not re.fullmatch(r"[vV]?[0-9]+(?:\.[0-9]+)*", version):
+        return None
+    parts = tuple(int(part) for part in version.lstrip("vV").split("."))
+    return parts
+
+
+def _check_single_mod(mod: ModInfo) -> Tuple[str, Optional[bool]]:
     """
-    if not mod.source_url:
-        return mod.id, False
+    Return ``(mod_id, has_update)``; None means the status is unknown.
+
+    Only numeric dotted versions from GitHub's latest release are compared.
+    """
+    if not isinstance(mod.source_url, str) or not mod.source_url.strip():
+        return mod.id, None
 
     url = mod.source_url.strip()
 
@@ -41,9 +51,10 @@ def _check_single_mod(mod: ModInfo) -> Tuple[str, bool]:
         is_github = (
             parsed.scheme in ("https", "http")
             and parsed.hostname is not None
-            and (parsed.hostname == "github.com" or parsed.hostname.endswith(".github.com"))
+            and parsed.hostname.lower() in ("github.com", "www.github.com")
         )
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to inspect source URL for %s: %s", mod.id, exc)
         is_github = False
 
     if is_github:
@@ -54,23 +65,36 @@ def _check_single_mod(mod: ModInfo) -> Tuple[str, bool]:
             # e.g. https://github.com/OWNER/REPO/… → API call
             parts = parsed.path.strip("/").split("/")
             if len(parts) >= 2:
-                owner = parts[0]
-                repo = parts[1]
+                owner = parts[0].strip()
+                repo = parts[1].strip()
+                if repo.endswith(".git"):
+                    repo = repo[:-4]
+                if not re.fullmatch(r"[A-Za-z0-9_.-]+", owner) or not re.fullmatch(r"[A-Za-z0-9_.-]+", repo):
+                    return mod.id, None
                 api_url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
                 req = urllib.request.Request(
                     api_url,
                     headers={"User-Agent": "PS2ModManager/1.0", "Accept": "application/json"},
                 )
                 with urllib.request.urlopen(req, timeout=8) as resp:
-                    data = json.loads(resp.read())
-                latest_tag = data.get("tag_name", "").lstrip("v")
-                current = mod.version.lstrip("v")
-                if latest_tag and current and latest_tag != current:
-                    return mod.id, True
-        except Exception:
-            pass
+                    payload = resp.read()
+                if isinstance(payload, bytes):
+                    data = json.loads(payload.decode("utf-8"))
+                elif isinstance(payload, str):
+                    data = json.loads(payload)
+                else:
+                    data = None
+                if not isinstance(data, dict):
+                    return mod.id, None
+                latest = _numeric_version(data.get("tag_name"))
+                current = _numeric_version(mod.version)
+                if latest is not None and current is not None:
+                    width = max(len(latest), len(current))
+                    return mod.id, latest + (0,) * (width - len(latest)) > current + (0,) * (width - len(current))
+        except Exception as exc:
+            logger.warning("Failed to check GitHub releases for %s: %s", mod.id, exc)
 
-    return mod.id, False
+    return mod.id, None
 
 
 class UpdateChecker:
@@ -94,7 +118,7 @@ class UpdateChecker:
 
     def start(
         self,
-        on_result: Optional[Callable[[str, bool], None]] = None,
+        on_result: Optional[Callable[[str, Optional[bool]], None]] = None,
         on_complete: Optional[Callable[[int], None]] = None,
     ):
         """
@@ -106,24 +130,48 @@ class UpdateChecker:
         self._stop_event.clear()
 
         def _run():
-            mods = self.db.all()
+            try:
+                mods = self.db.all()
+            except Exception as exc:
+                logger.warning("Failed to enumerate mods for update check: %s", exc)
+                if on_complete:
+                    try:
+                        on_complete(0)
+                    except Exception as callback_exc:
+                        logger.warning("Update-check completion callback failed: %s", callback_exc)
+                return
+
             updates = 0
             for mod in mods:
                 if self._stop_event.is_set():
                     break
-                mod_id, has_update = _check_single_mod(mod)
-                if has_update:
-                    # Persist the flag
-                    mod.has_update = True
+                checked_source, checked_version = mod.source_url, mod.version
+                try:
+                    mod_id, has_update = _check_single_mod(mod)
+                except Exception as exc:
+                    logger.warning("Unexpected update-check failure for %s: %s", mod.id, exc)
+                    mod_id, has_update = mod.id, None
+                if has_update is not None:
                     try:
-                        self.db.update(mod)
-                    except Exception:
-                        pass
+                        if not self.db.apply_update_status(
+                            mod_id, checked_source, checked_version, has_update
+                        ):
+                            has_update = None
+                    except Exception as exc:
+                        has_update = None
+                        logger.warning("Failed to persist update flag for %s: %s", mod.id, exc)
+                if has_update is True:
                     updates += 1
                 if on_result:
-                    on_result(mod_id, has_update)
+                    try:
+                        on_result(mod_id, has_update)
+                    except Exception as exc:
+                        logger.warning("Update-check result callback failed for %s: %s", mod_id, exc)
             if on_complete:
-                on_complete(updates)
+                try:
+                    on_complete(updates)
+                except Exception as exc:
+                    logger.warning("Update-check completion callback failed: %s", exc)
 
         self._thread = threading.Thread(target=_run, daemon=True)
         self._thread.start()

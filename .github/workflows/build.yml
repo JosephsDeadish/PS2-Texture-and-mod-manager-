@@ -3,6 +3,7 @@ name: Build — Windows EXE
 # Triggers:
 #  - Push of a version tag (v1.0.0, v2.1.3 …)
 #  - Push to main branch (produces a dev build artifact)
+#  - Pull request targeting main (produces a test build artifact)
 #  - Manual trigger from Actions tab
 on:
   push:
@@ -10,15 +11,23 @@ on:
       - 'v*'
     branches:
       - main
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
-  contents: write   # Required for creating GitHub Releases
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-windows:
     name: Build Windows EXE
     runs-on: windows-latest
+    timeout-minutes: 30
 
     steps:
       # ────────────────────────────────────────────────────────────────
@@ -67,21 +76,227 @@ jobs:
                            -DestinationPath dist\PS2ModManager-Windows.zip
 
       # ────────────────────────────────────────────────────────────────
-      # 7. Upload build artifact (always available in Actions tab)
+      # 7. Smoke-test the extracted distribution with disposable application data
+      # ────────────────────────────────────────────────────────────────
+      - name: Smoke test packaged GUI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP ("ps2-smoke-" + [guid]::NewGuid().ToString('N'))
+          $appDir = Join-Path $root 'app'
+          $homeDir = Join-Path $root 'home'
+          $process = $null
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class SmokeWindowDiagnostics {
+              private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr param);
+              [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr param);
+              [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+              [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+              [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr hwnd);
+              [DllImport("user32.dll")] private static extern bool IsHungAppWindow(IntPtr hwnd);
+              [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+              [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int maxCount);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, StringBuilder text, int maxCount);
+              private static string Title(IntPtr hwnd) {
+                  var title = new StringBuilder(1024);
+                  GetWindowText(hwnd, title, title.Capacity);
+                  return title.ToString();
+              }
+              public static IntPtr FindMainWindow(uint processId) {
+                  IntPtr found = IntPtr.Zero;
+                  EnumWindows((hwnd, param) => {
+                      uint pid;
+                      GetWindowThreadProcessId(hwnd, out pid);
+                      if (pid == processId && IsWindowVisible(hwnd) &&
+                          IsWindowEnabled(hwnd) && !IsHungAppWindow(hwnd) &&
+                          Title(hwnd) == "PS2 Mod Manager") {
+                          found = hwnd;
+                          return false;
+                      }
+                      return true;
+                  }, IntPtr.Zero);
+                  return found;
+              }
+              public static bool CloseMainWindow(uint processId, IntPtr hwnd) {
+                  uint pid;
+                  GetWindowThreadProcessId(hwnd, out pid);
+                  if (hwnd == IntPtr.Zero || pid != processId ||
+                      !IsWindowVisible(hwnd) || !IsWindowEnabled(hwnd) ||
+                      IsHungAppWindow(hwnd) || Title(hwnd) != "PS2 Mod Manager") {
+                      return false;
+                  }
+                  return PostMessage(hwnd, 0x0010, IntPtr.Zero, IntPtr.Zero);
+              }
+              public static void Dump(uint processId) {
+                  EnumWindows((hwnd, param) => {
+                      uint pid;
+                      uint tid = GetWindowThreadProcessId(hwnd, out pid);
+                      if (pid != processId) return true;
+                      var title = new StringBuilder(1024);
+                      var name = new StringBuilder(256);
+                      GetWindowText(hwnd, title, title.Capacity);
+                      GetClassName(hwnd, name, name.Capacity);
+                      Console.WriteLine("Window: HWND={0} ThreadID={1} OwnerHWND={2} Visible={3} Enabled={4} Hung={5} Class='{6}' Title='{7}'",
+                          hwnd, tid, GetWindow(hwnd, 4), IsWindowVisible(hwnd), IsWindowEnabled(hwnd),
+                          IsHungAppWindow(hwnd), name, title);
+                      return true;
+                  }, IntPtr.Zero);
+              }
+          }
+          '@
+          function Show-SmokeTimeoutDiagnostics($process, $targetHandle) {
+            try {
+              $process.Refresh()
+              Write-Host "Smoke timeout process: PID=$($process.Id) HasExited=$($process.HasExited) TargetHWND=$targetHandle MainHWND=$($process.MainWindowHandle) Title='$($process.MainWindowTitle)'"
+              if ($process.HasExited) { return }
+              try {
+                Write-Host "Process responding: $($process.Responding)"
+                foreach ($thread in $process.Threads) {
+                  try {
+                    $wait = if ($thread.ThreadState -eq 'Wait') { $thread.WaitReason } else { 'n/a' }
+                    Write-Host "Thread: ID=$($thread.Id) State=$($thread.ThreadState) WaitReason=$wait"
+                  } catch {
+                    Write-Host "Thread diagnostics unavailable: $($_.Exception.Message)"
+                  }
+                }
+              } catch {
+                Write-Host "Process responsiveness or thread diagnostics unavailable: $($_.Exception.Message)"
+              }
+              Write-Host 'Top-level windows belonging to the smoke process:'
+              [SmokeWindowDiagnostics]::Dump([uint32]$process.Id)
+            } catch {
+              Write-Host "Smoke timeout diagnostics unavailable: $($_.Exception.Message)"
+            }
+          }
+          try {
+            New-Item -ItemType Directory -Path $appDir, $homeDir,
+              (Join-Path $homeDir 'AppData\Roaming'),
+              (Join-Path $homeDir 'AppData\Local'),
+              (Join-Path $root 'temp') -Force | Out-Null
+            Expand-Archive -LiteralPath 'dist\PS2ModManager-Windows.zip' -DestinationPath $appDir
+            # Avoid the interactive setup wizard, PCSX2 discovery, and update checks.
+            '{"first_run":false,"check_updates_on_start":false}' |
+              Set-Content -LiteralPath (Join-Path $appDir 'config.json') -Encoding utf8
+            $env:USERPROFILE = $homeDir
+            $env:HOME = $homeDir
+            $env:HOMEDRIVE = [IO.Path]::GetPathRoot($homeDir).TrimEnd('\')
+            $env:HOMEPATH = $homeDir.Substring($env:HOMEDRIVE.Length)
+            $env:HOMESHARE = ''
+            $env:APPDATA = Join-Path $homeDir 'AppData\Roaming'
+            $env:LOCALAPPDATA = Join-Path $homeDir 'AppData\Local'
+            $env:PUBLIC = Join-Path $homeDir 'Public'
+            $env:PROGRAMDATA = Join-Path $homeDir 'ProgramData'
+            $env:ALLUSERSPROFILE = $env:PROGRAMDATA
+            $env:OneDrive = Join-Path $homeDir 'OneDrive'
+            $env:OneDriveConsumer = $env:OneDrive
+            $env:OneDriveCommercial = $env:OneDrive
+            $env:XDG_CONFIG_HOME = Join-Path $homeDir '.config'
+            $env:XDG_DATA_HOME = Join-Path $homeDir '.local\share'
+            $env:XDG_CACHE_HOME = Join-Path $homeDir '.cache'
+            $env:TEMP = Join-Path $root 'temp'
+            $env:TMP = $env:TEMP
+            $env:QT_QPA_PLATFORM = 'windows'
+
+            $exe = Join-Path $appDir 'PS2ModManager.exe'
+            $process = Start-Process -FilePath $exe -WorkingDirectory $appDir -PassThru
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $visibleSince = $null
+            $candidateHandle = [IntPtr]::Zero
+            while ($clock.Elapsed.TotalSeconds -lt 120) {
+              if ($process.WaitForExit(250)) {
+                throw "Packaged EXE exited before the smoke test completed (exit code $($process.ExitCode))."
+              }
+              $mainHandle = [SmokeWindowDiagnostics]::FindMainWindow([uint32]$process.Id)
+              if ($mainHandle -ne [IntPtr]::Zero) {
+                if ($mainHandle -ne $candidateHandle) {
+                  $candidateHandle = $mainHandle
+                  $visibleSince = $clock.Elapsed
+                } elseif ($null -eq $visibleSince) {
+                  $visibleSince = $clock.Elapsed
+                }
+                if (($clock.Elapsed - $visibleSince).TotalSeconds -ge 5) { break }
+              } else {
+                $candidateHandle = [IntPtr]::Zero
+                $visibleSince = $null
+              }
+            }
+            if ($null -eq $visibleSince -or
+                ($clock.Elapsed - $visibleSince).TotalSeconds -lt 5) {
+              Show-SmokeTimeoutDiagnostics $process ([IntPtr]::Zero)
+              throw 'Timed out waiting for the packaged main window to remain visible.'
+            }
+            $targetHandle = $candidateHandle
+            if ($targetHandle -eq [IntPtr]::Zero -or
+                -not [SmokeWindowDiagnostics]::CloseMainWindow([uint32]$process.Id, $targetHandle)) {
+              throw 'Could not post WM_CLOSE to the verified packaged main window.'
+            }
+            Write-Host "Posted WM_CLOSE to verified packaged main window HWND=$targetHandle."
+            if (-not $process.WaitForExit(15000)) {
+              Show-SmokeTimeoutDiagnostics $process $targetHandle
+              throw 'Timed out waiting for the packaged EXE to exit.'
+            }
+            if ($process.ExitCode -ne 0) {
+              throw "Packaged EXE exited with code $($process.ExitCode)."
+            }
+            Write-Host 'Packaged main window started and closed successfully.'
+          } finally {
+            if ($null -ne $process) {
+              $process.Refresh()
+              if (-not $process.HasExited) {
+                $process.Kill($true)
+                $process.WaitForExit()
+              }
+              $process.Dispose()
+            }
+            if (Test-Path -LiteralPath $root) {
+              Remove-Item -LiteralPath $root -Recurse -Force
+            }
+          }
+
+      # ────────────────────────────────────────────────────────────────
+      # 8. Generate a checksum for the exact ZIP being uploaded
+      # ────────────────────────────────────────────────────────────────
+      - name: Generate SHA256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -LiteralPath 'dist\PS2ModManager-Windows.zip' -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  PS2ModManager-Windows.zip" |
+            Set-Content -LiteralPath 'dist\PS2ModManager-Windows.zip.sha256' -Encoding ascii
+
+      # ────────────────────────────────────────────────────────────────
+      # 9. Upload build artifact (always available in Actions tab)
       # ────────────────────────────────────────────────────────────────
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: PS2ModManager-Windows
-          path: dist/PS2ModManager-Windows.zip
+          path: |
+            dist/PS2ModManager-Windows.zip
+            dist/PS2ModManager-Windows.zip.sha256
+          if-no-files-found: error
           retention-days: 30
 
-      # ────────────────────────────────────────────────────────────────
-      # 8. Create a GitHub Release (only on version tags)
-      # ────────────────────────────────────────────────────────────────
+  release:
+    name: Publish version release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: build-windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: PS2ModManager-Windows
+          path: dist
+
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: PS2 Mod Manager ${{ github.ref_name }}
           body: |
@@ -100,7 +315,9 @@ jobs:
             - Setup wizard auto-detects your PCSX2 installation
 
             ---
-            ❤ [Support the developer on Patreon](https://www.patreon.com/c/DeadOnTheInside)
-          files: dist/PS2ModManager-Windows.zip
+            ❤ [Support the developer on Patreon](https://www.patreon.com/DeadOnTheInside)
+          files: |
+            dist/PS2ModManager-Windows.zip
+            dist/PS2ModManager-Windows.zip.sha256
           draft: false
           prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}

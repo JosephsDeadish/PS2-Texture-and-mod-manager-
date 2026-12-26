@@ -16,8 +16,7 @@ Where:
     SIZE    : word | short | byte | extended | double
     VALUE   : hex value
 
-The PNACH filename is the game CRC (8 hex digits) followed by ``.pnach``,
-e.g.  ``F0A235B4.pnach``.
+PNACH filenames may use an 8-digit CRC or an explicit ``SERIAL_CRC`` form.
 
 This module provides:
 - :func:`parse_pnach` — read a PNACH file into structured data
@@ -29,10 +28,13 @@ This module provides:
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -69,8 +71,36 @@ class PnachFile:
     comment: str = ""
     header_comments: List[str] = field(default_factory=list)  # // lines before patches
     patches: List[PatchLine] = field(default_factory=list)
+    raw_lines: List[str] = field(default_factory=list, repr=False)
+    patch_origins: List[Tuple[PatchLine, int]] = field(default_factory=list, repr=False)
+    unsupported_lines: List[Tuple[int, str]] = field(default_factory=list)
+    trailing_newline: bool = field(default=True, repr=False)
 
     def to_text(self) -> str:
+        if self.raw_lines:
+            lines: List[Optional[str]] = list(self.raw_lines)
+            origins = {
+                id(patch): (patch, line_number)
+                for patch, line_number in self.patch_origins
+            }
+            current_ids = {id(patch) for patch in self.patches}
+            for patch, line_number in self.patch_origins:
+                if 1 <= line_number <= len(lines) and id(patch) not in current_ids:
+                    lines[line_number - 1] = None
+            for patch in self.patches:
+                origin = origins.get(id(patch))
+                line_number = origin[1] if origin else 0
+                if 1 <= line_number <= len(lines):
+                    original = lines[line_number - 1]
+                    indentation = (
+                        original[:len(original) - len(original.lstrip())]
+                        if original is not None else ""
+                    )
+                    lines[line_number - 1] = indentation + patch.to_line()
+                else:
+                    lines.append(patch.to_line())
+            text = "\n".join(line for line in lines if line is not None)
+            return text + ("\n" if self.trailing_newline else "")
         lines: List[str] = []
         for c in self.header_comments:
             lines.append(c)
@@ -103,21 +133,38 @@ _PATCH_RE = re.compile(
 
 def extract_game_crc(pnach_path: str) -> str:
     """
-    Derive the game CRC from a PNACH filename.
+    Derive the game CRC from a PNACH     filename, or empty string if the filename does not match a supported form.
     Returns the 8-character CRC in upper-case, or empty string if the
     filename does not match the expected pattern.
     """
     name = Path(pnach_path).stem
     if re.fullmatch(r"[0-9A-Fa-f]{8}", name):
         return name.upper()
+    # Current PCSX2 patch collections use SERIAL_CRC.pnach; recognize the
+    # trailing CRC without collapsing distinct executable revisions.
+    match = re.fullmatch(
+        r"(?:[A-Za-z]{2,4}-\d{3,5}[_-])?([0-9A-Fa-f]{8})",
+        name,
+    )
+    if match:
+        return match.group(1).upper()
     return ""
+
+
+def extract_game_serial(pnach_path: str) -> str:
+    """Return a serial explicitly embedded in a PCSX2 SERIAL_CRC filename."""
+    match = re.fullmatch(
+        r"([A-Za-z]{2,4}-\d{3,5})[_-][0-9A-Fa-f]{8}",
+        Path(pnach_path).stem,
+    )
+    return match.group(1).upper() if match else ""
 
 
 # ---------------------------------------------------------------------------
 # Parse
 # ---------------------------------------------------------------------------
 
-def parse_pnach(path: str) -> PnachFile:
+def parse_pnach(path: str, *, strict: bool = False) -> PnachFile:
     """
     Parse a PNACH file.  Returns a :class:`PnachFile`.
     Raises :class:`ValueError` if the file cannot be read.
@@ -127,14 +174,35 @@ def parse_pnach(path: str) -> PnachFile:
         raise ValueError(f"PNACH file not found: {path}")
 
     game_crc = extract_game_crc(str(p))
-    result = PnachFile(game_crc=game_crc)
-
     try:
-        text = p.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
+        raw_text = p.read_text(encoding="utf-8", errors="strict" if strict else "replace")
+    except (OSError, UnicodeError) as exc:
         raise ValueError(f"Cannot read PNACH file: {exc}") from exc
+    return parse_pnach_text(raw_text, game_crc=game_crc, source=str(path), strict=strict)
 
-    for raw_line in text.splitlines():
+
+def parse_pnach_text(
+    raw_text: str, *, game_crc: str = "", source: str = "<memory>", strict: bool = False,
+) -> PnachFile:
+    """Parse PNACH text without creating a temporary file.
+
+    The parser keeps original lines and line origins so callers can edit known
+    patch statements while preserving comments, unknown directives, spacing,
+    section labels, and unrelated content.
+    """
+    if not isinstance(raw_text, str):
+        raise ValueError("PNACH content must be text")
+    if game_crc and not re.fullmatch(r"[0-9A-Fa-f]{8}", str(game_crc)):
+        raise ValueError("Game CRC must contain exactly eight hexadecimal digits")
+    game_crc = str(game_crc).upper()
+    raw_lines = raw_text.splitlines()
+    result = PnachFile(
+        game_crc=game_crc,
+        raw_lines=raw_lines,
+        trailing_newline=raw_text.endswith(("\n", "\r")),
+    )
+
+    for line_number, raw_line in enumerate(raw_lines, 1):
         line = raw_line.strip()
         if not line:
             continue
@@ -150,14 +218,20 @@ def parse_pnach(path: str) -> PnachFile:
             continue
         m = _PATCH_RE.match(line)
         if m:
-            result.patches.append(PatchLine(
+            patch = PatchLine(
                 enabled=int(m.group(1)),
                 processor=m.group(2).upper(),
                 address=m.group(3).upper().zfill(8),
                 size=m.group(4).lower(),
                 value=m.group(5).upper(),
                 comment=m.group(6) or "",
-            ))
+            )
+            result.patches.append(patch)
+            result.patch_origins.append((patch, line_number))
+        elif strict:
+            raise ValueError(f"Unsupported PNACH line {line_number} in {source}")
+        else:
+            result.unsupported_lines.append((line_number, raw_line))
 
     return result
 
@@ -186,6 +260,8 @@ def merge_pnach_files(
     dest_dir: str,
     game_crc: str = "",
     game_title: str = "",
+    *,
+    strict: bool = False,
 ) -> str:
     """
     Combine patch lines from multiple PNACH files into a single output file.
@@ -207,9 +283,11 @@ def merge_pnach_files(
     parsed: List[PnachFile] = []
     for path in pnach_paths:
         try:
-            parsed.append(parse_pnach(path))
-        except ValueError:
-            pass  # Skip unreadable files
+            parsed.append(parse_pnach(path, strict=strict))
+        except ValueError as exc:
+            if strict:
+                raise
+            logger.warning("Skipping unreadable PNACH file during merge: %s (%s)", path, exc)
 
     if not parsed:
         raise ValueError("No valid PNACH files could be parsed")
@@ -275,6 +353,132 @@ class PnachConflict:
     value_b: str
 
 
+@dataclass(frozen=True)
+class PnachComparisonFinding:
+    """A structural comparison, not a prediction of runtime behavior.
+
+    ``certainty`` describes the evidence, not whether a game will malfunction.
+    Line numbers are 1-based, or 0 when an origin is unavailable.  ``address``
+    is the first overlapping byte for write findings.
+    """
+    kind: str
+    certainty: str
+    message: str
+    line_a: int = 0
+    line_b: int = 0
+    processor: str = ""
+    address: str = ""
+
+
+def _comparison_key(patch: PatchLine) -> tuple:
+    """Normalize parsed patch fields without interpreting extended codes."""
+    return (
+        patch.enabled, patch.processor.upper(), patch.address.upper().zfill(8),
+        patch.size.lower(), patch.value.upper().lstrip("0") or "0",
+    )
+
+
+def _direct_write(patch: PatchLine) -> Optional[Tuple[str, int, bytes]]:
+    """Return a supported direct write as little-endian bytes, or None."""
+    widths = {"byte": 1, "short": 2, "word": 4, "double": 8}
+    processor = patch.processor.upper()
+    width = widths.get(patch.size.lower())
+    if patch.enabled != 1 or processor not in ("EE", "IOP") or width is None:
+        return None
+    try:
+        address = int(patch.address, 16)
+        value = int(patch.value, 16)
+    except ValueError:
+        return None
+    max_address = 0x1FFFFFFF if processor == "EE" else 0x001FFFFF
+    if address < 0 or address + width - 1 > max_address or not 0 <= value < 1 << (width * 8):
+        return None
+    return processor, address, value.to_bytes(width, "little")
+
+
+def compare_pnach_files(a: PnachFile, b: PnachFile) -> List[PnachComparisonFinding]:
+    """Compare two parsed files using only conservative structural evidence.
+
+    Duplicate lines and identical nonempty parsed code sets ignore comments and
+    formatting; code sets ignore order and repeated occurrences. Identical sets
+    are not reported if either file has unsupported lines. Different known CRCs
+    indicate incompatible targets; a missing CRC is unknown. Enabled supported
+    direct writes are compared byte by byte, within each processor's address
+    space. As in the existing conflict detector, flag 0 is excluded from write
+    comparisons. A differing byte is confirmed *structural* evidence; same-byte
+    overlaps are potential conflicts. Extended codes, conditional execution,
+    unknown directives, and actual runtime effects are not interpreted.
+    """
+    findings: List[PnachComparisonFinding] = []
+    if a.game_crc and b.game_crc and a.game_crc.upper() != b.game_crc.upper():
+        findings.append(PnachComparisonFinding(
+            "crc_mismatch", "confirmed",
+            f"Different target CRCs ({a.game_crc} and {b.game_crc}); "
+            "these files target different executable revisions.",
+        ))
+
+    keys_a = {_comparison_key(patch) for patch in a.patches}
+    keys_b = {_comparison_key(patch) for patch in b.patches}
+    if keys_a and keys_a == keys_b and not a.unsupported_lines and not b.unsupported_lines:
+        findings.append(PnachComparisonFinding(
+            "identical_code_set", "confirmed",
+            "The parsed patch code sets are identical, ignoring order, repetitions, "
+            "and comments; this does not establish equivalent runtime behavior.",
+        ))
+
+    lines_a = {id(patch): line for patch, line in a.patch_origins}
+    lines_b = {id(patch): line for patch, line in b.patch_origins}
+    keys_b_by_index = [_comparison_key(patch) for patch in b.patches]
+    writes_b = [_direct_write(patch) for patch in b.patches]
+    duplicate_indices: Dict[tuple, List[int]] = {}
+    write_indices: Dict[Tuple[str, int], List[int]] = {}
+    for index, (key, write) in enumerate(zip(keys_b_by_index, writes_b)):
+        duplicate_indices.setdefault(key, []).append(index)
+        if write is not None:
+            write_indices.setdefault((write[0], write[1]), []).append(index)
+
+    for patch_a in a.patches:
+        key_a = _comparison_key(patch_a)
+        write_a = _direct_write(patch_a)
+        candidates = set(duplicate_indices.get(key_a, ()))
+        if write_a is not None:
+            # A supported write is at most eight bytes wide.
+            for start in range(max(0, write_a[1] - 7), write_a[1] + len(write_a[2])):
+                candidates.update(write_indices.get((write_a[0], start), ()))
+        for index in sorted(candidates):
+            patch_b = b.patches[index]
+            line_a = lines_a.get(id(patch_a), 0)
+            line_b = lines_b.get(id(patch_b), 0)
+            if key_a == keys_b_by_index[index]:
+                findings.append(PnachComparisonFinding(
+                    "duplicate_line", "confirmed",
+                    "The parsed patch lines are identical, ignoring formatting and comments.",
+                    line_a, line_b, patch_a.processor.upper(), patch_a.address.upper().zfill(8),
+                ))
+                continue
+            write_b = writes_b[index]
+            if write_a is None or write_b is None or write_a[0] != write_b[0]:
+                continue
+            start = max(write_a[1], write_b[1])
+            end = min(write_a[1] + len(write_a[2]), write_b[1] + len(write_b[2]))
+            if start >= end:
+                continue
+            bytes_a = write_a[2][start - write_a[1]:end - write_a[1]]
+            bytes_b = write_b[2][start - write_b[1]:end - write_b[1]]
+            different = bytes_a != bytes_b
+            findings.append(PnachComparisonFinding(
+                "write_conflict" if different else "write_overlap",
+                "confirmed" if different else "potential",
+                ("Supported direct writes have different bytes in the overlap; "
+                 "a runtime conflict is possible, not established."
+                 if different else
+                 "Supported direct writes overlap with the same bytes; "
+                 "runtime effects are not established."),
+                line_a, line_b, write_a[0], f"{start:08X}",
+            ))
+    return findings
+
+
 def find_pnach_conflicts(pnach_paths: List[str]) -> List[PnachConflict]:
     """
     Find address-level conflicts between PNACH files.
@@ -289,7 +493,8 @@ def find_pnach_conflicts(pnach_paths: List[str]) -> List[PnachConflict]:
     for path in pnach_paths:
         try:
             pf = parse_pnach(path)
-        except ValueError:
+        except ValueError as exc:
+            logger.warning("Skipping unreadable PNACH file during conflict scan: %s (%s)", path, exc)
             continue
         for patch in pf.patches:
             if not patch.enabled:
@@ -384,6 +589,17 @@ def validate_pnach_file(path: str) -> List[ValidationIssue]:
         ))
 
     pf = parse_pnach(path)  # raises ValueError if unreadable
+    for line_number, raw_line in pf.unsupported_lines:
+        if raw_line.strip() and not raw_line.lstrip().startswith("//"):
+            issues.append(ValidationIssue(
+                line_number=line_number,
+                severity="warning",
+                code="unsupported_syntax",
+                message=(
+                    f"Line {line_number} uses syntax this editor does not understand; "
+                    "it will be preserved unchanged."
+                ),
+            ))
 
     if not pf.game_title:
         issues.append(ValidationIssue(
@@ -401,6 +617,18 @@ def validate_pnach_file(path: str) -> List[ValidationIssue]:
         line_num += 1
         proc = patch.processor.upper()
         size = patch.size.lower()
+
+        if patch.enabled not in (0, 1):
+            issues.append(ValidationIssue(
+                line_number=line_num,
+                severity="error",
+                code="invalid_enabled_flag",
+                message=(
+                    f"Invalid enabled flag '{patch.enabled}' at address "
+                    f"{patch.address}. Valid values are 0 or 1."
+                ),
+                patch=patch,
+            ))
 
         if proc not in _VALID_PROCESSORS:
             issues.append(ValidationIssue(

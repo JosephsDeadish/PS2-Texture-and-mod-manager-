@@ -1,0 +1,129 @@
+name: CI — Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      test_scope:
+        description: Select the complete suite or the focused folder-card validation
+        type: choice
+        options:
+          - full
+          - folder-card-focused
+        default: full
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.11"]
+        shard: [0, 1, 2, 3]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.12"
+            shard: 0
+          - os: ubuntu-latest
+            python-version: "3.12"
+            shard: 1
+          - os: ubuntu-latest
+            python-version: "3.12"
+            shard: 2
+          - os: ubuntu-latest
+            python-version: "3.12"
+            shard: 3
+
+    env:
+      QT_QPA_PLATFORM: offscreen
+
+    steps:
+      - name: Checkout repository
+        if: inputs.test_scope != 'folder-card-focused' || matrix.shard == 0
+        uses: actions/checkout@v4
+
+      - name: Install Linux Qt runtime libraries
+        if: runner.os == 'Linux' && (inputs.test_scope != 'folder-card-focused' || matrix.shard == 0)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libdbus-1-3 \
+            libegl1 \
+            libgl1 \
+            libxkbcommon-x11-0 \
+            libxcb-cursor0 \
+            libxcb-icccm4 \
+            libxcb-keysyms1 \
+            libxcb-randr0 \
+            libxcb-render-util0 \
+            libxcb-shape0 \
+            libxcb-xinerama0 \
+            libxcb-xkb1 \
+            libxcb-xfixes0
+
+      - name: Set up Python
+        if: inputs.test_scope != 'folder-card-focused' || matrix.shard == 0
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Run focused folder-card filesystem transaction tests
+        if: runner.os != 'macOS' && matrix.shard == 0
+        run: python -m tests.ci_unittest_shard --timed-module tests.test_folder_card_fs_transaction
+
+      - name: Install dependencies
+        if: inputs.test_scope != 'folder-card-focused' || matrix.shard == 0
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip check
+
+      - name: Verify Pillow and real Qt runtime
+        if: inputs.test_scope != 'folder-card-focused' || matrix.shard == 0
+        run: |
+          python -c "from io import BytesIO; from PIL import Image, __version__; data = BytesIO(); Image.new('RGB', (1, 1)).save(data, format='PNG'); data.seek(0); im = Image.open(data); im.load(); assert im.size == (1, 1); print('Pillow:', __version__)"
+          python -c "from PyQt6.QtWidgets import QApplication; app = QApplication([]); assert app.platformName() == 'offscreen', app.platformName(); print('Qt platform:', app.platformName())"
+
+      - name: Verify configuration isolation in both discovery modes
+        if: inputs.test_scope != 'folder-card-focused' && matrix.shard == 0
+        run: |
+          python -m unittest discover -v -p test_00_config_isolation.py
+          python -m unittest discover -s tests -q -p test_00_config_isolation.py
+
+      - name: Run focused card backend, batch transfer, and real Qt workspace tests
+        if: runner.os != 'macOS' && matrix.shard == 0
+        shell: bash
+        run: |
+          python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_backend
+          python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_folder_write
+          python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_folder_import
+          python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_folder_create
+          python -m tests.ci_unittest_shard --timed-module tests.test_memcard_folder_create_qt
+          python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_folder_backup
+          python -m tests.ci_unittest_shard --timed-module tests.test_memcard_folder_backup_qt
+          python -m tests.ci_unittest_shard --timed-module tests.test_memcard_folder_workspace_ui
+          python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_copy
+          python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_operations
+          python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_batch_copy
+          python -m tests.ci_unittest_shard --timed-module tests.test_memory_card_batch_move
+          python -m tests.ci_unittest_shard --timed-module tests.test_memcard_copy_ui
+
+      - name: Run full test suite
+        if: inputs.test_scope != 'folder-card-focused'
+        run: >-
+          python -m tests.ci_unittest_shard
+          --shard-index ${{ matrix.shard }}
+          --shard-count 4

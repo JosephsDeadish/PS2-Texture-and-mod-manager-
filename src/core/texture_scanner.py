@@ -3,8 +3,8 @@
 This module detects texture packs that are already present in the PCSX2
 ``textures/`` directory but were not installed through PS2 Mod Manager.
 
-Such "unmanaged" packs can be registered with the mod manager so they can
-be toggled, combined, or replaced just like any other installed mod.
+Such "unmanaged" packs can be registered in place without copying or claiming
+ownership of their files.
 
 Typical layout detected::
 
@@ -27,11 +27,17 @@ Public API::
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Set
+import stat
+
+from src.core.scan_diagnostics import check_cancelled, directory_available
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # PS2 serial pattern
@@ -46,20 +52,58 @@ def _is_ps2_serial(name: str) -> bool:
     return bool(_PS2_SERIAL_RE.match(name))
 
 
-def _dir_size_and_count(path: Path):
+def _resolved_path(path: Path, parents: dict) -> str:
+    """Resolve ordinary siblings once per parent, never cache a symlink target."""
+    # Windows realpath also canonicalizes leaf casing and other reparse points.
+    if os.name == "nt" or not path.name or path.name == "..":
+        return str(path.resolve())
+    try:
+        mode = path.lstat().st_mode
+    except OSError:
+        # Preserve non-strict resolution of missing managed paths and its errors.
+        return str(path.resolve())
+    if not stat.S_ISREG(mode):
+        return str(path.resolve())
+    parent = path.parent
+    if parent not in parents:
+        parents[parent] = str(parent.resolve())
+    return os.path.join(parents[parent], path.name)
+
+
+def _dir_size_and_count(
+    path: Path, excluded: Optional[Set[str]] = None, _on_error=None, cancel_event=None,
+    *, _resolved_parents=None,
+):
     """Return ``(total_bytes, file_count)`` for all files under *path*."""
     total = 0
     count = 0
+    parents = {} if _resolved_parents is None else _resolved_parents
     try:
-        for root, _dirs, files in os.walk(path):
+        def walk_error(exc):
+            logger.warning("Could not read files under %s: %s", path, exc)
+            if _on_error:
+                _on_error(f"Could not read {exc.filename or path}: {exc}")
+
+        for root, _dirs, files in os.walk(path, onerror=walk_error):
+            check_cancelled(cancel_event)
             for fname in files:
+                check_cancelled(cancel_event)
                 try:
-                    total += (Path(root) / fname).stat().st_size
+                    file = Path(root) / fname
+                    if excluded and _resolved_path(file, parents) in excluded:
+                        continue
+                    total += file.stat().st_size
                     count += 1
-                except OSError:
-                    pass
-    except PermissionError:
-        pass
+                except (OSError, RuntimeError) as exc:
+                    logger.warning(
+                        "Could not stat texture file %s: %s",
+                        Path(root) / fname,
+                        exc,
+                    )
+                    if _on_error:
+                        _on_error(f"Could not stat texture file {Path(root) / fname}: {exc}")
+    except PermissionError as exc:
+        walk_error(exc)
     return total, count
 
 
@@ -93,6 +137,7 @@ class UnmanagedPack:
     file_count: int = 0
     size_bytes: int = 0
     suggested_game: str = ""
+    unmanaged_file: Optional[Path] = None
 
     @property
     def size_label(self) -> str:
@@ -114,6 +159,10 @@ class UnmanagedPack:
 def scan_unmanaged_texture_packs(
     textures_root: str,
     managed_paths: Optional[Set[str]] = None,
+    *,
+    lightweight: bool = False,
+    _on_error=None,
+    cancel_event=None,
 ) -> List[UnmanagedPack]:
     """Scan *textures_root* for texture packs not tracked by the mod manager.
 
@@ -146,40 +195,103 @@ def scan_unmanaged_texture_packs(
         return []
 
     root = Path(textures_root)
-    if not root.is_dir():
+
+    def report(message):
+        logger.warning("Could not scan texture pack root %s: not a directory or inaccessible: %s", root, message)
+        if _on_error:
+            _on_error(message)
+
+    if not directory_available(root, report):
         return []
 
-    managed = {str(Path(p).resolve()) for p in (managed_paths or set())}
+    managed = set()
+    resolved_parents = {}
+    for p in (managed_paths or set()):
+        check_cancelled(cancel_event)
+        try:
+            managed.add(_resolved_path(Path(p), resolved_parents))
+        except Exception as exc:
+            logger.warning("Could not resolve managed texture path %s: %s", p, exc)
+            if _on_error:
+                _on_error(f"Could not resolve managed texture path {p}: {exc}")
 
     # Try to import game registry for title lookup
     try:
         from src.core.game_registry import lookup_game_title as get_game_title
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to import game registry for texture scanning: %s", exc)
         get_game_title = None  # type: ignore[assignment]
 
     results: List[UnmanagedPack] = []
 
+    candidates = []
     try:
-        candidates = sorted(root.iterdir())
-    except PermissionError:
-        return []
+        for candidate in root.iterdir():
+            check_cancelled(cancel_event)
+            candidates.append(candidate)
+    except OSError as exc:
+        report(f"{root}: {exc}")
+    candidates.sort()
 
     for serial_dir in candidates:
-        if not serial_dir.is_dir():
-            continue
+        check_cancelled(cancel_event)
         if not _is_ps2_serial(serial_dir.name):
+            continue
+        try:
+            if not stat.S_ISDIR(serial_dir.stat().st_mode):
+                continue
+        except OSError as exc:
+            report(f"Could not inspect {serial_dir}: {exc}")
             continue
 
         replacements = serial_dir / "replacements"
-        if not replacements.is_dir():
+        try:
+            is_dir = stat.S_ISDIR(replacements.stat().st_mode)
+        except FileNotFoundError:
+            is_dir = False
+        except OSError as exc:
+            report(f"Could not inspect {replacements}: {exc}")
+            continue
+        if not is_dir:
             # Some packs store textures directly under the serial folder
             replacements = serial_dir
 
-        resolved = str(replacements.resolve())
+        try:
+            resolved = str(replacements.resolve())
+        except Exception as exc:
+            logger.warning("Could not resolve texture pack path %s: %s", replacements, exc)
+            if _on_error:
+                _on_error(f"Could not resolve texture pack path {replacements}: {exc}")
+            continue
         if resolved in managed:
             continue
 
-        size_bytes, file_count = _dir_size_and_count(replacements)
+        unmanaged_file = None
+        if lightweight:
+            size_bytes = 0
+            file_count = 0
+            def walk_error(exc):
+                report(f"Could not read {exc.filename or replacements}: {exc}")
+
+            for scan_root, _dirs, files in os.walk(replacements, onerror=walk_error):
+                check_cancelled(cancel_event)
+                for name in files:
+                    check_cancelled(cancel_event)
+                    file = Path(scan_root) / name
+                    try:
+                        if _resolved_path(file, resolved_parents) not in managed:
+                            unmanaged_file = file
+                            break
+                    except (OSError, RuntimeError) as exc:
+                        report(f"Could not resolve {file}: {exc}")
+                if unmanaged_file is not None:
+                    file_count = 1
+                    break
+        else:
+            size_bytes, file_count = _dir_size_and_count(
+                replacements, managed, _on_error, cancel_event,
+                _resolved_parents=resolved_parents,
+            )
         if file_count == 0:
             continue  # empty directory — nothing to manage
 
@@ -187,7 +299,8 @@ def scan_unmanaged_texture_packs(
         if get_game_title is not None:
             try:
                 suggested = get_game_title(serial_dir.name.upper()) or ""
-            except Exception:
+            except Exception as exc:
+                logger.warning("Failed to look up game title for texture serial %s: %s", serial_dir.name, exc)
                 suggested = ""
 
         results.append(
@@ -197,6 +310,7 @@ def scan_unmanaged_texture_packs(
                 file_count=file_count,
                 size_bytes=size_bytes,
                 suggested_game=suggested,
+                unmanaged_file=unmanaged_file,
             )
         )
 

@@ -1,10 +1,18 @@
 """Configuration manager for PS2 Mod Manager."""
 
 import json
+import logging
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from src.models.mod import AppConfig
+
+logger = logging.getLogger(__name__)
+
+_CONFIG_LOAD_FAILED = False
+_CONFIG_RECOVERY_BACKUP: Path | None = None
 
 # ---------------------------------------------------------------------------
 # README content placed in the user_catalogue directory
@@ -115,6 +123,28 @@ def get_user_catalogue_dir() -> Path:
     return user_cat_dir
 
 
+def ui_state_bucket(config: AppConfig, *keys: str) -> dict:
+    """Return a nested mutable bucket under ``config.ui_state``.
+
+    The bucket is created on demand and nested dictionaries are initialized as
+    needed, so callers can safely store panel-specific UI state without having
+    to duplicate the same boilerplate everywhere.
+    """
+    ui_state = getattr(config, "ui_state", None)
+    if not isinstance(ui_state, dict):
+        ui_state = {}
+        config.ui_state = ui_state
+
+    bucket = ui_state
+    for key in keys:
+        child = bucket.get(key)
+        if not isinstance(child, dict):
+            child = {}
+            bucket[key] = child
+        bucket = child
+    return bucket
+
+
 CONFIG_FILE = get_config_dir() / "config.json"
 MODS_DB_FILE = get_data_dir() / "mods.json"
 THUMBNAILS_DIR = get_data_dir() / "thumbnails"
@@ -131,22 +161,84 @@ def ensure_dirs():
 
 def load_config() -> AppConfig:
     """Load configuration from disk."""
+    global _CONFIG_LOAD_FAILED, _CONFIG_RECOVERY_BACKUP
+    _CONFIG_LOAD_FAILED = False
+    _CONFIG_RECOVERY_BACKUP = None
     ensure_dirs()
     if CONFIG_FILE.exists():
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("expected a JSON object at the top level")
             return AppConfig.from_dict(data)
-        except (json.JSONDecodeError, KeyError, TypeError):
-            pass
+        except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
+            logger.warning("Failed to load config file %s: %s", CONFIG_FILE, exc)
+            _CONFIG_LOAD_FAILED = True
+        except ValueError as exc:
+            logger.warning("Failed to load config file %s: %s", CONFIG_FILE, exc)
+            _CONFIG_LOAD_FAILED = True
     return AppConfig()
 
 
+def _backup_unreadable_config() -> None:
+    global _CONFIG_RECOVERY_BACKUP
+    if not _CONFIG_LOAD_FAILED or _CONFIG_RECOVERY_BACKUP is not None or not CONFIG_FILE.exists():
+        return
+    with CONFIG_FILE.open("rb") as source:
+        suffix = 0
+        while True:
+            extra = "" if suffix == 0 else f".{suffix}"
+            backup = CONFIG_FILE.with_name(f"{CONFIG_FILE.name}.corrupt{extra}")
+            try:
+                destination = backup.open("xb")
+            except FileExistsError:
+                suffix += 1
+                continue
+            try:
+                with destination:
+                    shutil.copyfileobj(source, destination)
+                    destination.flush()
+                    os.fsync(destination.fileno())
+            except BaseException:
+                try:
+                    backup.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            _CONFIG_RECOVERY_BACKUP = backup
+            logger.warning(
+                "Preserved unreadable configuration as %s before replacing it",
+                backup,
+            )
+            return
+
+
 def save_config(config: AppConfig):
-    """Save configuration to disk."""
+    """Save configuration to disk without replacing it until the write succeeds."""
+    global _CONFIG_LOAD_FAILED, _CONFIG_RECOVERY_BACKUP
     ensure_dirs()
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(config.to_dict(), f, indent=2)
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _backup_unreadable_config()
+    fd, tmp_path = tempfile.mkstemp(
+        dir=str(CONFIG_FILE.parent),
+        prefix=f".{CONFIG_FILE.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(config.to_dict(), f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, CONFIG_FILE)
+        _CONFIG_LOAD_FAILED = False
+        _CONFIG_RECOVERY_BACKUP = None
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError as exc:
+            logger.warning("Could not remove temporary config file %s: %s", tmp_path, exc)
+        raise
 
 
 def detect_pcsx2_paths(pcsx2_root: str) -> dict:
@@ -171,4 +263,3 @@ def auto_detect_pcsx2() -> str:
     """
     from src.core.pcsx2_layout import auto_detect_pcsx2 as _detect
     return _detect()
-

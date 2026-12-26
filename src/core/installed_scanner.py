@@ -2,9 +2,8 @@
 
 This module detects content (texture packs, PNACH patches, cheats, cover art,
 and memory-card saves) that already exists inside the PCSX2 directory tree but
-was *not* installed through PS2 Mod Manager.  Such "unmanaged" items can then
-be registered with the manager so they can be toggled, combined, or replaced
-just like any other installed mod.
+was *not* installed through PS2 Mod Manager. Such items can be registered in
+place without treating their files as manager-owned deployments.
 
 Typical PCSX2 layout handled by this module::
 
@@ -35,6 +34,7 @@ Public API::
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from dataclasses import dataclass, field
@@ -42,6 +42,14 @@ from pathlib import Path
 from typing import List, Optional, Set
 
 from src.models.mod import ModType
+from src.core.scan_diagnostics import (
+    ScanCancelled,
+    ScanDiagnostics,
+    check_cancelled,
+    directory_available,
+)
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -50,8 +58,8 @@ from src.models.mod import ModType
 #: Matches PS2 disc serials in the form XX(X)-NNNNN, case-insensitive.
 _PS2_SERIAL_RE = re.compile(r'^[A-Z]{2,4}-\d{3,5}$', re.IGNORECASE)
 
-#: Matches an 8-hex-digit CRC filename (e.g. F0A235B4.pnach)
-_CRC_PNACH_RE = re.compile(r'^[0-9A-Fa-f]{8}\.pnach$')
+#: PNACH extension match; identity is parsed separately so unknown files remain visible.
+_PNACH_EXTENSION_RE = re.compile(r"\.pnach$", re.IGNORECASE)
 
 
 def _is_ps2_serial(name: str) -> bool:
@@ -68,18 +76,54 @@ def _dir_size_and_count(path: Path):
                 try:
                     total += (Path(root) / fname).stat().st_size
                     count += 1
-                except OSError:
-                    pass
-    except PermissionError:
-        pass
+                except OSError as exc:
+                    logger.warning(
+                        "Could not stat installed file %s: %s",
+                        Path(root) / fname,
+                        exc,
+                    )
+    except PermissionError as exc:
+        logger.warning("Could not read files under %s: %s", path, exc)
     return total, count
 
 
-def _file_size(path: Path) -> int:
+def _file_size(path: Path, on_error=None) -> int:
     try:
         return path.stat().st_size
-    except OSError:
+    except OSError as exc:
+        logger.warning("Could not stat installed file %s: %s", path, exc)
+        if on_error:
+            on_error(f"Could not stat installed file {path}: {exc}")
         return 0
+
+
+def _scan_directory(path, label, on_error, cancel_event=None):
+    def report(message):
+        logger.warning("Could not scan installed %s directory: not a directory or inaccessible: %s", label, message)
+        if on_error:
+            on_error(message)
+
+    if not directory_available(path, report):
+        return []
+    files = []
+    try:
+        for item in path.iterdir():
+            check_cancelled(cancel_event)
+            files.append(item)
+    except OSError as exc:
+        report(f"{path}: {exc}")
+    return sorted(files)
+
+
+def _is_file(path, on_error):
+    import stat
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except OSError as exc:
+        logger.warning("Could not inspect installed file %s: %s", path, exc)
+        if on_error:
+            on_error(f"Could not inspect {path}: {exc}")
+        return False
 
 
 def _size_label(size_bytes: int) -> str:
@@ -98,7 +142,8 @@ def _game_title(serial: str) -> str:
     try:
         from src.core.game_registry import lookup_game_title
         return lookup_game_title(serial.upper()) or ""
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to look up game title for serial %s: %s", serial, exc)
         return ""
 
 
@@ -127,7 +172,9 @@ class UnmanagedItem:
     suggested_game:
         Game title suggested from the built-in game registry (may be empty).
     crc:
-        For PNACH items: the 8-char hex CRC string from the filename.
+        For PNACH items: the 8-char hex CRC string when recognizable.
+    diagnostic:
+        Identity or parsing information that should remain visible to the user.
     catalogue_matches:
         Catalogue entry IDs that might correspond to this item (filled by the
         caller after a catalogue search — not populated by the scanner itself).
@@ -141,7 +188,9 @@ class UnmanagedItem:
     serial: str = ""
     suggested_game: str = ""
     crc: str = ""
+    diagnostic: str = ""
     catalogue_matches: List[str] = field(default_factory=list)
+    unmanaged_file: Optional[Path] = None
 
     @property
     def size_label(self) -> str:
@@ -166,11 +215,11 @@ class UnmanagedItem:
 def scan_pnach(
     pnach_path: str,
     managed_paths: Optional[Set[str]] = None,
+    *,
+    _on_error=None,
+    cancel_event=None,
 ) -> List[UnmanagedItem]:
-    """Scan *pnach_path* (PCSX2 ``cheats/`` folder) for unmanaged ``.pnach`` files.
-
-    Only files whose name is an 8-hex-digit CRC are considered valid PNACH
-    files (e.g. ``F0A235B4.pnach``).
+    """Scan a configured PNACH collection and retain files without known identity.
 
     Parameters
     ----------
@@ -188,47 +237,76 @@ def scan_pnach(
     if not pnach_path:
         return []
     root = Path(pnach_path)
-    if not root.is_dir():
-        return []
-
     managed = {str(Path(p).resolve()) for p in (managed_paths or set())}
     results: List[UnmanagedItem] = []
 
-    try:
-        files = sorted(root.iterdir())
-    except PermissionError:
-        return []
+    files = _scan_pnach_tree(root, "PNACH", _on_error, cancel_event)
 
     for f in files:
-        if not f.is_file():
+        check_cancelled(cancel_event)
+        if not _PNACH_EXTENSION_RE.search(f.name):
             continue
-        if not _CRC_PNACH_RE.match(f.name):
+        if not _is_file(f, _on_error):
             continue
-        resolved = str(f.resolve())
+        try:
+            resolved = str(f.resolve())
+        except (OSError, RuntimeError) as exc:
+            if _on_error:
+                _on_error(f"Could not resolve {f}: {exc}")
+            logger.warning("Could not resolve installed file %s: %s", f, exc)
+            continue
         if resolved in managed:
             continue
 
-        crc = f.stem.upper()
+        from src.core.pnach import extract_game_crc, extract_game_serial, parse_pnach
+
+        crc = extract_game_crc(str(f))
+        serial = extract_game_serial(str(f))
+        size_bytes = _file_size(f, _on_error)
+        diagnostic_parts = []
+        if not crc:
+            diagnostic_parts.append(
+                "No supported CRC was found in the filename; game compatibility is unknown."
+            )
+        if size_bytes > 1024 * 1024:
+            diagnostic_parts.append("File exceeds the 1 MiB scan-parse limit; raw content is retained.")
+        else:
+            try:
+                parsed = parse_pnach(str(f))
+                if parsed.unsupported_lines:
+                    diagnostic_parts.append(
+                        f"{len(parsed.unsupported_lines)} unrecognized line(s) preserved for review."
+                    )
+            except ValueError as exc:
+                diagnostic_parts.append(f"Could not parse file: {exc}")
+        if serial and not _game_title(serial):
+            diagnostic_parts.append("The filename serial is not in the local game registry.")
         results.append(UnmanagedItem(
             item_type=ModType.PNACH,
-            name=f.name,
+            name=f.name if crc else f"Unidentified PNACH · {f.name}",
             path=f,
-            size_bytes=_file_size(f),
+            size_bytes=size_bytes,
             file_count=1,
+            serial=serial,
+            suggested_game=_game_title(serial) if serial else "",
             crc=crc,
+            diagnostic=" ".join(diagnostic_parts),
         ))
 
-    return results
+    return sorted(results, key=lambda item: (item.crc, item.name.casefold()))
 
 
 def scan_cheats(
     cheats_path: str,
     managed_paths: Optional[Set[str]] = None,
+    *,
+    _on_error=None,
+    cancel_event=None,
 ) -> List[UnmanagedItem]:
     """Scan *cheats_path* (PCSX2 ``cheats_ws/`` folder) for unmanaged widescreen/cheat
     ``.pnach`` files.
 
-    The same CRC-filename convention applies.
+    Unknown and malformed ``.pnach`` files are retained with diagnostics.
 
     Parameters
     ----------
@@ -245,42 +323,107 @@ def scan_cheats(
     if not cheats_path:
         return []
     root = Path(cheats_path)
-    if not root.is_dir():
-        return []
-
     managed = {str(Path(p).resolve()) for p in (managed_paths or set())}
     results: List[UnmanagedItem] = []
 
-    try:
-        files = sorted(root.iterdir())
-    except PermissionError:
-        return []
+    files = _scan_pnach_tree(root, "cheats", _on_error, cancel_event)
 
     for f in files:
-        if not f.is_file():
+        check_cancelled(cancel_event)
+        if not _PNACH_EXTENSION_RE.search(f.name):
             continue
-        if not _CRC_PNACH_RE.match(f.name):
+        if not _is_file(f, _on_error):
             continue
-        resolved = str(f.resolve())
+        try:
+            resolved = str(f.resolve())
+        except (OSError, RuntimeError) as exc:
+            if _on_error:
+                _on_error(f"Could not resolve {f}: {exc}")
+            logger.warning("Could not resolve installed file %s: %s", f, exc)
+            continue
         if resolved in managed:
             continue
 
-        crc = f.stem.upper()
+        from src.core.pnach import extract_game_crc, extract_game_serial, parse_pnach
+
+        crc = extract_game_crc(str(f))
+        serial = extract_game_serial(str(f))
+        size_bytes = _file_size(f, _on_error)
+        diagnostic_parts = []
+        if not crc:
+            diagnostic_parts.append(
+                "No supported CRC was found in the filename; game compatibility is unknown."
+            )
+        if size_bytes > 1024 * 1024:
+            diagnostic_parts.append("File exceeds the 1 MiB scan-parse limit; raw content is retained.")
+        else:
+            try:
+                parsed = parse_pnach(str(f))
+                if parsed.unsupported_lines:
+                    diagnostic_parts.append(
+                        f"{len(parsed.unsupported_lines)} unrecognized line(s) preserved for review."
+                    )
+            except ValueError as exc:
+                diagnostic_parts.append(f"Could not parse file: {exc}")
+        if serial and not _game_title(serial):
+            diagnostic_parts.append("The filename serial is not in the local game registry.")
         results.append(UnmanagedItem(
             item_type=ModType.CHEAT,
-            name=f.name,
+            name=f.name if crc else f"Unidentified PNACH · {f.name}",
             path=f,
-            size_bytes=_file_size(f),
+            size_bytes=size_bytes,
             file_count=1,
+            serial=serial,
+            suggested_game=_game_title(serial) if serial else "",
             crc=crc,
+            diagnostic=" ".join(diagnostic_parts),
         ))
 
-    return results
+    return sorted(results, key=lambda item: (item.crc, item.name.casefold()))
+
+
+def _scan_pnach_tree(root: Path, label: str, on_error, cancel_event=None) -> List[Path]:
+    """Collect PNACH candidates recursively without traversing directory symlinks."""
+    first_level = _scan_directory(root, label, on_error, cancel_event)
+    files: List[Path] = []
+    pending: List[Path] = []
+    for path in first_level:
+        check_cancelled(cancel_event)
+        try:
+            if path.is_symlink():
+                continue
+            if path.is_dir():
+                pending.append(path)
+            else:
+                files.append(path)
+        except OSError as exc:
+            if on_error:
+                on_error(f"Could not inspect {path}: {exc}")
+            logger.warning("Could not inspect PNACH candidate %s: %s", path, exc)
+    while pending:
+        directory = pending.pop()
+        for path in _scan_directory(directory, label, on_error, cancel_event):
+            check_cancelled(cancel_event)
+            try:
+                if path.is_symlink():
+                    continue
+                if path.is_dir():
+                    pending.append(path)
+                else:
+                    files.append(path)
+            except OSError as exc:
+                if on_error:
+                    on_error(f"Could not inspect {path}: {exc}")
+                logger.warning("Could not inspect PNACH candidate %s: %s", path, exc)
+    return sorted(files, key=lambda path: str(path).casefold())
 
 
 def scan_cover_art(
     cover_art_path: str,
     managed_paths: Optional[Set[str]] = None,
+    *,
+    _on_error=None,
+    cancel_event=None,
 ) -> List[UnmanagedItem]:
     """Scan *cover_art_path* (PCSX2 ``covers/`` folder) for unmanaged cover images.
 
@@ -302,26 +445,27 @@ def scan_cover_art(
     if not cover_art_path:
         return []
     root = Path(cover_art_path)
-    if not root.is_dir():
-        return []
-
     managed = {str(Path(p).resolve()) for p in (managed_paths or set())}
     results: List[UnmanagedItem] = []
 
-    try:
-        files = sorted(root.iterdir())
-    except PermissionError:
-        return []
+    files = _scan_directory(root, "cover art", _on_error, cancel_event)
 
     for f in files:
-        if not f.is_file():
-            continue
+        check_cancelled(cancel_event)
         if f.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
             continue
         serial = f.stem.upper()
         if not _is_ps2_serial(serial):
             continue
-        resolved = str(f.resolve())
+        if not _is_file(f, _on_error):
+            continue
+        try:
+            resolved = str(f.resolve())
+        except (OSError, RuntimeError) as exc:
+            if _on_error:
+                _on_error(f"Could not resolve {f}: {exc}")
+            logger.warning("Could not resolve installed file %s: %s", f, exc)
+            continue
         if resolved in managed:
             continue
 
@@ -330,7 +474,7 @@ def scan_cover_art(
             item_type=ModType.COVER_ART,
             name=f.name,
             path=f,
-            size_bytes=_file_size(f),
+            size_bytes=_file_size(f, _on_error),
             file_count=1,
             serial=serial,
             suggested_game=suggested,
@@ -342,6 +486,10 @@ def scan_cover_art(
 def scan_textures(
     textures_path: str,
     managed_paths: Optional[Set[str]] = None,
+    *,
+    lightweight: bool = False,
+    _on_error=None,
+    cancel_event=None,
 ) -> List[UnmanagedItem]:
     """Scan *textures_path* for unmanaged texture packs.
 
@@ -361,9 +509,13 @@ def scan_textures(
         One entry per unmanaged texture pack directory, sorted by serial.
     """
     from src.core.texture_scanner import scan_unmanaged_texture_packs
-    packs = scan_unmanaged_texture_packs(textures_path, managed_paths)
+    packs = scan_unmanaged_texture_packs(
+        textures_path, managed_paths, lightweight=lightweight,
+        _on_error=_on_error, cancel_event=cancel_event,
+    )
     results: List[UnmanagedItem] = []
     for pack in packs:
+        check_cancelled(cancel_event)
         results.append(UnmanagedItem(
             item_type=ModType.TEXTURE_PACK,
             name=f"{pack.serial} Texture Pack",
@@ -372,11 +524,13 @@ def scan_textures(
             file_count=pack.file_count,
             serial=pack.serial,
             suggested_game=pack.suggested_game,
+            unmanaged_file=pack.unmanaged_file,
         ))
     return results
 
 
-def scan_all(config, managed_paths: Optional[Set[str]] = None) -> List[UnmanagedItem]:
+def scan_all(config, managed_paths: Optional[Set[str]] = None, *, lightweight: bool = False,
+             diagnostics: Optional[ScanDiagnostics] = None, cancel_event=None) -> List[UnmanagedItem]:
     """Scan all PCSX2 content directories for unmanaged items.
 
     Runs all individual scanners (:func:`scan_textures`, :func:`scan_pnach`,
@@ -392,6 +546,10 @@ def scan_all(config, managed_paths: Optional[Set[str]] = None) -> List[Unmanaged
     managed_paths:
         Set of absolute path strings already tracked by the mod database.
         Pass ``None`` to return every unmanaged item found.
+    diagnostics:
+        Optional :class:`ScanDiagnostics` instance to receive bounded failure
+        details. Unconfigured paths are skipped; configured unavailable paths
+        and encountered I/O failures are reported.
 
     Returns
     -------
@@ -405,10 +563,28 @@ def scan_all(config, managed_paths: Optional[Set[str]] = None) -> List[Unmanaged
     cheats_path   = getattr(config, "cheats_path", "")   or ""
     cover_art_path = getattr(config, "cover_art_path", "") or ""
 
-    results.extend(scan_textures(textures_path, managed_paths))
-    results.extend(scan_pnach(pnach_path, managed_paths))
-    results.extend(scan_cheats(cheats_path, managed_paths))
-    results.extend(scan_cover_art(cover_art_path, managed_paths))
+    def _extend_scan(label: str, scanner, *args, **kwargs) -> None:
+        def report(message):
+            if diagnostics is not None:
+                diagnostics.add(label, message)
+
+        try:
+            check_cancelled(cancel_event)
+            kwargs["cancel_event"] = cancel_event
+            results.extend(scanner(*args, _on_error=report, **kwargs))
+        except ScanCancelled:
+            raise
+        except Exception as exc:
+            logger.warning("Could not scan unmanaged %s: %s", label, exc)
+            report(str(exc))
+
+    _extend_scan(
+        "texture packs", scan_textures, textures_path, managed_paths,
+        lightweight=lightweight,
+    )
+    _extend_scan("PNACH files", scan_pnach, pnach_path, managed_paths)
+    _extend_scan("cheats", scan_cheats, cheats_path, managed_paths)
+    _extend_scan("cover art", scan_cover_art, cover_art_path, managed_paths)
 
     return results
 

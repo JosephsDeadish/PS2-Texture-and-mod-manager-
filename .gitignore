@@ -55,8 +55,11 @@ Thumbs.db
 desktop.ini
 
 # Application data (user-specific, not committed)
+download_queue.json
+.download_queue.json.*.tmp
 *.json.bak
 data/mods.json
 data/thumbnails/
+data/deployment-transactions/
 user_catalogue/*.json
 backups/

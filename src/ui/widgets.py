@@ -1,11 +1,16 @@
 """Reusable UI widgets for PS2 Mod Manager."""
 
+import logging
+from copy import deepcopy
+from html import escape
 import os
+import re
 import textwrap
+import threading
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, NamedTuple, Optional
 
-from PyQt6.QtCore import Qt, QSize, pyqtSignal, QThread
+from PyQt6.QtCore import QObject, Qt, QSize, pyqtSignal, pyqtSlot, QThread
 from PyQt6.QtGui import QPixmap, QFont, QIcon
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -37,6 +42,43 @@ from PyQt6.QtWidgets import (
 from src.core.game_registry import lookup_game_title
 from src.models.mod import ModInfo, ModType, ConflictInfo
 from src.ui.tooltips import get_tip
+
+logger = logging.getLogger(__name__)
+
+
+def _open_local_folder(
+    folder: Path,
+    parent: QWidget,
+    *,
+    context: str,
+    failure_title: str,
+    failure_message: str,
+) -> bool:
+    """Open *folder* in the system file manager, warning on failure."""
+    from PyQt6.QtCore import QUrl
+    from PyQt6.QtGui import QDesktopServices
+
+    try:
+        opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+    except Exception as exc:
+        logger.warning("Could not open %s folder %s: %s", context, folder, exc)
+        QMessageBox.warning(
+            parent,
+            failure_title,
+            f"{failure_message}\n\nPath:\n{folder}\n\nError: {exc}",
+        )
+        return False
+
+    if not opened:
+        logger.warning("Could not open %s folder %s: file manager refused", context, folder)
+        QMessageBox.warning(
+            parent,
+            failure_title,
+            f"{failure_message}\n\nPath:\n{folder}\n\nPlease open it manually.",
+        )
+        return False
+
+    return True
 
 # ---------------------------------------------------------------------------
 # PnachCodePickerDialog
@@ -317,7 +359,13 @@ class PnachCodePickerDialog(QDialog):
             for pf_path in pnach_files:
                 try:
                     pf = parse_pnach(str(pf_path))
-                except Exception:
+                except Exception as exc:
+                    logger.warning(
+                        "Skipping unreadable PNACH file %s for mod %s: %s",
+                        pf_path,
+                        mod_id,
+                        exc,
+                    )
                     continue
                 crc = pf.game_crc
                 if crc not in crc_patches:
@@ -398,6 +446,86 @@ def _fmt_size(size_bytes: int) -> str:
 # Mod Item Widget
 # ---------------------------------------------------------------------------
 
+class _PriorityHandle(QPushButton):
+    """Priority grip supporting Ctrl-click selection and safe list drops."""
+
+    selected = pyqtSignal(str, int)
+    dropped = pyqtSignal(str, str)
+
+    def __init__(self, mod_id, parent=None):
+        super().__init__(parent)
+        self.mod_id = mod_id
+        self._press_pos = None
+        self._drag_enabled = True
+        self.setText("⠿")
+        self.setProperty("compactIcon", True)
+        self.setFixedSize(26, 38)
+        self.setToolTip("Click to select; Ctrl-click to select multiple. Drag onto another row to move.")
+        self.setAccessibleName("Select or drag mod priority")
+        self.setAcceptDrops(True)
+
+    def mousePressEvent(self, event):
+        self._press_pos = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._press_pos is not None and (event.position().toPoint() - self._press_pos).manhattanLength() < 8:
+            self.selected.emit(self.mod_id, event.modifiers().value)
+        self._press_pos = None
+        super().mouseReleaseEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if (
+            not self._drag_enabled
+            or
+            self._press_pos is None
+            or not event.buttons() & Qt.MouseButton.LeftButton
+            or (event.position().toPoint() - self._press_pos).manhattanLength()
+            < QApplication.startDragDistance()
+        ):
+            return super().mouseMoveEvent(event)
+        from PyQt6.QtGui import QDrag
+        drag = QDrag(self)
+        from PyQt6.QtCore import QMimeData
+        mime = QMimeData()
+        mime.setData("application/x-ps2-mod-id", self.mod_id.encode("utf-8"))
+        drag.setMimeData(mime)
+        drag.exec(Qt.DropAction.MoveAction)
+        self._press_pos = None
+
+    def set_drag_enabled(self, enabled):
+        self._drag_enabled = bool(enabled)
+        self.setToolTip(
+            "Click to select; Ctrl-click to select multiple. Drag to reorder."
+            if self._drag_enabled else
+            "Click to select; Ctrl-click to select multiple. Switch to unfiltered priority order to reorder."
+        )
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasFormat("application/x-ps2-mod-id"):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        self.dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        if not event.mimeData().hasFormat("application/x-ps2-mod-id"):
+            event.ignore()
+            return
+        try:
+            source = bytes(event.mimeData().data("application/x-ps2-mod-id")).decode("utf-8")
+        except UnicodeError:
+            event.ignore()
+            return
+        if source and source != self.mod_id:
+            self.dropped.emit(source, self.mod_id)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+
 class ModItemWidget(QFrame):
     """A single row in the mod list showing mod info + toggle + action buttons."""
 
@@ -408,6 +536,10 @@ class ModItemWidget(QFrame):
     details_requested = pyqtSignal(str)    # mod_id
     edit_requested = pyqtSignal(str)       # mod_id
     filter_by_author = pyqtSignal(str)     # author name — quick "see more by" filter
+    conflicts_requested = pyqtSignal()
+    selection_requested = pyqtSignal(str, int)
+    priority_reorder_requested = pyqtSignal(str, str)
+    favorite_requested = pyqtSignal(str, bool)
 
     def __init__(
         self,
@@ -416,6 +548,8 @@ class ModItemWidget(QFrame):
         is_shadowed: bool = False,
         validation_errors: int = 0,
         validation_warnings: int = 0,
+        workspace_selected: bool = False,
+        conflict_role: str = "",
         tooltip_mode: str = "normal",  # "normal" | "dumbed_down" | "no_filter"
         parent=None,
     ):
@@ -426,6 +560,8 @@ class ModItemWidget(QFrame):
         self.validation_errors = validation_errors
         self.validation_warnings = validation_warnings
         self.tooltip_mode = tooltip_mode
+        self.workspace_selected = workspace_selected
+        self.conflict_role = conflict_role
         self._build_ui()
 
     def _build_ui(self):
@@ -440,6 +576,12 @@ class ModItemWidget(QFrame):
         outer = QHBoxLayout(self)
         outer.setContentsMargins(8, 6, 8, 6)
         outer.setSpacing(10)
+
+        self._selection_marker = QLabel("▌")
+        self._selection_marker.setFixedWidth(8)
+        self._selection_marker.setStyleSheet("color:#5ea7ff; font-size:24px;")
+        self._selection_marker.setVisible(self.workspace_selected or bool(self.conflict_role))
+        outer.addWidget(self._selection_marker)
 
         # Type icon
         icon_lbl = QLabel(_icon_for_type(self.mod.mod_type))
@@ -479,6 +621,12 @@ class ModItemWidget(QFrame):
         name_lbl.setMinimumWidth(0)
         name_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         name_row.addWidget(name_lbl)
+        info.addLayout(name_row)
+
+        badges = QHBoxLayout()
+        badges.setSpacing(6)
+        self._badges_layout = badges
+        self._relationship_badge = None
 
         if self.is_shadowed:
             shadow_badge = QLabel("🚫 Completely Shadowed")
@@ -491,17 +639,29 @@ class ModItemWidget(QFrame):
                 "It will have no effect when deployed. Raise its priority or disable\n"
                 "the conflicting higher-priority mod to restore it."
             )
-            name_row.addWidget(shadow_badge)
+            badges.addWidget(shadow_badge)
 
-        if self.has_conflict and not self.is_shadowed:
-            warn = QLabel("⚠ Conflict")
+        if self.has_conflict:
+            warn = QPushButton("⚠ Review conflicts")
             warn.setObjectName("badge")
             warn.setStyleSheet(
                 "background:#7a2020; color:#ff8080; border-radius:9px;"
-                "padding: 2px 8px; font-size:11px; cursor: pointer;"
+                "padding: 2px 8px; font-size:11px;"
             )
-            warn.setToolTip("This mod conflicts with another enabled mod. Click '⚠ Conflicts' to resolve.")
-            name_row.addWidget(warn)
+            warn.setToolTip("Review file or PNACH address overlaps between enabled mods in this panel.")
+            warn.setAccessibleName(f"Review conflicts for {self.mod.name}")
+            warn.clicked.connect(lambda: self.conflicts_requested.emit())
+            badges.addWidget(warn)
+
+        if self.conflict_role:
+            relation = QLabel(self.conflict_role)
+            relation.setObjectName("selected_mod_relationship")
+            relation.setStyleSheet(
+                "background:#1c3858; color:#9bcaff; border-radius:9px;"
+                "padding:2px 8px; font-size:11px;"
+            )
+            badges.addWidget(relation)
+            self._relationship_badge = relation
 
         if self.validation_errors and not self.is_shadowed:
             n = self.validation_errors
@@ -512,9 +672,9 @@ class ModItemWidget(QFrame):
             )
             err_badge.setToolTip(
                 f"{n} code error{'s' if n != 1 else ''} detected (invalid size, bad processor, "
-                "value overflow, or non-CRC filename). Click ⚠ Conflicts to review."
+                "value overflow, or non-CRC filename). Correct the source codes and re-import this mod."
             )
-            name_row.addWidget(err_badge)
+            badges.addWidget(err_badge)
 
         if self.validation_warnings and not self.is_shadowed and not self.validation_errors:
             n = self.validation_warnings
@@ -525,9 +685,9 @@ class ModItemWidget(QFrame):
             )
             warn_badge.setToolTip(
                 f"{n} code warning{'s' if n != 1 else ''} detected (address out of range, "
-                "redundant duplicate). Click ⚠ Conflicts to review."
+                "redundant duplicate). Review this mod's source codes before deploying."
             )
-            name_row.addWidget(warn_badge)
+            badges.addWidget(warn_badge)
 
         if self.mod.has_update:
             upd = QLabel("↑ Update")
@@ -535,10 +695,28 @@ class ModItemWidget(QFrame):
                 "background:#1a4a6a; color:#80c8ff; border-radius:9px;"
                 "padding: 2px 8px; font-size:11px;"
             )
-            name_row.addWidget(upd)
+            badges.addWidget(upd)
 
-        name_row.addStretch()
-        info.addLayout(name_row)
+        if badges.count():
+            badges.addStretch()
+            info.addLayout(badges)
+
+        favorite = bool(getattr(self.mod, "favorite", False))
+        favorite_btn = QPushButton("★" if favorite else "☆")
+        favorite_btn.setObjectName("mod_favorite_button")
+        favorite_btn.setProperty("compactIcon", True)
+        favorite_btn.setFlat(True)
+        favorite_btn.setFixedSize(26, 26)
+        favorite_btn.setAccessibleName(
+            f"{'Remove from' if favorite else 'Add to'} favorites"
+        )
+        favorite_btn.setToolTip(
+            "Remove this mod from favorites" if favorite else "Favorite this mod"
+        )
+        favorite_btn.clicked.connect(
+            lambda: self.favorite_requested.emit(self.mod.id, not favorite)
+        )
+        name_row.addWidget(favorite_btn)
 
         meta_parts = []
         if self.mod.author:
@@ -551,6 +729,9 @@ class ModItemWidget(QFrame):
             meta_parts.append("by Unknown — may be externally installed")
         if self.mod.version:
             meta_parts.append(f"v{self.mod.version}")
+        category = getattr(self.mod, "category", "")
+        if category:
+            meta_parts.append(f"Category: {category}")
         if self.mod.game_id:
             # Issue #23: show the human-readable game title alongside the serial
             _title = lookup_game_title(self.mod.game_id)
@@ -578,10 +759,20 @@ class ModItemWidget(QFrame):
         # Priority controls
         prio_col = QVBoxLayout()
         prio_col.setSpacing(2)
+        try:
+            self._priority_handle = _PriorityHandle(self.mod.id, self)
+            self._priority_handle.selected.connect(self.selection_requested)
+            self._priority_handle.dropped.connect(self.priority_reorder_requested)
+        except TypeError:
+            # Lightweight test doubles may not implement QWidget constructors.
+            self._priority_handle = QPushButton("⠿")
+        prio_col.addWidget(self._priority_handle)
         up_btn = QPushButton("▲")
+        up_btn.setProperty("compactIcon", True)
         up_btn.setFixedSize(24, 24)
         up_btn.clicked.connect(lambda: self.priority_up.emit(self.mod.id))
         dn_btn = QPushButton("▼")
+        dn_btn.setProperty("compactIcon", True)
         dn_btn.setFixedSize(24, 24)
         dn_btn.clicked.connect(lambda: self.priority_down.emit(self.mod.id))
         prio_lbl = QLabel(f"#{self.mod.priority}")
@@ -597,11 +788,13 @@ class ModItemWidget(QFrame):
         btn_col.setSpacing(4)
 
         info_btn = QPushButton("ℹ")
+        info_btn.setProperty("compactIcon", True)
         info_btn.setFixedSize(28, 28)
         info_btn.clicked.connect(lambda: self.details_requested.emit(self.mod.id))
         btn_col.addWidget(info_btn)
 
         edit_btn = QPushButton("✏")
+        edit_btn.setProperty("compactIcon", True)
         edit_btn.setFixedSize(28, 28)
         edit_btn.clicked.connect(lambda: self.edit_requested.emit(self.mod.id))
         btn_col.addWidget(edit_btn)
@@ -609,11 +802,13 @@ class ModItemWidget(QFrame):
         author_btn = None
         if self.mod.author and self.mod.author != "Unknown":
             author_btn = QPushButton("👤")
+            author_btn.setProperty("compactIcon", True)
             author_btn.setFixedSize(28, 28)
             author_btn.clicked.connect(lambda: self.filter_by_author.emit(self.mod.author))
             btn_col.addWidget(author_btn)
 
         del_btn = QPushButton("🗑")
+        del_btn.setProperty("compactIcon", True)
         del_btn.setFixedSize(28, 28)
         del_btn.setObjectName("danger_btn")
         del_btn.clicked.connect(lambda: self.remove_requested.emit(self.mod.id))
@@ -622,8 +817,12 @@ class ModItemWidget(QFrame):
         outer.addLayout(btn_col)
 
         # Toggle
-        self.toggle = QCheckBox()
+        self.toggle = QCheckBox("Enabled" if self.mod.enabled else "Disabled")
+        self.toggle.setAccessibleName(f"Enable or disable {self.mod.name}")
         self.toggle.setChecked(self.mod.enabled)
+        self.toggle.toggled.connect(
+            lambda enabled: self.toggle.setText("Enabled" if enabled else "Disabled")
+        )
         self.toggle.toggled.connect(lambda v: self.toggled.emit(self.mod.id, v))
         outer.addWidget(self.toggle)
 
@@ -640,6 +839,28 @@ class ModItemWidget(QFrame):
                 get_tip("author_filter", _m) + f"\n({self.mod.author})"
             )
 
+    def set_workspace_state(self, selected: bool, conflict_role: str = ""):
+        self.workspace_selected = selected
+        self.conflict_role = conflict_role
+        self._selection_marker.setVisible(selected or bool(conflict_role))
+        self._selection_marker.setStyleSheet(
+            "color:#5ea7ff; font-size:24px;" if selected
+            else "color:#d79b48; font-size:24px;"
+        )
+        if self._relationship_badge:
+            self._badges_layout.removeWidget(self._relationship_badge)
+            self._relationship_badge.deleteLater()
+            self._relationship_badge = None
+        if conflict_role:
+            relation = QLabel(conflict_role)
+            relation.setObjectName("selected_mod_relationship")
+            relation.setStyleSheet(
+                "background:#1c3858; color:#9bcaff; border-radius:9px;"
+                "padding:2px 8px; font-size:11px;"
+            )
+            self._badges_layout.insertWidget(0, relation)
+            self._relationship_badge = relation
+
 
 # ---------------------------------------------------------------------------
 # Mod Details Dialog
@@ -650,6 +871,8 @@ class ModDetailsDialog(QDialog):
 
     # Emitted when the user clicks "See more by [author]" — (author, mod_type_or_None)
     see_more_by_author = pyqtSignal(str, object)
+    edit_requested = pyqtSignal(str)
+    browse_textures_requested = pyqtSignal(str)
 
     def __init__(self, mod: ModInfo, parent=None):
         super().__init__(parent)
@@ -670,8 +893,14 @@ class ModDetailsDialog(QDialog):
         header.addWidget(icon_lbl)
 
         title_col = QVBoxLayout()
-        title_col.addWidget(_make_label(self.mod.name, bold=True))
-        title_col.addWidget(_make_label(f"by {self.mod.author}  •  v{self.mod.version}"))
+        name_lbl = _make_label(self.mod.name, bold=True)
+        name_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        name_lbl.setWordWrap(True)
+        title_col.addWidget(name_lbl)
+        author_lbl = _make_label(f"by {self.mod.author}  •  v{self.mod.version}")
+        author_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        author_lbl.setWordWrap(True)
+        title_col.addWidget(author_lbl)
         if self.mod.game_id:
             # Issue #23: show game title alongside the serial
             _title = lookup_game_title(self.mod.game_id)
@@ -710,9 +939,10 @@ class ModDetailsDialog(QDialog):
             src_row = QHBoxLayout()
             src_row.addWidget(QLabel("Source:"))
             src_lbl = QLabel(
-                f'<a href="{self.mod.source_url}" style="color:#6090d0;">'
-                f"{self.mod.source_url[:60]}</a>"
+                f'<a href="{escape(self.mod.source_url, quote=True)}" style="color:#6090d0;">'
+                f"{escape(self.mod.source_url[:60])}</a>"
             )
+            src_lbl.setWordWrap(True)
             src_lbl.setOpenExternalLinks(True)
             src_row.addWidget(src_lbl, 1)
             layout.addLayout(src_row)
@@ -720,7 +950,10 @@ class ModDetailsDialog(QDialog):
         # Path
         path_row = QHBoxLayout()
         path_row.addWidget(QLabel("Location:"))
-        path_row.addWidget(QLabel(self.mod.path), 1)
+        path_lbl = QLabel(self.mod.path)
+        path_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        path_lbl.setWordWrap(True)
+        path_row.addWidget(path_lbl, 1)
         layout.addLayout(path_row)
 
         layout.addStretch()
@@ -775,6 +1008,21 @@ class ModDetailsDialog(QDialog):
             layout.addLayout(author_nav_row)
 
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        if self.mod.mod_type == ModType.TEXTURE_PACK:
+            browse_btn = QPushButton("Browse Textures")
+            browse_btn.setToolTip(
+                "Inspect texture files, image metadata and available original dumps."
+            )
+            browse_btn.clicked.connect(
+                lambda: (
+                    self.accept(),
+                    self.browse_textures_requested.emit(self.mod.id),
+                )
+            )
+            btns.addButton(browse_btn, QDialogButtonBox.ButtonRole.ActionRole)
+        edit_btn = QPushButton("Edit Metadata")
+        edit_btn.clicked.connect(lambda: (self.accept(), self.edit_requested.emit(self.mod.id)))
+        btns.addButton(edit_btn, QDialogButtonBox.ButtonRole.ActionRole)
         btns.rejected.connect(self.reject)
         layout.addWidget(btns)
 
@@ -881,7 +1129,9 @@ class TextureFilePickerDialog(QDialog):
                         triple = (ma.id, mb.id, rf)
                         rmap = self._radio_rows.get(triple, {})
                         winner = ma.id if pick == "a" else mb.id
-                        if winner in rmap:
+                        if "_default" in rmap:
+                            rmap["_default"] = winner
+                        elif winner in rmap:
                             rmap[winner].setChecked(True)
                 return _do
 
@@ -1024,482 +1274,741 @@ class TextureFilePickerDialog(QDialog):
         return self._dest_dir
 
     def write_merged(self) -> dict:
-        """Copy selected texture files to *dest_dir*.
+        """Copy selected files without overwriting existing destination files.
 
-        Returns a dict with:
-          ``"copied"``  — number of files copied
-          ``"skipped"`` — number skipped (missing source)
-          ``"dest"``    — destination folder path
+        Checks are best effort: another process can replace directories between
+        checks and operations, so this is not adversarial TOCTOU protection.
+        Returns copied and skipped counts, destination, and diagnostic errors.
         """
+        import ntpath
         import shutil
-        from pathlib import Path as _P
+        import stat
+        import unicodedata
 
-        choices = self.get_file_choices()
-        dest = _P(self._dest_dir)
-        dest.mkdir(parents=True, exist_ok=True)
+        def relative_path(value):
+            if not isinstance(value, str) or not value or "\0" in value:
+                raise ValueError("invalid relative path")
+            text = value.replace("\\", "/")
+            if ntpath.splitdrive(text)[0] or text.startswith("/"):
+                raise ValueError("absolute or drive path")
+            parts = text.split("/")
+            reserved = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+                        *(f"LPT{i}" for i in range(1, 10))}
+            if any(part in ("", ".", "..") or ":" in part or
+                   part.endswith((" ", ".")) or part.split(".")[0].upper() in reserved
+                   for part in parts):
+                raise ValueError("unsafe path component")
+            return Path(*parts)
 
-        # Collect all involved mod IDs
-        all_mod_ids: set = set()
+        def key(path):
+            # Conservatively detect aliases even on case-sensitive filesystems.
+            return unicodedata.normalize("NFC", str(path).casefold())
+
+        def check_components(path):
+            path = Path(os.path.abspath(path))
+            current = Path(path.anchor)
+            for part in path.parts[1:]:
+                current = current / part
+                try:
+                    info = current.lstat()
+                except FileNotFoundError:
+                    break
+                if (stat.S_ISLNK(info.st_mode) or
+                        getattr(info, "st_file_attributes", 0) &
+                        getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+                    raise ValueError(f"symlink or reparse path: {current}")
+
+        def overlaps(a, b):
+            try:
+                common = os.path.commonpath((os.path.normcase(str(a)),
+                                             os.path.normcase(str(b))))
+                if common in (os.path.normcase(str(a)), os.path.normcase(str(b))):
+                    return True
+            except ValueError:  # Different Windows drives
+                return False
+            for left, right in ((a, b), (b, a)):
+                for parent in (right, *right.parents):
+                    try:
+                        if os.path.samefile(left, parent):
+                            return True
+                    except OSError:
+                        continue
+            return False
+
+        result = {"copied": 0, "skipped": 0, "dest": self._dest_dir,
+                  "errors": [], "errors_omitted": 0}
+
+        def report(message):
+            if len(result["errors"]) < 50:
+                result["errors"].append(message[:500] + ("..." if len(message) > 500 else ""))
+            else:
+                result["errors_omitted"] += 1
+
+        def skip(label, reason):
+            result["skipped"] += 1
+            report(f"{label}: {reason}")
+
+        if not self._dest_dir:
+            report("No output folder selected.")
+            return result
+        dest = Path(os.path.abspath(self._dest_dir))
+        result["dest"] = str(dest)
+        mods = {}
+        all_mod_ids = set()
         for conflict in self.conflicts:
             all_mod_ids.add(conflict.mod_a_id)
             all_mod_ids.add(conflict.mod_b_id)
-
-        # Track which relative paths have been resolved by the choices map
-        resolved_paths: dict = {}  # rel_path → winning_mod_id
-        for (ma_id, mb_id, rel_file), winner_id in choices.items():
-            resolved_paths[rel_file] = winner_id
-
-        copied = 0
-        skipped = 0
-
-        for mod_id in all_mod_ids:
+        for mod_id in sorted(all_mod_ids, key=str):
             mod = self.db.get(mod_id)
             if not mod:
+                skip(str(mod_id), "mod is missing")
                 continue
-            src_root = _P(mod.path)
-            for rel_file in (mod.files or []):
-                # If this file is a conflict, only copy the winner
-                if rel_file in resolved_paths:
-                    if resolved_paths[rel_file] != mod_id:
-                        continue  # this mod lost the conflict
-                src_file = src_root / rel_file
-                if not src_file.is_file():
-                    skipped += 1
-                    continue
-                dest_file = dest / rel_file
-                dest_file.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(src_file), str(dest_file))
-                copied += 1
+            mods[mod_id] = mod
 
-        return {"copied": copied, "skipped": skipped, "dest": str(dest)}
+        # Refuse the entire export if any source tree overlaps the output.
+        try:
+            check_components(dest)
+            for mod in mods.values():
+                if not mod.path:
+                    raise ValueError(f"{mod.name}: missing source folder")
+                root = Path(os.path.abspath(mod.path))
+                check_components(root)
+                if overlaps(root, dest):
+                    raise ValueError(f"source and destination overlap: {root}")
+        except (OSError, ValueError) as exc:
+            report(str(exc))
+            result["skipped"] += sum(len(mod.files or []) for mod in mods.values())
+            return result
+
+        groups = {}
+        for mod_id, mod in mods.items():
+            for rel_file in (mod.files or []):
+                try:
+                    rel = relative_path(rel_file)
+                except ValueError as exc:
+                    skip(str(rel_file), str(exc))
+                    continue
+                groups.setdefault(key(rel), []).append((mod_id, rel))
+
+        decisions = {}
+        for (a, b, name), winner in self.get_file_choices().items():
+            try:
+                path_key = key(relative_path(name))
+            except ValueError:
+                continue
+            decisions.setdefault(path_key, []).append((a, b, winner))
+
+        for path_key in decisions.keys() - groups.keys():
+            skip(path_key, "selected source is missing")
+
+        for path_key, entries in groups.items():
+            mod_ids = [item[0] for item in entries]
+            label = str(entries[0][1])
+            if (len(set(mod_ids)) != len(mod_ids) or
+                    len({str(rel) for _, rel in entries}) != 1):
+                skip(label, "ambiguous duplicate destination")
+                continue
+            path_decisions = decisions.get(path_key, [])
+            if len(entries) > 1 or path_decisions:
+                participants = set(mod_ids)
+                for a, b, _ in path_decisions:
+                    participants.update((a, b))
+                candidates = set(participants)
+                for a, b, winner in path_decisions:
+                    if a != b and winner in (a, b):
+                        candidates.discard(b if winner == a else a)
+                    else:
+                        candidates.clear()
+                        break
+                if len(candidates) != 1:
+                    skip(label, "ambiguous duplicate destination or conflicting winners")
+                    continue
+                winner = next(iter(candidates))
+                # Every other contributor must have explicitly lost to the winner.
+                if not all(any({a, b} == {winner, other} and w == winner
+                               for a, b, w in path_decisions)
+                           for other in participants if other != winner):
+                    skip(label, "ambiguous duplicate destination or conflicting winners")
+                    continue
+                if winner not in mod_ids:
+                    skip(label, "selected source is missing")
+                    continue
+                mod_id, rel = next(entry for entry in entries if entry[0] == winner)
+            else:
+                mod_id, rel = entries[0]
+            src_file = Path(os.path.abspath(mods[mod_id].path)) / rel
+            dest_file = dest / rel
+            created = None
+            created_file = False
+            try:
+                check_components(src_file)
+                if not stat.S_ISREG(src_file.stat().st_mode):
+                    raise ValueError("source is not a regular file")
+                check_components(dest_file)
+                dest_file.parent.mkdir(parents=True, exist_ok=True)
+                check_components(src_file)
+                check_components(dest_file)
+                with src_file.open("rb") as source, dest_file.open("xb") as target:
+                    created_file = True
+                    created = os.fstat(target.fileno())
+                    shutil.copyfileobj(source, target)
+                result["copied"] += 1
+            except (OSError, ValueError) as exc:
+                reason = str(exc)
+                if created_file:
+                    cleanup_confirmed = False
+                    try:
+                        current = dest_file.lstat()
+                        if (created is not None and created.st_ino and current.st_dev == created.st_dev and
+                                current.st_ino == created.st_ino):
+                            dest_file.unlink()
+                            cleanup_confirmed = True
+                    except FileNotFoundError:
+                        cleanup_confirmed = True
+                    except OSError:
+                        pass
+                    if not cleanup_confirmed:
+                        reason += f"; partial file may remain at {dest_file} (cleanup not confirmed)"
+                skip(label, reason)
+
+        return result
 
 
 # ---------------------------------------------------------------------------
 # Conflict Resolution Dialog
 # ---------------------------------------------------------------------------
 
-class ConflictDialog(QDialog):
-    """Shows conflicts and lets the user choose resolution."""
+_metadata_workers = set()
+_metadata_texture_path = re.compile(
+    r"^([A-Za-z]{2,5}-[0-9]{5})/replacements/"
+    r"(?:[^/]+/)*(([0-9a-f]{8}-[0-9a-f]{16}-[0-9a-f]{8})\.(?:png|dds|bmp|tga|jpg|jpeg))$",
+    re.IGNORECASE | re.ASCII,
+)
 
-    def __init__(self, conflicts: list, db, parent=None, pnach_conflicts: list = None):
+
+def _metadata_path_identity(path):
+    """Return the serial, canonical PCSX2 filename, and its identifier."""
+    if not isinstance(path, str):
+        return None
+    if os.name == "nt":
+        path = path.replace("\\", "/")
+    elif "\\" in path:
+        return None
+    parts = path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    match = _metadata_texture_path.fullmatch(path)
+    return match.groups() if match else None
+
+
+def _metadata_text(value):
+    from collections.abc import Mapping
+
+    if isinstance(value, Mapping):
+        return ", ".join(f"{key}: {_metadata_text(item)}" for key, item in value.items())
+    if isinstance(value, (tuple, list)):
+        return ", ".join(_metadata_text(item) for item in value)
+    return str(value) if value is not None else ""
+
+
+class _ConflictMetadataWorker(QThread):
+    result = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, path, pairs):
+        super().__init__()
+        self.path = path
+        self.pairs = pairs
+
+    def run(self):
+        try:
+            from src.core.portable_manifest import PortableManifest
+
+            manifest = PortableManifest.load(self.path)
+            catalog = getattr(manifest, "source_catalog_id", "") or "not specified"
+            sections = manifest.collections
+            entities = {str(item.get("id")): item for item in sections.get("entities", ())}
+            roles = {str(item.get("id")): item for item in sections.get("roles", ())}
+            categories = {str(item.get("id")): item for item in sections.get("categories", ())}
+            textures = {str(item.get("id")): item for item in sections.get("textures", ())}
+            associations = {}
+            for item in sections.get("texture_entity_associations", ()):
+                associations.setdefault(str(item.get("texture_id", "")), []).append(item)
+            texture_categories = {}
+            for item in sections.get("texture_categories", ()):
+                texture_categories.setdefault(str(item.get("texture_id", "")), []).append(item)
+
+            cache = {}
+            output = {}
+            for key, paths in self.pairs.items():
+                lines, searchable = [], []
+                unknown = 0
+                for path in sorted(paths):
+                    identity = _metadata_path_identity(path)
+                    if not identity:
+                        unknown += 1
+                        continue
+                    serial, filename, identifier = identity
+                    if identity not in cache:
+                        cache[identity] = manifest.lookup(serial, identifier)
+                    result = cache[identity]
+                    compatible = [
+                        match for match in result.matches
+                        if isinstance(match.texture.get("file_name"), str)
+                        and match.texture["file_name"].isascii()
+                        and match.texture["file_name"].lower() == filename.lower()
+                    ]
+                    if not compatible:
+                        unknown += 1
+                        if result.matches:
+                            lines.append(f"{path} — unknown: identifier claims have no exact filename match"
+                                         + ("; multiple claims are ambiguous" if result.ambiguous else ""))
+                        continue
+                    lines.append(f"{path} — {'AMBIGUOUS: multiple claims' if result.ambiguous else 'one unverified claim'}")
+                    if len(compatible) != len(result.matches):
+                        lines.append("  Other identifier claims have different or missing filenames; not attributed.")
+                    for match in compatible:
+                        record = match.texture
+                        fields = []
+                        for field, value in record.items():
+                            text = _metadata_text(value)
+                            if text:
+                                fields.append(f"{field}: {text}")
+                        for link in associations.get(str(record.get("id", "")), ()):
+                            fields.append("association: " + _metadata_text(link))
+                            for field, index in (("entity_id", entities), ("role_id", roles)):
+                                linked = index.get(str(link.get(field, "")))
+                                if linked:
+                                    fields.append(f"{field[:-3]}: {_metadata_text(linked)}")
+                        for link in texture_categories.get(str(record.get("id", "")), ()):
+                            fields.append("texture category: " + _metadata_text(link))
+                            linked = categories.get(str(link.get("category_id", "")))
+                            if linked:
+                                fields.append("category: " + _metadata_text(linked))
+                        for link in record.get("related", ()):
+                            if isinstance(link, dict) or hasattr(link, "get"):
+                                linked = textures.get(str(link.get("id", "")))
+                                if (linked and str(linked.get("game_serial", "")).lower()
+                                        == serial.lower()):
+                                    fields.append("related texture: " + _metadata_text(linked))
+                        searchable.extend(fields)
+                        lines.extend("  " + field for field in fields)
+                display = "\n".join(lines)
+                if len(display) > 30000:
+                    display = display[:30000] + "\n… Additional metadata omitted from display."
+                output[key] = (display, "\n".join(searchable), unknown)
+            self.result.emit((catalog, output))
+        except Exception as exc:
+            logger.warning("Could not import offline texture metadata: %s", exc)
+            self.failed.emit(str(exc))
+
+
+class ConflictDialog(QDialog):
+    """Review managed-mod overlaps and apply whole-mod changes."""
+
+    def __init__(self, conflicts: list, db, parent=None, pnach_conflicts: list = None,
+                 *, manager=None, config=None):
         super().__init__(parent)
-        self.conflicts = conflicts
-        self.pnach_conflicts = pnach_conflicts or []
         self.db = db
-        total = len(conflicts) + len(self.pnach_conflicts)
-        self.setWindowTitle(f"Mod Conflicts Detected ({total})")
-        self.setMinimumSize(740, 560)
+        from src.core.mod_manager import ModManager
+        self.manager = manager if manager is not None else ModManager(db)
+        self.config = config
+        self._busy = False
+        self._metadata = {}
+        self._metadata_source = ""
+        self._metadata_worker = None
+        self._pairs = self._group_conflicts(conflicts, pnach_conflicts or [])
+        self._visible_pairs = []
+        self._selected_pair = None
+        self._texture_conflicts = [
+            conflict for conflict in conflicts
+            if all(self.db.get(mid) and self.db.get(mid).mod_type == ModType.TEXTURE_PACK
+                   for mid in (conflict.mod_a_id, conflict.mod_b_id))
+        ]
+        self.pnach_conflicts = pnach_conflicts or []
+        self.setWindowTitle("Managed Mod Conflicts")
+        self.resize(820, 600)
         self._build_ui()
+        self._apply_filters()
+
+    @staticmethod
+    def _group_conflicts(conflicts, pnach_conflicts):
+        pairs = {}
+        for conflict in conflicts:
+            key = tuple(sorted((conflict.mod_a_id, conflict.mod_b_id)))
+            pair = pairs.setdefault(key, {"files": set(), "addresses": []})
+            pair["files"].update(conflict.conflicting_files)
+        for entry in pnach_conflicts:
+            key = tuple(sorted((entry["mod_a_id"], entry["mod_b_id"])))
+            normalized = dict(entry)
+            if entry["mod_a_id"] != key[0]:
+                normalized["value_a"], normalized["value_b"] = entry.get("value_b", "?"), entry.get("value_a", "?")
+            normalized["mod_a_id"], normalized["mod_b_id"] = key
+            pairs.setdefault(key, {"files": set(), "addresses": []})["addresses"].append(normalized)
+        return pairs
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
-        layout.setSpacing(12)
-        layout.setContentsMargins(20, 20, 20, 20)
-
-        n_file = len(self.conflicts)
-        n_pnach = len(self.pnach_conflicts)
-        parts = []
-        if n_file:
-            parts.append(f"{n_file} file conflict(s)")
-        if n_pnach:
-            parts.append(f"{n_pnach} PNACH address conflict(s)")
-        summary_str = "  •  ".join(parts) if parts else "conflicts"
-
-        header = QLabel(f"⚠  {summary_str} detected between enabled mods")
-        header.setStyleSheet("font-size: 16px; font-weight: bold; color: #ff8080;")
-        layout.addWidget(header)
-
-        sub = QLabel(
-            "Choose which mod wins each conflict. You can resolve all files at once,\n"
-            "or expand a conflict to pick winners file-by-file."
+        header = QLabel(
+            "Priority affects the whole mod, not just the selected files or addresses. "
+            "Overlaps remain visible after prioritizing. This is a review snapshot; "
+            "close and reopen to scan again."
         )
-        sub.setStyleSheet("color: #9090b0;")
-        sub.setWordWrap(True)
-        layout.addWidget(sub)
-
-        sep = QFrame()
-        sep.setFrameShape(QFrame.Shape.HLine)
-        layout.addWidget(sep)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        container = QWidget()
-        c_layout = QVBoxLayout(container)
-        c_layout.setSpacing(10)
-
-        for conflict in self.conflicts:
-            mod_a = self.db.get(conflict.mod_a_id)
-            mod_b = self.db.get(conflict.mod_b_id)
-            if not mod_a or not mod_b:
-                continue
-
-            frame = QFrame()
-            frame.setObjectName("card")
-            f_layout = QVBoxLayout(frame)
-
-            # ── Header row ──────────────────────────────────────────────
-            title = QLabel(f"🔴  {mod_a.name}  ↔  {mod_b.name}")
-            title.setStyleSheet("font-weight: bold; color: #ff8080;")
-            f_layout.addWidget(title)
-
-            count_lbl = QLabel(
-                f"{len(conflict.conflicting_files)} conflicting file(s)"
+        header.setWordWrap(True)
+        layout.addWidget(header)
+        filters = QHBoxLayout()
+        self._search = QLineEdit()
+        self._search.setPlaceholderText("Search mods, files, CRCs, addresses, or loaded metadata…")
+        self._search.setAccessibleName("Search managed conflicts")
+        self._search.setClearButtonEnabled(True)
+        from PyQt6.QtCore import QTimer
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(200)
+        self._search_timer.timeout.connect(self._apply_filters)
+        self._search.textChanged.connect(lambda *_: self._search_timer.start())
+        filters.addWidget(self._search, 1)
+        self._kind = QComboBox()
+        for label, value in (("All overlaps", ""), ("Shared files", "files"), ("PNACH addresses", "addresses")):
+            self._kind.addItem(label, value)
+        self._kind.setAccessibleName("Filter conflict kind")
+        self._kind.currentIndexChanged.connect(self._apply_filters)
+        filters.addWidget(self._kind)
+        layout.addLayout(filters)
+        if self._texture_conflicts:
+            metadata_row = QHBoxLayout()
+            self._metadata_load = QPushButton("Load Offline Metadata…")
+            self._metadata_load.setAccessibleName("Load local texture metadata manifest")
+            self._metadata_load.setToolTip(
+                "Load a local Portable Manifest. Matching requires a serial/replacements path "
+                "with a canonical PCSX2 hash filename, an exact explicit identifier, and an "
+                "exact manifest filename including its extension; other paths remain unknown."
             )
-            count_lbl.setStyleSheet("color: #9090b0; font-size: 11px;")
-            f_layout.addWidget(count_lbl)
-
-            # ── Quick-resolve: entire conflict ───────────────────────────
-            quick_row = QHBoxLayout()
-            a_wins = QPushButton(f"✅ {mod_a.name} wins all")
-            a_wins.setObjectName("success_btn")
-            b_wins = QPushButton(f"✅ {mod_b.name} wins all")
-            b_wins.setObjectName("success_btn")
-            ignore_btn = QPushButton("⚡ Allow both (⚠ unexpected effects)")
-            ignore_btn.setObjectName("primary_btn")
-
-            def _make_whole_resolver(ma, mb, which, btn_a, btn_b, ign_btn):
-                def _resolve():
-                    if which == "a":
-                        ma.priority = max(ma.priority, mb.priority) + 1
-                        self.db.update(ma)
-                        btn_a.setEnabled(False)
-                        btn_b.setEnabled(False)
-                        ign_btn.setEnabled(False)
-                        btn_a.setText(f"✅ {ma.name} wins all  (applied)")
-                    elif which == "b":
-                        mb.priority = max(ma.priority, mb.priority) + 1
-                        self.db.update(mb)
-                        btn_a.setEnabled(False)
-                        btn_b.setEnabled(False)
-                        ign_btn.setEnabled(False)
-                        btn_b.setText(f"✅ {mb.name} wins all  (applied)")
-                return _resolve
-
-            def _make_ignore_resolver(btn_a, btn_b, ign_btn):
-                def _ignore():
-                    btn_a.setEnabled(False)
-                    btn_b.setEnabled(False)
-                    ign_btn.setEnabled(False)
-                    ign_btn.setText("⚡ Allowing both  (applied)")
-                return _ignore
-
-            a_wins.clicked.connect(_make_whole_resolver(mod_a, mod_b, "a", a_wins, b_wins, ignore_btn))
-            b_wins.clicked.connect(_make_whole_resolver(mod_a, mod_b, "b", a_wins, b_wins, ignore_btn))
-            ignore_btn.clicked.connect(_make_ignore_resolver(a_wins, b_wins, ignore_btn))
-
-            quick_row.addWidget(a_wins)
-            quick_row.addWidget(b_wins)
-            quick_row.addWidget(ignore_btn)
-            f_layout.addLayout(quick_row)
-
-            # ── "Disable loser" resolution row ──────────────────────────
-            disable_row = QHBoxLayout()
-            disable_a_btn = QPushButton(f"🚫 Disable '{mod_a.name}'")
-            disable_a_btn.setStyleSheet(
-                "background:#2a0a0a; color:#d06060; border-radius:4px; font-size:10px;"
-            )
-            disable_b_btn = QPushButton(f"🚫 Disable '{mod_b.name}'")
-            disable_b_btn.setStyleSheet(
-                "background:#2a0a0a; color:#d06060; border-radius:4px; font-size:10px;"
-            )
-
-            def _make_disable_resolver(target_mod):
-                def _resolve():
-                    target_mod.enabled = False
-                    self.db.update(target_mod)
-                    from PyQt6.QtWidgets import QMessageBox
-                    QMessageBox.information(
-                        self,
-                        "Conflict Resolved",
-                        f"'{target_mod.name}' has been disabled.\n"
-                        "Re-enable it any time from the mod panel.",
-                    )
-                return _resolve
-
-            disable_a_btn.clicked.connect(_make_disable_resolver(mod_a))
-            disable_b_btn.clicked.connect(_make_disable_resolver(mod_b))
-            disable_row.addWidget(QLabel("Or disable one mod:"))
-            disable_row.addWidget(disable_a_btn)
-            disable_row.addWidget(disable_b_btn)
-            disable_row.addStretch()
-            f_layout.addLayout(disable_row)
-
-            # ── Per-file resolution (expandable) ────────────────────────
-            if conflict.conflicting_files:
-                toggle_btn = QPushButton(
-                    f"▶  Per-file resolution ({len(conflict.conflicting_files)} files)"
-                )
-                toggle_btn.setCheckable(True)
-                toggle_btn.setStyleSheet(
-                    "background: transparent; color: #6090d0; border: none; text-align: left;"
-                )
-
-                per_file_container = QWidget()
-                per_file_container.setVisible(False)
-                pf_layout = QVBoxLayout(per_file_container)
-                pf_layout.setContentsMargins(12, 4, 4, 4)
-                pf_layout.setSpacing(4)
-
-                for rel_file in conflict.conflicting_files[:20]:  # cap at 20 for UI
-                    row = QHBoxLayout()
-                    fname_lbl = QLabel(rel_file)
-                    fname_lbl.setStyleSheet(
-                        "color: #808090; font-size: 11px; font-family: monospace;"
-                    )
-                    fname_lbl.setToolTip(rel_file)
-                    row.addWidget(fname_lbl, 1)
-
-                    def _make_file_resolver(ma, mb, f):
-                        def _resolve_a():
-                            # Ensure ma has higher priority than mb
-                            if ma.priority <= mb.priority:
-                                ma.priority = mb.priority + 1
-                                self.db.update(ma)
-                        def _resolve_b():
-                            if mb.priority <= ma.priority:
-                                mb.priority = ma.priority + 1
-                                self.db.update(mb)
-                        return _resolve_a, _resolve_b
-
-                    ra, rb = _make_file_resolver(mod_a, mod_b, rel_file)
-                    fa_btn = QPushButton(f"A")
-                    fa_btn.setFixedWidth(30)
-                    fa_btn.setToolTip(f"{mod_a.name} wins this file")
-                    fa_btn.setStyleSheet(
-                        "background:#1a4a1a; color:#60c060; border-radius:4px; padding:2px 4px;"
-                    )
-                    fa_btn.clicked.connect(ra)
-                    fb_btn = QPushButton(f"B")
-                    fb_btn.setFixedWidth(30)
-                    fb_btn.setToolTip(f"{mod_b.name} wins this file")
-                    fb_btn.setStyleSheet(
-                        "background:#1a1a4a; color:#6060c0; border-radius:4px; padding:2px 4px;"
-                    )
-                    fb_btn.clicked.connect(rb)
-
-                    row.addWidget(fa_btn)
-                    row.addWidget(fb_btn)
-                    pf_layout.addLayout(row)
-
-                if len(conflict.conflicting_files) > 20:
-                    pf_layout.addWidget(
-                        QLabel(
-                            f"  … and {len(conflict.conflicting_files) - 20} more files "
-                            "(use 'wins all' buttons above for bulk resolution)"
-                        )
-                    )
-
-                def _toggle_expanded(checked, container=per_file_container, btn=toggle_btn):
-                    container.setVisible(checked)
-                    btn.setText(
-                        (f"▼  Per-file resolution ({len(conflict.conflicting_files)} files)"
-                         if checked else
-                         f"▶  Per-file resolution ({len(conflict.conflicting_files)} files)")
-                    )
-
-                toggle_btn.toggled.connect(_toggle_expanded)
-                f_layout.addWidget(toggle_btn)
-                f_layout.addWidget(per_file_container)
-
-            c_layout.addWidget(frame)
-
-        # ── PNACH address-level conflicts ────────────────────────────────
-        if self.pnach_conflicts:
-            pnach_sep = QFrame()
-            pnach_sep.setFrameShape(QFrame.Shape.HLine)
-            pnach_sep.setStyleSheet("color: #3a3060; margin-top: 8px;")
-            c_layout.addWidget(pnach_sep)
-
-            pnach_header = QLabel("🔧  PNACH Address Conflicts")
-            pnach_header.setStyleSheet(
-                "font-size: 14px; font-weight: bold; color: #e0a030; margin-top: 4px;"
-            )
-            c_layout.addWidget(pnach_header)
-
-            pnach_sub = QLabel(
-                "The following PNACH mods write different values to the same memory address.\n"
-                "Only one value can take effect. Raise a mod's priority to let it win."
-            )
-            pnach_sub.setStyleSheet("color: #9090b0; font-size: 11px;")
-            pnach_sub.setWordWrap(True)
-            c_layout.addWidget(pnach_sub)
-
-            # Group by (mod_a, mod_b) pair for cleaner display
-            from collections import defaultdict
-            pnach_by_pair: dict = defaultdict(list)
-            for pc in self.pnach_conflicts:
-                pair = tuple(sorted([pc["mod_a_id"], pc["mod_b_id"]]))
-                pnach_by_pair[pair].append(pc)
-
-            for (id_a, id_b), entries in pnach_by_pair.items():
-                mod_a = self.db.get(id_a)
-                mod_b = self.db.get(id_b)
-                if not mod_a or not mod_b:
-                    continue
-
-                pf = QFrame()
-                pf.setObjectName("card")
-                pf.setStyleSheet(
-                    "QFrame#card { border: 1px solid #5a3010; background: #1e1208; }"
-                )
-                pf_layout = QVBoxLayout(pf)
-
-                pf_title = QLabel(
-                    f"🟠  {mod_a.name}  ↔  {mod_b.name}"
-                    f"  —  {len(entries)} address conflict(s)"
-                )
-                pf_title.setStyleSheet("font-weight: bold; color: #e0a030; font-size: 12px;")
-                pf_layout.addWidget(pf_title)
-
-                # Quick-resolve buttons
-                pq_row = QHBoxLayout()
-                pa_wins = QPushButton(f"✅ {mod_a.name} wins")
-                pa_wins.setObjectName("success_btn")
-                pb_wins = QPushButton(f"✅ {mod_b.name} wins")
-                pb_wins.setObjectName("success_btn")
-
-                def _make_pnach_resolver(ma, mb, which, btn_a, btn_b):
-                    def _resolve():
-                        if which == "a":
-                            ma.priority = max(ma.priority, mb.priority) + 1
-                            self.db.update(ma)
-                            btn_a.setEnabled(False)
-                            btn_b.setEnabled(False)
-                            btn_a.setText(f"✅ {ma.name} wins  (applied)")
-                        else:
-                            mb.priority = max(ma.priority, mb.priority) + 1
-                            self.db.update(mb)
-                            btn_a.setEnabled(False)
-                            btn_b.setEnabled(False)
-                            btn_b.setText(f"✅ {mb.name} wins  (applied)")
-                    return _resolve
-
-                pa_wins.clicked.connect(_make_pnach_resolver(mod_a, mod_b, "a", pa_wins, pb_wins))
-                pb_wins.clicked.connect(_make_pnach_resolver(mod_a, mod_b, "b", pa_wins, pb_wins))
-                pq_row.addWidget(pa_wins)
-                pq_row.addWidget(pb_wins)
-                pq_row.addStretch()
-                pf_layout.addLayout(pq_row)
-
-                # Expandable address list
-                addr_toggle = QPushButton(
-                    f"▶  Show conflicting addresses ({len(entries)})"
-                )
-                addr_toggle.setCheckable(True)
-                addr_toggle.setStyleSheet(
-                    "background: transparent; color: #c08030; border: none; text-align: left;"
-                )
-
-                addr_container = QWidget()
-                addr_container.setVisible(False)
-                al = QVBoxLayout(addr_container)
-                al.setContentsMargins(12, 2, 4, 2)
-                al.setSpacing(2)
-
-                for entry in entries[:20]:
-                    ar = QHBoxLayout()
-                    crc_lbl = QLabel(f"CRC {entry.get('game_crc', '?')}")
-                    crc_lbl.setStyleSheet("color: #606060; font-size: 10px; font-family: monospace;")
-                    crc_lbl.setFixedWidth(90)
-                    ar.addWidget(crc_lbl)
-
-                    proc_lbl = QLabel(entry.get("processor", "EE"))
-                    proc_lbl.setStyleSheet("color: #606090; font-size: 10px; font-family: monospace;")
-                    proc_lbl.setFixedWidth(30)
-                    ar.addWidget(proc_lbl)
-
-                    addr_lbl = QLabel(f"0x{entry.get('address', '?')}")
-                    addr_lbl.setStyleSheet("color: #a09040; font-family: monospace; font-size: 11px;")
-                    addr_lbl.setFixedWidth(110)
-                    ar.addWidget(addr_lbl)
-
-                    val_a_lbl = QLabel(f"A: {entry.get('value_a', '?')}")
-                    val_a_lbl.setStyleSheet("color: #60a060; font-size: 10px; font-family: monospace;")
-                    val_a_lbl.setFixedWidth(100)
-                    ar.addWidget(val_a_lbl)
-
-                    val_b_lbl = QLabel(f"B: {entry.get('value_b', '?')}")
-                    val_b_lbl.setStyleSheet("color: #6060a0; font-size: 10px; font-family: monospace;")
-                    val_b_lbl.setFixedWidth(100)
-                    ar.addWidget(val_b_lbl)
-
-                    ar.addStretch()
-                    al.addLayout(ar)
-
-                if len(entries) > 20:
-                    al.addWidget(QLabel(f"  … and {len(entries) - 20} more addresses"))
-
-                def _toggle_addrs(checked, c=addr_container, b=addr_toggle, n=len(entries)):
-                    c.setVisible(checked)
-                    b.setText(
-                        f"▼  Show conflicting addresses ({n})" if checked
-                        else f"▶  Show conflicting addresses ({n})"
-                    )
-
-                addr_toggle.toggled.connect(_toggle_addrs)
-                pf_layout.addWidget(addr_toggle)
-                pf_layout.addWidget(addr_container)
-
-                c_layout.addWidget(pf)
-
-        c_layout.addStretch()
-        scroll.setWidget(container)
-        layout.addWidget(scroll, 1)
-
-        # Button row: Texture Picker + Code Picker + Close
+            self._metadata_load.clicked.connect(self._choose_metadata_manifest)
+            metadata_row.addWidget(self._metadata_load)
+            self._metadata_status = QLabel("No offline metadata loaded.")
+            self._metadata_status.setWordWrap(True)
+            self._metadata_status.setAccessibleName("Texture metadata import status")
+            metadata_row.addWidget(self._metadata_status, 1)
+            layout.addLayout(metadata_row)
+        clear = QPushButton("Clear Filters")
+        clear.clicked.connect(self._clear_filters)
+        layout.addWidget(clear)
+        self._summary = QLabel()
+        self._summary.setWordWrap(True)
+        layout.addWidget(self._summary)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._pair_list = QListWidget()
+        self._pair_list.setWordWrap(True)
+        self._pair_list.currentRowChanged.connect(self._on_pair_selected)
+        splitter.addWidget(self._pair_list)
+        right = QWidget()
+        details = QVBoxLayout(right)
+        details.setContentsMargins(0, 0, 0, 0)
+        self._details = QTextEdit()
+        self._details.setReadOnly(True)
+        self._details.setMinimumSize(0, 60)
+        self._details.setAccessibleName("Managed conflict comparison")
+        details.addWidget(self._details, 1)
+        self._action_buttons = []
+        for action in ("Prioritize", "Disable"):
+            row = QHBoxLayout()
+            for index, label in enumerate(("A", "B")):
+                button = QPushButton(f"{action} {label}")
+                button.clicked.connect(lambda _, i=index, a=action: self._apply_action(i, a))
+                self._action_buttons.append(button)
+                row.addWidget(button)
+            details.addLayout(row)
+        splitter.addWidget(right)
+        splitter.setSizes([280, 540])
+        layout.addWidget(splitter, 1)
+        self._feedback = QTextEdit()
+        self._feedback.setReadOnly(True)
+        self._feedback.setAccessibleName("Conflict action result")
+        self._feedback.setMaximumHeight(100)
+        self._feedback.hide()
+        layout.addWidget(self._feedback)
         btn_row = QHBoxLayout()
-        btn_row.addStretch()
-
-        if self.conflicts:
-            tex_picker_btn = QPushButton("🎨 Open Texture File Picker — build custom merged texture pack")
-            tex_picker_btn.setObjectName("primary_btn")
+        if self._texture_conflicts:
+            tex_picker_btn = QPushButton("Texture Picker")
             tex_picker_btn.setToolTip(
-                "Opens the Texture File Picker where you can choose exactly which mod's "
-                "file wins for each conflicting texture, then export a merged texture pack folder."
+                "Choose individual textures from all enabled texture conflict pairs and export a merged pack."
             )
             tex_picker_btn.clicked.connect(self._open_texture_picker)
             btn_row.addWidget(tex_picker_btn)
-
         if self.pnach_conflicts:
-            picker_btn = QPushButton("🔧 Open Code Picker — build custom merged PNACH")
-            picker_btn.setObjectName("primary_btn")
+            picker_btn = QPushButton("Code Picker")
             picker_btn.setToolTip(
-                "Opens the PNACH Code Picker where you can choose exactly which "
-                "code wins for each conflicting address and merge them into a single patch."
+                "Choose individual codes from all enabled PNACH conflict pairs and export merged patches."
             )
             picker_btn.clicked.connect(self._open_code_picker)
             btn_row.addWidget(picker_btn)
-
+        btn_row.addStretch()
         close_btn = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         close_btn.rejected.connect(self.accept)
         btn_row.addWidget(close_btn)
-
         layout.addLayout(btn_row)
+
+    def _apply_filters(self, *_):
+        self._search_timer.stop()
+        terms = self._search.text().casefold().split()
+        kind = self._kind.currentData() or ""
+        available = []
+        self._visible_pairs = []
+        for key, pair in self._pairs.items():
+            mods = [self.db.get(mid) for mid in key]
+            if not all(mods):
+                continue
+            available.append(key)
+            if kind and not pair[kind]:
+                continue
+            values = [
+                value for mod in mods
+                for value in (mod.name, mod.id, mod.author, mod.game_id, mod.mod_type.value)
+            ] + list(pair["files"])
+            values += [str(entry.get(field, "")) for entry in pair["addresses"]
+                       for field in ("game_crc", "processor", "address", "value_a", "value_b")]
+            if terms and key in self._metadata:
+                values.append(self._metadata[key][1])
+            text = "\n".join(values).casefold()
+            compact = ["".join(ch for ch in value.casefold() if ch.isalnum()) for value in values]
+            if all(term in text or (
+                bool(token := "".join(ch for ch in term if ch.isalnum()))
+                and any(token in value for value in compact)
+            ) for term in terms):
+                self._visible_pairs.append(key)
+        self._pair_list.blockSignals(True)
+        self._pair_list.clear()
+        for key in self._visible_pairs:
+            a, b = (self.db.get(mid) for mid in key)
+            pair = self._pairs[key]
+            self._pair_list.addItem(
+                f"{a.name} ↔ {b.name}\n{len(pair['files'])} shared file(s) • "
+                f"{len(pair['addresses'])} address overlap(s)"
+                + ("" if a.enabled and b.enabled else " • Disabled mod")
+            )
+        if self._visible_pairs:
+            index = self._visible_pairs.index(self._selected_pair) if self._selected_pair in self._visible_pairs else 0
+            self._pair_list.setCurrentRow(index)
+        self._pair_list.blockSignals(False)
+        files = sum(len(self._pairs[key]["files"]) for key in available)
+        addresses = sum(len(self._pairs[key]["addresses"]) for key in available)
+        self._summary.setText(
+            f"Showing {len(self._visible_pairs)} of {len(available)} mod pairs • "
+            f"{files} shared file references • {addresses} address overlaps"
+        )
+        self._on_pair_selected(remember=False)
+
+    def _clear_filters(self):
+        for widget in (self._search, self._kind):
+            widget.blockSignals(True)
+        self._search.clear()
+        self._kind.setCurrentIndex(0)
+        for widget in (self._search, self._kind):
+            widget.blockSignals(False)
+        self._apply_filters()
+
+    def _current_pair(self):
+        row = self._pair_list.currentRow()
+        return self._visible_pairs[row] if 0 <= row < len(self._visible_pairs) else None
+
+    def _on_pair_selected(self, *_, remember=True):
+        key = self._current_pair()
+        mods = [self.db.get(mid) for mid in key] if key else []
+        valid = len(mods) == 2 and all(mods)
+        for index, button in enumerate(self._action_buttons):
+            can_prioritize = valid and all(mod.enabled and mod.mod_type != ModType.SAVE_FILE for mod in mods)
+            button.setEnabled(not self._busy and valid and (index >= 2 or can_prioritize))
+            if index >= 2 and valid:
+                button.setText(f"{'Disable' if mods[index - 2].enabled else 'Retry Disable'} {'AB'[index - 2]}")
+        if not valid:
+            self._details.setPlainText(
+                "No mod pairs match these filters. Use Clear Filters to recover the review."
+                if self._pairs else "No overlaps to review."
+            )
+            return
+        if remember or self._selected_pair is None:
+            self._selected_pair = key
+        pair = self._pairs[key]
+        lines = []
+        for label, mod in zip(("A", "B"), mods):
+            lines.extend((
+                f"{label}: {mod.name}", f"{mod.mod_type.value} • {mod.game_id or 'No Game ID'} • "
+                f"Priority {mod.priority} • {'Enabled' if mod.enabled else 'Disabled'}",
+                f"Storage: {mod.path}", "",
+            ))
+        if any(mod.mod_type == ModType.SAVE_FILE for mod in mods):
+            lines.append("Live memory-card files are never changed here; disabling only changes library state.")
+        elif not all(mod.enabled for mod in mods):
+            lines.append("A mod in this pair is disabled. Retry Disable to reconcile files after an earlier failure.")
+        else:
+            lines.append("Higher priority takes precedence in a shared deployment target; equal priorities should be reviewed.")
+        lines.extend(("", f"Shared relative files ({len(pair['files'])}):", *sorted(pair["files"]), "",
+                      f"PNACH address overlaps ({len(pair['addresses'])}):"))
+        for entry in pair["addresses"]:
+            lines.append(
+                f"CRC {entry.get('game_crc', '?')} • {entry.get('processor', 'EE')} "
+                f"0x{entry.get('address', '?')} • A: {entry.get('value_a', '?')} • B: {entry.get('value_b', '?')}"
+            )
+        if key in self._metadata:
+            claims, _, unknown = self._metadata[key]
+            lines.extend(("", f"Offline metadata source: {self._metadata_source}",
+                          "Attributed claims, not verified identifications:"))
+            if claims:
+                lines.append(claims)
+            lines.append(f"Unknown or unsupported paths: {unknown}")
+            lines.append("Release/region/revision is not established by this conflict path.")
+        self._details.setPlainText("\n".join(lines))
+
+    def _choose_metadata_manifest(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load local texture metadata manifest", "", "JSON manifests (*.json);;All files (*)"
+        )
+        if path:
+            self._load_metadata_manifest(path)
+
+    def _load_metadata_manifest(self, path):
+        if self._metadata_worker is not None:
+            return
+        pairs = {
+            key: tuple(pair["files"]) for key, pair in self._pairs.items()
+            if all(self.db.get(mid) and self.db.get(mid).mod_type == ModType.TEXTURE_PACK for mid in key)
+        }
+        worker = _ConflictMetadataWorker(path, pairs)
+        self._metadata_worker = worker
+        _metadata_workers.add(worker)
+        worker.result.connect(self._metadata_loaded)
+        worker.failed.connect(self._metadata_failed)
+        worker.finished.connect(self._metadata_finished)
+        worker.finished.connect(lambda: _metadata_workers.discard(worker))
+        self._metadata_load.setEnabled(False)
+        self._metadata_status.setText("Loading local metadata…")
+        worker.start()
+
+    def _metadata_loaded(self, result):
+        catalog, self._metadata = result
+        self._metadata_source = catalog
+        self._metadata_status.setText(
+            f"Offline metadata source: {catalog}. Claims may be ambiguous across releases."
+        )
+        self._apply_filters()
+
+    def _metadata_failed(self, error):
+        retained = f" Previous source remains active: {self._metadata_source}." if self._metadata_source else ""
+        self._metadata_status.setText(f"Metadata import failed: {error}.{retained}")
+
+    def _metadata_finished(self):
+        self._metadata_worker = None
+        self._metadata_load.setEnabled(True)
+
+    def _apply_action(self, index, action):
+        key = self._current_pair()
+        if self._busy or key is None:
+            return
+        mods = [self.db.get(mid) for mid in key]
+        if not all(mods) or index not in (0, 1):
+            return
+        mod = mods[index]
+        if action == "Prioritize" and any(not item.enabled or item.mod_type == ModType.SAVE_FILE for item in mods):
+            return
+        self._busy = True
+        self._on_pair_selected(remember=False)
+        message = (
+            "This raises priority across the whole library and re-deploys the affected type, "
+            "not only the displayed overlap. Other enabled mods remain enabled."
+            if action == "Prioritize" else
+            "This disables the whole mod and removes its deployed files, then re-deploys remaining mods. "
+            "Live memory-card files are not modified."
+        )
+        reply = QMessageBox.question(
+            self, f"{action} Mod",
+            f"<p>{action} {escape(mod.name)}?</p><p>{message}</p>"
+            "<p>Back up installed content first. Proceed?</p>",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            self._busy = False
+            self._on_pair_selected(remember=False)
+            return
+        try:
+            if action == "Prioritize":
+                other_priorities = [item.priority for item in self.db.all() if item.id != mod.id and item.enabled]
+                priority = max(mod.priority, max(other_priorities, default=mod.priority - 1) + 1)
+                count, warnings = self.manager.set_priority(mod.id, priority, self.config)
+            else:
+                count, warnings = self.manager.set_enabled_many({mod.id: False}, self.config)
+        except Exception as exc:
+            logger.warning("Could not apply %s to mod %s: %s", action, mod.id, exc)
+            self._feedback.setPlainText(
+                f"Could not finish {action.lower()}: {exc}\n"
+                "Library changes may be saved but installed files may be incomplete. Retry the same action."
+            )
+        else:
+            message = f"{action}: {mod.name} — library state saved."
+            if self.config is None:
+                message += " No deployment configuration supplied; installed files were not changed."
+            elif mod.mod_type == ModType.SAVE_FILE:
+                message += " Live memory-card files were not changed."
+            elif not warnings:
+                message += f" Deployment reconciled ({count} item(s))."
+            if warnings:
+                message += "\n" + "\n".join(warnings) + "\nCorrect the issue and retry the same action."
+            self._feedback.setPlainText(message)
+        finally:
+            self._busy = False
+            self._feedback.show()
+            self._apply_filters()
 
     def _open_texture_picker(self):
         from src.ui.widgets import TextureFilePickerDialog
-        dlg = TextureFilePickerDialog(self.conflicts, self.db, self)
+        conflicts = [
+            conflict for conflict in self._texture_conflicts
+            if all(self.db.get(mid) and self.db.get(mid).enabled
+                   for mid in (conflict.mod_a_id, conflict.mod_b_id))
+        ]
+        if not conflicts:
+            QMessageBox.information(self, "No Enabled Texture Pairs", "No enabled texture pairs remain in this review.")
+            return
+        dlg = TextureFilePickerDialog(conflicts, self.db, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            result = dlg.write_merged()
+            try:
+                result = dlg.write_merged()
+            except Exception as exc:
+                logger.exception("Could not export merged texture pack")
+                QMessageBox.warning(
+                    self, "Texture Export Failed",
+                    f"Export failed: {exc}\nSome files may already have been copied to {dlg.dest_dir()}.",
+                )
+                return
             dest = result.get("dest", "")
             copied = result.get("copied", 0)
             skipped = result.get("skipped", 0)
-            if dest:
-                msg = (
-                    f"✅  Merged texture pack written to:\n{dest}\n\n"
-                    f"Files copied: {copied}"
-                )
-                if skipped:
-                    msg += f"\nFiles skipped (missing source): {skipped}"
+            errors = result.get("errors", [])
+            msg = f"Output folder: {dest or '(none)'}\nFiles copied: {copied}\nFiles skipped: {skipped}"
+            if errors:
+                msg += "\n\nIssues:\n" + "\n".join(errors)
+            if result.get("errors_omitted", 0):
+                msg += f"\n... and {result['errors_omitted']} more issue(s)."
+            if copied and not skipped and not errors:
                 msg += "\n\nImport the folder from the Texture Packs panel."
                 QMessageBox.information(self, "Texture Pack Merged", msg)
             else:
-                QMessageBox.warning(self, "Nothing Written",
-                                    "No files were copied. Choose an output folder.")
+                if copied:
+                    msg += "\n\nThe export is incomplete; review the issues before importing."
+                QMessageBox.warning(self, "Texture Export Incomplete", msg)
 
     def _open_code_picker(self):
         from src.ui.widgets import PnachCodePickerDialog
-        dlg = PnachCodePickerDialog(self.pnach_conflicts, self.db, self)
+        conflicts = [
+            entry for entry in self.pnach_conflicts
+            if all(self.db.get(mid) and self.db.get(mid).enabled
+                   for mid in (entry["mod_a_id"], entry["mod_b_id"]))
+        ]
+        if not conflicts:
+            QMessageBox.information(self, "No Enabled Code Pairs", "No enabled PNACH pairs remain in this review.")
+            return
+        dlg = PnachCodePickerDialog(conflicts, self.db, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             written = dlg.write_merged()
             if written:
@@ -1534,15 +2043,23 @@ class PathChooser(QWidget):
         lbl.setFixedWidth(130)
         layout.addWidget(lbl)
 
+        field_name = label.rstrip(":").strip() or "Path"
         self.edit = QLineEdit()
         self.edit.setPlaceholderText(placeholder)
+        self.edit.setAccessibleName(field_name)
+        if placeholder:
+            self.edit.setAccessibleDescription(placeholder)
         self.edit.textChanged.connect(self.path_changed.emit)
         layout.addWidget(self.edit, 1)
+        lbl.setBuddy(self.edit)
 
         browse = QPushButton("Browse…")
         browse.setFixedWidth(90)
+        browse.setAccessibleName(f"Browse for {field_name}")
+        browse.setToolTip(f"Browse for {field_name}")
         browse.clicked.connect(self._browse)
         layout.addWidget(browse)
+        self.browse_button = browse
 
     def _browse(self):
         d = QFileDialog.getExistingDirectory(self, "Select Folder", self.edit.text())
@@ -1612,6 +2129,8 @@ class DownloadProgressWidget(QWidget):
         cancel_btn = QPushButton("✕")
         cancel_btn.setFixedSize(28, 28)
         cancel_btn.setObjectName("danger_btn")
+        cancel_btn.setAccessibleName("Cancel download")
+        cancel_btn.setAccessibleDescription("Cancel this download task")
         cancel_btn.clicked.connect(self.cancelled.emit)
         layout.addWidget(cancel_btn)
 
@@ -1801,8 +2320,8 @@ class PnachCodeBuilderDialog(QDialog):
             if lib_path:
                 from src.core.game_library import get_library_serials
                 library_serials = get_library_serials(lib_path)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Could not load library serials for PNACH picker: %s", exc)
 
         # ── Build full serial→title mapping from serial DB ────────────
         all_serials: dict[str, str] = {}
@@ -1813,8 +2332,8 @@ class PnachCodeBuilderDialog(QDialog):
                 info = sdb.get_info(title)
                 if info and info.serial:
                     all_serials[info.serial.upper()] = title
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Could not load serial database for PNACH picker: %s", exc)
         # Overlay pnach DB entries (may have CRC-only entries not in serial DB)
         for serial, title in list_all_serials_in_db():
             if serial not in all_serials:
@@ -2357,8 +2876,12 @@ class PnachCodeBuilderDialog(QDialog):
                     if hx:
                         hex_val = hx
                     else:
-                        # Invalid custom input — fall through to dropdown
-                        pass
+                        logger.warning(
+                            "Could not convert custom PNACH value for %s (%s): %s",
+                            pw.get("description", ""),
+                            pw.get("addr", ""),
+                            err or raw,
+                        )
 
             # 2. Dropdown option (used when custom is empty or invalid)
             if hex_val == "00000000":
@@ -2578,7 +3101,13 @@ class PnachCodeBuilderDialog(QDialog):
                         text = existing.to_text()
                     # else: overwrite — use text as-is
 
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    "Could not parse existing PNACH file %s while installing %s: %s",
+                    dest,
+                    crc,
+                    exc,
+                )
                 # If parsing fails, fall back to simple overwrite prompt
                 reply = QMessageBox.question(
                     self, "File Exists",
@@ -2598,6 +3127,7 @@ class PnachCodeBuilderDialog(QDialog):
                 "💡 Make sure 'Enable Cheats' is checked in PCSX2 → Game Properties."
             )
         except OSError as exc:
+            logger.warning("Could not write PNACH file %s while installing %s: %s", dest, crc, exc)
             QMessageBox.critical(self, "Write Error", f"Could not write PNACH:\n{exc}")
 
     def _browse_dir(self):
@@ -2790,12 +3320,14 @@ class CustomCardDialog(QDialog):
                 size_label=size_label,
             )
         except ValueError as exc:
+            logger.warning("Could not build custom catalogue card: %s", exc)
             self._status.setText(str(exc))
             return
 
         try:
             out_path = save_entry(entry)
         except Exception as exc:
+            logger.warning("Could not save custom catalogue card: %s", exc)
             QMessageBox.critical(self, "Save Error", f"Could not save card:\n{exc}")
             return
 
@@ -2811,6 +3343,63 @@ class CustomCardDialog(QDialog):
 # ---------------------------------------------------------------------------
 # InstalledScannerDialog — detect pre-existing PCSX2 content
 # ---------------------------------------------------------------------------
+
+class _InstalledScanPaths(NamedTuple):
+    textures_path: str
+    pnach_path: str
+    cheats_path: str
+    cover_art_path: str
+
+
+class _InstalledScanState:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.stopped = False
+        self.cancel_event = threading.Event()
+
+
+class _InstalledScanResult(QObject):
+    finished = pyqtSignal(int, object, object, str)
+
+    def __init__(self, app, state):
+        super().__init__(app)
+        self._state = state
+        app.aboutToQuit.connect(self._stop)
+        app.destroyed.connect(self._stop)
+
+    @pyqtSlot()
+    def _stop(self):
+        with self._state.lock:
+            self._state.stopped = True
+            self._state.cancel_event.set()
+
+
+def _scan_installed_content(result, state, scan_id, paths, tracked_paths):
+    """Run without retaining the dialog or accessing its database."""
+    from src.core.scan_diagnostics import ScanCancelled, ScanDiagnostics, check_cancelled
+    try:
+        from src.core.installed_scanner import scan_all
+        tracked = frozenset(str(Path(path).resolve()) for path in tracked_paths)
+        diagnostics = ScanDiagnostics()
+        items = scan_all(
+            paths, managed_paths=tracked, lightweight=True,
+            diagnostics=diagnostics, cancel_event=state.cancel_event,
+        )
+        from src.core.scan_diagnostics import check_cancelled
+        check_cancelled(state.cancel_event)
+        error = ""
+    except ScanCancelled:
+        items, diagnostics, error = None, None, "cancelled"
+    except Exception as exc:
+        logger.warning("Could not scan unmanaged content: %s", exc)
+        items, diagnostics = None, None
+        error = str(exc) or type(exc).__name__
+    # Shutdown takes the same lock before Qt destroys the application-owned relay.
+    with state.lock:
+        if not state.stopped:
+            result.finished.emit(scan_id, items, diagnostics, error)
+            result.deleteLater()
+
 
 class InstalledScannerDialog(QDialog):
     """Scans the PCSX2 directory for content that was installed outside of the
@@ -2838,8 +3427,13 @@ class InstalledScannerDialog(QDialog):
     def __init__(self, config, parent=None):
         super().__init__(parent)
         self._config = config
+        self._db = getattr(parent, "db", None)
         self._items = []          # list[UnmanagedItem]
         self._catalogue = []      # full catalogue for matching
+        self._scanning = False
+        self._closed = False
+        self._scan_id = 0
+        self._scan_state = None
         self.setWindowTitle("🔍  Scan for Unmanaged PCSX2 Content")
         self.setMinimumSize(820, 560)
         self._build_ui()
@@ -2859,6 +3453,13 @@ class InstalledScannerDialog(QDialog):
         hdr.setWordWrap(True)
         layout.addWidget(hdr)
 
+        self._scan_warning = QLabel()
+        self._scan_warning.setTextFormat(Qt.TextFormat.PlainText)
+        self._scan_warning.setWordWrap(True)
+        self._scan_warning.setStyleSheet("color: #c47a00;")
+        self._scan_warning.hide()
+        layout.addWidget(self._scan_warning)
+
         # Splitter: item list (left) + detail panel (right)
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
@@ -2872,10 +3473,16 @@ class InstalledScannerDialog(QDialog):
         self._list_widget.currentRowChanged.connect(self._on_item_selected)
         left_layout.addWidget(self._list_widget)
 
+        self._cancel_scan_btn = QPushButton("Cancel scan")
+        self._cancel_scan_btn.setToolTip("Stop the current installed-content scan")
+        self._cancel_scan_btn.setEnabled(False)
+        self._cancel_scan_btn.clicked.connect(self._cancel_scan)
+        left_layout.addWidget(self._cancel_scan_btn)
+
         # Re-scan button
-        rescan_btn = QPushButton("🔄 Re-scan")
-        rescan_btn.clicked.connect(self._run_scan)
-        left_layout.addWidget(rescan_btn)
+        self._rescan_btn = QPushButton("🔄 Re-scan")
+        self._rescan_btn.clicked.connect(self._run_scan)
+        left_layout.addWidget(self._rescan_btn)
 
         splitter.addWidget(left)
 
@@ -2920,23 +3527,82 @@ class InstalledScannerDialog(QDialog):
 
     # ------------------------------------------------------------------
     def _run_scan(self):
+        if self._closed or self._scanning:
+            return
+        self._scan_id += 1
+        scan_id = self._scan_id
+        self._scanning = True
+        self._cancel_scan_btn.setEnabled(True)
+        self._rescan_btn.setEnabled(False)
         self._list_widget.clear()
         self._match_list.clear()
+        self._items = []
+        self._create_btn.setEnabled(False)
+        self._scan_warning.clear()
+        self._scan_warning.hide()
         self._detail_label.setText("⏳ Scanning…")
-        QApplication.processEvents()
-
+        result = None
         try:
-            from src.core.installed_scanner import scan_all, find_catalogue_matches
             from src.core.catalogue_loader import CATALOGUE
+            self._catalogue = CATALOGUE
+            paths = _InstalledScanPaths(*(
+                str(getattr(self._config, name, "") or "")
+                for name in _InstalledScanPaths._fields
+            ))
+            tracked = set()
+            db = getattr(self, "_db", None)
+            if db is not None:
+                for mod in db.all():
+                    if mod.discovered:
+                        tracked.add(str(mod.path))
+                    tracked.update(str(path) for path in mod.deployed_files)
+            state = _InstalledScanState()
+            self._scan_state = state
+            result = _InstalledScanResult(QApplication.instance(), state)
+            result.finished.connect(self._scan_finished, Qt.ConnectionType.QueuedConnection)
+            thread = threading.Thread(
+                target=_scan_installed_content,
+                args=(result, state, scan_id, paths, frozenset(tracked)), daemon=True,
+            )
+            thread.start()
         except Exception as exc:
-            self._detail_label.setText(f"Scan failed: {exc}")
-            return
+            if result is not None:
+                result.deleteLater()
+            logger.warning("Could not start unmanaged-content scan: %s", exc)
+            self._scan_finished(scan_id, None, None, str(exc) or type(exc).__name__)
 
-        self._catalogue = CATALOGUE
-        self._items = scan_all(self._config)
+    @pyqtSlot(int, object, object, str)
+    def _scan_finished(self, scan_id, items, diagnostics, error):
+        if self._closed or not self._scanning or scan_id != self._scan_id:
+            return
+        self._scanning = False
+        self._scan_state = None
+        self._cancel_scan_btn.setEnabled(False)
+        self._rescan_btn.setEnabled(True)
+        if error == "cancelled":
+            self._detail_label.setText("Scan cancelled. Select Re-scan to try again.")
+            return
+        if error:
+            self._detail_label.setText(f"Scan failed: {error}")
+            return
+        self._items = items
+
+        if diagnostics.total_errors:
+            lines = ["⚠ Scan incomplete; some content may be missing:"]
+            lines.append("Affected sources: " + ", ".join(
+                f"{source} ({count})" for source, count in diagnostics.sources.items()
+            ))
+            lines.extend(f"{source}: {message}" for source, message in diagnostics.errors)
+            omitted = diagnostics.total_errors - len(diagnostics.errors)
+            if omitted:
+                lines.append(f"{omitted} additional error(s) omitted.")
+            self._scan_warning.setText("\n".join(lines))
+            self._scan_warning.show()
 
         if not self._items:
             self._detail_label.setText(
+                "No unmanaged content found in the accessible locations."
+                if diagnostics.total_errors else
                 "✅ No unmanaged content found.\n\n"
                 "All PCSX2 texture packs, PNACH files, and cover art images "
                 "appear to be managed by PS2 Mod Manager (or the relevant "
@@ -2959,6 +3625,26 @@ class InstalledScannerDialog(QDialog):
         )
         self._create_btn.setEnabled(False)
 
+    def _cancel_scan(self):
+        state = self._scan_state
+        if not self._scanning or state is None or state.cancel_event.is_set():
+            return
+        state.cancel_event.set()
+        self._cancel_scan_btn.setEnabled(False)
+        self._detail_label.setText("Cancelling scan…")
+
+    def done(self, result):
+        self._cancel_scan()
+        self._closed = True
+        self._scan_id += 1
+        super().done(result)
+
+    def closeEvent(self, event):
+        self._cancel_scan()
+        self._closed = True
+        self._scan_id += 1
+        super().closeEvent(event)
+
     # ------------------------------------------------------------------
     def _on_item_selected(self, row: int):
         if row < 0 or row >= len(self._items):
@@ -2980,7 +3666,10 @@ class InstalledScannerDialog(QDialog):
             lines.append(f"Game: {item.suggested_game}")
         if item.crc:
             lines.append(f"CRC: {item.crc}")
-        lines.append(f"Size: {item.size_label}  |  Files: {item.file_count}")
+        if item.item_type == ModType.TEXTURE_PACK:
+            lines.append("Size: Not calculated  |  Files: Not calculated")
+        else:
+            lines.append(f"Size: {item.size_label}  |  Files: {item.file_count}")
         lines.append(f"Path: <small>{item.path}</small>")
         self._detail_label.setText("<br>".join(lines))
 
@@ -3009,7 +3698,7 @@ class InstalledScannerDialog(QDialog):
             "name":        item.name,
             "game":        item.suggested_game,
             "game_serial": item.serial,
-            "size_label":  item.size_label,
+            "size_label":  "" if item.item_type == ModType.TEXTURE_PACK else item.size_label,
         }
 
         dlg = CustomCardDialog(self, prefill=prefill)
@@ -3019,6 +3708,31 @@ class InstalledScannerDialog(QDialog):
 # ---------------------------------------------------------------------------
 # ConflictResolverDialog — detect and resolve conflicts between installed content
 # ---------------------------------------------------------------------------
+
+class _ConflictScanResult(QObject):
+    finished = pyqtSignal(int, object, str)
+
+
+def _installed_conflict_key(conflict):
+    return conflict.conflict_type, tuple(sorted(str(path) for path in conflict.items))
+
+
+def _installed_conflict_matches(conflict, query):
+    values = (
+        conflict.title, conflict.description, conflict.resolution,
+        conflict.conflict_type, conflict.severity_label,
+        *(str(path) for path in conflict.items),
+    )
+    text = "\n".join(values).casefold()
+    compact = tuple("".join(ch for ch in value.casefold() if ch.isalnum()) for value in values)
+    return all(
+        term in text or (
+            bool(key := "".join(ch for ch in term if ch.isalnum()))
+            and any(key in value for value in compact)
+        )
+        for term in query.casefold().split()
+    )
+
 
 class ConflictResolverDialog(QDialog):
     """Scans installed PCSX2 content for conflicts — situations where two or
@@ -3045,10 +3759,22 @@ class ConflictResolverDialog(QDialog):
 
     def __init__(self, config, parent=None):
         super().__init__(parent)
-        self._config    = config
-        self._conflicts = []       # list[Conflict]
+        self._config = config
+        self._conflicts = []
+        self._visible_conflicts = []
+        self._selected_key = None
+        self._scanning = False
+        self._fixing = False
+        self._closed = False
+        self._scan_id = 0
+        self._scan_error = ""
+        from PyQt6.QtCore import QTimer
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(200)
+        self._search_timer.timeout.connect(self._apply_filters)
         self.setWindowTitle("⚠  Conflict Resolver")
-        self.setMinimumSize(860, 560)
+        self.resize(800, 560)
         self._build_ui()
         self._run_scan()
 
@@ -3059,12 +3785,44 @@ class ConflictResolverDialog(QDialog):
 
         # Header
         hdr = QLabel(
-            "PS2 Mod Manager has scanned your installed content for conflicts.\n"
-            "Select a conflict from the list on the left to see details and\n"
-            "suggested resolutions on the right."
+            "Review conflicts in configured PCSX2 folders. Search titles, serials, "
+            "CRCs, descriptions, or file paths. Filters only change this list; "
+            "Auto-Fix affects the selected conflict."
         )
         hdr.setWordWrap(True)
         layout.addWidget(hdr)
+        filter_row = QHBoxLayout()
+        self._search_edit = QLineEdit()
+        self._search_edit.setPlaceholderText("Search conflicts or files…")
+        self._search_edit.setAccessibleName("Search installed conflicts")
+        self._search_edit.setClearButtonEnabled(True)
+        self._search_edit.textChanged.connect(lambda *_: self._search_timer.start())
+        filter_row.addWidget(self._search_edit, 1)
+        self._severity_combo = QComboBox()
+        for label, value in (
+            ("All severities", ""), ("Errors", "error"),
+            ("Warnings", "warning"), ("Info", "info"),
+        ):
+            self._severity_combo.addItem(label, value)
+        self._severity_combo.setAccessibleName("Filter conflicts by severity")
+        self._severity_combo.currentIndexChanged.connect(self._apply_filters)
+        filter_row.addWidget(self._severity_combo)
+        layout.addLayout(filter_row)
+        recovery_row = QHBoxLayout()
+        self._autofix_only = QCheckBox("Auto-fixable only")
+        self._autofix_only.toggled.connect(self._apply_filters)
+        recovery_row.addWidget(self._autofix_only)
+        recovery_row.addStretch()
+        clear_btn = QPushButton("Clear Filters")
+        clear_btn.clicked.connect(self._clear_filters)
+        recovery_row.addWidget(clear_btn)
+        self._rescan_btn = QPushButton("Re-scan")
+        self._rescan_btn.clicked.connect(self._run_scan)
+        recovery_row.addWidget(self._rescan_btn)
+        layout.addLayout(recovery_row)
+        self._summary_label = QLabel()
+        self._summary_label.setWordWrap(True)
+        layout.addWidget(self._summary_label)
 
         # Splitter: conflict list (left) + detail panel (right)
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -3074,18 +3832,11 @@ class ConflictResolverDialog(QDialog):
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
 
-        self._summary_label = QLabel("")
-        self._summary_label.setWordWrap(True)
-        left_layout.addWidget(self._summary_label)
-
         self._list_widget = QListWidget()
         self._list_widget.setAlternatingRowColors(True)
+        self._list_widget.setWordWrap(True)
         self._list_widget.currentRowChanged.connect(self._on_conflict_selected)
         left_layout.addWidget(self._list_widget)
-
-        rescan_btn = QPushButton("🔄 Re-scan")
-        rescan_btn.clicked.connect(self._run_scan)
-        left_layout.addWidget(rescan_btn)
 
         splitter.addWidget(left)
 
@@ -3094,10 +3845,10 @@ class ConflictResolverDialog(QDialog):
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(0, 0, 0, 0)
 
-        self._detail_label = QLabel("← Select a conflict from the list")
-        self._detail_label.setWordWrap(True)
-        self._detail_label.setAlignment(Qt.AlignmentFlag.AlignTop)
-        self._detail_label.setTextFormat(Qt.TextFormat.RichText)
+        self._detail_label = QTextEdit()
+        self._detail_label.setReadOnly(True)
+        self._detail_label.setMinimumSize(0, 60)
+        self._detail_label.setAccessibleName("Conflict details")
         right_layout.addWidget(self._detail_label, 1)
 
         sep = QFrame()
@@ -3110,6 +3861,7 @@ class ConflictResolverDialog(QDialog):
 
         self._resolution_label = QLabel("")
         self._resolution_label.setWordWrap(True)
+        self._resolution_label.setTextFormat(Qt.TextFormat.PlainText)
         right_layout.addWidget(self._resolution_label)
 
         # Files involved
@@ -3130,13 +3882,16 @@ class ConflictResolverDialog(QDialog):
         self._autofix_btn.clicked.connect(self._on_auto_fix)
         action_row.addWidget(self._autofix_btn)
 
-        open_folder_btn = QPushButton("📂 Open Folder")
-        open_folder_btn.setToolTip("Open the folder containing the conflicting file(s)")
-        open_folder_btn.clicked.connect(self._on_open_folder)
-        action_row.addWidget(open_folder_btn)
-
+        self._open_folder_btn = QPushButton("📂 Open Folder")
+        self._open_folder_btn.setToolTip("Open the selected file's folder, or the first involved folder")
+        self._open_folder_btn.clicked.connect(self._on_open_folder)
+        action_row.addWidget(self._open_folder_btn)
         action_row.addStretch()
         right_layout.addLayout(action_row)
+        self._copy_files_btn = QPushButton("Copy Paths")
+        self._copy_files_btn.setToolTip("Copy all file paths for the selected conflict")
+        self._copy_files_btn.clicked.connect(self._on_copy_paths)
+        right_layout.addWidget(self._copy_files_btn)
 
         splitter.addWidget(right)
         splitter.setSizes([280, 560])
@@ -3149,130 +3904,228 @@ class ConflictResolverDialog(QDialog):
 
     # ------------------------------------------------------------------
     def _run_scan(self):
+        if self._closed or self._scanning or self._fixing:
+            return
+        import threading
+        self._search_timer.stop()
+        self._scanning = True
+        self._scan_error = ""
+        self._scan_id += 1
+        scan_id = self._scan_id
+        config = deepcopy(self._config)
+        self._conflicts = []
+        self._visible_conflicts = []
         self._list_widget.clear()
-        self._detail_label.setText("⏳ Scanning for conflicts…")
+        self._summary_label.setText("Scanning configured folders…")
+        self._detail_label.setPlainText("Scanning in the background. You can change filters or close this window.")
         self._resolution_label.setText("")
         self._files_list.clear()
         self._autofix_btn.setEnabled(False)
-        QApplication.processEvents()
+        self._open_folder_btn.setEnabled(False)
+        self._copy_files_btn.setEnabled(False)
+        self._rescan_btn.setEnabled(False)
+        # Keep the relay alive independently of the dialog during filesystem I/O.
+        result = _ConflictScanResult()
+        result.finished.connect(self._on_scan_finished)
+
+        def run():
+            conflicts, error = [], ""
+            try:
+                from src.core.conflict_resolver import resolve_all_conflicts
+                conflicts = resolve_all_conflicts(config)
+            except Exception as exc:
+                logger.warning("Could not scan installed conflicts: %s", exc)
+                error = str(exc) or type(exc).__name__
+            result.finished.emit(scan_id, conflicts, error)
+            result.deleteLater()
 
         try:
-            from src.core.conflict_resolver import resolve_all_conflicts
-        except Exception as exc:
-            self._detail_label.setText(f"Scan failed: {exc}")
+            threading.Thread(target=run, daemon=True).start()
+        except RuntimeError as exc:
+            logger.warning("Could not start installed-conflict scan: %s", exc)
+            result.deleteLater()
+            self._on_scan_finished(scan_id, [], str(exc) or type(exc).__name__)
+
+    @pyqtSlot(int, object, str)
+    def _on_scan_finished(self, scan_id, conflicts, error):
+        if self._closed or scan_id != self._scan_id:
             return
+        self._scanning = False
+        self._scan_error = error
+        self._conflicts = list(conflicts) if not error else []
+        self._rescan_btn.setEnabled(True)
+        self._apply_filters()
 
-        self._conflicts = resolve_all_conflicts(self._config)
-
-        if not self._conflicts:
-            self._summary_label.setText("✅ No conflicts found!")
-            self._detail_label.setText(
-                "✅ No conflicts detected.\n\n"
-                "All installed content appears consistent.  PNACH files, "
-                "texture packs, and cover art images are not conflicting with "
-                "each other."
-            )
+    def _apply_filters(self, *_):
+        self._search_timer.stop()
+        if self._scanning or self._closed:
             return
-
-        errors   = sum(1 for c in self._conflicts if c.severity == "error")
-        warnings = sum(1 for c in self._conflicts if c.severity == "warning")
-        infos    = sum(1 for c in self._conflicts if c.severity == "info")
-
-        parts = []
-        if errors:
-            parts.append(f"{errors} error(s)")
-        if warnings:
-            parts.append(f"{warnings} warning(s)")
-        if infos:
-            parts.append(f"{infos} info")
-        self._summary_label.setText(f"Found: {', '.join(parts)}")
-
-        for conflict in self._conflicts:
-            label = f"{conflict.severity_label}  {conflict.title}"
-            item = QListWidgetItem(label)
-            item.setForeground(
-                __import__('PyQt6.QtGui', fromlist=['QColor']).QColor(conflict.severity_color)
+        query = self._search_edit.text()
+        severity = self._severity_combo.currentData() or ""
+        fixable = self._autofix_only.isChecked()
+        if self._selected_key not in {_installed_conflict_key(c) for c in self._conflicts}:
+            self._selected_key = None
+        self._visible_conflicts = [
+            conflict for conflict in self._conflicts
+            if (not severity or conflict.severity == severity)
+            and (not fixable or conflict.can_auto_fix)
+            and _installed_conflict_matches(conflict, query)
+        ]
+        self._list_widget.blockSignals(True)
+        self._list_widget.clear()
+        for conflict in self._visible_conflicts:
+            item = QListWidgetItem(
+                f"{conflict.severity_label}  {conflict.title}\n"
+                f"{len(conflict.items)} file(s) • "
+                + ("Auto-fix available" if conflict.can_auto_fix else "Manual review")
             )
+            item.setToolTip("\n".join(str(path) for path in conflict.items))
             self._list_widget.addItem(item)
-
-        self._detail_label.setText(
-            f"Found <b>{len(self._conflicts)}</b> conflict(s).  "
-            "Select one for details."
+        keys = [_installed_conflict_key(conflict) for conflict in self._visible_conflicts]
+        if keys:
+            self._list_widget.setCurrentRow(keys.index(self._selected_key) if self._selected_key in keys else 0)
+        self._list_widget.blockSignals(False)
+        counts = [f"{sum(c.severity == value for c in self._conflicts)} {value}" for value in ("error", "warning", "info")]
+        self._summary_label.setText(
+            f"Showing {len(keys)} of {len(self._conflicts)} conflicts • " + ", ".join(counts)
+            if not self._scan_error else "Scan failed — use Re-scan to retry."
         )
+        self._on_conflict_selected(self._list_widget.currentRow(), remember=False)
+
+    def _clear_filters(self):
+        for widget in (self._search_edit, self._severity_combo, self._autofix_only):
+            widget.blockSignals(True)
+        self._search_edit.clear()
+        self._severity_combo.setCurrentIndex(0)
+        self._autofix_only.setChecked(False)
+        for widget in (self._search_edit, self._severity_combo, self._autofix_only):
+            widget.blockSignals(False)
+        self._apply_filters()
+
+    def _selected_conflict(self):
+        if self._closed or self._scanning or self._fixing:
+            return None
+        row = self._list_widget.currentRow()
+        return self._visible_conflicts[row] if 0 <= row < len(self._visible_conflicts) else None
 
     # ------------------------------------------------------------------
-    def _on_conflict_selected(self, row: int):
-        if row < 0 or row >= len(self._conflicts):
+    def _on_conflict_selected(self, row: int, remember=True):
+        conflict = self._selected_conflict()
+        self._autofix_btn.setEnabled(bool(conflict and conflict.can_auto_fix))
+        self._open_folder_btn.setEnabled(bool(conflict and conflict.items))
+        self._copy_files_btn.setEnabled(bool(conflict and conflict.items))
+        self._files_list.clear()
+        if conflict is None:
+            self._resolution_label.clear()
+            if self._scan_error:
+                message = f"Scan failed: {self._scan_error}\nUse Re-scan to retry. No fixes are available from a failed scan."
+            elif self._conflicts:
+                message = "No conflicts match these filters. Use Clear Filters to show all scan results."
+            elif not any(getattr(self._config, name, "") for name in (
+                "pnach_path", "cheats_path", "textures_path", "cover_art_path",
+            )):
+                message = "No PCSX2 content folders are configured. Set the paths in Settings, then Re-scan."
+            else:
+                message = "No conflicts found in configured folders.\nUnreadable or missing content may be skipped; see the log for scan warnings."
+            self._detail_label.setPlainText(message)
             return
 
-        conflict = self._conflicts[row]
-
-        color = conflict.severity_color
-        detail_html = (
-            f"<b style='color:{color}'>{conflict.severity_label}</b><br>"
-            f"<b>{conflict.title}</b><br><br>"
-            f"{conflict.description.replace(chr(10), '<br>')}"
+        if remember or self._selected_key is None:
+            self._selected_key = _installed_conflict_key(conflict)
+        self._detail_label.setPlainText(
+            f"{conflict.severity_label}\n{conflict.title}\n\n{conflict.description}"
         )
-        self._detail_label.setText(detail_html)
         self._resolution_label.setText(conflict.resolution)
-
-        self._files_list.clear()
         for path in conflict.items:
             self._files_list.addItem(str(path))
-
-        self._autofix_btn.setEnabled(conflict.can_auto_fix)
+        if conflict.items:
+            self._files_list.setCurrentRow(0)
 
     # ------------------------------------------------------------------
     def _on_auto_fix(self):
-        row = self._list_widget.currentRow()
-        if row < 0 or row >= len(self._conflicts):
+        conflict = self._selected_conflict()
+        if conflict is None or not conflict.can_auto_fix:
             return
 
-        conflict = self._conflicts[row]
+        self._fixing = True
+        self._autofix_btn.setEnabled(False)
+        self._rescan_btn.setEnabled(False)
         reply = QMessageBox.question(
             self,
             "Auto-Fix Conflict",
-            f"This will:\n{conflict.resolution}\n\nProceed?",
+            f"<p>Auto-fix '{escape(conflict.title)}'?</p>"
+            f"<p>{escape(conflict.resolution)}</p>"
+            "This can modify or delete the involved files. Back them up first. Proceed?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
+            self._fixing = False
+            self._rescan_btn.setEnabled(True)
+            self._apply_filters()
             return
 
         try:
             from src.core.conflict_resolver import auto_fix_conflict
             ok, message = auto_fix_conflict(conflict)
         except Exception as exc:
-            QMessageBox.critical(self, "Auto-Fix Error", str(exc))
-            return
-
-        if ok:
-            QMessageBox.information(self, "✅ Fixed", message)
-            self._run_scan()
+            logger.warning("Could not auto-fix conflict %s: %s", conflict.conflict_type, exc)
+            QMessageBox.critical(self, "Auto-Fix Error", f"<p>{escape(str(exc))}</p>")
         else:
-            QMessageBox.warning(self, "Auto-Fix Failed", message)
+            if ok:
+                QMessageBox.information(self, "✅ Fixed", f"<p>{escape(message)}</p>")
+            else:
+                QMessageBox.warning(self, "Auto-Fix Failed", f"<p>{escape(message)}</p>")
+        finally:
+            self._fixing = False
+            self._run_scan()
 
     # ------------------------------------------------------------------
     def _on_open_folder(self):
-        row = self._list_widget.currentRow()
-        if row < 0 or row >= len(self._conflicts):
+        conflict = self._selected_conflict()
+        if conflict is None or not conflict.items:
             return
 
-        conflict = self._conflicts[row]
-        if not conflict.items:
-            return
+        row = self._files_list.currentRow()
+        path = Path(conflict.items[row if 0 <= row < len(conflict.items) else 0])
+        folder = path if path.is_dir() else path.parent
+        _open_local_folder(
+            folder,
+            self,
+            context="conflict",
+            failure_title="Folder Unavailable",
+            failure_message="Could not open the folder for the selected conflict.",
+        )
 
-        from PyQt6.QtGui import QDesktopServices
-        from PyQt6.QtCore import QUrl
+    def _on_copy_paths(self):
+        conflict = self._selected_conflict()
+        if conflict and conflict.items:
+            QApplication.clipboard().setText("\n".join(str(path) for path in conflict.items))
 
-        folder = conflict.items[0]
-        if folder.is_file():
-            folder = folder.parent
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+    def done(self, result):
+        self._closed = True
+        self._search_timer.stop()
+        super().done(result)
 
 
 # ---------------------------------------------------------------------------
 # BackupManagerDialog
 # ---------------------------------------------------------------------------
+
+class _BackupOperationResult(QObject):
+    finished = pyqtSignal(str, object, str)
+
+
+def _backup_matches(entry, query):
+    values = (entry.label, entry.note, entry.path, entry.created_at)
+    compact = ["".join(ch for ch in value.casefold() if ch.isalnum()) for value in values]
+    return all(
+        any(term in value.casefold() for value in values)
+        or bool(key := "".join(ch for ch in term if ch.isalnum()))
+        and any(key in value for value in compact)
+        for term in query.casefold().split()
+    )
+
 
 class BackupManagerDialog(QDialog):
     """Create, browse, restore and delete backups of PCSX2 managed content.
@@ -3297,8 +4150,16 @@ class BackupManagerDialog(QDialog):
         super().__init__(parent)
         self._config  = config
         self._entries = []   # list[BackupEntry]
+        self._shown_entries = []
+        self._selected_path = ""
+        self._busy = ""
+        self._confirming = False
+        self._loaded = False
+        self._load_error = ""
+        self._result_text = ""
         self.setWindowTitle("💾  Backup Manager")
-        self.setMinimumSize(780, 480)
+        self.setMinimumSize(640, 440)
+        self.resize(900, 600)
         self._build_ui()
         self._refresh_list()
 
@@ -3314,6 +4175,45 @@ class BackupManagerDialog(QDialog):
         )
         hdr.setWordWrap(True)
         layout.addWidget(hdr)
+
+        controls = QHBoxLayout()
+        self._search_edit = QLineEdit()
+        self._search_edit.setPlaceholderText("Search archive names, notes, dates, or paths…")
+        self._search_edit.setClearButtonEnabled(True)
+        controls.addWidget(self._search_edit, 1)
+        self._sort_combo = QComboBox()
+        for label, key in (
+            ("Newest first", "newest"), ("Oldest first", "oldest"),
+            ("Name A–Z", "name"), ("Largest first", "size"),
+        ):
+            self._sort_combo.addItem(label, key)
+        self._sort_combo.currentIndexChanged.connect(self._apply_filters)
+        controls.addWidget(self._sort_combo)
+        self._clear_btn = QPushButton("Clear Filters")
+        self._clear_btn.clicked.connect(self._clear_filters)
+        controls.addWidget(self._clear_btn)
+        self._reload_btn = QPushButton("Reload Backups")
+        self._reload_btn.clicked.connect(self._refresh_list)
+        controls.addWidget(self._reload_btn)
+        layout.addLayout(controls)
+
+        from PyQt6.QtCore import QTimer
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(180)
+        self._search_timer.timeout.connect(self._apply_filters)
+        self._search_edit.textChanged.connect(lambda: self._search_timer.start())
+        self._count_label = QLabel()
+        layout.addWidget(self._count_label)
+        self._status_label = QLabel()
+        self._status_label.setWordWrap(True)
+        self._status_label.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self._status_label)
+        self._result_label = QTextEdit()
+        self._result_label.setReadOnly(True)
+        self._result_label.setMaximumHeight(110)
+        self._result_label.setVisible(False)
+        layout.addWidget(self._result_label)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
@@ -3333,11 +4233,11 @@ class BackupManagerDialog(QDialog):
         self._note_edit.setMaxLength(40)
         create_row.addWidget(self._note_edit, 1)
 
-        create_btn = QPushButton("➕ Create Backup")
-        create_btn.setObjectName("primary_btn")
-        create_btn.setToolTip("Create a new backup archive now")
-        create_btn.clicked.connect(self._on_create)
-        create_row.addWidget(create_btn)
+        self._create_btn = QPushButton("➕ Create Backup")
+        self._create_btn.setObjectName("primary_btn")
+        self._create_btn.setToolTip("Create a new archive without replacing existing backups")
+        self._create_btn.clicked.connect(self._on_create)
+        create_row.addWidget(self._create_btn)
 
         left_layout.addLayout(create_row)
         splitter.addWidget(left)
@@ -3347,10 +4247,8 @@ class BackupManagerDialog(QDialog):
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(0, 0, 0, 0)
 
-        self._detail_label = QLabel("← Select a backup from the list")
-        self._detail_label.setWordWrap(True)
-        self._detail_label.setAlignment(Qt.AlignmentFlag.AlignTop)
-        self._detail_label.setTextFormat(Qt.TextFormat.RichText)
+        self._detail_label = QTextEdit()
+        self._detail_label.setReadOnly(True)
         right_layout.addWidget(self._detail_label, 1)
 
         sep = QFrame()
@@ -3373,14 +4271,18 @@ class BackupManagerDialog(QDialog):
         self._delete_btn.clicked.connect(self._on_delete)
         action_row.addWidget(self._delete_btn)
 
-        action_row.addStretch()
-
         open_dir_btn = QPushButton("📂 Open Backups Folder")
         open_dir_btn.setToolTip("Open the backups folder in the file manager")
         open_dir_btn.clicked.connect(self._on_open_dir)
-        action_row.addWidget(open_dir_btn)
-
         right_layout.addLayout(action_row)
+        right_layout.addWidget(open_dir_btn)
+        recovery_btn = QPushButton("Restore Recovery Center")
+        recovery_btn.setToolTip("Inspect retained snapshots and request guarded rollback")
+        recovery_btn.clicked.connect(self._on_recovery_center)
+        right_layout.addWidget(recovery_btn)
+        self._copy_path_btn = QPushButton("Copy Archive Path")
+        self._copy_path_btn.clicked.connect(self._copy_path)
+        right_layout.addWidget(self._copy_path_btn)
         splitter.addWidget(right)
 
         splitter.setStretchFactor(0, 2)
@@ -3389,141 +4291,768 @@ class BackupManagerDialog(QDialog):
 
         # Close button
         close_row = QHBoxLayout()
+        self._copy_result_btn = QPushButton("Copy Last Result")
+        self._copy_result_btn.setEnabled(False)
+        self._copy_result_btn.clicked.connect(self._copy_result)
+        close_row.addWidget(self._copy_result_btn)
         close_row.addStretch()
         close_btn = QPushButton("Close")
-        close_btn.clicked.connect(self.accept)
+        close_btn.clicked.connect(self.reject)
         close_row.addWidget(close_btn)
         layout.addLayout(close_row)
 
     # ------------------------------------------------------------------
     def _refresh_list(self):
-        self._list_widget.clear()
+        if self._busy or self._confirming:
+            return
+        from src.core.backup_manager import list_backups
+        config = deepcopy(self._config)
+        self._start_operation("list", lambda: list_backups(config))
+
+    def _selected_entry(self):
+        row = self._list_widget.currentRow()
+        return self._shown_entries[row] if 0 <= row < len(self._shown_entries) else None
+
+    def _apply_filters(self, *_):
+        self._search_timer.stop()
+        query = self._search_edit.text().strip()
+        entries = [entry for entry in self._entries if _backup_matches(entry, query)]
+        sort = self._sort_combo.currentData()
+        if sort == "name":
+            entries.sort(key=lambda entry: (entry.label.casefold(), entry.path))
+        elif sort == "size":
+            entries.sort(key=lambda entry: (-entry.size_bytes, entry.label.casefold(), entry.path))
+        else:
+            entries.sort(key=lambda entry: (entry.created_at, entry.label, entry.path),
+                         reverse=sort != "oldest")
+        self._shown_entries = entries
+        self._list_widget.blockSignals(True)
         try:
-            from src.core.backup_manager import list_backups
-            self._entries = list_backups(self._config)
-        except Exception as exc:
-            self._entries = []
-            self._detail_label.setText(f"<i>Could not read backups: {exc}</i>")
-            return
+            self._list_widget.clear()
+            selected = -1
+            for row, entry in enumerate(entries):
+                state = "Unreadable ZIP" if entry.inspection_error else f"{entry.file_count} files"
+                self._list_widget.addItem(
+                    f"{entry.label}\n{entry.created_at} • {entry.size_label} • {state}"
+                )
+                if entry.path == self._selected_path:
+                    selected = row
+            self._list_widget.setCurrentRow(selected)
+        finally:
+            self._list_widget.blockSignals(False)
+        self._count_label.setText(f"Showing {len(entries)} of {len(self._entries)} backups")
+        self._clear_btn.setEnabled(bool(query) or sort != "newest")
+        self._on_selection_changed(selected)
 
-        for entry in self._entries:
-            self._list_widget.addItem(f"{entry.label}  ({entry.size_label})")
-
-        if not self._entries:
-            self._detail_label.setText("<i>No backups found.  Use ➕ Create Backup to make one.</i>")
-
-        self._restore_btn.setEnabled(False)
-        self._delete_btn.setEnabled(False)
-
-    # ------------------------------------------------------------------
     def _on_selection_changed(self, row: int):
-        if row < 0 or row >= len(self._entries):
-            self._detail_label.setText("← Select a backup from the list")
-            self._restore_btn.setEnabled(False)
-            self._delete_btn.setEnabled(False)
-            return
+        entry = self._selected_entry()
+        if entry is not None:
+            self._selected_path = entry.path
+            size_kind = "Archive on disk" if entry.inspection_error else "Uncompressed size"
+            text = (
+                f"{entry.label}\n\nDate (archive modified): {entry.created_at}\n"
+                f"{size_kind}: {entry.size_label}\nFiles listed: {entry.file_count}\n"
+                f"Note: {entry.note or '—'}\n\nArchive path:\n{entry.path}"
+            )
+            if entry.inspection_error:
+                text += f"\n\nCould not read ZIP index: {entry.inspection_error}\nReload after repairing the archive."
+            else:
+                text += "\n\nZIP index readable; file contents have not been integrity-checked."
+        elif self._entries and not self._shown_entries:
+            text = "No matching backups. Use Clear Filters to show all archives."
+        elif not self._entries and self._loaded:
+            text = "No backups found. Add an optional note and choose Create Backup."
+        else:
+            text = "Select a backup to inspect its details."
+        self._detail_label.setPlainText(text)
+        self._update_actions()
 
-        entry = self._entries[row]
-        html = (
-            f"<b>{entry.label}</b><br>"
-            f"<br>"
-            f"<b>Created:</b> {entry.created_at}<br>"
-            f"<b>Size (uncompressed):</b> {entry.size_label}<br>"
-        )
-        if entry.note:
-            html += f"<b>Note:</b> {entry.note}<br>"
-        html += f"<br><b>Archive path:</b><br><code>{entry.path}</code>"
-        self._detail_label.setText(html)
-        self._restore_btn.setEnabled(True)
-        self._delete_btn.setEnabled(True)
+    def _clear_filters(self):
+        self._search_edit.clear()
+        self._sort_combo.setCurrentIndex(0)
+        self._apply_filters()
+
+    def _update_actions(self):
+        ready = not self._busy and not self._confirming
+        entry = self._selected_entry()
+        current = ready and self._loaded and not self._load_error and entry is not None
+        self._restore_btn.setEnabled(bool(current and not entry.inspection_error and entry.file_count))
+        self._delete_btn.setEnabled(bool(current))
+        self._copy_path_btn.setEnabled(entry is not None)
+        self._create_btn.setEnabled(ready)
+        self._note_edit.setEnabled(ready)
+        self._reload_btn.setEnabled(ready)
+
+    def _set_result(self, text):
+        self._result_text = text
+        self._result_label.setPlainText(text)
+        self._result_label.setVisible(bool(text))
+        self._copy_result_btn.setEnabled(bool(text))
+
+    def _copy_path(self):
+        entry = self._selected_entry()
+        if entry is not None:
+            QApplication.clipboard().setText(entry.path)
+
+    def _copy_result(self):
+        QApplication.clipboard().setText(self._result_text)
+
+    def _start_operation(self, kind, work, details=""):
+        import threading
+        if self._busy or self._confirming:
+            return
+        relay = _BackupOperationResult()
+        relay.finished.connect(self._operation_finished)
+        self._busy = kind
+        self._operation_details = details
+        labels = {"list": "Reading backup archives…", "create": "Creating backup…",
+                  "preview": "Checking restore destinations…",
+                  "restore": "Preparing recovery snapshot and restoring backup…", "delete": "Deleting backup…"}
+        self._status_label.setText(labels[kind])
+        self._update_actions()
+
+        def run():
+            try:
+                result, error = work(), ""
+            except Exception as exc:
+                logger.warning("Backup %s failed: %s", kind, exc)
+                result, error = None, str(exc) or type(exc).__name__
+            relay.finished.emit(kind, result, error)
+            relay.deleteLater()
+
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except Exception as exc:
+            relay.deleteLater()
+            self._operation_finished(kind, None, str(exc) or type(exc).__name__)
+
+    @pyqtSlot(str, object, str)
+    def _operation_finished(self, kind, result, error):
+        self._busy = ""
+        if kind == "list":
+            self._load_error = error
+            if not error:
+                self._entries = result
+                self._loaded = True
+                if not any(entry.path == self._selected_path for entry in result):
+                    self._selected_path = ""
+            self._status_label.setText(
+                f"Could not read backups: {error}\nPrevious results kept. Use Reload Backups to retry."
+                if error else "Ready. Close PCSX2 before creating or restoring archives."
+            )
+            self._apply_filters()
+            return
+        if kind == "preview":
+            entry, config, destinations = self._preview_context
+            self._preview_context = None
+            if error:
+                self._status_label.setText("Restore preview failed.")
+                self._set_result(f"Restore preview failed: {error}\nNo files were changed.")
+                self._update_actions()
+                return
+            if result.duplicate_destinations:
+                paths = "\n".join(result.duplicate_destination_paths)
+                self._status_label.setText("Restore blocked: duplicate destinations.")
+                self._set_result(
+                    f"Restore blocked: {result.duplicate_destinations} destination(s) have "
+                    f"multiple archive entries. No files were changed.\n"
+                    f"Conflicting destinations (up to 5):\n{paths}\n\n"
+                    "Choose another backup or inspect the archive before retrying."
+                )
+                self._update_actions()
+                return
+            self._status_label.setText("Ready. Close PCSX2 before restoring.")
+            samples = "\n\n".join(
+                f"{title}:\n" + ("\n".join(paths) if paths else "(none)")
+                for title, paths in (
+                    ("Mapped examples (archive → destination)", result.mapped_paths),
+                    ("Existing file examples", result.overwrite_paths),
+                    ("Existing non-file destination examples", result.destination_conflict_paths),
+                    ("Skipped archive examples", result.skipped_paths),
+                )
+            )
+            details = (
+                f"Archive:\n{entry.path}\n\nCurrent destination settings:\n{destinations}"
+                f"\n\n{samples}"
+            )
+            if self._confirm_action(
+                "Restore Backup",
+                f"Restore {entry.label}?\n\n"
+                f"Archive files mapped: {result.mapped}\n"
+                f"Mapped files overwriting existing files: {result.overwrites}\n"
+                f"Mapped files with existing non-file destinations: {result.destination_conflicts}\n"
+                f"Skipped (unknown, ambiguous or unsafe): {result.skipped}\n\n"
+                "Non-file destinations may prevent restoration. "
+                "Preview is advisory: files and archive may change, and contents are not checked. "
+                "Mappings and path safety are checked again during restore. "
+                "Close PCSX2 first. A recovery snapshot of existing mapped files is created "
+                "before restoring and requires extra disk space. Previously absent destinations "
+                "are recorded in manifest.json but not automatically removed. "
+                "There is no automatic undo; a crash or later changes "
+                "may prevent a complete recovery. "
+                "Mod library flags and memory cards are not restored.",
+                details,
+            ):
+                from src.core.backup_manager import restore_backup
+                self._start_operation(
+                    "restore", lambda: restore_backup(entry, config, detailed=True, recovery=True),
+                    f"Archive:\n{entry.path}\n\nDestination settings used:\n{destinations}",
+                )
+            else:
+                self._update_actions()
+            return
+        if error:
+            self._set_result(
+                f"{kind.title()} failed: {error}\n"
+                + ("Some files may already have changed. Check destinations before retrying."
+                   if kind == "restore" else "Check the error and retry the action.")
+            )
+        elif kind == "create":
+            self._selected_path = result.path
+            self._note_edit.clear()
+            self._set_result(
+                f"Created {result.label}: {result.file_count} files; "
+                f"{result.failure_count} recoverable issue(s).\n{result.path}\n"
+                + ("Backup may be incomplete. See the application log for details."
+                   if result.failure_count else
+                   "Archive is empty; no source files were included." if not result.file_count else
+                   "Existing archives were not replaced.")
+            )
+        elif kind == "restore":
+            recovery_note = (
+                "Restore stopped after a write failure; check the listed paths before retrying. "
+                if result.failed else ""
+            )
+            failed_paths = (
+                "\nFailed paths (up to 5):\n" + "\n".join(result.failed_paths)
+                if result.failed_paths else ""
+            )
+            snapshot = (
+                f"\nRecovery snapshot: {result.recovery_path}\n"
+                "Open Restore Recovery Center to inspect this snapshot and, on supported Linux "
+                "systems, explicitly request guarded rollback with the original archive and "
+                "configuration. Review manifest.json; do not overwrite externally changed files. "
+                "Keep this snapshot until you have verified the restored files."
+                if result.recovery_path else ""
+            )
+            rollback = (
+                f"\nAutomatic rollback restored {result.rolled_back} previously changed file(s)."
+                if result.rolled_back else ""
+            )
+            rollback_failures = (
+                "\nRollback failures (manual recovery required):\n"
+                + "\n".join(result.rollback_failures[:5])
+                if result.rollback_failures else ""
+            )
+            self._set_result(
+                f"Restore finished: {result.restored} restored, {result.failed} failed, "
+                f"{result.skipped} skipped.\n"
+                f"{recovery_note}"
+                "Skipped files include unknown destination folders and unsafe paths. "
+                "This does not change mod enabled flags."
+                f"{failed_paths}{rollback}{rollback_failures}{snapshot}"
+            )
+        elif result:
+            self._set_result("Backup archive deleted.")
+            self._selected_path = ""
+        else:
+            self._set_result("Delete failed. The archive may be missing or inaccessible. Reload and retry.")
+        if self._operation_details:
+            self._set_result(f"{self._result_text}\n\n{self._operation_details}")
+        self._update_actions()
+        self._refresh_list()
+
+    def _confirm_action(self, title, text, details):
+        self._confirming = True
+        self._update_actions()
+        try:
+            box = QMessageBox(self)
+            box.setWindowTitle(title)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.setText(text)
+            box.setDetailedText(details)
+            box.setStandardButtons(QMessageBox.StandardButton(
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            ))
+            box.setDefaultButton(QMessageBox.StandardButton.No)
+            return box.exec() == QMessageBox.StandardButton.Yes
+        finally:
+            self._confirming = False
+            self._update_actions()
 
     # ------------------------------------------------------------------
     def _on_create(self):
-        note = self._note_edit.text().strip()
-        try:
-            from src.core.backup_manager import create_backup
-            entry = create_backup(self._config, note=note)
-        except Exception as exc:
-            QMessageBox.critical(self, "Backup Failed", str(exc))
+        if self._busy or self._confirming:
             return
-
-        self._note_edit.clear()
-        self._refresh_list()
-        QMessageBox.information(
-            self,
-            "✅ Backup Created",
-            f"Backup created successfully.\n\nFile: {entry.label}\nSize: {entry.size_label}",
-        )
+        note = self._note_edit.text().strip()
+        from src.core.backup_manager import create_backup
+        config = deepcopy(self._config)
+        self._start_operation("create", lambda: create_backup(config, note=note))
 
     # ------------------------------------------------------------------
     def _on_restore(self):
-        row = self._list_widget.currentRow()
-        if row < 0 or row >= len(self._entries):
+        entry = self._selected_entry()
+        if (self._busy or self._confirming or self._load_error or entry is None
+                or entry.inspection_error or not entry.file_count):
             return
-
-        entry = self._entries[row]
-        reply = QMessageBox.question(
-            self,
-            "Restore Backup",
-            f"Restore backup:\n{entry.label}\n\n"
-            "This will overwrite existing files in your PCSX2 directories.\n"
-            "Proceed?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        config = deepcopy(self._config)
+        destinations = "\n".join(
+            f"{attr}: {getattr(config, attr, '') or '(not configured)'}"
+            for attr in ("pnach_path", "cheats_path", "cover_art_path", "textures_path")
         )
-        if reply != QMessageBox.StandardButton.Yes:
-            return
-
-        try:
-            from src.core.backup_manager import restore_backup
-            count = restore_backup(entry, self._config)
-        except FileNotFoundError:
-            QMessageBox.critical(self, "Restore Failed", "Archive file not found on disk.")
-            self._refresh_list()
-            return
-        except Exception as exc:
-            QMessageBox.critical(self, "Restore Failed", str(exc))
-            return
-
-        QMessageBox.information(
-            self,
-            "✅ Restore Complete",
-            f"Successfully restored {count} file(s) from:\n{entry.label}",
-        )
+        self._preview_context = (entry, config, destinations)
+        from src.core.backup_manager import preview_restore
+        self._start_operation("preview", lambda: preview_restore(entry, config))
 
     # ------------------------------------------------------------------
     def _on_delete(self):
-        row = self._list_widget.currentRow()
-        if row < 0 or row >= len(self._entries):
+        entry = self._selected_entry()
+        if self._busy or self._confirming or self._load_error or entry is None:
             return
-
-        entry = self._entries[row]
-        reply = QMessageBox.question(
-            self,
-            "Delete Backup",
-            f"Permanently delete:\n{entry.label}\n\nThis cannot be undone.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
+        if not self._confirm_action(
+            "Delete Backup", f"Permanently delete {entry.label}?\n\nThis cannot be undone.",
+            f"Only this archive will be deleted:\n{entry.path}",
+        ):
             return
-
         from src.core.backup_manager import delete_backup
-        ok = delete_backup(entry)
-        if ok:
-            self._refresh_list()
+        self._start_operation("delete", lambda: delete_backup(entry), f"Archive:\n{entry.path}")
+
+    def reject(self):
+        if self._confirming or self._busy in ("create", "preview", "restore", "delete"):
+            self._status_label.setText("Please wait for the file operation to finish before closing.")
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if self._confirming or self._busy in ("create", "preview", "restore", "delete"):
+            self._status_label.setText("Please wait for the file operation to finish before closing.")
+            event.ignore()
         else:
-            QMessageBox.warning(self, "Delete Failed", "Could not delete the backup archive.")
+            super().closeEvent(event)
 
     # ------------------------------------------------------------------
     def _on_open_dir(self):
         try:
             from src.core.backup_manager import get_backup_dir
             backup_dir = get_backup_dir(self._config)
-        except Exception:
+        except Exception as exc:
+            logger.warning("Could not determine backup directory: %s", exc)
             return
 
-        from PyQt6.QtGui import QDesktopServices
-        from PyQt6.QtCore import QUrl
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(backup_dir)))
+        _open_local_folder(
+            backup_dir,
+            self,
+            context="backup",
+            failure_title="Backup Folder Unavailable",
+            failure_message="Could not open the backup folder.",
+        )
+
+    def _on_recovery_center(self):
+        if self._busy or self._confirming:
+            return
+        RecoveryCenterDialog(self._config, self).exec()
+        self._refresh_list()
+
+
+class RecoveryCenterDialog(QDialog):
+    """Inspect restore snapshots and explicitly invoke guarded rollback."""
+
+    def __init__(self, config, parent=None):
+        super().__init__(parent)
+        self._config = config
+        self._database = None
+        current = parent
+        while current is not None and self._database is None:
+            try:
+                candidate = getattr(current, "db", None)
+            except RuntimeError:
+                candidate = None
+            try:
+                from src.core.mod_manager import ModDatabase
+                if isinstance(candidate, ModDatabase):
+                    self._database = candidate
+                    break
+                current = current.parent()
+            except (RuntimeError, AttributeError):
+                current = None
+        self._busy = ""
+        self._snapshots = []
+        self._entries = []
+        self._deployment_transactions = []
+        self._deployment_last_result = ""
+        self._load_error = False
+        self._snapshot_path = ""
+        self._archive_path = ""
+        self._last_result = ""
+        self.setWindowTitle("Restore Recovery Center")
+        self.resize(900, 820)
+        layout = QVBoxLayout(self)
+        from src.core.backup_manager import _supports_interrupted_restore_recovery
+        self._recovery_supported = _supports_interrupted_restore_recovery()
+        explanation = QLabel(
+            "This center handles guarded restore snapshots and durable mod-deployment transactions. "
+            "Deployment rollback only restores recorded transaction states; external or unknown "
+            "changes are preserved for review. Restore snapshots are retained. Select the original "
+            "backup and the same destination configuration as the interrupted restore; no archive "
+            "is matched automatically.\n"
+            "For manual recovery, inspect manifest.json: recovery_file entries contain prior "
+            "copies; absent entries did not exist before restore. Review destinations and "
+            "preserve the snapshot until recovery is verified. Do not overwrite externally changed files.\n"
+            + ("Guarded restore-snapshot rollback is verified on Linux only. Close PCSX2 first."
+               if self._recovery_supported else
+               "Restore-snapshot rollback is read-only here; it is verified only on Linux. "
+               "Deployment transaction rollback remains available when its recorded states validate.")
+        )
+        explanation.setWordWrap(True)
+        layout.addWidget(explanation)
+        self._status = QLabel()
+        self._status.setWordWrap(True)
+        self._status.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self._status)
+        layout.addWidget(QLabel("Deployment transaction history and recovery:"))
+        self._deployment_list = QListWidget()
+        self._deployment_list.setAccessibleName("Interrupted deployment transactions")
+        self._deployment_list.setMaximumHeight(110)
+        self._deployment_list.currentRowChanged.connect(self._deployment_selection_changed)
+        layout.addWidget(self._deployment_list)
+        self._deployment_details = QTextEdit()
+        self._deployment_details.setReadOnly(True)
+        self._deployment_details.setMaximumHeight(110)
+        self._deployment_details.setAccessibleName("Deployment recovery diagnostics")
+        layout.addWidget(self._deployment_details)
+        layout.addWidget(QLabel("Restore recovery snapshots:"))
+        self._list = QListWidget()
+        self._list.setAccessibleName("Restore recovery snapshots")
+        self._list.currentRowChanged.connect(self._selection_changed)
+        layout.addWidget(self._list, 1)
+        self._details = QTextEdit()
+        self._details.setReadOnly(True)
+        self._details.setAccessibleName("Recovery diagnostics")
+        layout.addWidget(self._details, 1)
+        layout.addWidget(QLabel("Original backup archive (select explicitly):"))
+        self._archives = QComboBox()
+        self._archives.setAccessibleName("Original backup archive")
+        self._archives.currentIndexChanged.connect(self._archive_changed)
+        layout.addWidget(self._archives)
+        buttons = QHBoxLayout()
+        self._reload = QPushButton("Refresh")
+        self._reload.clicked.connect(self._refresh)
+        self._open = QPushButton("Open Snapshot Folder")
+        self._open.clicked.connect(self._open_snapshot)
+        self._copy = QPushButton("Copy Diagnostics")
+        self._copy.clicked.connect(lambda: QApplication.clipboard().setText(self._details.toPlainText()))
+        self._rollback = QPushButton("Guarded Rollback…")
+        self._rollback.clicked.connect(self._recover)
+        self._deployment_open = QPushButton("Open Deployment Journal")
+        self._deployment_open.clicked.connect(self._open_deployment_journal)
+        self._deployment_rollback = QPushButton("Roll Back Deployment…")
+        self._deployment_rollback.clicked.connect(self._recover_deployment)
+        for button in (self._reload, self._open, self._copy, self._rollback):
+            buttons.addWidget(button)
+        buttons.addWidget(self._deployment_open)
+        buttons.addWidget(self._deployment_rollback)
+        layout.addLayout(buttons)
+        close = QPushButton("Close")
+        close.clicked.connect(self.reject)
+        layout.addWidget(close)
+        self._refresh()
+
+    def _selected_snapshot(self):
+        row = self._list.currentRow()
+        return self._snapshots[row] if 0 <= row < len(self._snapshots) else None
+
+    def _selected_archive(self):
+        index = self._archives.currentIndex() - 1
+        return self._entries[index] if 0 <= index < len(self._entries) else None
+
+    def _update_actions(self):
+        snapshot, entry = self._selected_snapshot(), self._selected_archive()
+        ready = not self._busy
+        self._reload.setEnabled(ready)
+        self._list.setEnabled(ready)
+        self._archives.setEnabled(ready)
+        deployment = self._selected_deployment()
+        deployment_ready = bool(
+            ready and deployment and deployment.get("status") in
+            ("in_progress", "rollback_in_progress", "recovery_in_progress", "recovery_required")
+        )
+        deployment_open = self.__dict__.get("_deployment_open")
+        deployment_rollback = self.__dict__.get("_deployment_rollback")
+        if deployment_open is not None:
+            deployment_open.setEnabled(bool(ready and deployment))
+        if deployment_rollback is not None:
+            deployment_rollback.setEnabled(deployment_ready)
+        self._open.setEnabled(ready and snapshot is not None)
+        self._rollback.setEnabled(bool(
+            ready and not self._load_error and self._recovery_supported and snapshot and snapshot.supported
+            and entry and not entry.inspection_error
+        ))
+
+    def _selected_deployment(self):
+        deployment_list = self.__dict__.get("_deployment_list")
+        transactions = self.__dict__.get("_deployment_transactions", [])
+        if deployment_list is None:
+            return None
+        row = deployment_list.currentRow()
+        return transactions[row] if 0 <= row < len(transactions) else None
+
+    def _deployment_selection_changed(self, *_):
+        deployment = self._selected_deployment()
+        if deployment:
+            files = "\n".join(deployment.get("files", [])[:30]) or "(none recorded)"
+            mods = ", ".join(deployment.get("mods", [])[:30]) or "(no mod names recorded)"
+            diagnostics = "\n".join(deployment.get("diagnostics", [])) or "(none)"
+            text = (
+                f"Operation: {deployment.get('operation', 'deployment')}\n"
+                f"Status: {deployment.get('status', 'unknown')}\n"
+                f"Started: {deployment.get('created_at') or 'unknown'}\n"
+                f"Affected mods (snapshot): {mods}\n"
+                f"Recovery copies available: {deployment.get('recovery_copies', 0)}\n"
+                f"Recorded destinations:\n{files}\n\n"
+                f"Diagnostics:\n{diagnostics}\n\n"
+                "Rollback restores only file states matching this journal's recorded "
+                "pre-state or intended transaction output. Unknown or externally changed "
+                "files are left untouched and require manual review."
+                + (
+                    f"\n\nLast deployment recovery result:\n{self._deployment_last_result}"
+                    if self._deployment_last_result else ""
+                )
+            )
+        else:
+            text = "No interrupted deployment transaction is selected."
+        details = self.__dict__.get("_deployment_details")
+        if details is not None:
+            details.setPlainText(text)
+        if "_deployment_list" in self.__dict__:
+            self._update_actions()
+
+    def _selection_changed(self, *_):
+        snapshot = self._selected_snapshot()
+        self._snapshot_path = snapshot.path if snapshot else ""
+        if snapshot:
+            paths = "\n".join(snapshot.paths) or "(none available)"
+            preserved = "\n".join(snapshot.preserved_files) or "(none listed)"
+            self._details.setPlainText(
+                f"Type: {snapshot.snapshot_type}\nSnapshot: {snapshot.path}\n"
+                f"Directory modified (UTC; approximate): {snapshot.created_at or 'unknown'}\n"
+                f"Manifest version: {snapshot.manifest_version if snapshot.manifest_version is not None else 'unknown'}\n"
+                f"Status: {'Supported format (not verified)' if snapshot.supported else 'Uncertain'}\n"
+                f"Recorded files: {snapshot.file_count}\n"
+                f"Destination examples (up to 20):\n{paths}\n\n"
+                f"Preserved .backup entries (up to 50):\n{preserved}\n\n{snapshot.diagnostic}"
+                + (f"\n\nLast result:\n{self._last_result}" if self._last_result else "")
+            )
+        else:
+            self._details.setPlainText(
+                "Select a restore snapshot to inspect its diagnostics."
+                + (f"\n\nLast result:\n{self._last_result}" if self._last_result else "")
+            )
+        self._update_actions()
+
+    def _archive_changed(self, *_):
+        entry = self._selected_archive()
+        self._archive_path = entry.path if entry else ""
+        self._update_actions()
+
+    def _start(self, kind, work):
+        if self._busy:
+            return
+        relay = _BackupOperationResult()
+        relay.finished.connect(self._finished)
+        self._busy = kind
+        self._status.setText("Reading recovery information…" if kind == "list" else "Running guarded rollback…")
+        self._update_actions()
+
+        def run():
+            try:
+                result, error = work(), ""
+            except Exception as exc:
+                logger.warning("Restore recovery %s failed: %s", kind, exc)
+                result, error = None, str(exc) or type(exc).__name__
+            relay.finished.emit(kind, result, error)
+            relay.deleteLater()
+
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except Exception as exc:
+            relay.deleteLater()
+            self._finished(kind, None, str(exc) or type(exc).__name__)
+
+    def _refresh(self):
+        from src.core.backup_manager import discover_restore_snapshots, list_backups
+        from src.core.deployment_transaction import list_deployment_transactions
+        from src.core import config_manager
+        config = deepcopy(self._config)
+        self._start("list", lambda: (
+            discover_restore_snapshots(config),
+            list_backups(config),
+            list_deployment_transactions(Path(config_manager.MODS_DB_FILE)),
+        ))
+
+    @pyqtSlot(str, object, str)
+    def _finished(self, kind, result, error):
+        self._busy = ""
+        if kind == "list":
+            if error:
+                self._load_error = True
+                self._status.setText(f"Refresh failed: {error}. Previous results retained; retry.")
+            else:
+                self._load_error = False
+                discovery, entries, deployment_result = result
+                transactions, transaction_warning = deployment_result
+                self._deployment_transactions = transactions
+                self._deployment_list.blockSignals(True)
+                self._deployment_list.clear()
+                for transaction in transactions:
+                    self._deployment_list.addItem(
+                        f"{transaction.get('created_at') or 'Unknown date'} — "
+                        f"{transaction.get('operation', 'deployment')} — "
+                        f"{transaction.get('status', 'unknown')}"
+                    )
+                self._deployment_list.setCurrentRow(0 if transactions else -1)
+                self._deployment_list.blockSignals(False)
+                self._deployment_selection_changed()
+                snapshot_path, archive_path = self._snapshot_path, self._archive_path
+                self._snapshots, self._entries = discovery.snapshots, entries
+                self._list.blockSignals(True)
+                self._list.clear()
+                for snapshot in self._snapshots:
+                    self._list.addItem(f"{snapshot.created_at or 'Unknown date'} — {Path(snapshot.path).name}"
+                                       f" — {'supported format' if snapshot.supported else 'uncertain'}")
+                row = next((i for i, item in enumerate(self._snapshots) if item.path == snapshot_path), -1)
+                self._list.setCurrentRow(row)
+                self._list.blockSignals(False)
+                self._archives.blockSignals(True)
+                self._archives.clear()
+                self._archives.addItem("Select the original backup…")
+                for entry in self._entries:
+                    self._archives.addItem(f"{entry.label} — {entry.path}")
+                index = next((i + 1 for i, entry in enumerate(entries) if entry.path == archive_path), 0)
+                self._archives.setCurrentIndex(index)
+                self._archives.blockSignals(False)
+                self._archive_changed()
+                self._selection_changed()
+                self._status.setText(
+                    f"{len(self._snapshots)} restore snapshot(s). "
+                    f"{len(transactions)} deployment transaction(s). "
+                    + ("Results limited; not all directory entries were inspected." if discovery.truncated
+                       else "Select a snapshot to inspect.")
+                    + (f" {transaction_warning}" if transaction_warning else "")
+                    + (f" {self._deployment_last_result}" if self._deployment_last_result else "")
+                )
+        else:
+            if kind == "deployment_recover":
+                self._deployment_last_result = (
+                    f"Deployment journal: {self._deployment_path}\n"
+                    + (f"Rollback failed: {error}. Preserve the journal and review affected files."
+                       if error else f"{result} The journal and recovery copies were retained.")
+                )
+                self._status.setText(self._deployment_last_result)
+                self._refresh()
+                return
+            self._last_result = (
+                f"Snapshot: {self._snapshot_path}\nArchive: {self._archive_path}\n"
+                + (f"Guarded rollback failed: {error}\nSome files may already have changed. "
+                "Snapshot retained; inspect destinations before retrying."
+                if error else
+                f"Guarded rollback completed: {result} file(s) changed. Snapshot retained; verify destinations.")
+            )
+            self._status.setText(self._last_result)
+            self._selection_changed()
+        self._update_actions()
+
+    def _open_snapshot(self):
+        snapshot = self._selected_snapshot()
+        if snapshot:
+            _open_local_folder(Path(snapshot.path), self, context="restore recovery",
+                               failure_title="Snapshot Folder Unavailable",
+                               failure_message="Could not open the snapshot folder.")
+
+    def _open_deployment_journal(self):
+        deployment = self._selected_deployment()
+        if deployment:
+            _open_local_folder(Path(deployment["path"]), self, context="deployment recovery",
+                               failure_title="Deployment Journal Unavailable",
+                               failure_message="Could not open the deployment journal folder.")
+
+    def _recover_deployment(self):
+        deployment = self._selected_deployment()
+        if not deployment or deployment.get("status") not in (
+            "in_progress", "rollback_in_progress", "recovery_in_progress", "recovery_required",
+        ):
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Confirm Deployment Rollback")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(
+            "Roll back this interrupted deployment to its saved pre-operation state? "
+            "Files that no longer match recorded transaction states will be preserved "
+            "and reported instead of overwritten. Keep the journal until you verify the result."
+        )
+        box.setDetailedText(
+            f"Operation: {deployment.get('operation')}\n"
+            f"Status: {deployment.get('status')}\n"
+            f"Journal: {deployment.get('path')}\n"
+            + "\n".join(deployment.get("files", [])[:100])
+        )
+        box.setStandardButtons(QMessageBox.StandardButton(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        ))
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            return
+        from src.core.deployment_transaction import recover_deployment_transaction
+        self._deployment_path = deployment["path"]
+        self._start(
+            "deployment_recover",
+            lambda: recover_deployment_transaction(
+                deployment["path"], self._database,
+            ),
+        )
+
+    def _recover(self):
+        snapshot, entry = self._selected_snapshot(), self._selected_archive()
+        if (self._busy or self._load_error or not self._recovery_supported or not snapshot
+                or not snapshot.supported or not entry or entry.inspection_error):
+            return
+        config = deepcopy(self._config)
+        destinations = "\n".join(
+            f"{attr}: {getattr(config, attr, '') or '(not configured)'}"
+            for attr in ("pnach_path", "cheats_path", "cover_art_path", "textures_path")
+        )
+        box = QMessageBox(self)
+        box.setWindowTitle("Confirm Guarded Restore Rollback")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(
+            "Roll back this interrupted restore? Close PCSX2 first. Select the original backup "
+            "and the same destination configuration used for the restore. Files may change; "
+            "checks can fail and a partial rollback is possible. The snapshot is retained."
+        )
+        box.setDetailedText(f"Snapshot:\n{snapshot.path}\n\nOriginal archive:\n{entry.path}\n\n{destinations}")
+        box.setStandardButtons(QMessageBox.StandardButton(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        ))
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            return
+        from src.core.backup_manager import recover_restore_snapshot
+        self._start("recover", lambda: recover_restore_snapshot(snapshot.path, entry, config))
+
+    def reject(self):
+        if self._busy:
+            self._status.setText("Please wait for the recovery operation to finish before closing.")
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if self._busy:
+            self._status.setText("Please wait for the recovery operation to finish before closing.")
+            event.ignore()
+        else:
+            super().closeEvent(event)
 
 
 # ---------------------------------------------------------------------------
@@ -3710,6 +5239,7 @@ class DownloadHistoryDialog(QDialog):
                 serial=serial_filter,
             )
         except Exception as exc:
+            logger.warning("Could not load download history: %s", exc)
             self._entries = []
             self._detail_label.setText(f"<i>Could not read history: {exc}</i>")
 
@@ -3815,6 +5345,7 @@ class DownloadHistoryDialog(QDialog):
             from src.core.download_history import export_history_csv
             result = export_history_csv(self._config, path=path)
         except Exception as exc:
+            logger.warning("Could not export download history CSV to %s: %s", path, exc)
             QMessageBox.critical(self, "Export Failed", str(exc))
             return
 
@@ -3851,9 +5382,18 @@ class ModNotesDialog(QDialog):
     def __init__(self, config, parent=None):
         super().__init__(parent)
         self._config = config
-        self._notes  = []   # list[NoteEntry] — currently displayed
+        self._all_notes = []
+        self._notes = []
+        self._current_note = None
+        self._changing_note = False
+        from PyQt6.QtCore import QTimer
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(200)
+        self._search_timer.timeout.connect(self._apply_filters)
         self.setWindowTitle("📝  Mod Notes")
-        self.setMinimumSize(900, 560)
+        self.setMinimumSize(620, 420)
+        self.resize(900, 600)
         self._build_ui()
         self._refresh()
 
@@ -3884,17 +5424,35 @@ class ModNotesDialog(QDialog):
             "🕹 Cheat",
             "📦 Other",
         ])
-        self._type_combo.currentIndexChanged.connect(self._refresh)
+        self._type_combo.currentIndexChanged.connect(self._apply_filters)
         filter_row.addWidget(self._type_combo)
 
         filter_row.addWidget(QLabel("Search:"))
         self._search_edit = QLineEdit()
-        self._search_edit.setPlaceholderText("Filter by title or note text…")
-        self._search_edit.textChanged.connect(self._refresh)
+        self._search_edit.setPlaceholderText("Search titles, notes, serials, or IDs…")
+        self._search_edit.setAccessibleName("Search mod notes")
+        self._search_edit.setClearButtonEnabled(True)
+        self._search_edit.textChanged.connect(lambda *_: self._search_timer.start())
         filter_row.addWidget(self._search_edit, 1)
-
-        filter_row.addStretch()
         layout.addLayout(filter_row)
+        tools = QHBoxLayout()
+        self._sort_combo = QComboBox()
+        self._sort_combo.addItems(["Recently updated", "Oldest updated", "Title (A–Z)"])
+        self._sort_combo.setAccessibleName("Sort mod notes")
+        self._sort_combo.currentIndexChanged.connect(self._apply_filters)
+        tools.addWidget(self._sort_combo)
+        clear_filters = QPushButton("Clear Filters")
+        clear_filters.clicked.connect(self._clear_filters)
+        tools.addWidget(clear_filters)
+        refresh_btn = QPushButton("Reload Notes")
+        refresh_btn.clicked.connect(self._refresh)
+        tools.addWidget(refresh_btn)
+        tools.addStretch()
+        layout.addLayout(tools)
+        self._summary_label = QLabel()
+        self._summary_label.setWordWrap(True)
+        self._summary_label.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self._summary_label)
 
         # Splitter: list (left) + editor (right)
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -3906,6 +5464,8 @@ class ModNotesDialog(QDialog):
 
         self._list_widget = QListWidget()
         self._list_widget.setAlternatingRowColors(True)
+        self._list_widget.setWordWrap(True)
+        self._list_widget.setAccessibleName("Saved mod notes")
         self._list_widget.currentRowChanged.connect(self._on_selection_changed)
         ll.addWidget(self._list_widget)
         splitter.addWidget(left)
@@ -3916,6 +5476,7 @@ class ModNotesDialog(QDialog):
         rl.setContentsMargins(4, 0, 0, 0)
 
         self._title_label = QLabel("← Select a note or create a new one")
+        self._title_label.setTextFormat(Qt.TextFormat.PlainText)
         self._title_label.setWordWrap(True)
         font = self._title_label.font()
         font.setBold(True)
@@ -3924,13 +5485,19 @@ class ModNotesDialog(QDialog):
 
         self._meta_label = QLabel("")
         self._meta_label.setWordWrap(True)
-        self._meta_label.setTextFormat(Qt.TextFormat.RichText)
+        self._meta_label.setTextFormat(Qt.TextFormat.PlainText)
         rl.addWidget(self._meta_label)
+        self._draft_label = QLabel()
+        self._draft_label.setWordWrap(True)
+        rl.addWidget(self._draft_label)
 
         rl.addWidget(QLabel("Note:"))
         self._text_edit = QTextEdit()
         self._text_edit.setPlaceholderText("Write your note here…")
+        self._text_edit.setAcceptRichText(False)
+        self._text_edit.setAccessibleName("Note text")
         self._text_edit.setEnabled(False)
+        self._text_edit.textChanged.connect(self._sync_editor_state)
         rl.addWidget(self._text_edit, 1)
 
         edit_row = QHBoxLayout()
@@ -3940,6 +5507,10 @@ class ModNotesDialog(QDialog):
         self._save_btn.setEnabled(False)
         self._save_btn.clicked.connect(self._on_save_note)
         edit_row.addWidget(self._save_btn)
+        self._revert_btn = QPushButton("Revert")
+        self._revert_btn.clicked.connect(self._on_revert)
+        self._revert_btn.setEnabled(False)
+        edit_row.addWidget(self._revert_btn)
 
         self._delete_btn = QPushButton("🗑  Delete Note")
         self._delete_btn.setToolTip("Permanently remove this note")
@@ -3969,7 +5540,7 @@ class ModNotesDialog(QDialog):
         bottom_row.addWidget(clear_btn)
 
         export_btn = QPushButton("📤 Export CSV")
-        export_btn.setToolTip("Save all notes to a CSV file")
+        export_btn.setToolTip("Export every saved note, including hidden notes; unsaved drafts are not included")
         export_btn.clicked.connect(self._on_export_csv)
         bottom_row.addWidget(export_btn)
 
@@ -3980,6 +5551,10 @@ class ModNotesDialog(QDialog):
         bottom_row.addWidget(close_btn)
 
         layout.addLayout(bottom_row)
+        self._status_label = QLabel()
+        self._status_label.setWordWrap(True)
+        self._status_label.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self._status_label)
 
     # ------------------------------------------------------------------
     # Helpers
@@ -3996,72 +5571,154 @@ class ModNotesDialog(QDialog):
     }
 
     def _refresh(self):
-        type_text   = self._type_combo.currentText()
-        query_text  = self._search_edit.text().strip()
-        type_filter = self._TYPE_MAP.get(type_text)
-
+        if not self._confirm_leave():
+            return
         try:
             from src.core.mod_notes import list_notes
-            self._notes = list_notes(
-                self._config,
-                mod_type=type_filter,
-                query=query_text if query_text else None,
-            )
+            notes = list_notes(self._config, strict=True)
         except Exception as exc:
-            self._notes = []
-            self._meta_label.setText(f"<i>Could not read notes: {exc}</i>")
+            logger.warning("Could not refresh mod notes list: %s", exc)
+            self._status_label.setText(f"Could not read notes: {exc}\nPrevious results are kept. Use Reload Notes to retry.")
+            return
+        selected_id = self._current_note.entry_id if self._current_note else None
+        self._all_notes = notes
+        self._show_note(next((note for note in notes if note.entry_id == selected_id), None))
+        self._status_label.setText("")
+        self._apply_filters()
 
+    def _apply_filters(self, *_):
+        self._search_timer.stop()
+        terms = self._search_edit.text().casefold().split()
+        mod_type = self._TYPE_MAP.get(self._type_combo.currentText())
+        self._notes = [
+            note for note in self._all_notes
+            if (not mod_type or note.mod_type == mod_type or
+                (mod_type == "save" and note.mod_type == "save_file"))
+            and all(term in " ".join((
+                note.entry_title, note.text, note.serial, note.entry_id, note.type_label,
+            )).casefold() for term in terms)
+        ]
+        sort = self._sort_combo.currentText()
+        if sort == "Title (A–Z)":
+            self._notes.sort(key=lambda note: (note.entry_title.casefold(), note.entry_id))
+        else:
+            self._notes.sort(key=lambda note: (note.updated_at, note.entry_id), reverse=sort != "Oldest updated")
+        selected_id = self._current_note.entry_id if self._current_note else None
+        self._list_widget.blockSignals(True)
         self._list_widget.clear()
-        for note in self._notes:
-            label = f"{note.type_label}  {note.entry_title}"
+        for index, note in enumerate(self._notes):
+            label = f"{note.entry_title}\n{note.type_label}"
             if note.serial:
-                label += f"  [{note.serial}]"
-            self._list_widget.addItem(label)
+                label += f" • {note.serial}"
+            preview = " ".join(note.text.split())[:80]
+            if preview:
+                label += f"\n{preview}"
+            item = QListWidgetItem(label)
+            item.setToolTip(f"{note.entry_title}\nEntry ID: {note.entry_id}")
+            self._list_widget.addItem(item)
+            if note.entry_id == selected_id:
+                self._list_widget.setCurrentRow(index)
+        self._list_widget.blockSignals(False)
+        summary = f"Showing {len(self._notes)} of {len(self._all_notes)} notes."
+        if not self._all_notes:
+            summary += " Use New Note to create one."
+        elif not self._notes:
+            summary += " No matches — use Clear Filters."
+        self._summary_label.setText(summary)
+        self._sync_editor_state()
 
-        # Clear editor
-        self._title_label.setText("← Select a note or create a new one")
-        self._meta_label.setText("")
-        self._text_edit.setEnabled(False)
-        self._text_edit.clear()
-        self._save_btn.setEnabled(False)
-        self._delete_btn.setEnabled(False)
+    def _clear_filters(self):
+        self._search_edit.clear()
+        self._type_combo.setCurrentIndex(0)
+        self._apply_filters()
+
+    def _is_dirty(self):
+        return self._current_note is not None and self._text_edit.toPlainText() != self._current_note.text
+
+    def _sync_editor_state(self):
+        dirty = self._is_dirty()
+        self._save_btn.setEnabled(dirty)
+        self._revert_btn.setEnabled(dirty)
+        self._delete_btn.setEnabled(self._current_note is not None)
+        text = "Unsaved changes" if dirty else "Saved" if self._current_note else ""
+        if self._current_note and not any(note.entry_id == self._current_note.entry_id for note in self._notes):
+            text += " • Editing a note hidden by the current filters."
+        self._draft_label.setText(text)
+
+    def _show_note(self, note):
+        self._current_note = note
+        self._title_label.setText(note.entry_title if note else "← Select a note or create a new one")
+        self._meta_label.setText(
+            f"{note.type_label} • {note.serial or 'No serial'}\n"
+            f"Created: {note.created_at[:10]} • Updated: {note.updated_at[:10]}"
+            if note else ""
+        )
+        self._text_edit.blockSignals(True)
+        self._text_edit.setPlainText(note.text if note else "")
+        self._text_edit.setEnabled(note is not None)
+        self._text_edit.blockSignals(False)
+        self._sync_editor_state()
+
+    def _confirm_leave(self):
+        if self._changing_note:
+            return False
+        if not self._is_dirty():
+            return True
+        self._changing_note = True
+        try:
+            reply = QMessageBox.question(
+                self, "Unsaved Note",
+                f"Save changes to:\n{self._current_note.entry_title}?",
+                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard |
+                QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if reply == QMessageBox.StandardButton.Save:
+                return self._save_current_note()
+            return reply == QMessageBox.StandardButton.Discard
+        finally:
+            self._changing_note = False
+
+    def done(self, result):
+        if self._confirm_leave():
+            self._search_timer.stop()
+            super().done(result)
+
+    def _on_revert(self):
+        if self._is_dirty() and QMessageBox.question(
+            self, "Revert Note", "Discard the unsaved changes to this note?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes:
+            self._show_note(self._current_note)
+            self._status_label.setText("Changes reverted.")
 
     # ------------------------------------------------------------------
     def _on_selection_changed(self, row: int):
-        if row < 0 or row >= len(self._notes):
-            self._title_label.setText("← Select a note or create a new one")
-            self._meta_label.setText("")
-            self._text_edit.setEnabled(False)
-            self._text_edit.clear()
-            self._save_btn.setEnabled(False)
-            self._delete_btn.setEnabled(False)
+        if self._changing_note or row < 0 or row >= len(self._notes):
             return
-
         note = self._notes[row]
-        self._title_label.setText(note.entry_title)
-        meta_parts = [f"<b>Type:</b> {note.type_label}"]
-        if note.serial:
-            meta_parts.append(f"<b>Serial:</b> {note.serial}")
-        meta_parts.append(f"<b>Created:</b> {note.created_at[:10]}")
-        meta_parts.append(f"<b>Updated:</b> {note.updated_at[:10]}")
-        self._meta_label.setText("&nbsp;&nbsp;".join(meta_parts))
-
-        self._text_edit.setEnabled(True)
-        self._text_edit.setPlainText(note.text)
-        self._save_btn.setEnabled(True)
-        self._delete_btn.setEnabled(True)
-        # Store current note for save/delete ops
-        self._current_note = note
+        if self._current_note and note.entry_id == self._current_note.entry_id:
+            return
+        if self._confirm_leave():
+            self._show_note(note)
+            self._status_label.setText("")
+        self._apply_filters()
 
     # ------------------------------------------------------------------
     def _on_save_note(self):
-        note = getattr(self, "_current_note", None)
+        self._save_current_note()
+
+    def _save_current_note(self):
+        note = self._current_note
         if note is None:
-            return
+            return False
+        if not self._is_dirty():
+            return True
         new_text = self._text_edit.toPlainText()
         try:
             from src.core.mod_notes import upsert_note
-            upsert_note(
+            saved = upsert_note(
                 self._config,
                 entry_id    = note.entry_id,
                 entry_title = note.entry_title,
@@ -4070,10 +5727,15 @@ class ModNotesDialog(QDialog):
                 text        = new_text,
             )
         except Exception as exc:
+            logger.warning("Could not save mod note %s: %s", note.entry_id, exc)
+            self._status_label.setText(f"Could not save note: {exc}\nYour draft is kept. Use Save Note to retry.")
             QMessageBox.critical(self, "Save Failed", str(exc))
-            return
-
-        self._refresh()
+            return False
+        self._all_notes = [saved if item.entry_id == saved.entry_id else item for item in self._all_notes]
+        self._show_note(saved)
+        self._apply_filters()
+        self._status_label.setText("Note saved.")
+        return True
 
     # ------------------------------------------------------------------
     def _on_delete_note(self):
@@ -4086,29 +5748,37 @@ class ModNotesDialog(QDialog):
             "Delete Note",
             f"Permanently delete the note for:\n\n{note.entry_title}",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        from src.core.mod_notes import delete_note
-        delete_note(self._config, note.entry_id)
-        self._current_note = None
-        self._refresh()
+        try:
+            from src.core.mod_notes import delete_note
+            delete_note(self._config, note.entry_id)
+        except Exception as exc:
+            logger.warning("Could not delete mod note %s: %s", note.entry_id, exc)
+            self._status_label.setText(f"Could not delete note: {exc}\nYour draft is kept.")
+            return
+        self._all_notes = [item for item in self._all_notes if item.entry_id != note.entry_id]
+        self._show_note(None)
+        self._apply_filters()
+        self._status_label.setText("Note deleted.")
 
     # ------------------------------------------------------------------
     def _on_new_note(self):
         """Open a small input dialog to bootstrap a new note."""
         from PyQt6.QtWidgets import QInputDialog
+        import uuid
+
+        if not self._confirm_leave():
+            return
 
         title, ok = QInputDialog.getText(
             self, "New Note", "Entry title (mod name):"
         )
         if not ok or not title.strip():
             return
-
-        # Derive a simple slug from the title
-        import re
-        slug = re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_") or "note"
 
         # Pick the current type filter or default to "other"
         type_text   = self._type_combo.currentText()
@@ -4118,20 +5788,20 @@ class ModNotesDialog(QDialog):
             from src.core.mod_notes import upsert_note
             note = upsert_note(
                 self._config,
-                entry_id    = slug,
+                entry_id    = "personal_" + uuid.uuid4().hex,
                 entry_title = title.strip(),
                 mod_type    = mod_type,
             )
         except Exception as exc:
+            logger.warning("Could not create mod note: %s", exc)
             QMessageBox.critical(self, "Error", str(exc))
             return
 
-        self._refresh()
-        # Select the newly created note
-        for i, n in enumerate(self._notes):
-            if n.entry_id == note.entry_id:
-                self._list_widget.setCurrentRow(i)
-                break
+        self._all_notes.insert(0, note)
+        self._show_note(note)
+        self._clear_filters()
+        self._text_edit.setFocus()
+        self._status_label.setText("New standalone note created. Existing catalogue notes are unchanged.")
 
     # ------------------------------------------------------------------
     def _on_clear(self):
@@ -4140,19 +5810,22 @@ class ModNotesDialog(QDialog):
             "Clear All Notes",
             "Delete ALL notes?\n\nThis cannot be undone.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        from src.core.mod_notes import clear_notes
-        count = clear_notes(self._config)
-        self._current_note = None
-        self._refresh()
-        QMessageBox.information(
-            self,
-            "✅ Notes Cleared",
-            f"Removed {count} note{'s' if count != 1 else ''}.",
-        )
+        try:
+            from src.core.mod_notes import clear_notes
+            count = clear_notes(self._config)
+        except Exception as exc:
+            logger.warning("Could not clear mod notes: %s", exc)
+            self._status_label.setText(f"Could not clear notes: {exc}\nYour draft is kept.")
+            return
+        self._all_notes = []
+        self._show_note(None)
+        self._apply_filters()
+        self._status_label.setText(f"Removed {count} note(s).")
 
     # ------------------------------------------------------------------
     def _on_export_csv(self):
@@ -4170,13 +5843,14 @@ class ModNotesDialog(QDialog):
             from src.core.mod_notes import export_notes_csv
             result = export_notes_csv(self._config, path=path)
         except Exception as exc:
+            logger.warning("Could not export mod notes CSV to %s: %s", path, exc)
             QMessageBox.critical(self, "Export Failed", str(exc))
             return
 
         QMessageBox.information(
             self,
             "✅ Export Complete",
-            f"Notes exported to:\n{result}",
+            f"All saved notes exported to:\n{result}\n\nUnsaved drafts are not included.",
         )
 
 
@@ -4208,7 +5882,13 @@ class LoadOrderDialog(QDialog):
 
     # ------------------------------------------------------------------
     def _build(self):
-        root = QVBoxLayout(self)
+        dialog_layout = QVBoxLayout(self)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setAccessibleName("Profile manager content")
+        content = QWidget(scroll)
+        root = QVBoxLayout(content)
         root.setSpacing(10)
 
         # Info label
@@ -4365,7 +6045,12 @@ class LoadOrderDialog(QDialog):
             if mid:
                 order.append(mid)
         self._lom.set_order(self._serial, order)
-        self._lom.save()
+        try:
+            self._lom.save()
+        except Exception as exc:
+            logger.warning("Could not save load order for %s: %s", self._serial, exc)
+            QMessageBox.critical(self, "Error", str(exc))
+            return
         self.accept()
 
 
@@ -4379,9 +6064,8 @@ class ModProfilesDialog(QDialog):
     Profiles let users save named configurations of enabled mods and
     instantly switch between them (e.g. "Vanilla+", "HD Graphics", etc.).
 
-    The currently active profile is highlighted.  Selecting a different
-    profile and clicking "Apply" enables/disables mods in the database to
-    match the saved profile state.
+    The last-used profile is highlighted. Applying uses the normal mod
+    enable/disable workflow, including configured deployment destinations.
     """
 
     # Emitted when a profile is applied so the caller can refresh its view
@@ -4393,15 +6077,43 @@ class ModProfilesDialog(QDialog):
         self.resize(580, 520)
         self._db = db
         self._config = config
+        self._selection = ""
 
         from src.core.config_manager import PROFILES_FILE
         from src.core.mod_profile import ModProfileManager
         self._pm = ModProfileManager(str(PROFILES_FILE))
 
         self._build()
+        self._fit_to_available_screen()
         self._refresh()
+        if self._pm.load_error:
+            self._save_btn.setEnabled(False)
+            self._status_lbl.setText(
+                f"Profiles could not be loaded: {self._pm.load_error}. "
+                f"The original file is unchanged: {PROFILES_FILE}. "
+                "Repair or restore it, then reopen Profiles."
+            )
 
     # ------------------------------------------------------------------
+    def _fit_to_available_screen(self):
+        """Keep the profile dialog usable on compact displays."""
+        try:
+            screen = self.screen()
+            if screen is None:
+                return
+            available = screen.availableGeometry()
+            width = max(1, available.width())
+            height = max(1, available.height())
+            min_width = min(420, width)
+            min_height = min(300, height)
+            self.setMinimumSize(min_width, min_height)
+            self.resize(
+                max(min_width, min(self.width(), width)),
+                max(min_height, min(self.height(), height)),
+            )
+        except Exception as exc:
+            logger.warning("Failed to fit profile dialog to screen: %s", exc)
+
     def _build(self):
         root = QVBoxLayout(self)
         root.setSpacing(10)
@@ -4409,8 +6121,9 @@ class ModProfilesDialog(QDialog):
         # Header
         header = QLabel(
             "Save your current mod configuration as a named profile, or switch "
-            "between saved profiles.  The <b>active profile</b> controls which "
-            "mods are enabled."
+            "between saved profiles. Applying changes enabled mods across the whole "
+            "library, not just the current game, and restores saved mod priorities; "
+            "live memory-card files are never copied or removed."
         )
         header.setWordWrap(True)
         header.setStyleSheet("color: #9090c0; font-size: 11px;")
@@ -4429,8 +6142,17 @@ class ModProfilesDialog(QDialog):
         list_lbl.setStyleSheet("font-weight:bold; color:#8090c0; font-size:12px;")
         left_lay.addWidget(list_lbl)
 
+        self._search_edit = QLineEdit()
+        self._search_edit.setPlaceholderText("Search profiles…")
+        self._search_edit.setAccessibleName("Search profiles")
+        self._search_edit.setClearButtonEnabled(True)
+        self._search_edit.textChanged.connect(lambda *_: self._refresh())
+        left_lay.addWidget(self._search_edit)
+        self._count_lbl = QLabel()
+        left_lay.addWidget(self._count_lbl)
         self._profile_list = QListWidget()
         self._profile_list.setMinimumWidth(180)
+        self._profile_list.setWordWrap(True)
         self._profile_list.currentRowChanged.connect(self._on_selection_changed)
         self._profile_list.setStyleSheet(
             "QListWidget { background:#0d0d1a; color:#d0d0f0; font-size:12px; }"
@@ -4463,6 +6185,19 @@ class ModProfilesDialog(QDialog):
 
         root.addWidget(splitter, 1)
 
+        portability_row = QHBoxLayout()
+        self._import_btn = QPushButton("Import Profile…")
+        self._import_btn.setAccessibleName("Import profile from JSON")
+        self._import_btn.clicked.connect(self._on_import_profile)
+        portability_row.addWidget(self._import_btn)
+        self._export_btn = QPushButton("Export Selected…")
+        self._export_btn.setAccessibleName("Export selected profile to JSON")
+        self._export_btn.setEnabled(False)
+        self._export_btn.clicked.connect(self._on_export_profile)
+        portability_row.addWidget(self._export_btn)
+        portability_row.addStretch()
+        root.addLayout(portability_row)
+
         # Action buttons row
         act_row = QHBoxLayout()
 
@@ -4492,12 +6227,19 @@ class ModProfilesDialog(QDialog):
         self._del_btn.setStyleSheet("color:#d06060;")
         self._del_btn.clicked.connect(self._on_delete)
 
-        for b in (self._save_btn, self._apply_btn, self._rename_btn,
-                  self._dup_btn, self._del_btn):
+        for b in (self._save_btn, self._apply_btn):
             b.setFixedHeight(28)
             act_row.addWidget(b)
 
         root.addLayout(act_row)
+        manage_row = QHBoxLayout()
+        for b in (self._rename_btn, self._dup_btn, self._del_btn):
+            manage_row.addWidget(b)
+        root.addLayout(manage_row)
+        self._status_lbl = QLabel()
+        self._status_lbl.setWordWrap(True)
+        self._status_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        root.addWidget(self._status_lbl)
 
         # Close button
         from PyQt6.QtWidgets import QDialogButtonBox
@@ -4506,12 +6248,26 @@ class ModProfilesDialog(QDialog):
         root.addWidget(bbox)
 
     # ------------------------------------------------------------------
-    def _refresh(self):
+    def _refresh(self, selected=None):
+        if selected is not None:
+            self._selection = selected
+            self._search_edit.blockSignals(True)
+            self._search_edit.clear()
+            self._search_edit.blockSignals(False)
+        wanted = self._selection or self._pm.get_active_name()
+        terms = self._search_edit.text().casefold().split()
+        names = self._pm.list_profiles()
+        visible = [
+            name for name in names if all(
+                term in f"{name} {self._pm.get_profile(name).description}".casefold()
+                for term in terms
+            )
+        ]
+        self._profile_list.blockSignals(True)
         self._profile_list.clear()
         active = self._pm.get_active_name()
-        for name in self._pm.list_profiles():
-            from PyQt6.QtWidgets import QListWidgetItem
-            label = f"{'★ ' if name == active else '   '}{name}"
+        for name in visible:
+            label = f"{'★ ' if name == active else ''}{name}"
             item = QListWidgetItem(label)
             item.setData(256, name)
             if name == active:
@@ -4521,8 +6277,129 @@ class ModProfilesDialog(QDialog):
                 font.setBold(True)
                 item.setFont(font)
             self._profile_list.addItem(item)
+        if visible:
+            self._profile_list.setCurrentRow(visible.index(wanted) if wanted in visible else 0)
+        self._profile_list.blockSignals(False)
+        self._count_lbl.setText(f"Showing {len(visible)} of {len(names)} profiles")
+        self._on_selection_changed(self._profile_list.currentRow(), remember=False)
 
-        self._on_selection_changed(self._profile_list.currentRow())
+    def _profile_preview(self, profile):
+        mods = {mod.id: mod for mod in self._db.all()}
+        enabled = set(profile.enabled_mods)
+        available = enabled.intersection(mods)
+        missing = enabled.difference(mods)
+        to_enable = [mod for mod in mods.values() if mod.id in enabled and not mod.enabled]
+        to_disable = [mod for mod in mods.values() if mod.id not in enabled and mod.enabled]
+        return mods, available, missing, to_enable, to_disable
+
+    def _profile_priority_preview(self, profile):
+        priorities = getattr(profile, "priorities", {})
+        db = self.__dict__.get("_db")
+        if db is None:
+            return [], set(priorities)
+        mods = {mod.id: mod for mod in db.all()}
+        changes = [
+            (mods[mod_id], priority)
+            for mod_id, priority in priorities.items()
+            if mod_id in mods and getattr(mods[mod_id], "priority", 0) != priority
+        ]
+        missing = set(priorities).difference(mods)
+        return changes, missing
+
+    def _profile_texture_preview(self, profile):
+        from src.core.mod_manager import ModManager
+
+        db = self.__dict__.get("_db")
+        if db is None:
+            current = {}
+            mods = {}
+        else:
+            getter = getattr(db, "get_texture_winners", None)
+            current = getter() if callable(getter) else {}
+            mods = {mod.id: mod for mod in db.all()}
+        if not isinstance(current, dict):
+            current = {}
+        saved = getattr(profile, "texture_winners", None)
+        desired = dict(saved) if isinstance(saved, dict) else dict(current)
+        changed = {
+            path: (current.get(path), desired.get(path))
+            for path in sorted(set(current) | set(desired))
+            if current.get(path) != desired.get(path)
+        }
+        enabled = set(profile.enabled_mods)
+        unresolved = {}
+        for path, provider_id in desired.items():
+            provider = mods.get(provider_id)
+            if (
+                provider is None or provider_id not in enabled
+                or getattr(getattr(provider, "mod_type", None), "value", None) != "texture_pack"
+                or ModManager._texture_source(provider, path) is None
+            ):
+                unresolved[path] = provider_id
+        return current, desired, changed, unresolved
+
+    def _profile_texture_change_names(self, changes, limit=5):
+        db = self.__dict__.get("_db")
+        providers = {
+            mod.id: (mod.name or mod.id)
+            for mod in (db.all() if db is not None else [])
+        }
+
+        def provider_name(provider_id):
+            if not provider_id:
+                return "priority"
+            name = providers.get(provider_id, provider_id)
+            return f"{name} [{provider_id}]" if name != provider_id else name
+
+        labels = [
+            f"{path}: {provider_name(before)} → {provider_name(after)}"
+            for path, (before, after) in changes.items()
+        ]
+        if not labels:
+            return "none"
+        if len(labels) > limit:
+            return f"{'; '.join(labels[:limit])}; and {len(labels) - limit} more"
+        return "; ".join(labels)
+
+    @staticmethod
+    def _profile_priority_names(changes, limit=5):
+        labels = [
+            f"{mod.name or mod.id} [{mod.id}]: "
+            f"{getattr(mod, 'priority', 0)} → {priority}"
+            for mod, priority in changes
+        ]
+        if not labels:
+            return "none"
+        if len(labels) > limit:
+            return f"{'; '.join(labels[:limit])}; and {len(labels) - limit} more"
+        return "; ".join(labels)
+
+    @staticmethod
+    def _profile_mod_names(mods, limit=5):
+        names = [
+            f"{mod.name} [{mod.id}]" if mod.name and mod.name != mod.id else mod.id
+            for mod in mods
+        ]
+        if not names:
+            return "none"
+        if len(names) > limit:
+            return f"{', '.join(names[:limit])}, and {len(names) - limit} more"
+        return ", ".join(names)
+
+    def _persist_profiles(self, operation, selected, message):
+        candidate = deepcopy(self._pm)
+        try:
+            operation(candidate)
+            candidate.save()
+        except Exception as exc:
+            logger.warning("Could not update mod profiles: %s", exc)
+            self._status_lbl.setText("Could not save profiles. No profile changes were committed.")
+            QMessageBox.critical(self, "Profile Save Failed", f"<p>{escape(str(exc))}</p>")
+            return False
+        self._pm = candidate
+        self._refresh(selected)
+        self._status_lbl.setText(message)
+        return True
 
     def _selected_profile(self) -> str:
         item = self._profile_list.currentItem()
@@ -4530,10 +6407,15 @@ class ModProfilesDialog(QDialog):
             return item.data(256) or ""
         return ""
 
-    def _on_selection_changed(self, _row: int):
+    def _on_selection_changed(self, _row: int, remember=True):
         name = self._selected_profile()
+        if name and remember:
+            self._selection = name
         has_sel = bool(name)
         self._apply_btn.setEnabled(has_sel)
+        export_btn = self.__dict__.get("_export_btn")
+        if export_btn is not None:
+            export_btn.setEnabled(has_sel)
         self._rename_btn.setEnabled(has_sel)
         self._dup_btn.setEnabled(has_sel)
         self._del_btn.setEnabled(has_sel)
@@ -4541,31 +6423,68 @@ class ModProfilesDialog(QDialog):
         if name:
             profile = self._pm.get_profile(name)
             if profile:
-                active = self._pm.get_active_name()
+                mods, available, missing, to_enable, to_disable = self._profile_preview(profile)
                 lines = [
-                    f"<b>{name}</b>{'  ★ active' if name == active else ''}",
+                    name + ("  ★ last used" if name == self._pm.get_active_name() else ""),
                 ]
                 if profile.description:
-                    lines.append(f"<i>{profile.description}</i>")
-                lines.append(f"<br>Enabled mods: <b>{len(profile.enabled_mods)}</b>")
-                # Resolve mod names
-                all_mods = {m.id: m for m in self._db.all()}
-                mod_names = []
-                for mid in profile.enabled_mods[:12]:
-                    m = all_mods.get(mid)
-                    mod_names.append(
-                        f"  • {m.name or mid}" if m else f"  • <i>{mid}</i>"
+                    lines.append(profile.description)
+                lines.extend((
+                    f"\nSaved: {len(available)} installed, {len(missing)} missing.",
+                    f"Changes: enable {len(to_enable)}, disable {len(to_disable)}.",
+                    f"Will enable {len(to_enable)}: "
+                    f"{ModProfilesDialog._profile_mod_names(to_enable)}.",
+                    f"Will disable {len(to_disable)}: "
+                    f"{ModProfilesDialog._profile_mod_names(to_disable)}.",
+                    "Scope: all installed mods.",
+                    "Save-file flags only: live memory cards are never copied or removed.",
+                ))
+                priority_changes, missing_priorities = self._profile_priority_preview(profile)
+                _current_winners, _desired_winners, texture_changes, unresolved_winners = (
+                    ModProfilesDialog._profile_texture_preview(self, profile)
+                )
+                lines.extend((
+                    f"Priority changes: {len(priority_changes)}; "
+                    f"{len(missing_priorities)} saved priority target(s) missing.",
+                    f"Will change priorities: "
+                    f"{ModProfilesDialog._profile_priority_names(priority_changes)}.",
+                    f"Texture preference changes: {len(texture_changes)}; "
+                    f"{len(unresolved_winners)} provider preference(s) unresolved.",
+                    f"Will change texture choices: "
+                    f"{ModProfilesDialog._profile_texture_change_names(self, texture_changes)}.",
+                ))
+                active_profile = self._pm.get_active()
+                compare_texture_winners = getattr(profile, "compare_texture_winners", None)
+                if (
+                    active_profile and isinstance(getattr(active_profile, "name", None), str)
+                    and active_profile.name != profile.name
+                    and callable(compare_texture_winners)
+                ):
+                    profile_differences = compare_texture_winners(active_profile)
+                    lines.append(
+                        f"Texture decisions differ from active profile "
+                        f"'{active_profile.name}': {len(profile_differences)}."
                     )
-                if len(profile.enabled_mods) > 12:
-                    mod_names.append(
-                        f"  <i>…and {len(profile.enabled_mods) - 12} more</i>"
-                    )
-                lines.extend(mod_names)
-                self._detail_text.setHtml("<br>".join(lines))
+                if unresolved_winners:
+                    lines.append("Unresolved texture providers are retained; deployment uses normal priority fallback.")
+                if getattr(profile, "priorities", {}) and not priority_changes:
+                    lines.append("Saved priorities already match installed mods.")
+                if not to_enable and not to_disable:
+                    lines.append("Enabled states already match this profile.")
+                if self._config is None:
+                    lines.append("No configuration supplied: disabling deployed content is refused.")
+                lines.append("\nEnabled mods in this profile:")
+                for mid in dict.fromkeys(profile.enabled_mods):
+                    lines.append(f"• {mods[mid].name or mid}" if mid in mods else f"• Missing: {mid}")
+                self._detail_text.setPlainText("\n".join(lines))
             else:
                 self._detail_text.setPlainText("")
         else:
-            self._detail_text.setPlainText("(select a profile to see details)")
+            self._detail_text.setPlainText(
+                "No profiles match. Clear the search to see more."
+                if self._pm.list_profiles()
+                else "No saved profiles yet. Use Save Current State to create one."
+            )
 
     def _on_save_as(self):
         from PyQt6.QtWidgets import QInputDialog
@@ -4576,9 +6495,21 @@ class ModProfilesDialog(QDialog):
         if not ok or not name.strip():
             return
         name = name.strip()
+        existing = self._pm.get_profile(name)
+        if existing:
+            reply = QMessageBox.question(
+                self, "Overwrite Profile",
+                f"<p>Replace the saved enabled mods and deployment priorities for "
+                f"'{escape(name)}' with the current state, including individual texture choices?</p>",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
 
         desc, ok2 = QInputDialog.getText(
-            self, "Description", "Short description (optional):"
+            self, "Description", "Short description (optional):",
+            text=existing.description if existing else "",
         )
         if not ok2:
             return
@@ -4586,27 +6517,155 @@ class ModProfilesDialog(QDialog):
         # Snapshot the current mod enable state
         all_mods = self._db.all()
         enabled_ids = [m.id for m in all_mods if m.enabled]
+        winner_getter = getattr(self._db, "get_texture_winners", None)
+        texture_winners = winner_getter() if callable(winner_getter) else {}
+        if not isinstance(texture_winners, dict):
+            texture_winners = {}
+        priorities = {
+            mod.id: mod.priority for mod in all_mods
+            if isinstance(getattr(mod, "priority", None), int)
+            and not isinstance(mod.priority, bool)
+        }
 
-        try:
-            if name in self._pm.list_profiles():
-                # Overwrite existing profile
-                profile = self._pm.get_profile(name)
+        def update(manager):
+            if manager.get_profile(name):
+                profile = manager.get_profile(name)
                 profile.enabled_mods = enabled_ids
-                if desc.strip():
-                    profile.description = desc.strip()
+                profile.description = desc.strip()
+                profile.priorities = priorities
+                profile.texture_winners = dict(texture_winners)
             else:
-                self._pm.create_profile(name, description=desc.strip())
-                profile = self._pm.get_profile(name)
-                profile.enabled_mods = enabled_ids
-            self._pm.set_active(name)
-            self._pm.save()
-        except Exception as exc:
-            QMessageBox.critical(self, "Error", str(exc))
-            return
+                manager.create_profile(name, description=desc.strip(), enabled_mods=enabled_ids)
+                saved = manager.get_profile(name)
+                saved.priorities = priorities
+                saved.texture_winners = dict(texture_winners)
+            manager.set_active(name)
+        self._persist_profiles(update, name, f"Saved profile '{name}'.")
 
-        self._refresh()
+    def _on_export_profile(self):
+        name = self._selected_profile()
+        if not name:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Profile", f"{name}.ps2profile.json",
+            "PS2 Mod Manager profile (*.ps2profile.json);;JSON files (*.json)",
+        )
+        if not path:
+            return
+        try:
+            self._pm.export_profile(name, path)
+        except Exception as exc:
+            logger.warning("Could not export profile %s: %s", name, exc)
+            self._status_lbl.setText("Profile export failed; existing files were not overwritten.")
+            QMessageBox.warning(self, "Profile Export Failed", f"<p>{escape(str(exc))}</p>")
+            return
+        self._status_lbl.setText(f"Exported profile '{name}' to {path}.")
+
+    def _on_import_profile(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import Profile", "",
+            "PS2 Mod Manager profile (*.ps2profile.json);;JSON files (*.json)",
+        )
+        if not path:
+            return
+        try:
+            candidate = deepcopy(self._pm)
+            profile = candidate.import_profile(path)
+            mapped = self._map_missing_profile_mods(profile)
+            candidate.save()
+        except Exception as exc:
+            logger.warning("Could not import profile from %s: %s", path, exc)
+            self._status_lbl.setText("Profile import failed. Saved profiles were not changed.")
+            QMessageBox.warning(self, "Profile Import Failed", f"<p>{escape(str(exc))}</p>")
+            return
+        self._pm = candidate
+        self._refresh(profile.name)
+        installed_ids = {mod.id for mod in self._db.all()}
+        missing_count = len(set(profile.enabled_mods).difference(installed_ids))
+        missing_decision_providers = (
+            set(profile.texture_winners.values()).difference(installed_ids)
+            if profile.texture_winners is not None else set()
+        )
+        self._status_lbl.setText(
+            f"Imported '{profile.name}'. Explicitly mapped {mapped} mod(s); "
+            f"{missing_count} saved mod(s) and {len(missing_decision_providers)} "
+            "texture provider preference(s) remain unmatched. Review the profile before applying."
+        )
+
+    def _map_missing_profile_mods(self, profile):
+        """Offer explicit per-ID choices for profile mods absent on this install."""
+        from PyQt6.QtWidgets import QInputDialog
+        from src.core.mod_profile import map_unmatched_profile_mods
+
+        installed = {
+            mod.id: mod for mod in self._db.all()
+            if not getattr(mod, "discovered", False)
+            and getattr(mod, "author", "") != "Existing Installation"
+        }
+        options = {
+            f"{mod.name or mod.id} [{mod.id}]": mod.id
+            for mod in sorted(installed.values(), key=lambda item: (item.name.casefold(), item.id))
+        }
+
+        def choose_target(missing_id, local_ids):
+            local_options = {
+                label: mod_id for label, mod_id in options.items()
+                if mod_id in local_ids
+            }
+            choice, accepted = QInputDialog.getItem(
+                self, "Map Profile Mod",
+                f"No installed mod has ID '{missing_id}'. Select its local equivalent, "
+                "skip this ID, or cancel the remaining mappings. This does not apply "
+                "or enable the profile.",
+                ["Skip this ID", "Cancel remaining", *local_options], 0, False,
+            )
+            if not accepted:
+                return None
+            if choice == "Skip this ID":
+                return ""
+            if choice == "Cancel remaining":
+                return None
+            return local_options.get(choice)
+
+        return map_unmatched_profile_mods(profile, list(installed), choose_target)
+
+    @staticmethod
+    def _restore_profile_deployment_state(
+        manager, enabled, priorities, texture_winners, config,
+    ):
+        """Best-effort restore of the pre-apply profile state, reporting every failure."""
+        warnings = []
+
+        def restore(label, operation):
+            try:
+                result = operation()
+            except Exception as exc:
+                warnings.append(f"Could not restore {label}: {exc}")
+                return
+            if isinstance(result, tuple) and len(result) == 2:
+                warnings.extend(
+                    f"Could not restore {label}: {notice}"
+                    for notice in (result[1] or [])
+                )
+
+        restore(
+            "enabled states",
+            lambda: manager.set_enabled_many(enabled, config),
+        )
+        if priorities:
+            restore(
+                "priorities",
+                lambda: manager.set_priorities_many(priorities, config),
+            )
+        restore(
+            "texture choices",
+            lambda: manager.apply_texture_winner_snapshot(texture_winners, config),
+        )
+        return warnings
 
     def _on_apply(self):
+        from src.core.mod_manager import ModManager
+
         name = self._selected_profile()
         if not name:
             return
@@ -4614,34 +6673,170 @@ class ModProfilesDialog(QDialog):
         if not profile:
             return
 
+        mods, available, missing, to_enable, to_disable = self._profile_preview(profile)
+        priority_changes, missing_priorities = self._profile_priority_preview(profile)
+        previous_enabled = {
+            mod_id: bool(getattr(mod, "enabled", False))
+            for mod_id, mod in mods.items()
+        }
+        saved_priorities = getattr(profile, "priorities", {})
+        previous_priorities = {
+            mod_id: mods[mod_id].priority
+            for mod_id in saved_priorities
+            if mod_id in mods and type(getattr(mods[mod_id], "priority", None)) is int
+        }
+        db = self.__dict__.get("_db")
+        getter = getattr(db, "get_texture_winners", None) if db is not None else None
+        current_winners = getter() if callable(getter) else {}
+        if not isinstance(current_winners, dict):
+            current_winners = {}
+        desired_winners = (
+            dict(profile.texture_winners)
+            if isinstance(getattr(profile, "texture_winners", None), dict)
+            else dict(current_winners)
+        )
+        _current_winners, _desired_winners, texture_changes, unresolved_winners = (
+            ModProfilesDialog._profile_texture_preview(self, profile)
+        )
         reply = QMessageBox.question(
             self,
             "Apply Profile",
-            f"Apply profile <b>{name}</b>?<br><br>"
-            f"This will enable <b>{len(profile.enabled_mods)}</b> mod(s) and "
-            f"disable all others.  Continue?",
+            f"<p>Apply profile '{escape(name)}' across the whole library?</p>"
+            f"<p>Enable {len(to_enable)}: "
+            f"{escape(ModProfilesDialog._profile_mod_names(to_enable))}.<br>"
+            f"Disable {len(to_disable)}: "
+            f"{escape(ModProfilesDialog._profile_mod_names(to_disable))}.<br>"
+            f"Restore {len(priority_changes)} priorities: "
+            f"{escape(ModProfilesDialog._profile_priority_names(priority_changes))}.<br>"
+            f"Change {len(texture_changes)} individual texture choice(s); "
+            f"{len(unresolved_winners)} provider preference(s) are unresolved: "
+            f"{escape(ModProfilesDialog._profile_texture_change_names(self, texture_changes))}.<br>"
+            f"{len(missing)} enabled mod(s) and {len(missing_priorities)} priority target(s) "
+            f"are missing and will be skipped.</p>"
+            + ("Configured PCSX2 folders will be updated for affected content. "
+               "Live memory cards are never copied or removed."
+               if self._config is not None else "No deployment configuration supplied; disabling content is refused."),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        # Enable/disable mods to match the profile
-        enabled_set = set(profile.enabled_mods)
-        for m in self._db.all():
-            new_state = m.id in enabled_set
-            if m.enabled != new_state:
-                m.enabled = new_state
-                self._db.update(m)
+        manager = ModManager(self._db)
+        warnings = []
+        previous_profile_manager = self._pm
+        structured_cheats = [
+            mod for mod_id, mod in mods.items()
+            if "ps2mm-structured-cheat-v1" in (getattr(mod, "tags", None) or [])
+            and (previous_enabled[mod_id] or mod_id in available)
+        ]
+        try:
+            from src.core.deployment_transaction import deployment_transaction_scope
+            with deployment_transaction_scope(
+                manager, "profile_switch", (manager, self._config),
+            ):
+                if structured_cheats:
+                    from src.core.pcsx2_layout import get_deploy_path
+                    if self._config is None or any(
+                        not get_deploy_path(self._config, mod.mod_type)
+                        for mod in structured_cheats
+                    ):
+                        raise RuntimeError(
+                            "A PCSX2 destination is required to apply structured cheats."
+                        )
+                _count, warnings = manager.set_enabled_many(
+                    {mid: mid in available for mid in mods}, self._config,
+                )
+                if structured_cheats and warnings:
+                    raise RuntimeError(
+                        "Could not safely deploy the selected profile: "
+                        + "; ".join(warnings)
+                    )
+                priority_warnings = []
+                profile_priorities = getattr(profile, "priorities", {})
+                if profile_priorities:
+                    _priority_count, priority_warnings = manager.set_priorities_many(
+                        profile_priorities, self._config,
+                    )
+                    deployment_warnings = [
+                        warning for warning in priority_warnings
+                        if not warning.startswith("Mod not found while applying profile priority: ")
+                    ]
+                    if structured_cheats and deployment_warnings:
+                        raise RuntimeError(
+                            "Could not safely restore profile priorities: "
+                            + "; ".join(deployment_warnings)
+                        )
+                    warnings = list(dict.fromkeys(warnings + priority_warnings))
+                texture_result = manager.apply_texture_winner_snapshot(
+                    desired_winners, self._config,
+                )
+                texture_warnings = (
+                    texture_result[1]
+                    if isinstance(texture_result, tuple) and len(texture_result) == 2
+                    else []
+                )
+                if structured_cheats and texture_warnings:
+                    raise RuntimeError(
+                        "Could not safely restore profile texture choices: "
+                        + "; ".join(texture_warnings)
+                    )
+                warnings = list(dict.fromkeys(warnings + texture_warnings))
 
-        self._pm.set_active(name)
-        self._pm.save()
-        self._refresh()
+                def activate_profile(pm):
+                    previous_active = pm.get_active()
+                    if previous_active and previous_active.name != name:
+                        previous_active.texture_winners = dict(current_winners)
+                    target = pm.get_profile(name)
+                    if target:
+                        target.texture_winners = dict(desired_winners)
+                    pm.set_active(name)
+
+                saved = self._persist_profiles(
+                    activate_profile, name,
+                    f"Profile '{name}': {len(available)} installed mods enabled; {len(missing)} missing.",
+                )
+                if not saved:
+                    raise RuntimeError("The active profile could not be saved.")
+        except Exception as exc:
+            self._pm = previous_profile_manager
+            logger.warning("Could not apply profile %s: %s", name, exc)
+            rollback_warnings = getattr(exc, "__notes__", [])
+            if rollback_warnings:
+                self._status_lbl.setText(
+                    "Profile application failed; rollback needs review. "
+                    "Inspect Recovery Center and verify enabled states, priorities, texture "
+                    "choices and deployed files."
+                )
+                message = (
+                    f"<p>{escape(str(exc))}</p><p>Rollback diagnostics:</p><ul>"
+                    + "".join(f"<li>{escape(item)}</li>" for item in rollback_warnings)
+                    + "</ul>"
+                )
+            elif "active profile could not be saved" in str(exc).casefold():
+                self._status_lbl.setText(
+                    "The last-used profile could not be saved; previous enabled states, "
+                    "priorities, texture choices and deployed files were restored."
+                )
+                message = (
+                    f"<p>{escape(str(exc))}</p>"
+                    "<p>The previous profile state was restored from the deployment transaction.</p>"
+                )
+            else:
+                self._status_lbl.setText(
+                    "Profile application failed; previous enabled states, priorities, "
+                    "texture choices and deployed files were restored."
+                )
+                message = f"<p>{escape(str(exc))}</p><p>Previous profile state was restored.</p>"
+            QMessageBox.critical(self, "Profile Application Failed", message)
+            self._refresh(name)
+            self.profile_applied.emit(name)
+            return
         self.profile_applied.emit(name)
-        QMessageBox.information(
-            self, "✅ Profile Applied",
-            f"Profile <b>{name}</b> applied — "
-            f"{len(profile.enabled_mods)} mod(s) enabled."
-        )
+        if warnings:
+            self._status_lbl.setText("Mod states changed with deployment warnings. Check PCSX2 paths and files.")
+            detail = "<br>".join(escape(notice) for notice in dict.fromkeys(warnings))
+            QMessageBox.warning(self, "Profile Deployment Warnings", f"<p>{detail}</p>")
 
     def _on_rename(self):
         old = self._selected_profile()
@@ -4653,13 +6848,10 @@ class ModProfilesDialog(QDialog):
         )
         if not ok or not new_name.strip() or new_name.strip() == old:
             return
-        try:
-            self._pm.rename_profile(old, new_name.strip())
-            self._pm.save()
-        except (ValueError, KeyError) as exc:
-            QMessageBox.critical(self, "Error", str(exc))
-            return
-        self._refresh()
+        def rename(manager):
+            if not manager.rename_profile(old, new_name.strip()):
+                raise ValueError("That profile name is already in use.")
+        self._persist_profiles(rename, new_name.strip(), "Profile renamed.")
 
     def _on_duplicate(self):
         src = self._selected_profile()
@@ -4671,13 +6863,10 @@ class ModProfilesDialog(QDialog):
         )
         if not ok or not new_name.strip():
             return
-        try:
-            self._pm.duplicate_profile(src, new_name.strip())
-            self._pm.save()
-        except (ValueError, KeyError) as exc:
-            QMessageBox.critical(self, "Error", str(exc))
-            return
-        self._refresh()
+        def duplicate(manager):
+            if manager.duplicate_profile(src, new_name.strip()) is None:
+                raise ValueError("That profile name is already in use.")
+        self._persist_profiles(duplicate, new_name.strip(), "Profile duplicated.")
 
     def _on_delete(self):
         name = self._selected_profile()
@@ -4685,15 +6874,11 @@ class ModProfilesDialog(QDialog):
             return
         reply = QMessageBox.question(
             self, "Delete Profile",
-            f"Delete profile <b>{name}</b>?<br>This cannot be undone.",
+            f"<p>Delete profile '{escape(name)}'?</p>"
+            "This cannot be undone. Installed mods are not removed.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
-        try:
-            self._pm.delete_profile(name)
-            self._pm.save()
-        except (ValueError, KeyError) as exc:
-            QMessageBox.critical(self, "Error", str(exc))
-            return
-        self._refresh()
+        self._persist_profiles(lambda pm: pm.delete_profile(name), "", "Profile deleted. Mod states are unchanged.")

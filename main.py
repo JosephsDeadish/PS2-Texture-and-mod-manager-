@@ -3,7 +3,6 @@
 
 import sys
 import os
-import time
 
 # Ensure the project root is on the Python path
 _here = os.path.dirname(os.path.abspath(__file__))
@@ -14,6 +13,12 @@ from PyQt6.QtWidgets import QApplication
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont, QIcon
 
+from src.core.app_info import (
+    APP_NAME,
+    APP_ORGANIZATION,
+    APP_ORGANIZATION_DOMAIN,
+    APP_VERSION,
+)
 from src.core.config_manager import load_config
 from src.core.assets import icon_path, ico_path
 from src.ui.main_window import MainWindow
@@ -35,11 +40,10 @@ def main():
     os.environ.setdefault("QT_AUTO_SCREEN_SCALE_FACTOR", "1")
 
     app = QApplication(sys.argv)
-    app.setApplicationName("PS2 Mod Manager")
-    from src import __version__
-    app.setApplicationVersion(__version__)
-    app.setOrganizationName("PS2ModManager")
-    app.setOrganizationDomain("ps2modmanager.github.io")
+    app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(APP_VERSION)
+    app.setOrganizationName(APP_ORGANIZATION)
+    app.setOrganizationDomain(APP_ORGANIZATION_DOMAIN)
 
     # Set default font
     font = QFont("Segoe UI", 10)
@@ -74,9 +78,6 @@ def main():
 
     splash.set_message("Ready!", 1.0)
     app.processEvents()
-
-    # Small pause so the user sees the "Ready!" state
-    time.sleep(0.3)
 
     window.show()
     destroy_splash(splash)

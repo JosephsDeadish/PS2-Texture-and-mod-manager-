@@ -1,9 +1,11 @@
 """Initial Setup Wizard for PS2 Mod Manager."""
 
 import os
+import logging
+from dataclasses import replace
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (
     QDialog,
@@ -22,9 +24,22 @@ from PyQt6.QtWidgets import (
     QMessageBox,
 )
 
+from src.core.app_info import APP_NAME
 from src.models.mod import AppConfig
 from src.core.config_manager import detect_pcsx2_paths, save_config
 from src.ui.widgets import PathChooser
+
+logger = logging.getLogger(__name__)
+
+_SETUP_FIELDS = (
+    "pcsx2_path", "textures_path", "pnach_path", "cover_art_path",
+    "memcards_path", "cheats_path", "partial_textures_path",
+    "mods_storage_path", "game_library_path",
+)
+
+
+class _SetupLibraryScanResult(QObject):
+    finished = pyqtSignal(int, str, object, str)
 
 
 class SetupWizard(QDialog):
@@ -40,11 +55,21 @@ class SetupWizard(QDialog):
     def __init__(self, config: AppConfig, parent=None):
         # Use Qt.WindowType.Window so the wizard shows in the taskbar (issue #1)
         super().__init__(parent, Qt.WindowType.Window)
-        self.config = config
-        self.setWindowTitle("PS2 Mod Manager — Setup")
-        self.setMinimumSize(680, 520)
+        self._original_config = config
+        self.config = replace(config)
+        self.setWindowTitle(f"{APP_NAME} — Setup")
+        screen_getter = getattr(self, "screen", None)
+        screen = screen_getter() if callable(screen_getter) else None
+        available = screen.availableGeometry() if screen else None
+        minimum_width = min(280, available.width()) if available else 280
+        minimum_height = min(220, available.height()) if available else 220
+        self.setMinimumSize(minimum_width, minimum_height)
         self.setModal(True)
         self._page_index = 0
+        self._game_lib_scan_generation = 0
+        self._game_lib_scan_active = None
+        self._game_lib_scan_pending = None
+        self._setup_summary_lines = None
         self._build_ui()
 
     # ------------------------------------------------------------------
@@ -52,6 +77,18 @@ class SetupWizard(QDialog):
     # ------------------------------------------------------------------
 
     def _build_ui(self):
+        screen_getter = getattr(self, "screen", None)
+        screen = screen_getter() if callable(screen_getter) else None
+        available = screen.availableGeometry() if screen else None
+        width = (
+            max(min(280, available.width()), min(680, available.width() - 32))
+            if available else 680
+        )
+        height = (
+            max(min(220, available.height()), min(520, available.height() - 64))
+            if available else 520
+        )
+        self.resize(width, height)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
@@ -66,7 +103,7 @@ class SetupWizard(QDialog):
         tb_layout = QVBoxLayout(title_bar)
         tb_layout.setContentsMargins(28, 12, 28, 12)
 
-        title_lbl = QLabel("⚙️  PS2 Mod Manager Setup")
+        title_lbl = QLabel(f"⚙️  {APP_NAME} Setup")
         title_lbl.setStyleSheet("font-size: 22px; font-weight: bold; color: #ffffff;")
         tb_layout.addWidget(title_lbl)
 
@@ -78,12 +115,16 @@ class SetupWizard(QDialog):
 
         # ---- Page stack ----
         self._stack = QStackedWidget()
-        self._stack.addWidget(self._page_welcome())
-        self._stack.addWidget(self._page_pcsx2())
-        self._stack.addWidget(self._page_advanced())
-        self._stack.addWidget(self._page_storage())
-        self._stack.addWidget(self._page_game_library())
-        self._stack.addWidget(self._page_done())
+        for page in (
+            self._page_welcome(), self._page_pcsx2(), self._page_advanced(),
+            self._page_storage(), self._page_game_library(), self._page_done(),
+        ):
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            scroll.setAccessibleName("Setup page content")
+            scroll.setWidget(page)
+            self._stack.addWidget(scroll)
         root.addWidget(self._stack, 1)
 
         # ---- Navigation ----
@@ -126,13 +167,13 @@ class SetupWizard(QDialog):
         hero.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(hero)
 
-        title = QLabel("Welcome to PS2 Mod Manager")
+        title = QLabel(f"Welcome to {APP_NAME}")
         title.setStyleSheet("font-size: 24px; font-weight: bold; color: #ffffff;")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(title)
 
         desc = QLabel(
-            "This wizard will help you configure PS2 Mod Manager by locating your\n"
+            f"This wizard will help you configure {APP_NAME} by locating your\n"
             "PCSX2 installation and setting up mod folders.\n\n"
             "You can re-run this wizard at any time from Settings."
         )
@@ -153,7 +194,7 @@ class SetupWizard(QDialog):
         layout.addWidget(_h("PCSX2 Installation"))
         layout.addWidget(_p(
             "Select your PCSX2 installation or config directory.\n"
-            "PS2 Mod Manager will automatically detect sub-folders "
+            f"{APP_NAME} will automatically detect sub-folders "
             "(textures, covers, memory cards, etc.)."
         ))
 
@@ -182,7 +223,7 @@ class SetupWizard(QDialog):
         layout.addWidget(_h("PCSX2 Folder Paths"))
         layout.addWidget(_p(
             "These paths are auto-filled if you selected a PCSX2 directory.\n"
-            "You can adjust them individually here."
+            "You can adjust them individually here. Scroll down to see every folder."
         ))
 
         self._tex_chooser = PathChooser("Textures:", "textures folder")
@@ -216,7 +257,7 @@ class SetupWizard(QDialog):
 
         layout.addWidget(_h("Download Library & Staging Location"))
         layout.addWidget(_p(
-            "Choose a folder where PS2 Mod Manager will download and stage your files\n"
+            f"Choose a folder where {APP_NAME} will download and stage your files\n"
             "(texture packs, PNACH codes, cover art, and other content)\n"
             "before deploying them to PCSX2.\n\n"
             "When you enable a mod it is copied from this staging folder into PCSX2.\n"
@@ -246,8 +287,8 @@ class SetupWizard(QDialog):
 
         layout.addWidget(_h("Automatic Folder Creation"))
         layout.addWidget(_p(
-            "Let PS2 Mod Manager create any missing PCSX2 sub-folders\n"
-            "(textures/, covers/, cheats/, memcards/, etc.) right now."
+            f"Let {APP_NAME} create any missing PCSX2 sub-folders\n"
+            "(textures/, covers/, cheats/, memcards/, etc.) when you finish setup."
         ))
 
         self._auto_create_dirs_check = QCheckBox(
@@ -267,10 +308,11 @@ class SetupWizard(QDialog):
 
         layout.addWidget(_h("Game Library  (optional)"))
         layout.addWidget(_p(
-            "Point PS2 Mod Manager to the folder where your PS2 disc images are stored\n"
+            f"Point {APP_NAME} to the folder where your PS2 disc images are stored\n"
             "(ISO, CHD, BIN, IMG …).  The app will scan for game serials so you can\n"
             "filter your mods to show only what's compatible with games you own.\n\n"
-            "You can skip this step and configure the folder later in Settings."
+            "You can skip this step and configure the folder later in Settings. "
+            "Scanning runs in the background; you can continue without waiting."
         ))
 
         self._game_lib_chooser = PathChooser("Game Library:", "folder containing .iso / .chd files")
@@ -282,9 +324,12 @@ class SetupWizard(QDialog):
         preview_row = QHBoxLayout()
         scan_btn = QPushButton("🔍 Scan Now")
         scan_btn.clicked.connect(self._scan_game_library)
+        self._game_lib_scan_btn = scan_btn
         preview_row.addWidget(scan_btn)
         self._game_lib_count_lbl = QLabel("")
         self._game_lib_count_lbl.setStyleSheet("color: #7070a0; font-size: 12px;")
+        self._game_lib_count_lbl.setWordWrap(True)
+        self._game_lib_count_lbl.setTextFormat(Qt.TextFormat.PlainText)
         preview_row.addWidget(self._game_lib_count_lbl)
         preview_row.addStretch()
         layout.addLayout(preview_row)
@@ -305,29 +350,117 @@ class SetupWizard(QDialog):
         return w
 
     def _on_game_lib_changed(self, path: str):
+        self._game_lib_scan_generation += 1
+        self._clear_game_lib_preview()
         if path:
-            self._scan_game_library()
+            self._game_lib_scan_pending = (
+                self._game_lib_scan_generation, path
+            )
+            self._game_lib_count_lbl.setText("  Waiting for the previous scan to finish…")
+            self._update_setup_game_library_summary("🎮 Game Library: scan in progress…")
+            self._start_game_lib_scan()
+        else:
+            self._game_lib_scan_pending = None
+            self._game_lib_count_lbl.setText("  No folder selected")
+            self._update_setup_game_library_summary("🎮 Game Library: not configured")
 
     def _scan_game_library(self):
         path = self._game_lib_chooser.get_path()
         if not path:
+            self._on_game_lib_changed("")
             return
-        from src.core.game_library import scan_library
-        games = scan_library(path)
+        if self._game_lib_scan_active and self._game_lib_scan_active[1] == path:
+            return
+        if self._game_lib_scan_pending and self._game_lib_scan_pending[1] == path:
+            return
+        self._game_lib_scan_generation += 1
+        self._game_lib_scan_pending = (self._game_lib_scan_generation, path)
+        self._start_game_lib_scan()
 
-        # Clear old rows
+    def _start_game_lib_scan(self):
+        if self._game_lib_scan_active is not None or self._game_lib_scan_pending is None:
+            return
+        import threading
+        from src.core.game_library import pcsx2_game_cache_path, scan_library
+
+        generation, path = self._game_lib_scan_pending
+        pcsx2_chooser = getattr(self, "_pcsx2_chooser", None)
+        pcsx2_root = (
+            pcsx2_chooser.get_path() if pcsx2_chooser is not None else
+            getattr(getattr(self, "config", None), "pcsx2_path", "")
+        )
+        cache_path = pcsx2_game_cache_path(pcsx2_root)
+        self._game_lib_scan_pending = None
+        self._game_lib_scan_active = (generation, path)
+        self._game_lib_scan_btn.setEnabled(False)
+        self._game_lib_count_lbl.setText("  Scanning disc images in the background…")
+        result = _SetupLibraryScanResult()
+        result.finished.connect(self._on_game_lib_scan_finished)
+
+        def run():
+            games, error = [], ""
+            try:
+                games = scan_library(path, strict=True, pcsx2_cache_path=cache_path)
+            except Exception as exc:
+                logger.warning("Could not scan game library during setup: %s", exc)
+                error = "missing_folder" if isinstance(exc, FileNotFoundError) else (
+                    str(exc) or type(exc).__name__
+                )
+            result.finished.emit(generation, path, games, error)
+            result.deleteLater()
+
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except RuntimeError as exc:
+            logger.warning("Could not start setup game library scan: %s", exc)
+            self._game_lib_scan_active = None
+            self._game_lib_count_lbl.setText("  Could not scan that folder")
+            self._game_lib_scan_btn.setEnabled(True)
+            result.deleteLater()
+            self._update_setup_game_library_summary("⚠️  Could not scan game library.")
+
+    @pyqtSlot(int, str, object, str)
+    def _on_game_lib_scan_finished(self, generation, path, games, error):
+        if self._game_lib_scan_active != (generation, path):
+            return
+        self._game_lib_scan_active = None
+        self._game_lib_scan_btn.setEnabled(True)
+        if (
+            generation == self._game_lib_scan_generation
+            and path == self._game_lib_chooser.get_path()
+        ):
+            status = self._show_game_lib_scan_result(games, error)
+            self._update_setup_game_library_summary(status)
+        pending = self._game_lib_scan_pending
+        if pending and pending[1] == self._game_lib_chooser.get_path():
+            self._start_game_lib_scan()
+
+    def _clear_game_lib_preview(self):
         while self._game_lib_list_layout.count() > 1:
             item = self._game_lib_list_layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
 
-        if games:
+    def _show_game_lib_scan_result(self, games, error):
+        self._clear_game_lib_preview()
+        if error:
+            status = (
+                "⚠️  Could not scan game library: folder not found."
+                if error == "missing_folder"
+                else f"⚠️  Could not scan game library: {error}"
+            )
+            self._game_lib_count_lbl.setText(
+                "  Folder not found" if error == "missing_folder"
+                else "  Could not scan that folder"
+            )
+        elif games:
+            status = f"🎮 Game Library: {len(games)} disc image(s) found"
             self._game_lib_count_lbl.setText(f"  {len(games)} disc image(s) found")
-            for g in games[:50]:  # cap preview to 50 rows
-                lbl = QLabel(f"  {'✅' if g.serial else '❓'}  {g.display_name}")
-                lbl.setStyleSheet("font-size: 11px; color: #9090b0;")
+            for game in games[:50]:
+                label = QLabel(f"  {'✅' if game.serial else '❓'}  {game.display_name}")
+                label.setStyleSheet("font-size: 11px; color: #9090b0;")
                 self._game_lib_list_layout.insertWidget(
-                    self._game_lib_list_layout.count() - 1, lbl
+                    self._game_lib_list_layout.count() - 1, label
                 )
             if len(games) > 50:
                 more = QLabel(f"  … and {len(games) - 50} more")
@@ -336,7 +469,19 @@ class SetupWizard(QDialog):
                     self._game_lib_list_layout.count() - 1, more
                 )
         else:
+            status = "🎮 Game Library: no disc images found"
             self._game_lib_count_lbl.setText("  No disc images found in that folder")
+        return status
+
+    def _update_setup_game_library_summary(self, status):
+        lines = getattr(self, "_setup_summary_lines", None)
+        if not lines:
+            return
+        for index, line in enumerate(lines):
+            if line.startswith("🎮 Game Library:") or line.startswith("⚠️  Could not scan game library"):
+                lines[index] = status
+                self._done_summary.setText("\n".join(lines))
+                return
 
     def _page_done(self) -> QWidget:
         w = QWidget()
@@ -356,7 +501,7 @@ class SetupWizard(QDialog):
         layout.addWidget(title)
 
         self._done_summary = QLabel(
-            "PS2 Mod Manager is ready to use.\n"
+            f"{APP_NAME} is ready to use.\n"
             "You can change these settings at any time from the Settings panel."
         )
         self._done_summary.setStyleSheet("color: #9090b0; font-size: 14px;")
@@ -430,10 +575,7 @@ class SetupWizard(QDialog):
             self.config.game_library_path = self._game_lib_chooser.get_path()
 
     def _run_automatic_setup(self):
-        """
-        If the user checked 'Create missing PCSX2 folders', scaffold the
-        standard PCSX2 directory tree now.  Updates the Done-page summary.
-        """
+        """Update the Done-page summary with the selected setup actions."""
         summary_lines = []
 
         if (
@@ -441,17 +583,7 @@ class SetupWizard(QDialog):
             and self._auto_create_dirs_check.isChecked()
             and self.config.pcsx2_path
         ):
-            try:
-                from src.core.pcsx2_layout import create_pcsx2_directories
-                created = create_pcsx2_directories(self.config.pcsx2_path)
-                if created:
-                    summary_lines.append(
-                        f"📁 Created {len(created)} missing PCSX2 folder(s)."
-                    )
-                else:
-                    summary_lines.append("📁 All PCSX2 folders already exist.")
-            except Exception as exc:
-                summary_lines.append(f"⚠️  Could not create folders: {exc}")
+            summary_lines.append("📁 Missing PCSX2 folders will be created on Finish.")
 
         if self.config.pcsx2_path:
             summary_lines.append(f"📂 PCSX2: {self.config.pcsx2_path}")
@@ -461,28 +593,90 @@ class SetupWizard(QDialog):
             summary_lines.append(f"📝 PNACH: {self.config.pnach_path}")
         if self.config.cover_art_path:
             summary_lines.append(f"🎨 Covers: {self.config.cover_art_path}")
+        if self.config.memcards_path:
+            summary_lines.append(f"💾 Memory Cards: {self.config.memcards_path}")
+        if self.config.mods_storage_path:
+            summary_lines.append(f"📦 Mod Storage: {self.config.mods_storage_path}")
         if self.config.game_library_path:
-            from src.core.game_library import scan_library
-            games = scan_library(self.config.game_library_path)
+            summary_lines.append("🎮 Game Library: scan in progress…")
+        missing = [
+            label for label, path in (
+                ("Textures", self.config.textures_path),
+                ("PNACH", self.config.pnach_path),
+                ("Cheats", self.config.cheats_path),
+                ("Cover Art", self.config.cover_art_path),
+                ("Memory Cards", self.config.memcards_path),
+            ) if not path
+        ]
+        if missing:
+            summary_lines.append("⚠️ Not configured: " + ", ".join(missing) + ".")
             summary_lines.append(
-                f"🎮 Game Library: {len(games)} disc image(s) found"
+                "You can browse and import mods now. Configure missing folders in Settings before using those features."
             )
-        summary_lines.append("⚡ Mods deploy automatically when toggled on/off")
+        else:
+            summary_lines.append("⚡ Mods deploy automatically when toggled on/off")
 
         if summary_lines:
+            self._setup_summary_lines = summary_lines
             self._done_summary.setText("\n".join(summary_lines))
+        if self.config.game_library_path:
+            self._scan_game_library()
 
     def _finish(self):
         self._collect_current_page()
-        self.config.first_run = False
-        save_config(self.config)
-        self.setup_complete.emit(self.config)
+        values = {key: getattr(self.config, key) for key in _SETUP_FIELDS}
+        values["first_run"] = False
+        candidate = replace(self._original_config, **values)
+        try:
+            save_config(candidate)
+        except Exception as exc:
+            logger.warning("Could not save setup wizard configuration: %s", exc)
+            QMessageBox.critical(self, "Error", f"Could not save configuration: {exc}")
+            return
+        for key, value in values.items():
+            setattr(self._original_config, key, value)
+        if (
+            hasattr(self, "_auto_create_dirs_check")
+            and self._auto_create_dirs_check.isChecked()
+            and candidate.pcsx2_path
+        ):
+            if not Path(candidate.pcsx2_path).is_dir():
+                logger.warning(
+                    "Could not create PCSX2 folders: selected directory is unavailable: %s",
+                    candidate.pcsx2_path,
+                )
+                QMessageBox.warning(
+                    self, "Folder Creation Failed",
+                    "Settings were saved, but PCSX2 folders were not created because "
+                    "the selected PCSX2 directory does not exist or is not accessible:\n"
+                    f"{candidate.pcsx2_path}",
+                )
+            else:
+                try:
+                    from src.core.pcsx2_layout import create_pcsx2_directories
+                    create_pcsx2_directories(candidate.pcsx2_path)
+                except Exception as exc:
+                    logger.warning("Could not create PCSX2 folders during setup: %s", exc)
+                    QMessageBox.warning(
+                        self, "Folder Creation Failed",
+                        f"Settings were saved, but PCSX2 folders could not all be created: {exc}",
+                    )
+        self.setup_complete.emit(self._original_config)
         self.accept()
 
     def _skip(self):
-        self.config.first_run = False
-        save_config(self.config)
-        self.setup_complete.emit(self.config)
+        if not self._original_config.first_run:
+            self.reject()
+            return
+        candidate = replace(self._original_config, first_run=False)
+        try:
+            save_config(candidate)
+        except Exception as exc:
+            logger.warning("Could not save skipped setup configuration: %s", exc)
+            QMessageBox.critical(self, "Error", f"Could not save configuration: {exc}")
+            return
+        self._original_config.first_run = False
+        self.setup_complete.emit(self._original_config)
         self.reject()
 
     # ------------------------------------------------------------------
@@ -503,8 +697,12 @@ class SetupWizard(QDialog):
                 self._auto_fill_from_path(found)
                 self._pcsx2_status.setText(f"✅ Found: {found}")
                 return
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Auto-detecting PCSX2 failed: %s", exc)
+            self._pcsx2_status.setText(
+                f"⚠ Auto-detecting PCSX2 failed: {exc}\n"
+                "Please browse for the folder manually."
+            )
 
         # Fallback to legacy candidate list
         candidates = [
@@ -524,7 +722,15 @@ class SetupWizard(QDialog):
         )
 
     def _auto_fill_from_path(self, path: str):
-        paths = detect_pcsx2_paths(path)
+        try:
+            paths = detect_pcsx2_paths(path)
+        except Exception as exc:
+            logger.warning("Could not auto-fill PCSX2 subfolders from %s: %s", path, exc)
+            self._pcsx2_status.setText(
+                "⚠ Could not inspect the selected PCSX2 folder.\n"
+                "Please browse for the folder manually."
+            )
+            return
         self._tex_chooser.set_path(paths.get("textures_path", ""))
         self._pnach_chooser.set_path(paths.get("pnach_path", ""))
         self._covers_chooser.set_path(paths.get("cover_art_path", ""))

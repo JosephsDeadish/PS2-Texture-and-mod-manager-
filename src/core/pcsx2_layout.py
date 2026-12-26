@@ -22,8 +22,11 @@ PCSX2 Folder Hierarchy
     ├── logs/               Log files (auto-created by PCSX2)
     ├── memcards/           PS2 memory card images (.ps2 / .mcd)
     ├── patches/            Additional game patches / cheat codes (alternate)
-    ├── savestates/         Save state files
-    ├── screenshots/        In-game screenshots (snaps/)
+    ├── gamesettings/      Per-game configuration files
+    ├── sstates/           Save state files (modern Qt default)
+    ├── snaps/             In-game screenshots (modern Qt default)
+    ├── savestates/        Legacy/custom save state folder
+    ├── screenshots/       Legacy/custom screenshot folder
     └── textures/           Texture replacement packs
         └── <SERIAL>/       One folder per game, named after its disc serial
             ├── replacements/   Full / partial texture replacements (PNG/DDS)
@@ -77,8 +80,12 @@ PCSX2_HIERARCHY: Dict[str, str] = {
     "logs": "Emulator log files",
     "memcards": "PS2 memory card images (.ps2 / .mcd)",
     "patches": "Additional game patches / cheat codes (alternate cheats folder)",
-    "savestates": "Save state files",
-    "screenshots": "In-game screenshots captured by PCSX2",
+    # Modern defaults: pcsx2/Pcsx2Config.cpp, EmuFolders::LoadConfig.
+    "gamesettings": "Per-game PCSX2 configuration files",
+    "sstates": "Save state files (modern PCSX2 default)",
+    "snaps": "In-game screenshots (modern PCSX2 default)",
+    "savestates": "Legacy/custom save state folder",
+    "screenshots": "Legacy/custom screenshot folder",
     "textures": (
         "Texture replacement packs.  "
         "Layout: textures/<SERIAL>/replacements/<file> "
@@ -570,6 +577,23 @@ def auto_detect_pcsx2() -> str:
     return str(scored[0][1])
 
 
+def find_pcsx2_config_dirs() -> List[str]:
+    """Return existing standard PCSX2 configuration roots without modifying them."""
+    found = []
+    seen = set()
+    for candidate in _candidate_paths():
+        try:
+            if not candidate.is_dir():
+                continue
+            identity = str(candidate.resolve())
+        except OSError:
+            continue
+        if identity not in seen:
+            seen.add(identity)
+            found.append(str(candidate))
+    return found
+
+
 def detect_pcsx2_subfolders(pcsx2_root: str) -> Dict[str, str]:
     """
     Given a PCSX2 root directory, return a dict of all relevant sub-folder
@@ -592,13 +616,25 @@ def detect_pcsx2_subfolders(pcsx2_root: str) -> Dict[str, str]:
         "partial_textures_path": ["textures", "Textures"],  # same root, sub-structured by serial
     }
 
+    try:
+        actual_names = {entry.name for entry in root.iterdir()}
+    except OSError:
+        actual_names = set()
+
     result: Dict[str, str] = {}
     for key, names in folder_candidates.items():
         found = ""
         for name in names:
             p = root / name
             if p.exists():
-                found = str(p)
+                # On case-insensitive filesystems, exists() can match a
+                # differently cased name; return the directory's real spelling.
+                actual = name if name in actual_names else next(
+                    (entry for entry in sorted(actual_names)
+                     if entry.casefold() == name.casefold()),
+                    name,
+                )
+                found = str(root / actual)
                 break
         if not found:
             # Use the first (canonical) name as the default even if it doesn't exist

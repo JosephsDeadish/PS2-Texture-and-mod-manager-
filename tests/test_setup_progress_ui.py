@@ -1,0 +1,178 @@
+"""Offscreen checks for setup navigation and background scan feedback."""
+
+import os
+import sys
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtWidgets import QApplication, QLabel, QLineEdit, QScrollArea
+
+from src.core.app_info import APP_NAME
+from src.models.mod import AppConfig
+
+
+class SetupProgressUiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.names = (
+            "src.ui.setup_wizard", "src.ui.library_panel",
+            "src.ui.base_panel", "src.ui.widgets",
+        )
+        cls.original_modules = {name: sys.modules.pop(name, None) for name in cls.names}
+        from src.ui.setup_wizard import SetupWizard
+        from src.ui.library_panel import LibraryPanel
+        cls.SetupWizard = SetupWizard
+        cls.LibraryPanel = LibraryPanel
+
+    @classmethod
+    def tearDownClass(cls):
+        for name, module in cls.original_modules.items():
+            sys.modules.pop(name, None)
+            if module is not None:
+                sys.modules[name] = module
+
+    def test_splash_has_distinct_starting_title_and_splash_window_type(self):
+        from PyQt6.QtCore import Qt
+        from src.ui.splash import create_splash, destroy_splash
+
+        old_name = self.app.applicationName()
+        self.addCleanup(self.app.setApplicationName, old_name)
+        self.app.setApplicationName(APP_NAME)
+        splash = create_splash()
+        self.addCleanup(destroy_splash, splash)
+        self.assertTrue(splash.isVisible())
+        self.assertTrue(splash.windowTitle().strip())
+        self.assertNotEqual(splash.windowTitle(), APP_NAME)
+        self.assertIn("starting", splash.windowTitle().lower())
+        self.assertEqual(splash.windowType(), Qt.WindowType.SplashScreen)
+        splash.set_message("Building interface…", 0.65)
+        self.assertNotEqual(splash.windowTitle(), APP_NAME)
+
+    def test_small_wizard_pages_scroll_and_navigation_stays_visible(self):
+        wizard = self.SetupWizard(AppConfig())
+        self.addCleanup(wizard.close)
+        wizard.resize(320, 240)
+        wizard.show()
+        wizard._go_next()
+        wizard._go_next()
+        self.app.processEvents()
+        self.assertLessEqual(wizard.width(), 320)
+        self.assertLessEqual(wizard.height(), 240)
+        for index in range(wizard._stack.count()):
+            self.assertIsInstance(wizard._stack.widget(index), QScrollArea)
+        scroll = wizard._stack.currentWidget()
+        self.assertGreater(scroll.verticalScrollBar().maximum(), 0)
+        scroll.ensureWidgetVisible(wizard._cheats_chooser)
+        self.app.processEvents()
+        self.assertGreater(scroll.verticalScrollBar().value(), 0)
+        self.assertTrue(wizard._next_btn.isVisible())
+        self.assertTrue(wizard._back_btn.isVisible())
+        wizard._go_next()
+        self.assertEqual(wizard._page_index, 3)
+
+    def test_wizard_initial_size_fits_small_available_screen(self):
+        screen = SimpleNamespace(availableGeometry=lambda: SimpleNamespace(
+            width=lambda: 320, height=lambda: 240,
+        ))
+        with patch.object(self.SetupWizard, "screen", return_value=screen):
+            wizard = self.SetupWizard(AppConfig())
+        self.addCleanup(wizard.close)
+        self.assertLessEqual(wizard.width(), 320)
+        self.assertLessEqual(wizard.height(), 240)
+        self.assertLessEqual(wizard.minimumWidth(), 320)
+        self.assertLessEqual(wizard.minimumHeight(), 240)
+        wizard.show()
+        self.app.processEvents()
+        self.assertTrue(wizard._back_btn.isVisible())
+        self.assertTrue(wizard._skip_btn.isVisible())
+        self.assertTrue(wizard._next_btn.isVisible())
+
+    def test_wizard_scan_replaces_preview_and_ignores_stale_completion(self):
+        wizard = self.SetupWizard(AppConfig())
+        self.addCleanup(wizard.close)
+        with patch("threading.Thread") as thread:
+            wizard._game_lib_chooser.set_path("/first")
+            first = wizard._game_lib_scan_active
+            wizard._show_game_lib_scan_result(
+                [SimpleNamespace(serial="SLUS-00001", display_name="Old game")], "",
+            )
+            wizard._game_lib_chooser.set_path("/second")
+            self.assertEqual(wizard._game_lib_list_layout.count(), 1)
+            self.assertIn("Waiting", wizard._game_lib_count_lbl.text())
+            wizard._on_game_lib_scan_finished(*first, [], "")
+            self.assertEqual(thread.call_count, 2)
+            self.assertIn("Scanning", wizard._game_lib_count_lbl.text())
+            second = wizard._game_lib_scan_active
+            wizard._on_game_lib_scan_finished(
+                *second, [SimpleNamespace(serial="", display_name="New game")], "",
+            )
+            self.assertIn("1 disc", wizard._game_lib_count_lbl.text())
+            self.assertIn("New game", wizard._game_lib_list_layout.itemAt(0).widget().text())
+            self.assertTrue(wizard._game_lib_scan_btn.isEnabled())
+
+    def test_settings_explains_existing_content_and_memory_card_protection(self):
+        from src.ui.settings_panel import SettingsPanel
+
+        panel = SettingsPanel(AppConfig())
+        self.addCleanup(panel.close)
+        note = panel.findChild(QLabel, "deployment_guidance")
+        self.assertIsNotNone(note)
+        self.assertTrue(note.wordWrap())
+        self.assertIn("imported mods", note.text())
+        self.assertIn("Existing content detected in PCSX2 stays in place", note.text())
+        self.assertIn("not copied or automatically removed", note.text())
+        self.assertIn("do not change live memory cards", note.text())
+
+    def test_path_chooser_has_associated_and_named_accessible_controls(self):
+        from src.ui.widgets import PathChooser
+
+        chooser = PathChooser("PCSX2 Config Dir:", "Select PCSX2 folder")
+        self.addCleanup(chooser.close)
+        edit = chooser.findChild(QLineEdit)
+        label = chooser.findChild(QLabel)
+        self.assertIs(label.buddy(), edit)
+        self.assertEqual(edit.accessibleName(), "PCSX2 Config Dir")
+        self.assertEqual(edit.accessibleDescription(), "Select PCSX2 folder")
+        self.assertEqual(chooser.browse_button.accessibleName(), "Browse for PCSX2 Config Dir")
+        self.assertEqual(chooser.browse_button.toolTip(), "Browse for PCSX2 Config Dir")
+
+    def test_library_progress_tracks_both_scans_and_errors(self):
+        db = MagicMock()
+        db.all.return_value = []
+        with patch("threading.Thread"), patch("src.ui.library_panel.save_config"):
+            panel = self.LibraryPanel(db, AppConfig(game_library_path="/games"))
+            self.addCleanup(panel.close)
+            panel.show()
+            self.app.processEvents()
+            self.assertTrue(panel._scan_progress.isVisible())
+            self.assertEqual((panel._scan_progress.minimum(), panel._scan_progress.maximum()), (0, 0))
+            self.assertIn("Scanning disc images", panel._scan_status.text())
+            self.assertIn("Discovering installed content", panel._scan_status.text())
+            panel._sync_installed_content()
+            self.assertIn("queued", panel._scan_status.text())
+
+            panel._scan_active = None
+            panel._scan_pending = None
+            panel._library_scan_error = "permission denied"
+            panel._update_scan_status()
+            self.assertIn("permission denied", panel._scan_status.text())
+            self.assertTrue(panel._scan_progress.isVisible())
+            panel._installed_active = None
+            panel._installed_pending = None
+            panel._installed_error = "unavailable"
+            panel._update_scan_status()
+            self.assertFalse(panel._scan_progress.isVisible())
+            self.assertIn("unavailable", panel._scan_status.text())
+            self.assertIn("retry", panel._scan_status.text())
+
+            panel._library_scan_error = ""
+            panel._installed_error = ""
+            panel._scan_active = (1, "/old")
+            panel._scan_requested_path = None
+            panel._update_scan_status()
+            self.assertFalse(panel._scan_progress.isVisible())
+            self.assertFalse(panel._scan_status.isVisible())

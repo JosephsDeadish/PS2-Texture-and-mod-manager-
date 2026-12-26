@@ -1,7 +1,7 @@
 """Game library scanner — discovers PS2 ROM/ISO/CHD files on disk.
 
 Scans a user-configured folder for PS2 disc image files and attempts to
-detect the game serial embedded in each filename.  The result is used
+identify them from a current PCSX2 game-list cache or their filenames. The result is used
 throughout the application to:
 
 * Filter the mod browser to show only mods compatible with owned games.
@@ -32,6 +32,8 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -39,6 +41,77 @@ from typing import Dict, List, Optional
 from src.core.game_registry import detect_game_serial, serial_to_display
 
 log = logging.getLogger(__name__)
+
+# PCSX2 GameList.cpp gamelist.cache format, version 34.
+_PCSX2_CACHE_HEADER = (0x45434C47, 34)
+_CACHE_LIMIT = 64 * 1024 * 1024
+_CACHE_STRING_LIMIT = 64 * 1024
+_CACHE_SERIAL = re.compile(r"[A-Z]{4}-\d{5}\Z")
+
+
+def _cache_path_key(path: str) -> str:
+    return os.path.normcase(os.path.abspath(os.path.normpath(path)))
+
+
+def pcsx2_game_cache_path(pcsx2_root: str) -> str:
+    """Return the supported PCSX2 game-list cache path for a configured root."""
+    root = str(pcsx2_root or "").strip()
+    return str(Path(root) / "cache" / "gamelist.cache") if root else ""
+
+
+def _load_pcsx2_game_cache(path: str) -> dict:
+    """Read supported PCSX2 cache records without modifying the emulator's cache."""
+    if not path:
+        return {}
+    try:
+        with open(path, "rb") as stream:
+            data = stream.read(_CACHE_LIMIT + 1)
+        if len(data) > _CACHE_LIMIT or len(data) < 8:
+            raise ValueError("invalid or oversized cache")
+        if struct.unpack_from("<II", data) != _PCSX2_CACHE_HEADER:
+            raise ValueError("unsupported PCSX2 game cache version")
+        position = 8
+        records = {}
+        ambiguous = set()
+
+        def read_string():
+            nonlocal position
+            if position + 4 > len(data):
+                raise ValueError("truncated string length")
+            length = struct.unpack_from("<I", data, position)[0]
+            position += 4
+            if length > _CACHE_STRING_LIMIT or position + length > len(data):
+                raise ValueError("invalid string length")
+            value = data[position:position + length].decode("utf-8")
+            position += length
+            return value
+
+        while position < len(data):
+            image_path, serial, title, _sort_title, english_title = (
+                read_string() for _ in range(5)
+            )
+            if position + 23 > len(data):
+                raise ValueError("truncated game record")
+            kind, _region, _size, modified, crc, _rating = struct.unpack_from(
+                "<BBQQIB", data, position
+            )
+            position += 23
+            if kind != 0 or not image_path or not os.path.isabs(image_path) or not _CACHE_SERIAL.fullmatch(serial):
+                continue
+            key = (_cache_path_key(image_path), modified)
+            value = (serial, title or english_title, modified, crc)
+            if key in records and records[key] != value:
+                ambiguous.add(key)
+            else:
+                records[key] = value
+        for key in ambiguous:
+            records.pop(key, None)
+        return records
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeError, ValueError, struct.error) as exc:
+        log.warning("Could not use PCSX2 game cache %s: %s", path, exc)
+        return {}
 
 # Lazy-loaded serial database singleton used to resolve CRCs for each
 # detected game serial.  Imported here to avoid a circular import at module
@@ -98,13 +171,25 @@ class GameEntry:
     #: are recorded for this game.
     crcs: List[str] = field(default_factory=list)
 
+    #: Source of the serial, or an explanation when identity is unavailable.
+    identity_source: str = ""
+
+    #: All verified disc-image paths grouped into this serial's library record.
+    disc_paths: List[str] = field(default_factory=list, compare=False)
+
+    #: CRCs read from the matching PCSX2 cache entry, when present.
+    detected_crcs: List[str] = field(default_factory=list, compare=False)
+
+    #: Library favorite flag restored from UI configuration, not the PCSX2 cache.
+    favorite: bool = field(default=False, compare=False)
+
     @property
     def display_name(self) -> str:
-        """Return a UI-friendly label: ``"Title (SERIAL)"`` or just the filename."""
-        if self.title and self.serial:
-            return f"{self.title}  ({self.serial})"
+        """Return a title-first label, falling back only when metadata is absent."""
+        if self.title:
+            return self.title
         if self.serial:
-            return f"{self.serial}  —  {self.filename}"
+            return self.serial
         return self.filename
 
     @property
@@ -157,6 +242,8 @@ def scan_library(
     directory: str,
     *,
     recursive: bool = False,
+    strict: bool = False,
+    pcsx2_cache_path: str = "",
 ) -> List[GameEntry]:
     """Scan *directory* for PS2 disc image files and return a list of
     :class:`GameEntry` objects sorted by display name.
@@ -168,6 +255,12 @@ def scan_library(
     recursive:
         When *True*, descend into sub-directories.  Defaults to *False*
         because most users keep all ISOs in a single flat folder.
+    strict:
+        Raise folder traversal errors instead of treating unreadable or missing
+        folders as empty. Metadata lookup failures remain recoverable.
+    pcsx2_cache_path:
+        Optional path to PCSX2's version-34 gamelist.cache. Only exact image
+        paths with matching modification times are used.
 
     Returns
     -------
@@ -177,13 +270,24 @@ def scan_library(
     """
     root = Path(directory)
     if not root.is_dir():
-        log.debug("game_library: directory not found: %s", directory)
+        log.warning("game_library: directory not found: %s", directory)
+        if strict:
+            raise FileNotFoundError(f"Game library folder not found: {directory}")
         return []
 
     entries: List[GameEntry] = []
     seen_paths: set = set()
+    cached_games = _load_pcsx2_game_cache(pcsx2_cache_path)
 
-    walk_fn = os.walk if recursive else _flat_walk
+    def _walk_with_errors(root_dir: str):
+        def _onerror(exc: OSError) -> None:
+            log.warning("Could not scan game library folder %s: %s", exc.filename or root_dir, exc)
+            if strict:
+                raise exc
+
+        yield from os.walk(root_dir, onerror=_onerror)
+
+    walk_fn = _walk_with_errors if recursive else lambda path: _flat_walk(path, strict=strict)
     for dirpath, _dirs, filenames in walk_fn(str(root)):
         for fname in filenames:
             ext = Path(fname).suffix.lower()
@@ -195,24 +299,47 @@ def scan_library(
                 continue
             seen_paths.add(full)
 
-            serial = detect_game_serial(fname)
-            if not serial:
-                # Try detecting from the full path (e.g. if folder name contains serial)
-                serial = detect_game_serial(full)
+            try:
+                image_stat = Path(full).stat()
+                size = image_stat.st_size
+            except OSError as exc:
+                log.warning("Could not determine file size for %s: %s", full, exc)
+                image_stat = None
+                size = 0
 
-            title = ""
+            cached = cached_games.get((_cache_path_key(full), int(image_stat.st_mtime))) if image_stat else None
+            try:
+                serial = cached[0] if cached else detect_game_serial(fname)
+                if not serial:
+                    serial = detect_game_serial(full)
+            except Exception as exc:
+                log.warning("Failed to detect game serial for %s: %s", full, exc)
+                serial = ""
+
+            identity_source = (
+                "PCSX2 game cache" if cached else
+                "Filename or directory" if serial else
+                "Unidentified: PCSX2 cache has no current identity for this image."
+            )
+            title = cached[1].strip() if cached and isinstance(cached[1], str) else ""
+            detected_crcs = []
+            if cached and isinstance(cached[3], int) and cached[3]:
+                detected_crcs.append(f"{cached[3]:08X}")
             crcs: List[str] = []
             if serial:
-                display = serial_to_display(serial)
+                try:
+                    display = serial_to_display(serial)
+                except Exception as exc:
+                    log.warning("Failed to resolve game title for %s: %s", serial, exc)
+                    display = serial
                 # serial_to_display returns "SERIAL — Title" or just "SERIAL"
-                if " — " in display:
+                if not title and " — " in display:
                     title = display.split(" — ", 1)[1]
-                crcs = _get_sdb().crcs_for_serial(serial)
-
-            try:
-                size = Path(full).stat().st_size
-            except OSError:
-                size = 0
+                try:
+                    crcs = _get_sdb().crcs_for_serial(serial)
+                except Exception as exc:
+                    log.warning("Failed to resolve CRCs for %s (%s): %s", serial, full, exc)
+                    crcs = []
 
             entries.append(GameEntry(
                 path=full,
@@ -221,9 +348,14 @@ def scan_library(
                 title=title,
                 size_bytes=size,
                 crcs=crcs,
+                identity_source=identity_source,
+                disc_paths=[full],
+                detected_crcs=detected_crcs,
             ))
 
-    entries.sort(key=lambda e: e.display_name.lower())
+    entries.sort(key=lambda e: (
+        e.display_name.casefold(), e.serial.casefold(), e.path.casefold(),
+    ))
     log.debug("game_library: found %d file(s) in %s", len(entries), directory)
     return entries
 
@@ -245,14 +377,27 @@ def get_library_serials(directory: str) -> frozenset:
 # Internal helpers
 # ---------------------------------------------------------------------------
 
-def _flat_walk(root: str):
+def _flat_walk(root: str, *, strict: bool = False):
     """Yield a single ``(dirpath, dirs, files)`` tuple for the top-level
     directory only — equivalent to ``os.walk`` with depth=1."""
     p = Path(root)
     try:
         names = list(os.scandir(root))
-    except PermissionError:
+    except OSError as exc:
+        log.warning("Could not scan game library folder %s: %s", root, exc)
+        if strict:
+            raise
         return
-    files = [e.name for e in names if e.is_file(follow_symlinks=True)]
-    dirs = [e.name for e in names if e.is_dir(follow_symlinks=True)]
+    files = []
+    dirs = []
+    for entry in names:
+        try:
+            if entry.is_file(follow_symlinks=True):
+                files.append(entry.name)
+            elif entry.is_dir(follow_symlinks=True):
+                dirs.append(entry.name)
+        except OSError as exc:
+            log.warning("Could not inspect game library entry %s: %s", entry.path, exc)
+            if strict:
+                raise
     yield str(p), dirs, files

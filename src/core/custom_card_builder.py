@@ -27,12 +27,17 @@ Usage::
 
 from __future__ import annotations
 
+import logging
 import json
+import os
 import re
+import tempfile
 import time
 import uuid
 from pathlib import Path
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # ID generation
@@ -217,7 +222,7 @@ def save_entry(
     """Append *entry* to a JSON file inside *user_catalogue_dir*.
 
     If the JSON file already exists it is read, *entry* is appended (duplicate
-    IDs are skipped with a warning), and the file is rewritten atomically.
+    IDs are replaced with a new unique ID), and the file is rewritten atomically.
     If the file does not exist it is created with *entry* as the sole element.
 
     Parameters
@@ -259,10 +264,15 @@ def save_entry(
     if out_path.exists():
         try:
             raw = json.loads(out_path.read_text(encoding="utf-8"))
-            if isinstance(raw, list):
-                existing = raw
-        except (json.JSONDecodeError, OSError):
-            pass
+            if not isinstance(raw, list):
+                raise ValueError("expected a JSON array")
+            existing = raw
+        except (ValueError, OSError, UnicodeError) as exc:
+            logger.warning("Failed to load custom card catalogue %s: %s", out_path, exc)
+            raise ValueError(
+                f"Could not read custom card catalogue {out_path}. "
+                "The original file was not changed; repair or restore it before saving."
+            ) from exc
 
     # Check for duplicate IDs
     existing_ids = {e.get("id") for e in existing if isinstance(e, dict)}
@@ -274,7 +284,19 @@ def save_entry(
     # Write a serialisable copy (strip non-JSON types like ModType enums)
     saveable = _make_serialisable(entry)
     existing.append(saveable)
-    out_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False), encoding="utf-8")
+    payload = json.dumps(existing, indent=2, ensure_ascii=False)
+    fd, temp_path = tempfile.mkstemp(dir=out_path.parent, prefix=f".{out_path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(temp_path, out_path)
+    finally:
+        try:
+            os.unlink(temp_path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            logger.warning("Could not remove temporary custom card catalogue %s: %s", temp_path, exc)
     return out_path
 
 
