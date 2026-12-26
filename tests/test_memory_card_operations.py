@@ -311,9 +311,13 @@ class SingleSaveDeleteTests(unittest.TestCase):
     def test_windows_ordinary_failure_rolls_back_displaced_original(self):
         preview = self.preview()
         original = self.card.read_bytes()
-        from src.core.memory_card_operations import _windows_move_image_noreplace
+        from src.core.memory_card_operations import (
+            _windows_move_image_noreplace,
+        )
 
         real_move = _windows_move_image_noreplace
+        real_identity = card_file_identity
+        displaced_identity_descriptors = []
 
         def move_then_fail(source, parent_handle, name, identity, *, descriptor=None):
             result = real_move(
@@ -323,12 +327,24 @@ class SingleSaveDeleteTests(unittest.TestCase):
                 raise OSError("injected failure after displacement")
             return result
 
+        def inspect_displaced(path, *, descriptor=None):
+            if str(path).endswith(".original"):
+                displaced_identity_descriptors.append(descriptor)
+            return real_identity(path, descriptor=descriptor)
+
         with patch(
             "src.core.memory_card_operations._windows_move_image_noreplace",
             side_effect=move_then_fail,
+        ), patch(
+            "src.core.memory_card_operations.card_file_identity",
+            side_effect=inspect_displaced,
         ), self.assertRaisesRegex(MemoryCardError, "original was restored"):
             delete_single_save(preview, confirm=True)
 
+        self.assertTrue(displaced_identity_descriptors)
+        self.assertTrue(all(
+            descriptor is not None for descriptor in displaced_identity_descriptors
+        ))
         self.assertEqual(self.card.read_bytes(), original)
         journal, = self.root.glob(".ps2mm-save-delete-*.json")
         self.assertEqual(__import__("json").loads(journal.read_text())["status"], "rolled-back")

@@ -201,7 +201,7 @@ def _windows_identity_from_json(value):
     return (*value[:4], digest)
 
 
-def _windows_card_path_identity(path):
+def _windows_card_path_identity(path, *, descriptor=None):
     path = Path(path)
     before = path.lstat()
     if (
@@ -209,7 +209,7 @@ def _windows_card_path_identity(path):
         or _is_reparse_point(before)
     ):
         raise MemoryCardError(f"Refusing a non-regular image transaction path: {path}")
-    identity = card_file_identity(str(path))
+    identity = card_file_identity(str(path), descriptor=descriptor)
     after = path.lstat()
     if (
         _is_reparse_point(after)
@@ -481,7 +481,9 @@ def recover_single_save_delete(journal_path, *, _locked_descriptors=None):
         def current_identity(path):
             if not os.path.lexists(path):
                 return None
-            return _windows_card_path_identity(path)
+            return _windows_card_path_identity(
+                path, descriptor=locked.get(str(path)),
+            )
 
         card_identity = current_identity(card)
         stage_identity = current_identity(stage)
@@ -698,7 +700,9 @@ def _commit_windows_image_delete(
             descriptor=descriptor,
         )
         _windows_assert_parent_identity(card, parent_identity)
-        if _windows_card_path_identity(displaced)[:2] != original_identity[:2]:
+        if _windows_card_path_identity(
+            displaced, descriptor=descriptor,
+        )[:2] != original_identity[:2]:
             raise MemoryCardError("Displaced original image failed identity verification.")
         state["status"] = "original-displaced"
         journal_inode = _write_move_recovery_record(journal, state, journal_inode)
@@ -730,7 +734,9 @@ def _commit_windows_image_delete(
         ):
             raise MemoryCardError("Newly published image failed save verification.")
         if (
-            _windows_stable_identity(_windows_card_path_identity(displaced))
+            _windows_stable_identity(_windows_card_path_identity(
+                displaced, descriptor=descriptor,
+            ))
             != _windows_stable_identity(original_identity)
             or _windows_stable_identity(_windows_card_path_identity(backup))
             != _windows_stable_identity(backup_identity)
