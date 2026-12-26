@@ -216,7 +216,7 @@ def _tree_digest(root: Path) -> str:
             name = entry.name
             try:
                 name_bytes = name.encode("utf-8", "strict")
-                info = entry.stat(follow_symlinks=False)
+                info = path.lstat()
             except (OSError, UnicodeError) as exc:
                 raise FolderMemoryCardWriteError("Save tree changed or has an invalid name.") from exc
             if _is_reparse_point(info):

@@ -1233,8 +1233,22 @@ def _open_exclusive_card_access(path):
     """Obtain a non-blocking OS lock and verify the opened path is the card."""
     flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     descriptor = None
+    native_handle = None
     try:
-        descriptor = os.open(path, flags)
+        if os.name == "nt":
+            import msvcrt
+            from src.core.folder_card_fs_transaction import _windows
+
+            native_handle = _windows.open_path(
+                path,
+                access=_windows.GENERIC_READ | _windows.GENERIC_WRITE,
+                share=_windows.FILE_SHARE_READ | _windows.FILE_SHARE_DELETE,
+                flags=_windows.FILE_FLAG_OPEN_REPARSE_POINT,
+            )
+            descriptor = msvcrt.open_osfhandle(native_handle.value, flags)
+            native_handle = None
+        else:
+            descriptor = os.open(path, flags)
         opened = os.fstat(descriptor)
         named = Path(path).lstat()
         if (
@@ -1244,8 +1258,7 @@ def _open_exclusive_card_access(path):
         ):
             raise MemoryCardError("Memory card path changed or is not a regular file.")
         if os.name == "nt":
-            import msvcrt
-            os.lseek(descriptor, 0, os.SEEK_SET)
+            os.lseek(descriptor, opened.st_size, os.SEEK_SET)
             msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
@@ -1255,6 +1268,12 @@ def _open_exclusive_card_access(path):
         if descriptor is not None:
             try:
                 os.close(descriptor)
+            except OSError:
+                pass
+        if native_handle is not None:
+            try:
+                from src.core.folder_card_fs_transaction import _windows
+                _windows.kernel32.CloseHandle(native_handle)
             except OSError:
                 pass
         if not isinstance(exc, OSError):
@@ -1268,7 +1287,7 @@ def _close_exclusive_card_access(descriptor):
     try:
         if os.name == "nt":
             import msvcrt
-            os.lseek(descriptor, 0, os.SEEK_SET)
+            os.lseek(descriptor, os.fstat(descriptor).st_size, os.SEEK_SET)
             msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
         else:
             import fcntl
