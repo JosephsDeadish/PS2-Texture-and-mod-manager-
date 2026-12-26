@@ -4246,11 +4246,13 @@ Memory Cards discovery offers recovery for pending journals with a default-No
 confirmation. Single-save move journals link to their deletion journal, and
 the move still verifies the destination before beginning source deletion.
 
-Local validation: the 30-test single-save operations module passed (five
-Windows-only recovery/publication cases skipped on Linux), and 70 backend,
-image-copy, batch-copy/move/delete tests passed. `py_compile` and
-`git diff --check` passed. Folder-card tests passed, but two real-Qt modules
-could not import locally because `libEGL.so.1` is unavailable; hosted Windows
+Local validation: all 31 single-save operation tests passed (six platform-
+specific cases skipped on Linux); 70 backend/image-copy/batch transfer tests
+and a later 19-test batch move/delete rerun passed. The 52 runnable folder
+write/import/backup and discovery/panel-state tests passed, with 11
+platform-specific skips. Two real-Qt modules could not import locally because
+`libEGL.so.1` is unavailable. `py_compile`, `git diff --check`, and CodeQL
+(zero alerts) passed; secret scanning found no secrets. Hosted Windows
 validation of the new no-replace transaction, restart recovery, batch
 transfers, and Qt workspace is pending. This implementation does not complete
 the application roadmap. Smart PCSX2 setup/discovery and all other outstanding
