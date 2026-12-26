@@ -34,6 +34,13 @@ from src.core.memory_card_operations import (
 )
 
 
+def _resolve_image_card(path):
+    resolved, kind, identity = _resolve_card(path)
+    if kind != "image":
+        raise MemoryCardCopyError("Batch transfers currently support image cards only.")
+    return resolved, identity
+
+
 @dataclass(frozen=True)
 class BatchMovePreview:
     """Frozen card identities, selected save snapshots, and copy estimates."""
@@ -101,7 +108,7 @@ def prepare_batch_move(
             staging_directory,
         )
         source = Path(copy_preview.source_card_path)
-        resolved, identity = _resolve_card(source)
+        resolved, identity = _resolve_image_card(source)
         inspection = inspect_memory_card(source)
         snapshots = _save_snapshots(source, inspection.saves)
         if (resolved != source or identity != copy_preview.source_identity
@@ -131,8 +138,8 @@ def _verify_pre_move(
     expected_source_geometry,
     expected_geometry,
 ):
-    source_path, source_identity = _resolve_card(source)
-    destination_path, destination_identity = _resolve_card(destination)
+    source_path, source_identity = _resolve_image_card(source)
+    destination_path, destination_identity = _resolve_image_card(destination)
     if (source_path != source or destination_path != destination
             or source_identity != expected_source
             or destination_identity != expected_destination):
@@ -341,8 +348,8 @@ def move_batch(
                     save for save in preview.copy_preview.source_saves
                     if save.dir_name == item.save_name
                 )
-                current_source, expected_source = _resolve_card(source)
-                current_destination, expected_destination = _resolve_card(destination)
+                current_source, expected_source = _resolve_image_card(source)
+                current_destination, expected_destination = _resolve_image_card(destination)
                 source_state = inspect_memory_card(current_source)
                 destination_state = inspect_memory_card(current_destination)
                 source_current_snapshots = _save_snapshots(source, source_state.saves)

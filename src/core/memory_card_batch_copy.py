@@ -59,6 +59,13 @@ def _geometry(inspection):
     )
 
 
+def _resolve_image_card(path):
+    resolved, kind, identity = _resolve_card(path)
+    if kind != "image":
+        raise MemoryCardCopyError("Batch transfers currently support image cards only.")
+    return resolved, identity
+
+
 def _contents(snapshot):
     """Drop allocation-dependent entry metadata but retain paths and bytes."""
     _, children = snapshot
@@ -80,9 +87,9 @@ def prepare_batch_copy(source_card_path, save_names, destination_card_path, stag
     if (not names or any(not isinstance(name, str) or not name for name in names)
             or len({name.casefold() for name in names}) != len(names)):
         raise MemoryCardCopyError("Select one or more distinct save directory IDs.")
-    source, source_identity = _resolve_card(source_card_path)
-    destination, destination_identity = _resolve_card(destination_card_path)
-    if _same_card(source_identity, destination_identity):
+    source, source_identity = _resolve_image_card(source_card_path)
+    destination, destination_identity = _resolve_image_card(destination_card_path)
+    if _same_card("image", source_identity, "image", destination_identity):
         raise MemoryCardCopyError("Source and destination are the same card.")
     source_inspection = inspect_memory_card(source)
     saves = tuple(_selected_save(source_inspection, name) for name in names)
@@ -160,8 +167,8 @@ def copy_batch(
             reason, error = "failure", f"Cancellation callback failed: {exc}"
             break
         try:
-            source_path, source_id = _resolve_card(source)
-            target_path, target_id = _resolve_card(destination)
+            source_path, source_id = _resolve_image_card(source)
+            target_path, target_id = _resolve_image_card(destination)
             if (source_path != source or target_path != destination
                     or source_id != preview.source_identity or target_id != expected):
                 reason, error = "changed", "Source or destination card changed unexpectedly."
@@ -182,11 +189,11 @@ def copy_batch(
                         backup = copy_single_save(
                             refreshed, replace_existing=item.save_name in replacements,
                         )
-                        _, backup_identity = _resolve_card(backup)
+                        _, backup_identity = _resolve_image_card(backup)
                         if (backup_identity[:2] in (expected[:2], preview.source_identity[:2])
                                 or backup_identity[-1] != expected[-1]):
                             raise MemoryCardCopyError("Destination backup could not be verified.")
-                        _, new_identity = _resolve_card(destination)
+                        _, new_identity = _resolve_image_card(destination)
                         if backup_identity[:2] == new_identity[:2]:
                             raise MemoryCardCopyError("Destination backup aliases the installed card.")
                         inspection = inspect_memory_card(destination)
@@ -219,8 +226,8 @@ def copy_batch(
                     callback_error = f"Progress callback failed: {exc}"
                 if result.status in ("copied", "skipped"):
                     try:
-                        source_path, source_id = _resolve_card(source)
-                        target_path, target_id = _resolve_card(destination)
+                        source_path, source_id = _resolve_image_card(source)
+                        target_path, target_id = _resolve_image_card(destination)
                         if (source_path != source or target_path != destination
                                 or source_id != preview.source_identity or target_id != expected):
                             raise MemoryCardCopyError("Source or destination card changed.")
