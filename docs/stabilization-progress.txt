@@ -4178,7 +4178,7 @@ tests, and all 24 batch-copy and batch-move tests; `py_compile` and
 because `libEGL.so.1` is absent.
 
 Hosted focused run 51998412190 completed. On Windows, the 22-test memory-card
-backend module, the 3-test real Qt workspace module, and the 11-test image-copy
+backend module, the 24-test real Qt workspace module, and the 11-test image-copy
 module passed; this includes the retained-destination-handle import/backup
 regression. The next module, `tests.test_memory_card_operations`, failed 10
 tests and errored 6 times when its single-save flows reopened paths belonging
@@ -4191,3 +4191,35 @@ issue.
 
 The Smart PCSX2 discovery requirements and all other application roadmap items
 above remain unchanged and mandatory.
+
+Single-save retained-handle follow-up
+------------------------------------
+The Windows operations failures included path-based identity reads of the
+locked source during deletion and the locked destination during image moves,
+and path-based destination export during folder-to-image moves. These paths now
+reuse the validated handle for inspection, staging, fingerprints, backup
+verification, and save-content verification. After Linux atomic exchange, the
+original handle is checked against the displaced path, not the installed path.
+Handle-aware export rejects a descriptor belonging to another image.
+
+This is not yet a complete Windows single-save solution: deletion requires the
+existing atomic exchange, which is currently implemented only on Linux.
+Reusing Windows rename-replace directly would not preserve the displaced name,
+and the delete-sharing mode permits name substitution before replacement.
+Do not silently remove exchange, overwrite a substituted path, or claim that
+Windows moves requiring source-image deletion are complete. Windows safe
+publication and rollback for deletion still need a separately reviewed design.
+
+The focused workflow now runs all its memory-card modules even if an earlier
+module fails, while retaining a failing overall result. Hosted run 52001219043
+on the handle-reuse change passed Windows backend (23 tests), real Qt workspace
+(24 tests), and image copy (11 tests). Its single-save operations module had
+2 failures and 5 errors, all reaching the unavailable Windows atomic exchange;
+the previous 10 failures and 6 errors had included handle-sharing conflicts.
+That run stopped before the batch modules because it used the earlier workflow.
+Local Linux runs passed 34 backend/image-copy tests, 25 single-save operation
+tests, and all 24 batch-copy and batch-move tests.
+All roadmap requirements above remain in force,
+including Smart PCSX2 setup/discovery, remaining memory-card formats and
+conversions, texture database interoperability, advanced texture conflicts,
+LOD grouping, and release testing.
