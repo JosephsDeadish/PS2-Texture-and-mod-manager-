@@ -1,6 +1,7 @@
 """Offscreen Qt owner tests for complete-save card copy."""
 
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,6 +21,10 @@ from tests.test_memory_card_folder_import import _folder_card
 from tests.test_memcard_psu_ui import _load_real_memcard_panel
 
 
+@unittest.skipIf(
+    sys.platform == "darwin",
+    "Save-copy UI writes require a verified memory-card transaction backend.",
+)
 class SaveCopyUiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

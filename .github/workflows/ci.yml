@@ -14,6 +14,7 @@ on:
         type: choice
         options:
           - full
+          - memory-card-focused
           - folder-card-focused
         default: full
 
@@ -24,6 +25,9 @@ jobs:
   test:
     name: Tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
+    if: >-
+      inputs.test_scope != 'memory-card-focused' ||
+      (matrix.os != 'macos-latest' && matrix.shard == 0)
     timeout-minutes: 20
 
     strategy:
@@ -52,7 +56,7 @@ jobs:
     steps:
       - name: Checkout repository
         if: inputs.test_scope != 'folder-card-focused' || matrix.shard == 0
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux Qt runtime libraries
         if: runner.os == 'Linux' && (inputs.test_scope != 'folder-card-focused' || matrix.shard == 0)
@@ -75,7 +79,7 @@ jobs:
 
       - name: Set up Python
         if: inputs.test_scope != 'folder-card-focused' || matrix.shard == 0
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -98,7 +102,10 @@ jobs:
           python -c "from PyQt6.QtWidgets import QApplication; app = QApplication([]); assert app.platformName() == 'offscreen', app.platformName(); print('Qt platform:', app.platformName())"
 
       - name: Verify configuration isolation in both discovery modes
-        if: inputs.test_scope != 'folder-card-focused' && matrix.shard == 0
+        if: >-
+          inputs.test_scope != 'folder-card-focused' &&
+          inputs.test_scope != 'memory-card-focused' &&
+          matrix.shard == 0
         run: |
           python -m unittest discover -v -p test_00_config_isolation.py
           python -m unittest discover -s tests -q -p test_00_config_isolation.py
@@ -128,7 +135,9 @@ jobs:
           exit "$failed"
 
       - name: Run full test suite
-        if: inputs.test_scope != 'folder-card-focused'
+        if: >-
+          inputs.test_scope != 'folder-card-focused' &&
+          inputs.test_scope != 'memory-card-focused'
         run: >-
           python -m tests.ci_unittest_shard
           --shard-index ${{ matrix.shard }}

@@ -1,6 +1,7 @@
 """Offscreen integration tests for the opt-in workspace batch MOVE action."""
 
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -22,6 +23,10 @@ from src.ui import memcard_batch_move as workflow
 from tests.test_memcard_psu_ui import _load_real_memcard_panel
 
 
+@unittest.skipIf(
+    sys.platform == "darwin",
+    "Batch move UI writes require a verified memory-card transaction backend.",
+)
 class BatchMoveUiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

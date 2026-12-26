@@ -38,7 +38,8 @@ class MemoryCardDiscoveryTests(unittest.TestCase):
             result = discover_memcards(config, [str(custom), str(configured)])
 
         self.assertEqual(
-            set(result.cards), {configured_card, portable_card, custom_card},
+            {str(Path(path).resolve()) for path in result.cards},
+            {configured_card, portable_card, custom_card},
         )
         self.assertEqual(len(result.cards), 3)
         self.assertTrue(all(item.status == "available" for item in result.directories))
@@ -53,7 +54,9 @@ class MemoryCardDiscoveryTests(unittest.TestCase):
         ):
             result = discover_memcards(SimpleNamespace(), [])
 
-        self.assertEqual(result.cards, [standard_card])
+        self.assertEqual(
+            [str(Path(path).resolve()) for path in result.cards], [standard_card],
+        )
         self.assertEqual(result.directories[0].source, "standard PCSX2 installation")
 
     def test_reports_missing_and_inaccessible_directories(self):
@@ -88,7 +91,9 @@ class MemoryCardDiscoveryTests(unittest.TestCase):
         ):
             result = discover_memcards(config)
 
-        self.assertEqual(result.cards, [malformed])
+        self.assertEqual(
+            [str(Path(path).resolve()) for path in result.cards], [malformed],
+        )
 
     def test_reports_folder_based_card_candidates_as_unsupported(self):
         directory = self.root / "cards"

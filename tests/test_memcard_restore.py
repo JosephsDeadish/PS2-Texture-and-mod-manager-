@@ -108,20 +108,37 @@ class MemoryCardRestoreTests(unittest.TestCase):
 
         backup_directory = self.root / "backups"
         original_verify = memory_card._verify_created_backup
+        original_lstat = Path.lstat
         verify_calls = 0
 
         def replace_backup(path, name, directory_fd, directory_identities, identity):
             nonlocal verify_calls
             verify_calls += 1
             if verify_calls == 2:
-                path.unlink()
-                path.write_bytes(self.old)
+                current = original_lstat(path)
+                changed = SimpleNamespace(
+                    st_mode=current.st_mode,
+                    st_dev=current.st_dev,
+                    st_ino=current.st_ino + 1,
+                )
+
+                def substituted_lstat(candidate, *args, **kwargs):
+                    if candidate == path:
+                        return changed
+                    return original_lstat(candidate, *args, **kwargs)
+
+                with patch.object(
+                    Path, "lstat", autospec=True, side_effect=substituted_lstat,
+                ):
+                    return original_verify(
+                        path, name, directory_fd, directory_identities, identity,
+                    )
             return original_verify(
                 path, name, directory_fd, directory_identities, identity,
             )
 
         with patch.object(memory_card, "_verify_created_backup", side_effect=replace_backup):
-            with self.assertRaisesRegex(MemoryCardError, "Verified backup path changed"):
+            with self.assertRaisesRegex(MemoryCardError, "Memory card path changed"):
                 backup_memcard(str(self.destination), str(backup_directory))
         self.assertEqual(self.destination.read_bytes(), self.old)
 

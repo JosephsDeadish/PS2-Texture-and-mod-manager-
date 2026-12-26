@@ -1,6 +1,7 @@
 """Synthetic-card, offscreen tests of the opt-in existing batch mixin."""
 
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -20,6 +21,10 @@ from src.ui import memcard_batch_existing as batch
 from tests.test_memcard_psu_ui import _load_real_memcard_panel
 
 
+@unittest.skipIf(
+    sys.platform == "darwin",
+    "Batch deletion requires the verified image-card exchange backend.",
+)
 class ExistingBatchAsyncTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

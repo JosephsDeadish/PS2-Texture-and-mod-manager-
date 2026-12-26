@@ -1,0 +1,3 @@
+[submodule ".test-deps-mymc"]
+	path = .test-deps-mymc
+	url = https://github.com/G4brym/mymc-py.git

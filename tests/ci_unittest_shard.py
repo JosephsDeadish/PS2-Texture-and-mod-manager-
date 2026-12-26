@@ -44,6 +44,7 @@ _STRICT_ISOLATED_MODULES = {
 }
 _TEST_DIAGNOSTIC_INTERVAL_SECONDS = 120
 _ISOLATED_MODULE_TIMEOUT_SECONDS = 300
+_ISOLATED_CORE_TIMEOUT_SECONDS = 600
 
 
 def _flatten(suite):
@@ -139,15 +140,13 @@ def _run_memcard_restore_coupled():
     return _run(suite, "Coupled memory-card UI tests")
 
 
-def _run_subprocess(command, label):
+def _run_subprocess(command, label, *, timeout=_ISOLATED_MODULE_TIMEOUT_SECONDS):
     print(f"Starting {label}", flush=True)
     try:
-        completed = subprocess.run(
-            command, check=False, timeout=_ISOLATED_MODULE_TIMEOUT_SECONDS,
-        )
+        completed = subprocess.run(command, check=False, timeout=timeout)
     except subprocess.TimeoutExpired:
         print(
-            f"{label} exceeded {_ISOLATED_MODULE_TIMEOUT_SECONDS}s",
+            f"{label} exceeded {timeout}s",
             file=sys.stderr, flush=True,
         )
         return False
@@ -214,7 +213,8 @@ def _run_shard(shard_index, shard_count):
             *(f"tests.test_core.{name}" for name in core_classes),
         ]
         successful = _run_subprocess(
-            command, f"Isolated tests.test_core classes: {len(core_classes)}"
+            command, f"Isolated tests.test_core classes: {len(core_classes)}",
+            timeout=_ISOLATED_CORE_TIMEOUT_SECONDS,
         ) and successful
     if ("memcard-restore-coupled",) in assigned:
         command = [

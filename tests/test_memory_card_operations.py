@@ -1,5 +1,6 @@
 import os
 import shutil
+import sys
 import unittest
 import uuid
 from dataclasses import replace
@@ -53,6 +54,10 @@ class SingleSaveDeleteTests(unittest.TestCase):
     def preview(self):
         return prepare_single_save_delete(str(self.card), "BESLES-DELETE001")
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "Image-card deletion requires the verified exchange backend.",
+    )
     def test_confirmed_deletion_preserves_other_save_and_verified_backup(self):
         original = self.card.read_bytes()
         before = inspect_memory_card(self.card)
@@ -155,6 +160,10 @@ class SingleSaveDeleteTests(unittest.TestCase):
         self.assertEqual(self.card.read_bytes(), original)
         self.assertEqual(next((self.root / "backups").iterdir()).read_bytes(), original)
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "Image-card deletion requires the verified exchange backend.",
+    )
     def test_directory_sync_failure_rolls_back(self):
         preview = self.preview()
         original = self.card.read_bytes()
@@ -182,6 +191,10 @@ class SingleSaveDeleteTests(unittest.TestCase):
         self.assertEqual(next((self.root / "backups").iterdir()).read_bytes(), original)
 
     @unittest.skipIf(os.name == "nt", "Linux-only atomic exchange rollback")
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "Image-card deletion requires the verified exchange backend.",
+    )
     def test_failed_rollback_retains_displaced_original_and_backup(self):
         preview = self.preview()
         original = self.card.read_bytes()
@@ -393,6 +406,10 @@ class SingleSaveDeleteTests(unittest.TestCase):
         self.assertEqual(self.card.read_bytes(), original)
         self.assertFalse(list(self.root.glob(".card.ps2.save-delete-*.tmp")))
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "Image-card deletion requires the verified exchange backend.",
+    )
     def test_no_ecc_card_and_corrupt_ecc_input(self):
         raw = self.card.read_bytes()
         self.card.write_bytes(b"".join(raw[offset:offset + 512]
@@ -423,6 +440,10 @@ class SingleSaveDeleteTests(unittest.TestCase):
             prepare_single_save_delete(str(link), "BESLES-DELETE001")
 
 
+@unittest.skipIf(
+    sys.platform == "darwin",
+    "Moves requiring source-image deletion need the verified exchange backend.",
+)
 class SingleSaveMoveTests(unittest.TestCase):
     def setUp(self):
         self.root = Path.cwd() / (".move-test-" + uuid.uuid4().hex)

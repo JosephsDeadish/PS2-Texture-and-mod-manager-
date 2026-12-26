@@ -809,6 +809,22 @@ def export_folder_save_directory(
     )
 
     try:
+        source_root = Path(folder_path).expanduser().resolve(strict=True)
+        destination_root = Path(dest_dir).expanduser()
+        prospective_destination = destination_root.resolve(strict=False)
+        if (
+            prospective_destination == source_root
+            or source_root in prospective_destination.parents
+        ):
+            raise FolderMemoryCardError(
+                "Export destination cannot be inside the source folder card."
+            )
+    except FolderMemoryCardError:
+        raise
+    except OSError as exc:
+        raise FolderMemoryCardError(f"Could not inspect export paths: {exc}") from exc
+
+    try:
         card_snapshot = preview_folder_card_backup(folder_path)
         inspection = inspect_folder_memory_card(folder_path)
     except FolderCardBackupError as exc:

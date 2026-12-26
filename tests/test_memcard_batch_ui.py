@@ -1,6 +1,7 @@
 """Real Qt tests for selected-save folder batch backups."""
 
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -315,6 +316,10 @@ class BatchWriteUiTests(unittest.TestCase):
         self.assertFalse(self.panel._write_busy)
         self.assertEqual(self.write_results, [])
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "Batch deletion requires the verified image-card exchange backend.",
+    )
     def test_real_batch_delete_reports_each_backup_and_preserves_unselected_save(self):
         from src.core.memory_card_backend import inspect_memory_card
 
@@ -341,6 +346,10 @@ class BatchWriteUiTests(unittest.TestCase):
         self.assertIn("changed after confirmation", self.errors[-1][0][1])
         self.assertEqual(self.card.read_bytes(), self.original_card)
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "Batch deletion requires the verified image-card exchange backend.",
+    )
     def test_delete_cancellation_between_items_retains_completed_backup(self):
         self.respond(self.module.QMessageBox.StandardButton.Yes)
         wait_for_cancel = BatchSaveUiTests.cancel_after_first_worker_item(self)

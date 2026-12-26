@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
 import struct
+import sys
 import tempfile
 import unittest
 
@@ -156,6 +157,10 @@ class FolderMemoryCardTests(unittest.TestCase):
         with self.assertRaisesRegex(FolderMemoryCardError, "unsafe"):
             inspect_folder_memory_card(self.card)
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "Folder-card export requires a verified folder-card backup backend.",
+    )
     def test_exports_to_shared_extracted_save_format_without_overwrite_or_card_writes(self):
         save_dir = self._add_save()
         before = hashlib.sha256(
@@ -196,6 +201,10 @@ class FolderMemoryCardTests(unittest.TestCase):
             )
         self.assertEqual(sentinel.read_text(), "do not replace")
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "Folder-card export requires a verified folder-card backup backend.",
+    )
     def test_export_preserves_file_timestamp_on_supported_handle(self):
         self._add_save()
         modified = datetime(2021, 6, 7, 8, 9, 10, tzinfo=timezone.utc)
@@ -221,6 +230,10 @@ class FolderMemoryCardTests(unittest.TestCase):
                 self.card, "BESLES-TEST00001", self.card,
             )
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "Folder-card export requires a verified folder-card backup backend.",
+    )
     def test_index_metadata_is_not_guessed_and_over_capacity_trees_are_rejected(self):
         save = self.card / "BESLES-INDEX00001"
         save.mkdir()

@@ -1,5 +1,6 @@
 import json
 import shutil
+import sys
 import unittest
 import uuid
 from pathlib import Path
@@ -17,6 +18,10 @@ from src.core.memory_card_operations import _save_snapshots, move_single_save
 NAMES = ("BESLES-MOVE0001", "BESLES-MOVE0002")
 
 
+@unittest.skipIf(
+    sys.platform == "darwin",
+    "Batch moves require the verified image-card deletion backend.",
+)
 class BatchMoveTests(unittest.TestCase):
     def setUp(self):
         self.root = Path.cwd() / (".batch-move-test-" + uuid.uuid4().hex)

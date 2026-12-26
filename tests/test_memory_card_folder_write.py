@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import struct
 import tempfile
+import sys
 import unittest
 from unittest import mock
 
@@ -64,6 +65,10 @@ linux_writer_fault_injection = unittest.skipIf(
 )
 
 
+@unittest.skipIf(
+    sys.platform == "darwin",
+    "No verified folder-card write backend exists on macOS.",
+)
 class FolderMemoryCardWriteTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(

@@ -63,7 +63,10 @@ class DeploymentTransactionTests(unittest.TestCase):
         nested.mkdir()
         (nested / "one.dds").write_bytes(b"one")
 
-        self.assertEqual(ModManager._list_files(self.source), ["nested/one.dds", "one.dds"])
+        self.assertEqual(
+            ModManager._list_files(self.source),
+            ["nested/one.dds", "one.dds", "two.dds"],
+        )
 
     def test_mid_deployment_failure_rolls_back_prior_files_and_database(self):
         copy_file = mod_manager._atomic_copy_file

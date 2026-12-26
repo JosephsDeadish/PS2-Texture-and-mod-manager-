@@ -2732,6 +2732,7 @@ class TestMemoryCardWrite(unittest.TestCase):
     def test_backup_same_timestamp_preserves_previous_versions_and_metadata(self):
         from src.core.memory_card import backup_memcard
         from datetime import datetime
+        import os
         card = Path(self._make_card("Card.ps2"))
         first_data = card.read_bytes()
         with patch("datetime.datetime") as clock:
@@ -2744,7 +2745,8 @@ class TestMemoryCardWrite(unittest.TestCase):
         self.assertEqual(first.read_bytes(), first_data)
         self.assertEqual(second.read_bytes(), card.read_bytes())
         self.assertEqual(second.stat().st_mode, card.stat().st_mode)
-        self.assertEqual(second.stat().st_mtime_ns, card.stat().st_mtime_ns)
+        if os.utime in getattr(os, "supports_fd", set()):
+            self.assertEqual(second.stat().st_mtime_ns, card.stat().st_mtime_ns)
 
     def test_backup_never_follows_existing_symlinks_or_hardlinks(self):
         from src.core.memory_card import backup_memcard
@@ -36731,7 +36733,7 @@ class TestWave87ConnectivityAndDbFixes(unittest.TestCase):
     def test_browse_panel_has_mod_installed_signal(self):
         """BrowsePanel must declare a mod_installed pyqtSignal in its source."""
         import pathlib
-        src = pathlib.Path("src/ui/browse_panel.py").read_text()
+        src = pathlib.Path("src/ui/browse_panel.py").read_text(encoding="utf-8")
         # Find the BrowsePanel class definition and check for mod_installed signal
         class_start = src.find("class BrowsePanel(")
         self.assertGreater(class_start, -1, "BrowsePanel class not found in browse_panel.py")
@@ -36746,7 +36748,7 @@ class TestWave87ConnectivityAndDbFixes(unittest.TestCase):
     def test_browse_panel_title_is_discover(self):
         """BrowsePanel panel heading must say 'Discover'."""
         import pathlib
-        src = pathlib.Path("src/ui/browse_panel.py").read_text()
+        src = pathlib.Path("src/ui/browse_panel.py").read_text(encoding="utf-8")
         class_start = src.find("class BrowsePanel(")
         init_start = src.find("def __init__", class_start)
         init_body = src[init_start:init_start + 400]

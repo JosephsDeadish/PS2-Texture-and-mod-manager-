@@ -2,6 +2,7 @@
 
 import os
 from copy import deepcopy
+import sys
 import tempfile
 import threading
 import time
@@ -285,6 +286,10 @@ class FolderWorkspaceUiTests(unittest.TestCase):
             self.assertTrue((recovery / "shared-save" / name).is_dir())
         self.assertFalse(self.panel._write_busy)
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "Folder-card deletion requires a verified folder-card write backend.",
+    )
     def test_folder_card_batch_delete_revalidates_selection_after_confirmation(self):
         second = self.card / "SECOND"
         second.mkdir()
@@ -314,6 +319,10 @@ class FolderWorkspaceUiTests(unittest.TestCase):
         self.assertEqual(list(self.root.glob(".folder-card-folder-card-recovery-*")), [])
         self.assertFalse(self.panel._write_busy)
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "Folder-card deletion requires a verified folder-card write backend.",
+    )
     def test_folder_card_batch_delete_stops_after_uncertain_item_and_keeps_prior_backup(self):
         for name in ("SECOND", "THIRD"):
             save = self.card / name

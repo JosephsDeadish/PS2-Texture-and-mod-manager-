@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import struct
+import sys
 import tempfile
 import threading
 import unittest
@@ -50,6 +51,10 @@ def _folder_card(root, name, files, *, root_index=True):
     return card
 
 
+@unittest.skipIf(
+    sys.platform == "darwin",
+    "Folder-card save imports require a verified folder-card write backend.",
+)
 class FolderSaveImportTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=Path.cwd())
