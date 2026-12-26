@@ -1,6 +1,7 @@
 import hashlib
 import importlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -259,10 +260,12 @@ class MemoryCardBackendTests(unittest.TestCase):
         ))
         target_card = self.root / "locked-handle-target.ps2"
         create_formatted_memcard(str(target_card), 8)
+        original = target_card.read_bytes()
 
         backup = Path(import_extracted_save_directory(str(exported), str(target_card)))
 
         self.assertTrue(backup.is_file())
+        self.assertEqual(backup.read_bytes(), original)
         imported, = inspect_memory_card(target_card).saves
         self.assertEqual(imported.dir_name, "BESLES-TEST00001")
 
@@ -408,10 +411,13 @@ class MemoryCardBackendTests(unittest.TestCase):
         real_backup = memory_card.backup_memcard
         backup_paths = []
 
-        def backup_then_modify(card, backup_dir):
-            backup_path = real_backup(card, backup_dir)
+        def backup_then_modify(card, backup_dir, *, source_descriptor=None):
+            backup_path = real_backup(
+                card, backup_dir, source_descriptor=source_descriptor,
+            )
             backup_paths.append(Path(backup_path))
-            target_card.write_bytes(changed)
+            os.lseek(source_descriptor, 1000, os.SEEK_SET)
+            os.write(source_descriptor, bytes(changed[1000:1001]))
             return backup_path
 
         with patch.object(memory_card, "backup_memcard", side_effect=backup_then_modify):
