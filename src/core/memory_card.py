@@ -1230,13 +1230,12 @@ def _set_imported_entry_metadata(mc, path, *, mode, attributes, created_at, modi
 
 
 def _open_exclusive_card_access(path):
-    """Obtain a non-blocking OS lock and verify the opened path is the card."""
+    """Prevent competing writers and verify the opened path is the card."""
     flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     descriptor = None
     native_handle = None
     try:
         if os.name == "nt":
-            import msvcrt
             from src.core.folder_card_fs_transaction import _windows
 
             native_handle = _windows.open_path(
@@ -1257,10 +1256,7 @@ def _open_exclusive_card_access(path):
             or _path_identity(opened) != _path_identity(named)
         ):
             raise MemoryCardError("Memory card path changed or is not a regular file.")
-        if os.name == "nt":
-            os.lseek(descriptor, opened.st_size + 1, os.SEEK_SET)
-            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
-        else:
+        if os.name != "nt":
             import fcntl
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return descriptor
@@ -1285,11 +1281,7 @@ def _open_exclusive_card_access(path):
 
 def _close_exclusive_card_access(descriptor):
     try:
-        if os.name == "nt":
-            import msvcrt
-            os.lseek(descriptor, os.fstat(descriptor).st_size + 1, os.SEEK_SET)
-            msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-        else:
+        if os.name != "nt":
             import fcntl
             fcntl.flock(descriptor, fcntl.LOCK_UN)
     finally:
