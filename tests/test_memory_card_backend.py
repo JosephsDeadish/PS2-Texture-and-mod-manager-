@@ -364,14 +364,23 @@ class MemoryCardBackendTests(unittest.TestCase):
         exported = Path(export_save_directory(
             str(self.card), "BESLES-TEST00001", str(self.root / "commit-failure-export"),
         ))
-        with patch.object(memory_card, "_exchange_card_paths", return_value=False), \
-             patch.object(memory_card.os, "replace", side_effect=OSError("commit failed")):
-            with self.assertRaisesRegex(MemoryCardError, "commit failed"):
-                import_extracted_save_directory(str(exported), str(target_card))
+        if os.name == "nt":
+            publish_failure = patch.object(
+                memory_card, "_replace_card_path_windows",
+                side_effect=OSError("commit failed"),
+            )
+        else:
+            publish_failure = patch.object(
+                memory_card, "_exchange_card_paths", return_value=False,
+            )
+        with publish_failure:
+            with patch.object(memory_card.os, "replace", side_effect=OSError("commit failed")):
+                with self.assertRaisesRegex(MemoryCardError, "commit failed"):
+                    import_extracted_save_directory(str(exported), str(target_card))
         self.assertEqual(target_card.read_bytes(), original)
         self.assertEqual(list(self.root.glob(".commit-failure-target.ps2.save-import-*.tmp")), [])
 
-    def test_import_rolls_back_atomic_exchange_when_directory_sync_fails(self):
+    def test_import_rolls_back_replacement_when_directory_sync_fails(self):
         from src.core import memory_card
 
         target_card = self.root / "sync-failure-target.ps2"
@@ -391,7 +400,9 @@ class MemoryCardBackendTests(unittest.TestCase):
             return sync_directory(path)
 
         with patch.object(memory_card, "_sync_directory", side_effect=fail_commit_sync):
-            with self.assertRaisesRegex(MemoryCardError, "original card restored"):
+            with self.assertRaisesRegex(
+                MemoryCardError, r"original card (?:was )?restored",
+            ):
                 import_extracted_save_directory(str(exported), str(target_card))
 
         self.assertGreaterEqual(sync_count, 3)

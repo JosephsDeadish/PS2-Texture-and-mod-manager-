@@ -4134,3 +4134,24 @@ inferred from the earlier failing runs. Windows support remains unvalidated
 until that focused workflow passes. All prior application roadmap items,
 including the Smart PCSX2 setup/discovery requirements and acceptance
 scenario above, remain mandatory and unchanged.
+
+The three PermissionError tracebacks in hosted run 51906117728 all came from
+the same Windows share-mode conflict: the retained destination handle requests
+write access while sharing only read and delete, but backend inspection tried
+to reopen the destination path with a read-only handle whose share mode did not
+allow that existing write access. The failures occurred during image-card
+copy imports, before publication. Keep the destination protection in place;
+inspect through a duplicate of the validated descriptor, and use that
+descriptor for staging, identity hashing, and backup verification.
+
+The focused workflow now explicitly runs `tests.test_memory_card_backend`
+(including the locked-handle import/backup regression), both batch transfer
+modules (all 24 batch-copy and batch-move tests), and the existing real Qt
+workspace/copy UI modules. Local Linux validation passed the 11 image-copy
+tests, 25 memory-card operation tests, and all 24 batch transfer tests. Four
+A local backend run exposed an outdated backup-mutation test that reopened
+the protected path; it now mutates through the validated descriptor. The full
+22-test backend module then passed, including that mutation check and the
+locked-handle backup regression. Hosted Windows/Qt results are still pending.
+Local offscreen Qt execution is unavailable because `libEGL.so.1` is absent
+and the sandbox does not permit installing the system runtime libraries.
