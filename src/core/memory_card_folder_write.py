@@ -675,8 +675,7 @@ def _delete_folder_save_windows(
     operation_path = None
     moved = False
     try:
-        with backend.open_directory(parent) as parent_handle, \
-                backend.open_directory(root) as card_handle:
+        with backend.open_directory(parent) as parent_handle:
             card_stat = root.lstat()
             if (card_stat.st_dev, card_stat.st_ino) != (
                 current.card_device, current.card_inode
@@ -709,10 +708,6 @@ def _delete_folder_save_windows(
                     "Could not reserve a unique folder-card recovery directory."
                 )
             with operation_handle:
-                if backend.identity(card_handle)[0] != backend.identity(operation_handle)[0]:
-                    raise FolderMemoryCardWriteError(
-                        "Recovery directory is not on the card's NTFS volume."
-                    )
                 journal = {
                     "format": "ps2mm-folder-save-recovery",
                     "version": 2,
@@ -755,45 +750,64 @@ def _delete_folder_save_windows(
                     raise FolderMemoryCardWriteError(
                         "Selected save changed while preparing its backup."
                     )
-                _sync_tree(root / host_name)
-                if folder_save_identity(root, save_name) != current:
-                    raise FolderMemoryCardWriteError(
-                        "Selected save changed before the atomic move."
+                with backend.open_directory(root) as card_handle:
+                    if backend.identity(card_handle)[0] != backend.identity(operation_handle)[0]:
+                        raise FolderMemoryCardWriteError(
+                            "Recovery directory is not on the card's NTFS volume."
+                        )
+                    card_stat = root.lstat()
+                    source_stat = (root / host_name).lstat()
+                    if (
+                        (card_stat.st_dev, card_stat.st_ino)
+                        != (current.card_device, current.card_inode)
+                        or not stat.S_ISDIR(source_stat.st_mode)
+                        or _is_reparse_point(source_stat)
+                        or (source_stat.st_dev, source_stat.st_ino)
+                        != (current.save_device, current.save_inode)
+                        or _tree_digest(root / host_name) != current.tree_sha256
+                    ):
+                        raise FolderMemoryCardWriteError(
+                            "Card or selected save changed while preparing its backup."
+                        )
+                    _sync_tree(root / host_name)
+                    if folder_save_identity(root, save_name) != current:
+                        raise FolderMemoryCardWriteError(
+                            "Selected save changed before the atomic move."
+                        )
+                    source_identity = backend.path_identity(root / host_name)
+                    backend.move_noreplace(
+                        root / host_name, operation_handle, _SAVE_ARCHIVE, source_identity,
                     )
-                source_identity = backend.path_identity(root / host_name)
-                backend.move_noreplace(
-                    root / host_name, operation_handle, _SAVE_ARCHIVE, source_identity,
-                )
-                moved = True
-                backend.flush_directory(card_handle)
-                backend.flush_directory(operation_handle)
-                _windows_append_state(operation_path, "save_moved")
-                archived = operation_path / _SAVE_ARCHIVE
-                archived_info = _plain_directory(archived)
-                if (
-                    (archived_info.st_dev, archived_info.st_ino)
-                    != (source_stat.st_dev, source_stat.st_ino)
-                    or _tree_digest(archived) != current.tree_sha256
-                ):
-                    raise FolderMemoryCardWriteError(
-                        "Moved save failed verification; preserve recovery data."
+                    moved = True
+                    backend.flush_directory(card_handle)
+                    backend.flush_directory(operation_handle)
+                    _windows_append_state(operation_path, "save_moved")
+                    archived = operation_path / _SAVE_ARCHIVE
+                    archived_info = _plain_directory(archived)
+                    if (
+                        (archived_info.st_dev, archived_info.st_ino)
+                        != (source_stat.st_dev, source_stat.st_ino)
+                        or _tree_digest(archived) != current.tree_sha256
+                    ):
+                        raise FolderMemoryCardWriteError(
+                            "Moved save failed verification; preserve recovery data."
+                        )
+                    if original_index != updated_index and original_index is not None:
+                        _windows_index_replace(root, operation_path, updated_index)
+                    elif _read_index(root / _INDEX) != original_index:
+                        raise FolderMemoryCardWriteError(
+                            "Root index changed before deletion completed."
+                        )
+                    _windows_append_state(operation_path, "index_updated")
+                    _windows_append_state(operation_path, "deleted")
+                    return FolderSaveWriteResult(
+                        recovery_directory=str(operation_path),
+                        raw_save_backup=str(archived),
+                        extracted_save_backup=str(exported),
+                        journal_path=str(operation_path / _JOURNAL),
+                        backup_sha256=current.tree_sha256,
+                        post_index_sha256=_index_hash(updated_index),
                     )
-                if original_index != updated_index and original_index is not None:
-                    _windows_index_replace(root, operation_path, updated_index)
-                elif _read_index(root / _INDEX) != original_index:
-                    raise FolderMemoryCardWriteError(
-                        "Root index changed before deletion completed."
-                    )
-                _windows_append_state(operation_path, "index_updated")
-                _windows_append_state(operation_path, "deleted")
-                return FolderSaveWriteResult(
-                    recovery_directory=str(operation_path),
-                    raw_save_backup=str(archived),
-                    extracted_save_backup=str(exported),
-                    journal_path=str(operation_path / _JOURNAL),
-                    backup_sha256=current.tree_sha256,
-                    post_index_sha256=_index_hash(updated_index),
-                )
     except (FolderMemoryCardWriteError, OSError, ValueError, TypeError) as exc:
         if operation_path is not None:
             detail = (
