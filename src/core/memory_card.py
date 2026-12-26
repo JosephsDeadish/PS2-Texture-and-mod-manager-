@@ -448,7 +448,10 @@ def _replace_card_path_windows(staged: Path, destination: Path, expected_identit
     try:
         source_handle = _windows.open_path(
             staged,
-            access=_windows.GENERIC_READ | _windows.DELETE | _windows.FILE_READ_ATTRIBUTES,
+            access=(
+                _windows.GENERIC_READ | _windows.DELETE
+                | _windows.FILE_READ_ATTRIBUTES | _windows.FILE_WRITE_ATTRIBUTES
+            ),
             share=_windows.FILE_SHARE_READ | _windows.FILE_SHARE_DELETE,
             flags=_windows.FILE_FLAG_OPEN_REPARSE_POINT,
         )
