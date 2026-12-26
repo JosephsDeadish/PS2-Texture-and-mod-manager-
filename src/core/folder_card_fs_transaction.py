@@ -654,6 +654,12 @@ class _WindowsApi:
             self._raise_last_error()
 
     def rename_handle_noreplace(self, source_handle, destination_directory, name):
+        self._rename_handle(source_handle, destination_directory, name, replace=False)
+
+    def rename_handle_replace(self, source_handle, destination_directory, name):
+        self._rename_handle(source_handle, destination_directory, name, replace=True)
+
+    def _rename_handle(self, source_handle, destination_directory, name, *, replace):
         encoded = name.encode("utf-16-le")
         class RenameInfo(ctypes.Structure):
             _fields_ = [
@@ -669,7 +675,7 @@ class _WindowsApi:
         offset = RenameInfo.FileName.offset
         storage = ctypes.create_string_buffer(offset + len(encoded))
         info = ctypes.cast(storage, ctypes.POINTER(RenameInfo)).contents
-        info.ReplaceIfExists = 0
+        info.ReplaceIfExists = int(replace)
         info.RootDirectory = destination_directory
         info.FileNameLength = len(encoded)
         ctypes.memmove(ctypes.addressof(storage) + offset, encoded, len(encoded))

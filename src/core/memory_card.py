@@ -433,6 +433,86 @@ def _exchange_card_paths(first: Path, second: Path) -> bool:
         os.close(parent_fd)
 
 
+def _replace_card_path_windows(staged: Path, destination: Path, expected_identity):
+    """Atomically publish a verified image through a handle-relative rename."""
+    if os.name != "nt":
+        raise OSError("Handle-relative image publication is Windows-only.")
+    import msvcrt
+    from src.core.folder_card_fs_transaction import _windows
+
+    source_fd = None
+    source_handle = None
+    parent_handle = None
+    check_handle = None
+    renamed = False
+    try:
+        source_handle = _windows.open_path(
+            staged,
+            access=_windows.GENERIC_READ | _windows.DELETE | _windows.FILE_READ_ATTRIBUTES,
+            share=_windows.FILE_SHARE_READ | _windows.FILE_SHARE_DELETE,
+            flags=_windows.FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+        source_fd = msvcrt.open_osfhandle(
+            int(source_handle), os.O_RDONLY | getattr(os, "O_BINARY", 0),
+        )
+        source_handle = None
+        source_info = os.fstat(source_fd)
+        source_named = staged.lstat()
+        if (
+            not stat.S_ISREG(source_info.st_mode)
+            or _path_identity(source_info)[:2] != expected_identity
+            or _path_identity(source_named)[:2] != expected_identity
+            or stat.S_ISLNK(source_named.st_mode)
+            or _is_reparse_point(source_named)
+        ):
+            raise MemoryCardError("Staged image changed before atomic publication.")
+
+        parent_handle = _windows.open_path(
+            destination.parent,
+            access=_windows.FILE_LIST_DIRECTORY | _windows.FILE_READ_ATTRIBUTES,
+            share=(
+                _windows.FILE_SHARE_READ | _windows.FILE_SHARE_WRITE
+                | _windows.FILE_SHARE_DELETE
+            ),
+            flags=(
+                _windows.FILE_FLAG_BACKUP_SEMANTICS
+                | _windows.FILE_FLAG_OPEN_REPARSE_POINT
+            ),
+        )
+        parent_identity, parent_attributes = _windows.identity(parent_handle)
+        if (
+            not parent_attributes & _windows.FILE_ATTRIBUTE_DIRECTORY
+            or parent_attributes & _windows.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise MemoryCardError("Destination parent is not a plain directory.")
+        check_handle = _windows.open_path(
+            destination.parent,
+            access=_windows.FILE_READ_ATTRIBUTES,
+            share=(
+                _windows.FILE_SHARE_READ | _windows.FILE_SHARE_WRITE
+                | _windows.FILE_SHARE_DELETE
+            ),
+            flags=_windows.FILE_FLAG_BACKUP_SEMANTICS | _windows.FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+        if _windows.identity(check_handle)[0] != parent_identity:
+            raise MemoryCardError("Destination parent changed before publication.")
+
+        _windows.rename_handle_replace(
+            msvcrt.get_osfhandle(source_fd), parent_handle, destination.name,
+        )
+        renamed = True
+        return source_fd
+    finally:
+        if source_handle is not None:
+            _windows.kernel32.CloseHandle(source_handle)
+        if check_handle is not None:
+            _windows.kernel32.CloseHandle(check_handle)
+        if parent_handle is not None:
+            _windows.kernel32.CloseHandle(parent_handle)
+        if source_fd is not None and not renamed:
+            os.close(source_fd)
+
+
 def is_valid_memcard(path: str) -> bool:
     """Return True if the file looks like a PS2 memory card image."""
     try:
@@ -1645,10 +1725,21 @@ def import_extracted_save_directory(
                     )
                 raise
         else:
-            os.replace(staged_path, destination)
+            if os.name == "nt":
+                published_descriptor = _replace_card_path_windows(
+                    staged_path, destination, staged_path_file_identity,
+                )
+                previous_descriptor = descriptor
+                descriptor = published_descriptor
+                os.close(previous_descriptor)
+            else:
+                os.replace(staged_path, destination)
             staged_path = None
             staged_path_file_identity = None
-            installed_identity = card_file_identity(str(destination))
+            installed_identity = card_file_identity(
+                str(destination),
+                descriptor=descriptor if os.name == "nt" else None,
+            )
             if (
                 _stable_card_identity(installed_identity)
                 != _stable_card_identity(staged_image_identity)
@@ -1691,7 +1782,10 @@ def import_extracted_save_directory(
             rollback_path = None
             rollback_restored = False
             try:
-                committed_identity = card_file_identity(str(destination))
+                committed_identity = card_file_identity(
+                    str(destination),
+                    descriptor=descriptor if os.name == "nt" else None,
+                )
                 rollback_fd, rollback_name = tempfile.mkstemp(
                     dir=str(destination.parent),
                     prefix=f".{destination.name}.save-rollback-",
@@ -1704,10 +1798,23 @@ def import_extracted_save_directory(
                     os.fsync(rollback.fileno())
                 if (
                     not _card_copies_match(Path(backup_path), rollback_path)
-                    or card_file_identity(str(destination)) != committed_identity
+                    or card_file_identity(
+                        str(destination),
+                        descriptor=descriptor if os.name == "nt" else None,
+                    ) != committed_identity
                 ):
                     raise MemoryCardError("Card changed or verified backup changed during rollback.")
-                os.replace(rollback_path, destination)
+                if os.name == "nt":
+                    rollback_info = rollback_path.lstat()
+                    restored_descriptor = _replace_card_path_windows(
+                        rollback_path, destination,
+                        (rollback_info.st_dev, rollback_info.st_ino),
+                    )
+                    previous_descriptor = descriptor
+                    descriptor = restored_descriptor
+                    os.close(previous_descriptor)
+                else:
+                    os.replace(rollback_path, destination)
                 rollback_path = None
                 rollback_restored = True
                 _sync_directory(destination.parent)
