@@ -1241,7 +1241,7 @@ def _open_exclusive_card_access(path):
 
             native_handle = _windows.open_path(
                 path,
-                access=_windows.GENERIC_READ | _windows.GENERIC_WRITE,
+                access=_windows.GENERIC_READ | _windows.GENERIC_WRITE | _windows.DELETE,
                 share=_windows.FILE_SHARE_READ | _windows.FILE_SHARE_DELETE,
                 flags=_windows.FILE_FLAG_OPEN_REPARSE_POINT,
             )
