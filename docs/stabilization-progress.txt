@@ -4175,7 +4175,19 @@ using their existing operation.
 Local focused validation on this change passed 22 backend tests, 11 image-copy
 tests, and all 24 batch-copy and batch-move tests; `py_compile` and
 `git diff --check` passed. Actual local Qt execution remains unavailable
-because `libEGL.so.1` is absent. Focused hosted run 51998412190 on this commit
-is in progress and includes the Windows backend and real Qt workspace tests;
-Windows validation is not yet claimed green. The Smart PCSX2 discovery
-requirements and all other application roadmap items above remain unchanged.
+because `libEGL.so.1` is absent.
+
+Hosted focused run 51998412190 completed. On Windows, the 22-test memory-card
+backend module, the 3-test real Qt workspace module, and the 11-test image-copy
+module passed; this includes the retained-destination-handle import/backup
+regression. The next module, `tests.test_memory_card_operations`, failed 10
+tests and errored 6 times when its single-save flows reopened paths belonging
+to retained write-excluding handles. The focused script stopped there, so its
+Windows batch-copy and batch-move modules did not run. Those batch modules
+remain locally green (24 tests); do not infer that the entire hosted focused
+workflow passed. This later single-save test failure is outside the original
+three import-inspection failures and remains a separate Windows compatibility
+issue.
+
+The Smart PCSX2 discovery requirements and all other application roadmap items
+above remain unchanged and mandatory.
