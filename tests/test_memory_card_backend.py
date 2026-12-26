@@ -390,12 +390,17 @@ class MemoryCardBackendTests(unittest.TestCase):
             str(self.card), "BESLES-TEST00001", str(self.root / "sync-failure-export"),
         ))
         sync_directory = memory_card._sync_directory
-        sync_count = 0
+        initial_file_identity = (
+            target_card.stat().st_dev, target_card.stat().st_ino,
+        )
+        failure_injected = False
 
         def fail_commit_sync(path):
-            nonlocal sync_count
-            sync_count += 1
-            if sync_count == 2:
+            nonlocal failure_injected
+            current_info = target_card.stat()
+            current_file_identity = (current_info.st_dev, current_info.st_ino)
+            if not failure_injected and current_file_identity != initial_file_identity:
+                failure_injected = True
                 raise OSError("commit directory sync failed")
             return sync_directory(path)
 
@@ -405,7 +410,7 @@ class MemoryCardBackendTests(unittest.TestCase):
             ):
                 import_extracted_save_directory(str(exported), str(target_card))
 
-        self.assertGreaterEqual(sync_count, 3)
+        self.assertTrue(failure_injected)
         self.assertEqual(target_card.read_bytes(), original)
 
     def test_import_detects_card_change_after_backup_without_overwriting_it(self):
