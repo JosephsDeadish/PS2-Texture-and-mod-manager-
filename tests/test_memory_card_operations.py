@@ -126,8 +126,9 @@ class SingleSaveDeleteTests(unittest.TestCase):
     def test_changed_card_during_backup_is_not_replaced(self):
         preview = self.preview()
 
-        def change_card(*_args):
-            with self.card.open("ab") as stream:
+        def change_card(*_args, source_descriptor):
+            with os.fdopen(os.dup(source_descriptor), "r+b") as stream:
+                stream.seek(0, os.SEEK_END)
                 stream.write(b"external change")
             return str(self.card)
 
@@ -268,14 +269,24 @@ class SingleSaveMoveTests(unittest.TestCase):
     def test_destination_change_during_source_backup_stops_before_deletion(self):
         from mymc_py.ps2mc import ps2mc
 
-        from src.core.memory_card_operations import backup_memcard
+        from src.core.memory_card_operations import (
+            _open_exclusive_card_access,
+            backup_memcard,
+        )
 
         preview = self._preview()
         original_source = self.source.read_bytes()
+        destination_descriptor = []
+
+        def capture_destination(path):
+            descriptor = _open_exclusive_card_access(path)
+            if path == self.destination:
+                destination_descriptor.append(descriptor)
+            return descriptor
 
         def backup_then_change_destination(*args, **kwargs):
             backup = backup_memcard(*args, **kwargs)
-            with self.destination.open("r+b") as stream:
+            with os.fdopen(os.dup(destination_descriptor[0]), "r+b") as stream:
                 mc = ps2mc(stream, ignore_ecc=False)
                 output = mc.open(b"/BESLES-MOVE0001/DATA.BIN", "wb")
                 output.write(b"Move contents" * 100)
@@ -284,7 +295,10 @@ class SingleSaveMoveTests(unittest.TestCase):
             return backup
 
         with patch("src.core.memory_card_operations.backup_memcard",
-                   side_effect=backup_then_change_destination):
+                   side_effect=backup_then_change_destination), patch(
+            "src.core.memory_card_operations._open_exclusive_card_access",
+            side_effect=capture_destination,
+        ):
             with self.assertRaisesRegex(MemoryCardError, "Destination .* before source deletion"):
                 move_single_save(preview, confirm=True)
         self.assertEqual(self.source.read_bytes(), original_source)

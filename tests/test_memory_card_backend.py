@@ -269,6 +269,31 @@ class MemoryCardBackendTests(unittest.TestCase):
         imported, = inspect_memory_card(target_card).saves
         self.assertEqual(imported.dir_name, "BESLES-TEST00001")
 
+    def test_export_reuses_exclusive_source_handle_and_rejects_another_card(self):
+        from src.core.memory_card import (
+            _close_exclusive_card_access,
+            _open_exclusive_card_access,
+        )
+
+        other = self.root / "other.ps2"
+        create_formatted_memcard(str(other), 8)
+        descriptor = _open_exclusive_card_access(self.card)
+        try:
+            exported = Path(export_save_directory(
+                str(self.card), "BESLES-TEST00001", str(self.root / "locked-export"),
+                source_descriptor=descriptor,
+            ))
+            self.assertEqual(
+                (exported / "SAVEDATA.BIN").read_bytes(), bytes(range(256)) * 20,
+            )
+            with self.assertRaises(MemoryCardError):
+                export_save_directory(
+                    str(other), "BESLES-TEST00001", str(self.root / "wrong-export"),
+                    source_descriptor=descriptor,
+                )
+        finally:
+            _close_exclusive_card_access(descriptor)
+
     def test_duplicate_save_requires_explicit_replacement_review(self):
         target_card = self.root / "duplicate-target.ps2"
         target_card.write_bytes(self.card.read_bytes())

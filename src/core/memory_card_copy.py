@@ -66,7 +66,7 @@ class SingleSaveCopyPreview:
         return bool(getattr(self.import_preview, "replaces_existing", False))
 
 
-def _resolve_card(path, *, destination=False):
+def _resolve_card(path, *, destination=False, descriptor=None):
     card = Path(path).expanduser()
     try:
         info = card.lstat()
@@ -88,7 +88,7 @@ def _resolve_card(path, *, destination=False):
         ):
             raise MemoryCardCopyError("Card must be a regular, non-linked file or folder card.")
         resolved = card.resolve(strict=True)
-        identity = card_file_identity(str(resolved))
+        identity = card_file_identity(str(resolved), descriptor=descriptor)
         after = resolved.lstat()
         if (
             _path_identity(info)[:2] != _path_identity(after)[:2]

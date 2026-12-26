@@ -18,6 +18,8 @@ from pathlib import Path
 from src.core.memory_card import (
     MemoryCardError,
     _card_copies_match,
+    _card_copies_match_descriptor,
+    _card_reader,
     _close_exclusive_card_access,
     _exchange_card_paths,
     _is_reparse_point,
@@ -102,13 +104,13 @@ def _freeze(value):
     return value
 
 
-def _save_snapshots(path, saves):
+def _save_snapshots(path, saves, *, descriptor=None):
     """Capture raw entry metadata and all file contents of unrelated saves."""
     from mymc_py.ps2mc import ps2mc
     from mymc_py.ps2mc_dir import DF_EXISTS, mode_is_dir, mode_is_file
 
     snapshots = {}
-    with path.open("rb") as stream:
+    with _card_reader(path, descriptor) as stream:
         mc = ps2mc(stream, ignore_ecc=False)
         try:
             def visit(card_path, entry, depth):
@@ -193,29 +195,30 @@ def delete_single_save(preview: SingleSaveDeletePreview, *, confirm: bool) -> st
     stage_inode = None
     backup = ""
     try:
-        if card_file_identity(str(card)) != identity or (
+        if card_file_identity(str(card), descriptor=descriptor) != identity or (
             os.fstat(descriptor).st_dev, os.fstat(descriptor).st_ino
         ) != identity[:2]:
             raise MemoryCardError("Card changed before delete validation.")
-        inspection = inspect_memory_card(card)
+        with _card_reader(card, descriptor) as stream:
+            inspection = inspect_memory_card(card, stream=stream)
         if _selected_save(inspection, preview.save_name) != preview.save:
             raise MemoryCardError("Selected save changed after preview.")
         others = tuple(save for save in inspection.saves if save.dir_name != preview.save_name)
-        snapshots = _save_snapshots(card, others)
-        if card_file_identity(str(card)) != identity:
+        snapshots = _save_snapshots(card, others, descriptor=descriptor)
+        if card_file_identity(str(card), descriptor=descriptor) != identity:
             raise MemoryCardError("Card changed during delete validation.")
 
         stage, fd = _new_staged_file(card)
         info = os.fstat(fd)
         stage_inode = (info.st_dev, info.st_ino)
-        with os.fdopen(fd, "wb") as target, card.open("rb") as source:
+        with os.fdopen(fd, "wb") as target, _card_reader(card, descriptor) as source:
             shutil.copyfileobj(source, target, length=1024 * 1024)
             target.flush()
             os.fsync(target.fileno())
         shutil.copystat(card, stage)
-        if (card_file_identity(str(card)) != identity
+        if (card_file_identity(str(card), descriptor=descriptor) != identity
                 or card_file_identity(str(stage))[:2] != stage_inode
-                or not _card_copies_match(card, stage)):
+                or not _card_copies_match_descriptor(descriptor, card, stage)):
             raise MemoryCardError("Card changed while staging deletion.")
 
         with stage.open("r+b") as stream:
@@ -258,15 +261,17 @@ def delete_single_save(preview: SingleSaveDeletePreview, *, confirm: bool) -> st
             raise MemoryCardError("Staged deletion did not preserve unrelated saves.")
         if card_file_identity(str(stage)) != staged_identity:
             raise MemoryCardError("Staged card changed during validation.")
-        if card_file_identity(str(card)) != identity:
+        if card_file_identity(str(card), descriptor=descriptor) != identity:
             raise MemoryCardError("Card changed while deletion was staged.")
-        backup = backup_memcard(str(card), str(card.parent / "backups"))
+        backup = backup_memcard(
+            str(card), str(card.parent / "backups"), source_descriptor=descriptor,
+        )
         backup_identity = card_file_identity(backup)
         if (backup_identity[:2] in (identity[:2], staged_identity[:2])
-                or card_file_identity(str(card)) != identity
-                or not _card_copies_match(card, Path(backup))
+                or card_file_identity(str(card), descriptor=descriptor) != identity
+                or not _card_copies_match_descriptor(descriptor, card, Path(backup))
                 or card_file_identity(backup) != backup_identity
-                or card_file_identity(str(card)) != identity
+                or card_file_identity(str(card), descriptor=descriptor) != identity
                 or card_file_identity(str(stage)) != staged_identity):
             raise MemoryCardError("Card, staged image, or backup changed before commit.")
 
@@ -275,7 +280,7 @@ def delete_single_save(preview: SingleSaveDeletePreview, *, confirm: bool) -> st
         stage_inode = identity[:2]
         try:
             installed = card_file_identity(str(card))
-            displaced = card_file_identity(str(stage))
+            displaced = card_file_identity(str(stage), descriptor=descriptor)
             if (_stable_card_identity(installed) != _stable_card_identity(staged_identity)
                     or _stable_card_identity(displaced) != _stable_card_identity(identity)):
                 raise MemoryCardError("Card or staged image changed during atomic exchange.")
@@ -284,7 +289,9 @@ def delete_single_save(preview: SingleSaveDeletePreview, *, confirm: bool) -> st
             try:
                 if (_stable_card_identity(card_file_identity(str(card)))
                         != _stable_card_identity(staged_identity)
-                        or _stable_card_identity(card_file_identity(str(stage)))
+                        or _stable_card_identity(
+                            card_file_identity(str(stage), descriptor=descriptor)
+                        )
                         != _stable_card_identity(identity)):
                     raise MemoryCardError("Exchange paths changed; automatic rollback is unsafe.")
                 if not _exchange_card_paths(stage, card):
@@ -431,22 +438,27 @@ def _transfer_signatures_match(expected, actual, *, check_order):
     return True
 
 
-def _export_card_save(card, kind, save_name, destination, *, progress=None, cancel=None):
+def _export_card_save(
+    card, kind, save_name, destination, *, progress=None, cancel=None, descriptor=None,
+):
     if kind == "folder":
         return export_folder_save_directory(
             str(card), save_name, str(destination), progress=progress, cancel=cancel,
         )
     return export_save_directory(
         str(card), save_name, str(destination), progress=progress, cancel=cancel,
+        source_descriptor=descriptor,
     )
 
 
 def _verify_card_save(
     card, kind, save_name, expected_signature, *, progress=None, cancel=None,
+    descriptor=None,
 ):
     with tempfile.TemporaryDirectory(prefix=".ps2mm-move-verify-") as staging:
         exported = _export_card_save(
             card, kind, save_name, staging, progress=progress, cancel=cancel,
+            descriptor=descriptor,
         )
         actual_signature = _transfer_signature(exported)
     if not _transfer_signatures_match(
@@ -603,7 +615,7 @@ def _move_cross_format_save(copy_preview, *, cancel=None, progress=None):
             progress=lambda done, total, message: _move_progress(
                 progress, 1.5 + min(.5, .5 * done / max(1, total)), 4, message,
             ),
-            cancel=cancel,
+            cancel=cancel, descriptor=destination_descriptor,
         )
         if source_kind == "image":
             if (
@@ -681,7 +693,9 @@ def _move_cross_format_save(copy_preview, *, cancel=None, progress=None):
                 path_info.st_dev, path_info.st_ino
             ):
                 raise MemoryCardError("Destination card path changed before source deletion.")
-        current_destination = _resolve_card(destination, destination=True)
+        current_destination = _resolve_card(
+            destination, destination=True, descriptor=destination_descriptor,
+        )
         if (
             current_destination[0] != destination
             or current_destination[1] != destination_kind
@@ -693,7 +707,7 @@ def _move_cross_format_save(copy_preview, *, cancel=None, progress=None):
             progress=lambda done, total, message: _move_progress(
                 progress, 2.5 + min(.5, .5 * done / max(1, total)), 4, message,
             ),
-            cancel=cancel,
+            cancel=cancel, descriptor=destination_descriptor,
         )
         _assert_card_unchanged(source, source_kind, copy_preview.source_identity)
         if source_kind == "image":
@@ -872,19 +886,25 @@ def move_single_save(
         if ((destination_fd_identity.st_dev, destination_fd_identity.st_ino)
                 != (destination_path_identity.st_dev, destination_path_identity.st_ino)):
             raise MemoryCardError("Destination path changed while acquiring its lock.")
-        locked_destination_identity = card_file_identity(str(destination))
-        destination_state = inspect_memory_card(destination)
+        locked_destination_identity = card_file_identity(
+            str(destination), descriptor=destination_descriptor,
+        )
+        with _card_reader(destination, destination_descriptor) as stream:
+            destination_state = inspect_memory_card(destination, stream=stream)
         matches = [save for save in destination_state.saves
                    if save.dir_name == copy_preview.save_name]
         if (len(matches) != 1 or matches[0] != selected
                 or _snapshot_contents(
-                    _save_snapshots(destination, matches)[copy_preview.save_name]
+                    _save_snapshots(
+                        destination, matches, descriptor=destination_descriptor,
+                    )[copy_preview.save_name]
                 ) != selected_snapshot):
             raise MemoryCardError(
                 f"Destination copy contents or metadata were not identical; source remains. "
                 f"Destination backup: {destination_backup}"
             )
-        if (card_file_identity(str(destination)) != locked_destination_identity
+        if (card_file_identity(str(destination), descriptor=destination_descriptor)
+                != locked_destination_identity
                 or card_file_identity(str(source)) != copy_preview.source_identity
                 or _snapshot_contents(
                     _save_snapshots(source, (selected,))[selected.dir_name]
@@ -934,16 +954,20 @@ def move_single_save(
         destination_path_info = destination.lstat()
         if ((destination_descriptor_info.st_dev, destination_descriptor_info.st_ino)
                 != (destination_path_info.st_dev, destination_path_info.st_ino)
-                or card_file_identity(str(destination)) != locked_destination_identity):
+                or card_file_identity(str(destination), descriptor=destination_descriptor)
+                != locked_destination_identity):
             raise MemoryCardError(
                 "Destination changed before source deletion; source remains."
             )
-        destination_state = inspect_memory_card(destination)
+        with _card_reader(destination, destination_descriptor) as stream:
+            destination_state = inspect_memory_card(destination, stream=stream)
         matches = [save for save in destination_state.saves
                    if save.dir_name == copy_preview.save_name]
         if (len(matches) != 1 or matches[0] != selected
                 or _snapshot_contents(
-                    _save_snapshots(destination, matches)[copy_preview.save_name]
+                    _save_snapshots(
+                        destination, matches, descriptor=destination_descriptor,
+                    )[copy_preview.save_name]
                 ) != selected_snapshot):
             raise MemoryCardError(
                 "Destination save changed before source deletion; source remains."

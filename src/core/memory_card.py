@@ -27,6 +27,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from contextlib import contextmanager
 from pathlib import Path
 from typing import List, Optional
 
@@ -45,6 +46,18 @@ MC_CARD_SIZE = MC_PAGE_SIZE * MC_PAGES_PER_CLUSTER * MC_CLUSTERS_PER_CARD  # 8 M
 SUPERBLOCK_OFFSET = 0
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _card_reader(path, descriptor=None):
+    """Read from an existing protected card handle when one is available."""
+    if descriptor is None:
+        with Path(path).open("rb") as stream:
+            yield stream
+    else:
+        with os.fdopen(os.dup(descriptor), "rb") as stream:
+            stream.seek(0)
+            yield stream
 
 
 @dataclass
@@ -583,6 +596,7 @@ def export_save_directory(
     *,
     progress=None,
     cancel=None,
+    source_descriptor=None,
 ) -> str:
     """Extract one validated PS2 save as files plus a metadata sidecar.
 
@@ -597,9 +611,10 @@ def export_save_directory(
     )
 
     try:
-        source_identity = card_file_identity(memcard_path)
-        inspection = inspect_memory_card(memcard_path)
-        if card_file_identity(memcard_path) != source_identity:
+        source_identity = card_file_identity(memcard_path, descriptor=source_descriptor)
+        with _card_reader(memcard_path, source_descriptor) as source:
+            inspection = inspect_memory_card(memcard_path, stream=source)
+        if card_file_identity(memcard_path, descriptor=source_descriptor) != source_identity:
             raise MemoryCardError("Memory card changed during validation; export was stopped.")
         save = next(
             (item for item in inspection.saves if item.dir_name == save_name),
@@ -703,7 +718,7 @@ def export_save_directory(
             exported_files = []
             copied_bytes = 0
             from .memory_card_folder import _set_file_times_no_follow
-            with Path(memcard_path).open("rb") as source:
+            with _card_reader(memcard_path, source_descriptor) as source:
                 mc = ps2mc(source, ignore_ecc=False)
                 try:
                     for components, item in sorted(file_paths.values()):
@@ -857,7 +872,7 @@ def export_save_directory(
             if save.modified_at is not None and os.name != "nt":
                 timestamp = save.modified_at.timestamp()
                 os.utime(output, (timestamp, timestamp), follow_symlinks=False)
-            if card_file_identity(memcard_path) != source_identity:
+            if card_file_identity(memcard_path, descriptor=source_descriptor) != source_identity:
                 raise MemoryCardError(
                     "Memory card changed during extraction; review the exported files before relying on them."
                 )
@@ -1444,7 +1459,7 @@ def import_extracted_save_directory(
     staged_path_file_identity = None
     backup_path = ""
     try:
-        with os.fdopen(os.dup(descriptor), "rb") as locked_card:
+        with _card_reader(destination, descriptor) as locked_card:
             inspection = inspect_memory_card(destination, stream=locked_card)
         matches = [
             save for save in inspection.saves
@@ -1475,7 +1490,7 @@ def import_extracted_save_directory(
         staged_path = Path(staged_name)
         staged_info = os.fstat(fd)
         staged_path_file_identity = (staged_info.st_dev, staged_info.st_ino)
-        with os.fdopen(fd, "wb") as staged, os.fdopen(os.dup(descriptor), "rb") as original:
+        with os.fdopen(fd, "wb") as staged, _card_reader(destination, descriptor) as original:
             if card_file_identity(str(destination), descriptor=descriptor) != destination_identity:
                 raise MemoryCardError("Destination card changed before staging.")
             original.seek(0)
@@ -2291,10 +2306,19 @@ def _card_copies_match(first: Path, second: Path) -> bool:
 
 
 def _card_copies_match_descriptor(descriptor: int, path: Path, backup: Path) -> bool:
+    before = backup.lstat()
+    if (
+        not stat.S_ISREG(before.st_mode)
+        or stat.S_ISLNK(before.st_mode)
+        or _is_reparse_point(before)
+    ):
+        return False
     source_identity = card_file_identity(str(path), descriptor=descriptor)
     backup_identity = card_file_identity(str(backup))
     return (
-        source_identity[2] == backup_identity[2]
+        _path_identity(backup.lstat()) == _path_identity(before)
+        and (before.st_dev, before.st_ino) == backup_identity[:2]
+        and source_identity[2] == backup_identity[2]
         and source_identity[-1] == backup_identity[-1]
     )
 
