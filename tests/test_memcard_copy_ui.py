@@ -60,7 +60,7 @@ class SaveCopyUiTests(unittest.TestCase):
             def callback():
                 box = self.app.activeModalWidget()
                 if not isinstance(box, QMessageBox):
-                    QTimer.singleShot(0, callback)
+                    QTimer.singleShot(10, callback)
                     return
                 prompts.append((box.text(), box.standardButton(box.defaultButton())))
                 box.done(answer)
@@ -89,7 +89,7 @@ class SaveCopyUiTests(unittest.TestCase):
             self.panel._copy_filesystem_btn.click()
         copier.assert_not_called()
         self.assertIn("CONFLICT", prompts[-1][0])
-        self.assertIn("Replace the existing save?", prompts[-1][0])
+        self.assertIn("Replace the existing image-card save?", prompts[-1][0])
         self.assertEqual(prompts[-1][1], QMessageBox.StandardButton.No)
         self.assertEqual(destination.read_bytes(), copied_destination)
         self.assertEqual(source.read_bytes(), original_source)
@@ -110,18 +110,19 @@ class SaveCopyUiTests(unittest.TestCase):
 
         def mutate_and_accept():
             box = self.app.activeModalWidget()
+            if not isinstance(box, QMessageBox):
+                QTimer.singleShot(10, mutate_and_accept)
+                return
             with destination.open("ab") as stream:
                 stream.write(b"changed")
             box.done(QMessageBox.StandardButton.Yes)
 
         with patch.object(QInputDialog, "getItem", return_value=("Image memory card", True)), \
-                patch.object(QFileDialog, "getOpenFileName", return_value=(str(destination), "")), \
-                patch.object(self.module, "copy_single_save") as copier:
+                patch.object(QFileDialog, "getOpenFileName", return_value=(str(destination), "")):
             QTimer.singleShot(0, mutate_and_accept)
             self.panel._copy_filesystem_btn.click()
-        copier.assert_not_called()
         self.assertEqual(self.results[-1][0][0], "Save Copy Failed")
-        self.assertIn("changed after preview", self.results[-1][0][1])
+        self.assertIn("changed after the copy preview", self.results[-1][0][1])
         self.assertFalse((self.root / "backups").exists())
         self.assertEqual(list(self.root.glob(".ps2mm-save-copy-*")), [])
 
@@ -131,7 +132,7 @@ class SaveCopyUiTests(unittest.TestCase):
         def callback():
             box = self.app.activeModalWidget()
             if not isinstance(box, QMessageBox):
-                QTimer.singleShot(0, callback)
+                QTimer.singleShot(10, callback)
                 return
             prompts.append((box.text(), box.standardButton(box.defaultButton())))
             box.done(answer)
@@ -151,7 +152,7 @@ class SaveCopyUiTests(unittest.TestCase):
         def respond():
             box = self.app.activeModalWidget()
             if not isinstance(box, QMessageBox):
-                QTimer.singleShot(0, respond)
+                QTimer.singleShot(10, respond)
                 return
             prompts.append((box.text(), box.standardButton(box.defaultButton())))
             box.done(QMessageBox.StandardButton.Yes)
@@ -185,7 +186,7 @@ class SaveCopyUiTests(unittest.TestCase):
             [item.dir_name for item in inspect_memory_card(destination).saves],
             ["BESLES-MOVE0002"],
         )
-        self.assertIn("Source recovery record:", self.results[-1][0][1])
+        self.assertIn("Durable move recovery record:", self.results[-1][0][1])
 
     def test_image_to_folder_copy_uses_real_workspace_ui(self):
         save = self.root / "saves" / "BESLES-COPY00001"

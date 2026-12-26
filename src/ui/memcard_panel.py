@@ -486,7 +486,7 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             self._batch_convert_btn.setEnabled(not busy)
         image_only = (
             "_export_btn", "_export_psu_btn", "_export_xps_btn", "_export_cbs_btn",
-            "_copy_btn", "_move_filesystem_btn", "_delete_save_btn",
+            "_copy_btn", "_delete_save_btn",
             "_restore_save_btn", "_import_btn", "_import_psu_btn",
             "_export_all_btn", "_export_shown_btn", "_backup_btn",
             "_restore_card_btn", "_batch_import_btn", "_batch_restore_btn",
