@@ -1,10 +1,10 @@
-"""Confirmed, transactional deletion of a single PS2 memory-card save.
+"""Confirmed, recoverable deletion of a single PS2 memory-card save.
 
-The caller must retain the preview for confirmation. Deletion requires an
-atomic path exchange; platforms without that primitive are rejected rather
-than falling back to an unguarded replacement.
+The caller must retain the preview for confirmation. Linux uses atomic path
+exchange; Windows uses a journaled, handle-relative no-replace transaction.
 """
 
+import ctypes
 import hashlib
 import json
 import os
@@ -335,6 +335,40 @@ def _windows_move_image_noreplace(
         raise
 
 
+def _windows_remove_verified_stage(path, expected_identity, *, descriptor=None):
+    """Delete only the transaction's staged file, through its verified handle."""
+    import msvcrt
+    from src.core.folder_card_fs_transaction import _windows
+
+    owned_descriptor = descriptor is None
+    if descriptor is None:
+        descriptor = _open_exclusive_card_access(path)
+    try:
+        actual = card_file_identity(str(path), descriptor=descriptor)
+        info = os.fstat(descriptor)
+        if (
+            _windows_stable_identity(actual) != _windows_stable_identity(expected_identity)
+            or (info.st_dev, info.st_ino) != actual[:2]
+        ):
+            return False
+
+        class FileDispositionInfo(ctypes.Structure):
+            _fields_ = [("DeleteFile", ctypes.c_ubyte)]
+
+        disposition = FileDispositionInfo(1)
+        handle = msvcrt.get_osfhandle(descriptor)
+        if not _windows.kernel32.SetFileInformationByHandle(
+            handle, 4, ctypes.byref(disposition), ctypes.sizeof(disposition),
+        ):
+            return False
+        return True
+    except OSError:
+        return False
+    finally:
+        if owned_descriptor:
+            _close_exclusive_card_access(descriptor)
+
+
 def _windows_delete_journal(card, stage, state):
     prefix = f".{card.name}.save-delete-"
     token = stage.name[len(prefix):-len(".tmp")]
@@ -443,8 +477,6 @@ def recover_single_save_delete(journal_path, *, _locked_descriptors=None):
         if opened_parent_identity != parent_identity:
             raise MemoryCardError("Image-card parent was substituted; recovery was refused.")
         _windows_assert_parent_identity(card, parent_identity)
-        if _windows_stable_identity(_windows_card_path_identity(backup)) != backup_identity:
-            raise MemoryCardError("Verified original backup changed; recovery was refused.")
 
         def current_identity(path):
             if not os.path.lexists(path):
@@ -481,6 +513,20 @@ def recover_single_save_delete(journal_path, *, _locked_descriptors=None):
         }:
             raise MemoryCardError("Image deletion recovery state is unknown.")
         if status == "complete":
+            try:
+                backup_matches = _windows_stable_identity(
+                    _windows_card_path_identity(backup)
+                ) == backup_identity
+            except OSError as exc:
+                raise MemoryCardError(
+                    "Verified original backup is unavailable; journal and displaced "
+                    "original were preserved."
+                ) from exc
+            if not backup_matches:
+                raise MemoryCardError(
+                    "Verified original backup changed; journal and displaced original "
+                    "were preserved."
+                )
             if not matches(card_identity, staged_identity) or not matches(
                 displaced_identity, original_identity,
             ):
@@ -511,6 +557,8 @@ def recover_single_save_delete(journal_path, *, _locked_descriptors=None):
         if status == "rolled-back":
             if not matches(card_identity, original_identity) or displaced_identity is not None:
                 raise MemoryCardError("Rolled-back image state changed; recovery was refused.")
+            if matches(stage_identity, staged_identity):
+                _windows_remove_verified_stage(stage, staged_identity)
             return str(card)
 
         if displaced_identity is not None and not matches(displaced_identity, original_identity):
@@ -526,6 +574,8 @@ def recover_single_save_delete(journal_path, *, _locked_descriptors=None):
             _write_move_recovery_record(journal, state, (
                 journal_info.st_dev, journal_info.st_ino,
             ))
+            if matches(stage_identity, staged_identity):
+                _windows_remove_verified_stage(stage, staged_identity)
             return str(card)
         if displaced_identity is None or not matches(
             displaced_identity, original_identity,
@@ -567,11 +617,43 @@ def recover_single_save_delete(journal_path, *, _locked_descriptors=None):
         _write_move_recovery_record(journal, state, (
             journal_info.st_dev, journal_info.st_ino,
         ))
+        staged_descriptor = locked.get(str(stage))
+        if matches(stage_identity, staged_identity):
+            _windows_remove_verified_stage(
+                stage, staged_identity, descriptor=staged_descriptor,
+            )
         return str(card)
     finally:
         for descriptor in owned:
             _close_exclusive_card_access(descriptor)
         _windows.kernel32.CloseHandle(parent_handle)
+
+
+def list_pending_single_save_deletions(directory):
+    """List nonterminal Windows image-delete journals in a memory-card folder."""
+    if os.name != "nt":
+        return ()
+    pending = []
+    for journal in sorted(Path(directory).glob(".ps2mm-save-delete-*.json")):
+        try:
+            info = journal.lstat()
+            if (
+                not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or _is_reparse_point(info) or info.st_size > 64 * 1024
+            ):
+                pending.append(str(journal))
+                continue
+            state = json.loads(journal.read_text(encoding="utf-8"))
+            status = state.get("status") if isinstance(state, dict) else None
+            if status != "complete" and (
+                status != "rolled-back"
+                or not isinstance(state.get("stage_name"), str)
+                or os.path.lexists(journal.parent / state["stage_name"])
+            ):
+                pending.append(str(journal))
+        except (OSError, ValueError, TypeError):
+            pending.append(str(journal))
+    return tuple(pending)
 
 
 def _commit_windows_image_delete(
@@ -697,7 +779,8 @@ def delete_single_save(
     """Delete the previewed save and return the verified full-card backup path.
 
     The operation holds the existing cooperative card lock through validation,
-    backup, exchange and any rollback. Uncooperative writers are not excluded.
+    backup, publication and rollback. Windows publication is journaled and
+    multi-step rather than atomic. Uncooperative writers are not excluded.
     """
     from mymc_py.ps2mc import ps2mc
     from mymc_py.ps2mc_dir import DF_EXISTS, mode_is_dir
@@ -795,11 +878,16 @@ def delete_single_save(
             raise MemoryCardError("Card, staged image, or backup changed before commit.")
 
         if os.name == "nt":
-            stage_inode = None
+            def retain_stage_for_recovery(path):
+                nonlocal stage_inode
+                stage_inode = None
+                if _recovery_callback is not None:
+                    _recovery_callback(path)
+
             return _commit_windows_image_delete(
                 card, descriptor, identity, stage, staged_identity, Path(backup),
                 backup_identity, inspection, others, snapshots,
-                recovery_callback=_recovery_callback,
+                recovery_callback=retain_stage_for_recovery,
             )
         if not _exchange_card_paths(stage, card):
             raise MemoryCardError("Atomic card exchange is unavailable; deletion was not committed.")

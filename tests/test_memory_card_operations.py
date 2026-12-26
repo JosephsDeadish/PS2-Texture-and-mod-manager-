@@ -19,6 +19,7 @@ from src.core.memory_card_folder import inspect_folder_memory_card
 from src.core.memory_card_folder_backup import preview_folder_card_backup
 from src.core.memory_card_operations import (
     delete_single_save,
+    list_pending_single_save_deletions,
     move_single_save,
     prepare_single_save_delete,
     recover_single_save_delete,
@@ -208,10 +209,37 @@ class SingleSaveDeleteTests(unittest.TestCase):
         displaced, = self.root.glob(".card.ps2.save-delete-*.original")
         self.assertFalse(self.card.exists())
         self.assertEqual(displaced.read_bytes(), original)
-        self.assertEqual(recover_single_save_delete(journal), str(self.card))
+        pending, = list_pending_single_save_deletions(self.root)
+        self.assertEqual(pending, str(journal))
+        self.assertEqual(recover_single_save_delete(pending), str(self.card))
         self.assertEqual(self.card.read_bytes(), original)
         self.assertEqual(__import__("json").loads(journal.read_text())["status"], "rolled-back")
         self.assertTrue(next((self.root / "backups").iterdir()).is_file())
+
+    @unittest.skipUnless(os.name == "nt", "Windows handle-relative recovery")
+    def test_windows_recovery_uses_displaced_original_if_backup_was_removed(self):
+        preview = self.preview()
+        original = self.card.read_bytes()
+        from src.core.memory_card_operations import _write_move_recovery_record
+
+        real_write = _write_move_recovery_record
+
+        def interrupt_after_displacement(path, state, expected_identity=None):
+            result = real_write(path, state, expected_identity)
+            if state.get("status") == "original-displaced":
+                raise SystemExit("simulated process interruption")
+            return result
+
+        with patch(
+            "src.core.memory_card_operations._write_move_recovery_record",
+            side_effect=interrupt_after_displacement,
+        ), self.assertRaises(SystemExit):
+            delete_single_save(preview, confirm=True)
+
+        journal, = self.root.glob(".ps2mm-save-delete-*.json")
+        next((self.root / "backups").iterdir()).unlink()
+        self.assertEqual(recover_single_save_delete(journal), str(self.card))
+        self.assertEqual(self.card.read_bytes(), original)
 
     @unittest.skipUnless(os.name == "nt", "Windows handle-relative recovery")
     def test_windows_recovery_refuses_card_collision_without_losing_original(self):
@@ -279,6 +307,32 @@ class SingleSaveDeleteTests(unittest.TestCase):
             {"original-displaced", "publish-started"},
         )
 
+    @unittest.skipUnless(os.name == "nt", "Windows automatic rollback")
+    def test_windows_ordinary_failure_rolls_back_displaced_original(self):
+        preview = self.preview()
+        original = self.card.read_bytes()
+        from src.core.memory_card_operations import _windows_move_image_noreplace
+
+        real_move = _windows_move_image_noreplace
+
+        def move_then_fail(source, parent_handle, name, identity, *, descriptor=None):
+            result = real_move(
+                source, parent_handle, name, identity, descriptor=descriptor,
+            )
+            if Path(source) == self.card:
+                raise OSError("injected failure after displacement")
+            return result
+
+        with patch(
+            "src.core.memory_card_operations._windows_move_image_noreplace",
+            side_effect=move_then_fail,
+        ), self.assertRaisesRegex(MemoryCardError, "original was restored"):
+            delete_single_save(preview, confirm=True)
+
+        self.assertEqual(self.card.read_bytes(), original)
+        journal, = self.root.glob(".ps2mm-save-delete-*.json")
+        self.assertEqual(__import__("json").loads(journal.read_text())["status"], "rolled-back")
+
     @unittest.skipUnless(os.name == "nt", "Windows handle-relative recovery")
     def test_windows_recovery_rolls_back_published_replacement(self):
         preview = self.preview()
@@ -305,8 +359,7 @@ class SingleSaveDeleteTests(unittest.TestCase):
         self.assertEqual(displaced.read_bytes(), original)
         self.assertEqual(recover_single_save_delete(journal), str(self.card))
         self.assertEqual(self.card.read_bytes(), original)
-        staged, = self.root.glob(".card.ps2.save-delete-*.tmp")
-        self.assertNotEqual(staged.read_bytes(), original)
+        self.assertFalse(list(self.root.glob(".card.ps2.save-delete-*.tmp")))
 
     def test_no_ecc_card_and_corrupt_ecc_input(self):
         raw = self.card.read_bytes()

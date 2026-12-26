@@ -37,6 +37,7 @@ from src.core.memory_card import (
     card_file_identity,
     copy_save_between_cards,
     create_formatted_memcard,
+    MemoryCardDirectory,
     discover_memcards,
     export_extracted_save_to_psu,
     export_extracted_save_to_xps,
@@ -85,8 +86,10 @@ from src.core.memory_card_batch_delete import delete_batch, prepare_batch_delete
 from src.core.memory_card_batch_copy import copy_batch, prepare_batch_copy
 from src.core.memory_card_operations import (
     delete_single_save,
+    list_pending_single_save_deletions,
     move_single_save,
     prepare_single_save_delete,
+    recover_single_save_delete,
 )
 from src.core.memory_card_max_cbs import export_cbs_save
 from src.core.memory_card_packages import (
@@ -1119,6 +1122,48 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         if not isinstance(custom_directories, list):
             custom_directories = []
         discovery = discover_memcards(self.config, custom_directories)
+        if os.name == "nt":
+            pending = []
+            for location in discovery.directories:
+                if location.status == "available":
+                    pending.extend(list_pending_single_save_deletions(location.path))
+            pending = list(dict.fromkeys(pending))
+            if pending:
+                answer = QMessageBox.question(
+                    self,
+                    "Recover interrupted memory-card deletion",
+                    f"{len(pending)} interrupted image-card deletion transaction(s) "
+                    "were found. Recovery restores the original image when its "
+                    "identity is unambiguous and never overwrites an unexpected file. "
+                    "Continue?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                failures = []
+                if answer == QMessageBox.StandardButton.Yes:
+                    for journal in pending:
+                        try:
+                            recover_single_save_delete(journal)
+                        except Exception as exc:
+                            failures.append((journal, str(exc)))
+                    if len(failures) < len(pending):
+                        self.emit_status(
+                            f"Checked {len(pending)} interrupted image-card deletion "
+                            "transaction(s); see discovery warnings for any unresolved state."
+                        )
+                    discovery = discover_memcards(self.config, custom_directories)
+                else:
+                    failures = [
+                        (journal, "Interrupted deletion remains pending; recovery was not started.")
+                        for journal in pending
+                    ]
+                for journal, detail in failures:
+                    discovery.directories.append(MemoryCardDirectory(
+                        str(Path(journal).parent),
+                        "image-card deletion recovery",
+                        "recovery required",
+                        f"{Path(journal).name}: {detail}",
+                    ))
         name_counts = {}
         for path in discovery.cards:
             name_counts[Path(path).name.casefold()] = (

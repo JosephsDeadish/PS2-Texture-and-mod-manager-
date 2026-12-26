@@ -4223,3 +4223,35 @@ All roadmap requirements above remain in force,
 including Smart PCSX2 setup/discovery, remaining memory-card formats and
 conversions, texture database interoperability, advanced texture conflicts,
 LOD grouping, and release testing.
+
+Recoverable Windows image-card deletion follow-up
+-------------------------------------------------
+Windows image-card deletion now uses a journaled, multi-step transaction
+rather than claiming an atomic exchange. After validating the original,
+staged replacement, and verified full-card backup, it records intent and
+displaces the original to a unique sibling name with handle-relative
+no-replace semantics. It then publishes the staged image to the card name
+with a second no-replace move, independently locks and verifies that newly
+published image, and retains the displaced original and backup. The brief
+interval where the card's original name is absent is not atomic. Linux retains
+its existing atomic exchange path.
+
+The journal records prepared, displace-started, original-displaced,
+publish-started, replacement-published, complete, and rolled-back states,
+with the parent and image identities needed to distinguish the original from
+the new publication. Automatic rollback and restart recovery only move files
+when identities and paths are unambiguous; collisions, substitutions, or
+uncertain states preserve all copies and surface the journal for review.
+Memory Cards discovery offers recovery for pending journals with a default-No
+confirmation. Single-save move journals link to their deletion journal, and
+the move still verifies the destination before beginning source deletion.
+
+Local validation: the 30-test single-save operations module passed (five
+Windows-only recovery/publication cases skipped on Linux), and 70 backend,
+image-copy, batch-copy/move/delete tests passed. `py_compile` and
+`git diff --check` passed. Folder-card tests passed, but two real-Qt modules
+could not import locally because `libEGL.so.1` is unavailable; hosted Windows
+validation of the new no-replace transaction, restart recovery, batch
+transfers, and Qt workspace is pending. This implementation does not complete
+the application roadmap. Smart PCSX2 setup/discovery and all other outstanding
+requirements above remain mandatory.
