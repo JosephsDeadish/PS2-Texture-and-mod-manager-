@@ -471,7 +471,7 @@ def _replace_card_path_windows(staged: Path, destination: Path, expected_identit
             destination.parent,
             access=(
                 _windows.FILE_LIST_DIRECTORY | _windows.FILE_READ_ATTRIBUTES
-                | _windows.FILE_ADD_FILE
+                | _windows.FILE_ADD_FILE | _windows.FILE_DELETE_CHILD
             ),
             share=(
                 _windows.FILE_SHARE_READ | _windows.FILE_SHARE_WRITE
