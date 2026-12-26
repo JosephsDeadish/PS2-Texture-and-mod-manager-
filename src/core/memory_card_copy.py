@@ -158,7 +158,7 @@ def _export_identity(root):
                 children = sorted(scan, key=lambda entry: entry.name)
             for child in children:
                 child_path = directory / child.name
-                child_info = child.stat(follow_symlinks=False)
+                child_info = child_path.lstat()
                 child_relative = f"{relative}/{child.name}" if relative else child.name
                 if stat.S_ISDIR(child_info.st_mode):
                     visit(child_path, child_relative)
