@@ -1927,10 +1927,6 @@ def export_save(
         )
     ):
         raise MemoryCardError("Save directory ID is not a safe export filename")
-    if not callable(progress) and progress is not None:
-        raise TypeError("progress must be callable or None.")
-    if not callable(cancel) and cancel is not None:
-        raise TypeError("cancel must be callable or None.")
     dest = Path(dest_dir)
     try:
         dest.mkdir(parents=True, exist_ok=True)
