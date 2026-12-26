@@ -431,9 +431,11 @@ class BatchWriteUiTests(unittest.TestCase):
 
     def test_folder_guards_hide_write_actions_and_block_both_handlers(self):
         self.panel._folder_card = True
-        actions = self.panel._batch_save_menu_actions(3)
-        self.assertEqual(len(actions), 1)
-        with patch.object(batch, "prepare_batch_delete") as preview_delete, \
+        with patch.object(self.module, "folder_card_write_support", return_value=(False, "unsupported")):
+            actions = self.panel._batch_save_menu_actions(3)
+            self.assertEqual(len(actions), 1)
+        with patch.object(self.module, "folder_card_write_support", return_value=(False, "unsupported")), \
+                patch.object(batch, "prepare_batch_delete") as preview_delete, \
                 patch.object(QFileDialog, "getOpenFileName") as chooser:
             self.panel._delete_selected_saves()
             self.panel._copy_selected_saves()

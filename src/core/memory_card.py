@@ -1939,11 +1939,18 @@ def export_save(
 
     try:
         if out_path.resolve().parent != dest.resolve():
+            logger.warning(
+                "Refusing export destination outside its directory: %s", out_path,
+            )
             raise MemoryCardError("Export path escapes the destination folder")
         if (
             out_path.resolve() == Path(memcard_path).resolve()
             or (out_path.exists() and out_path.samefile(memcard_path))
         ):
+            logger.warning(
+                "Refusing to export save %r over its source memory card %s",
+                save_name, memcard_path,
+            )
             raise MemoryCardError("Cannot export over the source memory card")
         with open(memcard_path, "rb") as f:
             data = f.read()
@@ -2011,6 +2018,9 @@ def backup_memcard(
 
     src = Path(src_path).expanduser()
     dest = Path(backup_dir).expanduser()
+    if sys.platform == "darwin":
+        from src.core.archive import _normalise_macos_system_alias
+        dest = _normalise_macos_system_alias(Path(os.path.abspath(dest)))
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     backup_path = None
     created = False

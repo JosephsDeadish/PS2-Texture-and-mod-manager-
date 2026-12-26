@@ -46,6 +46,25 @@ class DeploymentTransactionTests(unittest.TestCase):
     def _transaction_summaries(self):
         return list_deployment_transactions(self.db_path)[0]
 
+    def test_atomic_copy_flushes_and_publishes_staged_file(self):
+        destination = self.target / "nested" / "copied.dds"
+        destination.parent.mkdir(parents=True)
+
+        mod_manager._atomic_copy_file(self.source / "one.dds", destination)
+
+        self.assertEqual(destination.read_bytes(), b"one")
+        self.assertEqual(
+            [path for path in self.target.iterdir() if path.suffix == ".tmp"],
+            [],
+        )
+
+    def test_mod_file_inventory_uses_posix_relative_paths(self):
+        nested = self.source / "nested"
+        nested.mkdir()
+        (nested / "one.dds").write_bytes(b"one")
+
+        self.assertEqual(ModManager._list_files(self.source), ["nested/one.dds", "one.dds"])
+
     def test_mid_deployment_failure_rolls_back_prior_files_and_database(self):
         copy_file = mod_manager._atomic_copy_file
         calls = 0

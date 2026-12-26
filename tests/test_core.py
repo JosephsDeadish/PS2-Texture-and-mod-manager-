@@ -9093,7 +9093,11 @@ class TestPnachBrowserFlows(unittest.TestCase):
                         )
                         mod = db.add.call_args.args[0]
                         self.assertEqual(mod.path, payload["path"])
-                        self.assertTrue(Path(mod.path).is_relative_to(Path(config.mods_storage_path)))
+                        self.assertTrue(
+                            Path(mod.path).resolve().is_relative_to(
+                                Path(config.mods_storage_path).resolve()
+                            )
+                        )
                         self.assertEqual(
                             (Path(mod.path) / "F0A235B4.pnach").read_bytes(),
                             b"// patch",
@@ -15092,7 +15096,15 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
                      patch.object(module, "copy_save_between_cards", side_effect=lambda *a, **k: events.append("copy") or True) as copy:
                     panel._write_save_with_backup(source, destination, "<ALPHA>", copying=copying)
                 self.assertEqual(events, ["backup", "copy" if copying else "import"])
-                backup.assert_called_once_with(destination, str(Path(tmp) / "backups"))
+                backup.assert_called_once()
+                actual_destination, actual_backup_directory = backup.call_args.args
+                self.assertEqual(
+                    Path(actual_destination).resolve(), Path(destination).resolve(),
+                )
+                self.assertEqual(
+                    Path(actual_backup_directory).resolve(),
+                    (Path(tmp) / "backups").resolve(),
+                )
                 expected_identity = module.card_file_identity(destination)
                 if copying:
                     self.assertEqual(copy.call_args.args[:3], (source, "<ALPHA>", destination))
@@ -15108,7 +15120,7 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
                 text = question.setText.call_args.args[0]
                 for value in (source, destination, "<ALPHA>", "best-effort", "Close PCSX2", "backups"):
                     self.assertIn(value, text)
-                self.assertIn("/backup.ps2", panel._show_card_result.call_args.args[1])
+                self.assertIn("backup.ps2", panel._show_card_result.call_args.args[1])
                 panel._load_saves.assert_called_once()
 
     def test_declined_card_write_never_creates_backup_or_writes(self):
@@ -15220,7 +15232,10 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
             backups = list((Path(tmp) / "backups").glob("*.ps2"))
             self.assertEqual(len(backups), 1)
             self.assertEqual(backups[0].read_bytes(), before)
-            self.assertIn(str(backups[0]), panel._show_card_result.call_args.args[1])
+            self.assertIn(
+                str(backups[0].resolve()),
+                panel._show_card_result.call_args.args[1],
+            )
             self.assertIn("header", panel._show_card_result.call_args.args[1])
             panel.emit_status.assert_not_called()
 
@@ -15503,8 +15518,9 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
                 ) as create:
                     with patch.object(module.QMessageBox, "information", create=True):
                         panel._create_card()
-        create.assert_called_once_with("/cards/NewCard.ps2", size_mb=8)
-        panel._select_card_path.assert_called_once_with("/cards/NewCard.ps2")
+        created_path = str(Path("/cards") / "NewCard.ps2")
+        create.assert_called_once_with(created_path, size_mb=8)
+        panel._select_card_path.assert_called_once_with(created_path)
 
     def test_restore_selected_card_warns_when_missing(self):
         memcard_panel = self._import_memcard_panel()
@@ -22357,7 +22373,11 @@ class TestModManagerAutoImportUnmanagedContent(unittest.TestCase):
         for mod in mods:
             self.assertTrue(mod.discovered)
             self.assertTrue(mod.enabled)
-            self.assertTrue(Path(mod.path).is_relative_to(Path(self.tmpdir) / "pcsx2"))
+            self.assertTrue(
+                Path(mod.path).resolve().is_relative_to(
+                    (Path(self.tmpdir) / "pcsx2").resolve()
+                )
+            )
         self.assertFalse(Path(config.mods_storage_path).exists())
 
     def test_auto_import_unmanaged_content_does_not_duplicate_on_second_run(self):
@@ -26609,7 +26629,7 @@ class TestWave45AltSerials(unittest.TestCase):
         from pathlib import Path
         import json
         db_path = Path(__file__).parent.parent / "data" / "game_serial_db" / "ps2_ntsc_u.json"
-        self.data = json.loads(db_path.read_text())["games"]
+        self.data = json.loads(db_path.read_text(encoding="utf-8"))["games"]
 
     def _assert_alt_serial(self, title, expected_serial):
         game = self.data.get(title)
@@ -26716,9 +26736,9 @@ class TestWave46MetadataEnrichment(unittest.TestCase):
         db_path = Path(__file__).parent.parent / "data" / "game_serial_db" / "ps2_ntsc_u.json"
         pal_path = Path(__file__).parent.parent / "data" / "game_serial_db" / "ps2_pal.json"
         jp_path = Path(__file__).parent.parent / "data" / "game_serial_db" / "ps2_japan.json"
-        self.data = json.loads(db_path.read_text())["games"]
-        self.pal_data = json.loads(pal_path.read_text())["games"]
-        self.japan_data = json.loads(jp_path.read_text())["games"]
+        self.data = json.loads(db_path.read_text(encoding="utf-8"))["games"]
+        self.pal_data = json.loads(pal_path.read_text(encoding="utf-8"))["games"]
+        self.japan_data = json.loads(jp_path.read_text(encoding="utf-8"))["games"]
 
     def _assert_metadata(self, title, field, expected=None, db=None):
         source = db if db is not None else self.data
@@ -41495,7 +41515,9 @@ class TestWave126DuplicateSerialFixes(unittest.TestCase):
         from pathlib import Path
         import json
         root = Path(__file__).parent.parent / "data" / "game_serial_db"
-        cls.pal_games = json.loads((root / "ps2_pal.json").read_text())["games"]
+        cls.pal_games = json.loads(
+            (root / "ps2_pal.json").read_text(encoding="utf-8")
+        )["games"]
         cls.jp_games = json.loads((root / "ps2_japan.json").read_text())["games"]
 
     # ── No duplicate serials ──────────────────────────────────────────────────
@@ -41650,7 +41672,9 @@ class TestWave127SerialFixes(unittest.TestCase):
         from pathlib import Path
         import json
         root = Path(__file__).parent.parent / "data" / "game_serial_db"
-        cls.pal_games = json.loads((root / "ps2_pal.json").read_text())["games"]
+        cls.pal_games = json.loads(
+            (root / "ps2_pal.json").read_text(encoding="utf-8")
+        )["games"]
         cls.jp_games = json.loads((root / "ps2_japan.json").read_text())["games"]
 
     # ── PAL count regression ──────────────────────────────────────────────────
@@ -41933,7 +41957,9 @@ class TestWave128MetadataFillsFromNtscU(unittest.TestCase):
         from pathlib import Path
         import json
         root = Path(__file__).parent.parent / "data" / "game_serial_db"
-        cls.pal_games = json.loads((root / "ps2_pal.json").read_text())["games"]
+        cls.pal_games = json.loads(
+            (root / "ps2_pal.json").read_text(encoding="utf-8")
+        )["games"]
         cls.jp_games = json.loads((root / "ps2_japan.json").read_text())["games"]
 
     # ── PAL metadata fills ────────────────────────────────────────────────────
@@ -42764,8 +42790,12 @@ class TestWave134JpSeriesFills(unittest.TestCase):
         from pathlib import Path
         import json
         root = Path(__file__).parent.parent / "data" / "game_serial_db"
-        cls.jp_games = json.loads((root / "ps2_japan.json").read_text())["games"]
-        cls.pal_games = json.loads((root / "ps2_pal.json").read_text())["games"]
+        cls.jp_games = json.loads(
+            (root / "ps2_japan.json").read_text(encoding="utf-8")
+        )["games"]
+        cls.pal_games = json.loads(
+            (root / "ps2_pal.json").read_text(encoding="utf-8")
+        )["games"]
 
     def test_karaoke_revolution_dev_filled(self):
         """Wave 134: Karaoke Revolution J-Pop Vol.1 developer filled."""
@@ -42882,8 +42912,12 @@ class TestWave135JpMetadataFills(unittest.TestCase):
         from pathlib import Path
         import json
         root = Path(__file__).parent.parent / "data" / "game_serial_db"
-        cls.jp_games = json.loads((root / "ps2_japan.json").read_text())["games"]
-        cls.pal_games = json.loads((root / "ps2_pal.json").read_text())["games"]
+        cls.jp_games = json.loads(
+            (root / "ps2_japan.json").read_text(encoding="utf-8")
+        )["games"]
+        cls.pal_games = json.loads(
+            (root / "ps2_pal.json").read_text(encoding="utf-8")
+        )["games"]
 
     def test_dengeki_ps2_dev_filled(self):
         """Wave 135: Dengeki PS2 D46 developer filled."""
@@ -43146,8 +43180,12 @@ class TestWave137TargetedSeriesFills(unittest.TestCase):
         from pathlib import Path
         import json
         root = Path(__file__).parent.parent / "data" / "game_serial_db"
-        cls.jp_games = json.loads((root / "ps2_japan.json").read_text())["games"]
-        cls.pal_games = json.loads((root / "ps2_pal.json").read_text())["games"]
+        cls.jp_games = json.loads(
+            (root / "ps2_japan.json").read_text(encoding="utf-8")
+        )["games"]
+        cls.pal_games = json.loads(
+            (root / "ps2_pal.json").read_text(encoding="utf-8")
+        )["games"]
 
     # ── JP ───────────────────────────────────────────────────────────────────
 
@@ -43456,9 +43494,9 @@ class TestWave140PalGenreAndDevFills(unittest.TestCase):
 
     def setUp(self):
         import json
-        with open('data/game_serial_db/ps2_pal.json') as f:
+        with open('data/game_serial_db/ps2_pal.json', encoding='utf-8') as f:
             self.pal_games = json.load(f)['games']
-        with open('data/game_serial_db/ps2_japan.json') as f:
+        with open('data/game_serial_db/ps2_japan.json', encoding='utf-8') as f:
             self.jp_games = json.load(f)['games']
 
     # ── Cars fix and localized fills ─────────────────────────────────────────
@@ -43577,7 +43615,7 @@ class TestWave141LocalizedPalFills(unittest.TestCase):
 
     def setUp(self):
         import json
-        with open('data/game_serial_db/ps2_pal.json') as f:
+        with open('data/game_serial_db/ps2_pal.json', encoding='utf-8') as f:
             self.pal_games = json.load(f)['games']
 
     def test_pal_simpsons_german_dev(self):
@@ -43810,7 +43848,7 @@ class TestWave144PalDevPubFills(unittest.TestCase):
 
     def setUp(self):
         import json
-        with open('data/game_serial_db/ps2_pal.json') as f:
+        with open('data/game_serial_db/ps2_pal.json', encoding='utf-8') as f:
             self.pal_games = json.load(f)['games']
 
     def test_pal_davilex_autobahn4_dev(self):

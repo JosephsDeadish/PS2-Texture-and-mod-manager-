@@ -107,15 +107,20 @@ class MemoryCardRestoreTests(unittest.TestCase):
         from src.core import memory_card
 
         backup_directory = self.root / "backups"
-        original_copy = memory_card.shutil.copyfileobj
+        original_verify = memory_card._verify_created_backup
+        verify_calls = 0
 
-        def replace_backup(source, output, *args, **kwargs):
-            original_copy(source, output, *args, **kwargs)
-            [path] = list(backup_directory.iterdir())
-            path.unlink()
-            path.write_bytes(self.old)
+        def replace_backup(path, name, directory_fd, directory_identities, identity):
+            nonlocal verify_calls
+            verify_calls += 1
+            if verify_calls == 2:
+                path.unlink()
+                path.write_bytes(self.old)
+            return original_verify(
+                path, name, directory_fd, directory_identities, identity,
+            )
 
-        with patch.object(memory_card.shutil, "copyfileobj", side_effect=replace_backup):
+        with patch.object(memory_card, "_verify_created_backup", side_effect=replace_backup):
             with self.assertRaisesRegex(MemoryCardError, "Verified backup path changed"):
                 backup_memcard(str(self.destination), str(backup_directory))
         self.assertEqual(self.destination.read_bytes(), self.old)

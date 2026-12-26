@@ -436,7 +436,7 @@ def _atomic_copy_file(source: Path, destination: Path, *, validate_png: bool = F
             invalid_png = _validate_png(Path(temporary))
             if invalid_png:
                 raise ValueError(invalid_png)
-        with Path(temporary).open("rb") as staged:
+        with Path(temporary).open("r+b") as staged:
             os.fsync(staged.fileno())
         os.replace(temporary, destination)
         _sync_directory(destination.parent)
@@ -3179,7 +3179,7 @@ class ModManager:
     def _list_files(directory: Path) -> List[str]:
         """Return relative regular-file paths without following links."""
         return [
-            str(relative)
+            relative.as_posix()
             for relative, kind, _ in _scan_import_tree(directory)
             if kind == "file"
         ]

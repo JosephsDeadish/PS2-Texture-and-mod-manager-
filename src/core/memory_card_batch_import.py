@@ -64,9 +64,12 @@ class BatchPackageImportResult:
 
 def _resolve_import_card(path):
     try:
-        return _resolve_card(path)
+        card, kind, identity = _resolve_card(path)
     except MemoryCardCopyError as exc:
         raise MemoryCardError(str(exc)) from exc
+    if kind != "image":
+        raise MemoryCardError("Batch package import requires an image memory card.")
+    return card, identity
 
 
 def preview_batch_package_import(source_paths, card_path):

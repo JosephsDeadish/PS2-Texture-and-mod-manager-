@@ -772,7 +772,7 @@ def _commit_windows_image_delete(
                     f"Verified original backup: {backup}"
                 ) from recovery_error
             raise MemoryCardError(
-                f"Windows image deletion failed and the original was restored: {exc}. "
+                f"Windows image deletion failed; original restored: {exc}. "
                 f"Recovery record: {journal}. Verified original backup: {backup}"
             ) from exc
         raise

@@ -60,9 +60,12 @@ class BatchRestoreResult:
 
 def _card(path):
     try:
-        return _resolve_card(path)
+        card, kind, identity = _resolve_card(path)
     except MemoryCardCopyError as exc:
         raise MemoryCardError(str(exc)) from exc
+    if kind != "image":
+        raise MemoryCardError("Batch save restore requires an image memory card.")
+    return card, identity
 
 
 def _geometry(inspection):
