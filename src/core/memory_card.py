@@ -1351,7 +1351,8 @@ def import_extracted_save_directory(
     staged_path_file_identity = None
     backup_path = ""
     try:
-        inspection = inspect_memory_card(destination)
+        with os.fdopen(os.dup(descriptor), "rb") as locked_card:
+            inspection = inspect_memory_card(destination, stream=locked_card)
         matches = [
             save for save in inspection.saves
             if save.dir_name.casefold() == plan.directory_id.casefold()
@@ -1370,7 +1371,7 @@ def import_extracted_save_directory(
             )
         if not matches and plan.estimated_size_bytes > inspection.free_bytes:
             raise MemoryCardError("Destination card does not have enough free space for this save.")
-        if card_file_identity(str(destination)) != destination_identity:
+        if card_file_identity(str(destination), descriptor=descriptor) != destination_identity:
             raise MemoryCardError("Destination card changed during import validation.")
 
         fd, staged_name = tempfile.mkstemp(
@@ -1381,14 +1382,15 @@ def import_extracted_save_directory(
         staged_path = Path(staged_name)
         staged_info = os.fstat(fd)
         staged_path_file_identity = (staged_info.st_dev, staged_info.st_ino)
-        with os.fdopen(fd, "wb") as staged, destination.open("rb") as original:
-            if card_file_identity(str(destination)) != destination_identity:
+        with os.fdopen(fd, "wb") as staged, os.fdopen(os.dup(descriptor), "rb") as original:
+            if card_file_identity(str(destination), descriptor=descriptor) != destination_identity:
                 raise MemoryCardError("Destination card changed before staging.")
+            original.seek(0)
             shutil.copyfileobj(original, staged, length=1024 * 1024)
             staged.flush()
             os.fsync(staged.fileno())
         shutil.copystat(destination, staged_path)
-        if card_file_identity(str(destination)) != destination_identity:
+        if card_file_identity(str(destination), descriptor=descriptor) != destination_identity:
             raise MemoryCardError("Destination card changed while staging; no write was attempted.")
 
         with staged_path.open("r+b") as stream:
@@ -1502,7 +1504,7 @@ def import_extracted_save_directory(
             stream.flush()
             os.fsync(stream.fileno())
 
-        if card_file_identity(str(destination)) != destination_identity:
+        if card_file_identity(str(destination), descriptor=descriptor) != destination_identity:
             raise MemoryCardError("Destination card changed while the save was staged.")
         staged_inspection = inspect_memory_card(staged_path)
         imported = next(
@@ -1599,16 +1601,17 @@ def import_extracted_save_directory(
             )
         backup_path = backup_memcard(
             str(destination), str(destination.parent / "backups"),
+            source_descriptor=descriptor,
         )
         if (
-            card_file_identity(str(destination)) != destination_identity
-            or not _card_copies_match(destination, Path(backup_path))
+            card_file_identity(str(destination), descriptor=descriptor) != destination_identity
+            or not _card_copies_match_descriptor(descriptor, destination, Path(backup_path))
         ):
             raise MemoryCardError(
                 f"Destination changed or backup verification failed; card was not replaced. "
                 f"Backup: {backup_path}"
             )
-        if card_file_identity(str(destination)) != destination_identity:
+        if card_file_identity(str(destination), descriptor=descriptor) != destination_identity:
             raise MemoryCardError("Destination card changed before import commit.")
         if cancel is not None and cancel():
             raise MemoryCardError(
@@ -1860,7 +1863,9 @@ def export_save(
         raise MemoryCardError(f"Export failed: {exc}") from exc
 
 
-def backup_memcard(src_path: str, backup_dir: str) -> str:
+def backup_memcard(
+    src_path: str, backup_dir: str, *, source_descriptor: int | None = None,
+) -> str:
     """
     Back up a memory card image by copying it to *backup_dir*.
 
@@ -1892,7 +1897,10 @@ def backup_memcard(src_path: str, backup_dir: str) -> str:
         source_flags = (
             os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         )
-        source_fd = os.open(src, source_flags)
+        source_fd = (
+            os.dup(source_descriptor) if source_descriptor is not None
+            else os.open(src, source_flags)
+        )
         opened_source = os.fstat(source_fd)
         if (
             not stat.S_ISREG(opened_source.st_mode)
@@ -1900,7 +1908,9 @@ def backup_memcard(src_path: str, backup_dir: str) -> str:
             != (source_info.st_dev, source_info.st_ino)
         ):
             raise MemoryCardError("Source card changed while opening its backup.")
-        source_identity = card_file_identity(str(src))
+        source_identity = card_file_identity(
+            str(src), descriptor=source_fd if source_descriptor is not None else None,
+        )
         if (
             source_identity[:5] != (
                 opened_source.st_dev, opened_source.st_ino, opened_source.st_size,
@@ -1913,6 +1923,7 @@ def backup_memcard(src_path: str, backup_dir: str) -> str:
         directory_fd = _backup_directory_fd(dest, directory_identities)
         with os.fdopen(source_fd, "rb") as source:
             source_fd = None
+            source.seek(0)
             for attempt in range(10000):
                 suffix = f"_{attempt}" if attempt else ""
                 backup_path = dest / f"{src.stem}_backup_{stamp}{suffix}{src.suffix}"
@@ -1977,13 +1988,23 @@ def backup_memcard(src_path: str, backup_dir: str) -> str:
                     backup_path, backup_name, directory_fd,
                     directory_identities, created_identity,
                 )
-                copies_match = (
-                    card_file_identity(str(src)) == source_identity
-                    and _card_copies_match(src, backup_path)
-                )
+                if source_descriptor is not None:
+                    copies_match = (
+                        card_file_identity(str(src), descriptor=source.fileno())
+                        == source_identity
+                        and _card_file_identity_matches(source_identity, backup_path)
+                    )
+                else:
+                    copies_match = (
+                        card_file_identity(str(src)) == source_identity
+                        and _card_copies_match(src, backup_path)
+                    )
                 if (
                     not copies_match
-                    or card_file_identity(str(src)) != source_identity
+                    or card_file_identity(
+                        str(src),
+                        descriptor=source.fileno() if source_descriptor is not None else None,
+                    ) != source_identity
                     or _path_identity(os.fstat(source.fileno()))
                     != _path_identity(opened_source)
                 ):
@@ -2027,13 +2048,50 @@ def backup_memcard(src_path: str, backup_dir: str) -> str:
             os.close(directory_fd)
 
 
-def card_file_identity(path: str) -> tuple:
-    """Return identity, modification metadata, and a complete content fingerprint."""
+def _card_file_identity_matches(identity, path):
+    return card_file_identity(path)[-1] == identity[-1]
+
+
+def card_file_identity(path: str, *, descriptor: int | None = None) -> tuple:
+    """Return identity, modification metadata, and a complete content fingerprint.
+
+    When a validated descriptor is supplied, hash through that already-open
+    handle. This supports Windows transactions whose write-excluding handle
+    intentionally prevents a second read-only open with incompatible sharing.
+    """
     card = Path(path)
 
     def metadata():
         info = card.stat()
         return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    if descriptor is not None:
+        before = os.fstat(descriptor)
+        before_identity = (
+            before.st_dev, before.st_ino, before.st_size,
+            before.st_mtime_ns, before.st_ctime_ns,
+        )
+        if metadata() != before_identity:
+            raise OSError("Memory card path no longer names the locked file")
+        digest = hashlib.sha256()
+        duplicate = os.dup(descriptor)
+        try:
+            os.lseek(duplicate, 0, os.SEEK_SET)
+            with os.fdopen(duplicate, "rb") as source:
+                duplicate = None
+                for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                    digest.update(chunk)
+        finally:
+            if duplicate is not None:
+                os.close(duplicate)
+        after = os.fstat(descriptor)
+        after_identity = (
+            after.st_dev, after.st_ino, after.st_size,
+            after.st_mtime_ns, after.st_ctime_ns,
+        )
+        if after_identity != before_identity or metadata() != before_identity:
+            raise OSError("Memory card changed while its identity was being captured")
+        return (*before_identity, digest.digest())
 
     before = metadata()
     digest = hashlib.sha256()
@@ -2110,6 +2168,15 @@ def _card_copies_match(first: Path, second: Path) -> bool:
                 os.close(descriptor)
             except OSError:
                 pass
+
+
+def _card_copies_match_descriptor(descriptor: int, path: Path, backup: Path) -> bool:
+    source_identity = card_file_identity(str(path), descriptor=descriptor)
+    backup_identity = card_file_identity(str(backup))
+    return (
+        source_identity[2] == backup_identity[2]
+        and source_identity[-1] == backup_identity[-1]
+    )
 
 
 def restore_memcard(backup_path: str, destination_path: str) -> str:

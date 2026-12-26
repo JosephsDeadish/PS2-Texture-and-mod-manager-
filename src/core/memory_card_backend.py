@@ -5,7 +5,7 @@ Inspection is read-only. Experimental staged save writes are orchestrated in
 ``memory_card`` and remain unverified for independent interoperability.
 """
 
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from io import StringIO
@@ -151,7 +151,7 @@ def _list_directory(mc, path, save_name, *, depth=0, directories=None):
     return files
 
 
-def inspect_memory_card(path) -> MemoryCardInspection:
+def inspect_memory_card(path, *, stream=None) -> MemoryCardInspection:
     """Validate and inspect a standard 512-byte-page PS2 card without writes.
 
     This checks declared geometry and exact image length, every ECC page when
@@ -191,7 +191,8 @@ def inspect_memory_card(path) -> MemoryCardInspection:
             raise MemoryCardBackendError(
                 "Image length is not a standard PCSX2-supported 8/16/32/64 MiB PS2 card layout."
             )
-        with card_path.open("rb") as stream:
+        with (card_path.open("rb") if stream is None else nullcontext(stream)) as stream:
+            stream.seek(0)
             try:
                 mc = ps2mc(stream, ignore_ecc=False)
             except Exception as exc:

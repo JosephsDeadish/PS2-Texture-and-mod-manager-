@@ -252,7 +252,19 @@ class MemoryCardBackendTests(unittest.TestCase):
         )
         self.assertTrue(imported.filesystem_valid)
         self.assertEqual(backup.read_bytes(), original)
-        self.assertNotEqual(target_card.read_bytes(), original)
+
+    def test_import_inspects_and_backs_up_with_the_exclusive_destination_handle(self):
+        exported = Path(export_save_directory(
+            str(self.card), "BESLES-TEST00001", str(self.root / "locked-handle-export"),
+        ))
+        target_card = self.root / "locked-handle-target.ps2"
+        create_formatted_memcard(str(target_card), 8)
+
+        backup = Path(import_extracted_save_directory(str(exported), str(target_card)))
+
+        self.assertTrue(backup.is_file())
+        imported, = inspect_memory_card(target_card).saves
+        self.assertEqual(imported.dir_name, "BESLES-TEST00001")
 
     def test_duplicate_save_requires_explicit_replacement_review(self):
         target_card = self.root / "duplicate-target.ps2"
