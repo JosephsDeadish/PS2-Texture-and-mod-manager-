@@ -1245,7 +1245,7 @@ def _open_exclusive_card_access(path):
                 share=_windows.FILE_SHARE_READ | _windows.FILE_SHARE_DELETE,
                 flags=_windows.FILE_FLAG_OPEN_REPARSE_POINT,
             )
-            descriptor = msvcrt.open_osfhandle(native_handle.value, flags)
+            descriptor = msvcrt.open_osfhandle(int(native_handle), flags)
             native_handle = None
         else:
             descriptor = os.open(path, flags)
