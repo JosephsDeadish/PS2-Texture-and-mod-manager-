@@ -4155,3 +4155,27 @@ the protected path; it now mutates through the validated descriptor. The full
 locked-handle backup regression. Hosted Windows/Qt results are still pending.
 Local offscreen Qt execution is unavailable because `libEGL.so.1` is absent
 and the sandbox does not permit installing the system runtime libraries.
+
+Windows retained-handle publication follow-up
+----------------------------------------------
+Focused run 51995976526 tested commit `531d4ceb`, which added the required
+write-attributes access but still used legacy `FileRenameInformation` for
+replacement. Its backend tests reached publication and Windows rejected
+replacing the intentionally open destination handle. This failure was in
+publication, distinct from the original three path-inspection failures.
+
+Commit `993fac7` now uses `FileRenameInformationEx` with
+`FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS` for replacement.
+It preserves the protected destination handle and its share mode while
+atomically publishing the verified staged image; the original handle remains
+bound to the old file until closed. No check was moved after releasing
+protection, and write sharing was not broadened. No-replace renames continue
+using their existing operation.
+
+Local focused validation on this change passed 22 backend tests, 11 image-copy
+tests, and all 24 batch-copy and batch-move tests; `py_compile` and
+`git diff --check` passed. Actual local Qt execution remains unavailable
+because `libEGL.so.1` is absent. Focused hosted run 51998412190 on this commit
+is in progress and includes the Windows backend and real Qt workspace tests;
+Windows validation is not yet claimed green. The Smart PCSX2 discovery
+requirements and all other application roadmap items above remain unchanged.
