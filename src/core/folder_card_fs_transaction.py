@@ -459,6 +459,9 @@ class _WindowsApi:
     FILE_ATTRIBUTE_TAG_INFO_CLASS = 9
     FILE_ID_INFO_CLASS = 18
     FILE_RENAME_INFORMATION_CLASS = 10
+    FILE_RENAME_INFORMATION_EX_CLASS = 65
+    FILE_RENAME_REPLACE_IF_EXISTS = 0x00000001
+    FILE_RENAME_POSIX_SEMANTICS = 0x00000002
 
     def __init__(self):
         self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -665,7 +668,8 @@ class _WindowsApi:
         encoded = name.encode("utf-16-le")
         class RenameInfo(ctypes.Structure):
             _fields_ = [
-                ("ReplaceIfExists", ctypes.c_ubyte),
+                (("Flags", ctypes.c_uint32) if replace
+                 else ("ReplaceIfExists", ctypes.c_ubyte)),
                 ("RootDirectory", ctypes.c_void_p),
                 ("FileNameLength", ctypes.c_uint32),
                 ("FileName", ctypes.c_wchar * 1),
@@ -677,14 +681,25 @@ class _WindowsApi:
         offset = RenameInfo.FileName.offset
         storage = ctypes.create_string_buffer(offset + len(encoded))
         info = ctypes.cast(storage, ctypes.POINTER(RenameInfo)).contents
-        info.ReplaceIfExists = int(replace)
+        if replace:
+            # POSIX replacement keeps existing handles valid while atomically
+            # redirecting the name, including our write-excluding destination handle.
+            info.Flags = (
+                self.FILE_RENAME_REPLACE_IF_EXISTS
+                | self.FILE_RENAME_POSIX_SEMANTICS
+            )
+        else:
+            info.ReplaceIfExists = 0
         info.RootDirectory = destination_directory
         info.FileNameLength = len(encoded)
         ctypes.memmove(ctypes.addressof(storage) + offset, encoded, len(encoded))
         io_status = IoStatusBlock()
+        information_class = (
+            self.FILE_RENAME_INFORMATION_EX_CLASS
+            if replace else self.FILE_RENAME_INFORMATION_CLASS
+        )
         status = self.ntdll.NtSetInformationFile(
-            source_handle, ctypes.byref(io_status), storage, len(storage),
-            self.FILE_RENAME_INFORMATION_CLASS,
+            source_handle, ctypes.byref(io_status), storage, len(storage), information_class,
         )
         status = ctypes.c_long(status).value
         if status < 0:
