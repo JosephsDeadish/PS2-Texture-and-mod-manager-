@@ -469,7 +469,10 @@ def _replace_card_path_windows(staged: Path, destination: Path, expected_identit
 
         parent_handle = _windows.open_path(
             destination.parent,
-            access=_windows.FILE_LIST_DIRECTORY | _windows.FILE_READ_ATTRIBUTES,
+            access=(
+                _windows.FILE_LIST_DIRECTORY | _windows.FILE_READ_ATTRIBUTES
+                | _windows.FILE_ADD_FILE
+            ),
             share=(
                 _windows.FILE_SHARE_READ | _windows.FILE_SHARE_WRITE
                 | _windows.FILE_SHARE_DELETE
@@ -1407,6 +1410,7 @@ def import_extracted_save_directory(
     if expected_save_id is not None and plan.directory_id != expected_save_id:
         raise MemoryCardError("Extracted save ID does not match the confirmed save.")
     destination = Path(memcard_path).expanduser()
+    descriptor = None
     try:
         initial_info = destination.lstat()
         if (
@@ -1415,16 +1419,22 @@ def import_extracted_save_directory(
         ):
             raise MemoryCardError("Destination card must be a regular, non-linked file.")
         destination = destination.resolve(strict=True)
-        destination_identity = card_file_identity(str(destination))
+        descriptor = _open_exclusive_card_access(destination)
+        destination_identity = card_file_identity(
+            str(destination), descriptor=descriptor,
+        )
         if (
             expected_destination_identity is not None
             and destination_identity != expected_destination_identity
         ):
             raise MemoryCardError("Destination card changed after the import preview.")
-        descriptor = _open_exclusive_card_access(destination)
     except MemoryCardError:
+        if descriptor is not None:
+            _close_exclusive_card_access(descriptor)
         raise
     except OSError as exc:
+        if descriptor is not None:
+            _close_exclusive_card_access(descriptor)
         raise MemoryCardError(f"Could not access destination card: {exc}") from exc
 
     staged_path = None
