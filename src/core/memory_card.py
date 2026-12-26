@@ -1258,7 +1258,7 @@ def _open_exclusive_card_access(path):
         ):
             raise MemoryCardError("Memory card path changed or is not a regular file.")
         if os.name == "nt":
-            os.lseek(descriptor, opened.st_size, os.SEEK_SET)
+            os.lseek(descriptor, opened.st_size + 1, os.SEEK_SET)
             msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
@@ -1287,7 +1287,7 @@ def _close_exclusive_card_access(descriptor):
     try:
         if os.name == "nt":
             import msvcrt
-            os.lseek(descriptor, os.fstat(descriptor).st_size, os.SEEK_SET)
+            os.lseek(descriptor, os.fstat(descriptor).st_size + 1, os.SEEK_SET)
             msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
         else:
             import fcntl
