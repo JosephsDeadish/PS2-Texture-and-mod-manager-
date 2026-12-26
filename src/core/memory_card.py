@@ -1236,6 +1236,7 @@ def _open_exclusive_card_access(path):
     native_handle = None
     try:
         if os.name == "nt":
+            import msvcrt
             from src.core.folder_card_fs_transaction import _windows
 
             native_handle = _windows.open_path(
