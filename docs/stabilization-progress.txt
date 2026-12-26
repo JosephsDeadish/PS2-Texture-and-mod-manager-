@@ -4045,3 +4045,62 @@ This transfer milestone does not complete the application roadmap above.
 Remaining work includes batch cross-format transfers, other memory-card formats
 and conversions, independent PCSX2 interoperability, and all unrelated
 deployment, archive, texture, library, recovery, UI, and release items.
+
+Follow-up transfer verification and remaining work
+--------------------------------------------------
+The current Windows exclusive-access handle no longer uses an `msvcrt` byte
+range lock: hosted testing showed that even a lock past EOF could interfere
+with complete-card reads. It retains a native handle opened without write
+sharing, and the Linux path retains its non-blocking `flock`. The handle-based
+identity checks, verified destination backup, no-overwrite conflict preview,
+staged image publication, and move journal/source-delete verification remain
+in place. This is not a claim that uncooperative writers with already-open
+handles are excluded.
+
+Hosted focused run 51904831330 on commit ecdb009 passed the focused backend
+and workspace step on Ubuntu Python 3.11 and 3.12. Its Windows Python 3.11
+focused step failed in three image-card copy tests: Windows denied opening the
+destination for backend inspection while the exclusive native handle was
+held. Adding DELETE access allowed atomic replacement to proceed in the earlier
+publication failure, but does not yet make in-lock reads compatible. Windows
+cross-card copy/move is therefore not validated or complete; do not report this
+milestone as green. Resolve handle/read compatibility without weakening
+external-change detection or destination/source recovery, then rerun the
+focused Windows backend and real Qt workspace tests.
+
+Batch preview also exposed stale callers expecting `_resolve_card` to return
+two values after it began returning path, card kind, and identity. Batch
+copy/move now explicitly unwraps image-card identities and refuses folder-card
+batch transfers, matching their existing image-only inspection backend. Local
+`tests.test_memory_card_batch_move` and `tests.test_memory_card_batch_copy`
+passed all 24 tests after the correction, including preview, cancellation,
+collision and uncertain-recovery cases. This local run does not replace hosted
+verification of the final commit.
+
+Smart PCSX2 setup and discovery remains a mandatory follow-on roadmap item:
+
+* Discover PCSX2 executables and installations automatically; allow discovery
+  from a user-selected executable or installation folder, including portable
+  installations and multiple installations.
+* Read existing PCSX2 configuration to resolve actual configured paths.
+  Support custom storage names, external drives, Windows Known Folders, and
+  OneDrive redirection; never hardcode paths or usernames.
+* Discover configured game libraries, textures, dumps, replacements, memory
+  cards, covers, cheats, patches, save states, and per-game settings. Associate
+  resources with games using verified serials, CRCs, or other suitable
+  metadata.
+* Provide one shared path-discovery service across workspaces, refresh from
+  PCSX2 settings with manual overrides, and preserve records while external
+  drives are disconnected.
+* Make configuration discovery read-only by default. Provide a responsive,
+  understandable setup wizard with detection results, path previews, and
+  manual correction.
+* Acceptance scenario: PCSX2 on an external drive; textures in a custom-named
+  folder on an external drive; memory cards in `C:\\PS2 Memory Cards`; and
+  covers and cheats in a OneDrive-redirected `Documents\\PCSX2` directory.
+
+All preceding application roadmap requirements remain intact, including other
+memory-card formats and conversions, independent PCSX2 interoperability,
+texture database integration, advanced conflict resolution, LOD grouping,
+remaining Settings and Recovery Center work, UI polish, and final Windows and
+release testing.
