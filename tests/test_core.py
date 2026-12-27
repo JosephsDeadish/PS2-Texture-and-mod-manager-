@@ -15130,7 +15130,10 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
                 question.setDefaultButton.assert_called_once_with(2)
                 question.setTextFormat.assert_called_once_with(module.Qt.TextFormat.PlainText)
                 text = question.setText.call_args.args[0]
-                for value in (source, destination, "<ALPHA>", "best-effort", "Close PCSX2", "backups"):
+                for value in (
+                    str(Path(source).resolve()), str(Path(destination).resolve()),
+                    "<ALPHA>", "best-effort", "Close PCSX2", "backups",
+                ):
                     self.assertIn(value, text)
                 self.assertIn("backup.ps2", panel._show_card_result.call_args.args[1])
                 panel._load_saves.assert_called_once()
