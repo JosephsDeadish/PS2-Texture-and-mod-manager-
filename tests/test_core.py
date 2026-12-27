@@ -15109,11 +15109,21 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
                 )
                 expected_identity = module.card_file_identity(destination)
                 if copying:
-                    self.assertEqual(copy.call_args.args[:3], (source, "<ALPHA>", destination))
+                    actual_source, actual_name, actual_destination = copy.call_args.args[:3]
+                    self.assertEqual(
+                        (Path(actual_source).resolve(), actual_name,
+                         Path(actual_destination).resolve()),
+                        (Path(source).resolve(), "<ALPHA>", Path(destination).resolve()),
+                    )
                     self.assertEqual(copy.call_args.kwargs["expected_destination_identity"], expected_identity)
                     write.assert_not_called()
                 else:
-                    self.assertEqual(write.call_args.args, (source, destination, "<ALPHA>"))
+                    actual_source, actual_destination, actual_name = write.call_args.args
+                    self.assertEqual(
+                        (Path(actual_source).resolve(), Path(actual_destination).resolve(),
+                         actual_name),
+                        (Path(source).resolve(), Path(destination).resolve(), "<ALPHA>"),
+                    )
                     self.assertEqual(write.call_args.kwargs["expected_destination_identity"], expected_identity)
                     copy.assert_not_called()
                 question = message.return_value
@@ -15509,6 +15519,7 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
         panel.config.memcards_path = "/cards"
         panel._select_card_path = MagicMock()
         panel.emit_status = MagicMock()
+        created_path = str(Path("/cards") / "NewCard.ps2")
         with patch.object(module.QInputDialog, "getText", return_value=("NewCard", True), create=True):
             with patch.object(
                 module.QInputDialog, "getItem",
@@ -15516,11 +15527,10 @@ class TestMemoryCardPanelStatePersistence(unittest.TestCase):
             ):
                 with patch.object(
                     module, "create_formatted_memcard",
-                    return_value="/cards/NewCard.ps2",
+                    return_value=created_path,
                 ) as create:
                     with patch.object(module.QMessageBox, "information", create=True):
                         panel._create_card()
-        created_path = str(Path("/cards") / "NewCard.ps2")
         create.assert_called_once_with(created_path, size_mb=8)
         panel._select_card_path.assert_called_once_with(created_path)
 
