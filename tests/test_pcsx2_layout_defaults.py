@@ -9,6 +9,7 @@ from unittest.mock import patch
 from src.core.pcsx2_layout import (
     PCSX2_HIERARCHY, create_pcsx2_directories, discover_pcsx2,
     find_pcsx2_config_dirs, interpret_pcsx2_game_settings,
+    interpret_pcsx2_memory_card_assignments,
     match_pcsx2_game_settings,
 )
 
@@ -78,6 +79,88 @@ class Pcsx2LayoutDefaultsTests(unittest.TestCase):
         self.assertEqual(interpreted["renderer"]["relation"], "matches_shared")
         self.assertEqual(interpreted["vsync"]["relation"], "game_specific")
         self.assertNotIn("effective", result[0])
+
+    def test_interprets_shared_and_detected_crc_per_game_card_assignments_read_only(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "PCSX2"
+            ini = root / "inis" / "PCSX2.ini"
+            ini.parent.mkdir(parents=True)
+            ini.write_text(
+                "[Folders]\nMemoryCards = ../custom-cards\n"
+                "[MemoryCards]\n"
+                "Slot1_Filename = shared.ps2\n"
+                "Slot2_Filename = \n",
+                encoding="utf-8",
+            )
+            game_settings = root / "gamesettings"
+            game_settings.mkdir()
+            game_ini = game_settings / "SLUS-20062_AABBCCDD.ini"
+            game_ini.write_text(
+                "[MemoryCards]\n"
+                "Slot1_Filename = per-game.ps2\n"
+                "Slot2_Filename = /external/second-slot.ps2\n",
+                encoding="utf-8",
+            )
+            game = SimpleNamespace(
+                serial="SLUS-20062", detected_crcs=["AABBCCDD"], crcs=[],
+            )
+            discovery = discover_pcsx2(str(root))
+
+            assignments = interpret_pcsx2_memory_card_assignments(game, discovery)
+
+            self.assertEqual(
+                [(item["scope"], item["slot"], item["filename"]) for item in assignments],
+                [
+                    ("shared", 1, "shared.ps2"),
+                    ("per_game", 1, "per-game.ps2"),
+                    ("per_game", 2, "/external/second-slot.ps2"),
+                ],
+            )
+            self.assertEqual(
+                assignments[0]["path"],
+                str(Path(discovery["paths"]["memcards_path"]) / "shared.ps2"),
+            )
+            self.assertEqual(
+                assignments[1]["path"],
+                str(Path(discovery["paths"]["memcards_path"]) / "per-game.ps2"),
+            )
+            self.assertEqual(assignments[1]["match_confidence"], "detected_crc")
+            self.assertEqual(assignments[2]["path"], "/external/second-slot.ps2")
+            self.assertEqual(ini.read_text(encoding="utf-8").splitlines()[0], "[Folders]")
+            self.assertEqual(game_ini.read_text(encoding="utf-8").splitlines()[0], "[MemoryCards]")
+
+    def test_ambiguous_or_missing_game_config_is_not_reported_as_confirmed(self):
+        game = SimpleNamespace(
+            serial="SLUS-20062", detected_crcs=[],
+            crcs=["AABBCCDD", "11223344"],
+        )
+        discovery = {
+            "paths": {"memcards_path": "/cards"},
+            "settings": {"MemoryCards": {"Slot1_Filename": "shared.ps2"}},
+            "game_settings": [
+                {
+                    "serial": "SLUS-20062", "crc": crc,
+                    "path": f"/gamesettings/{crc}.ini",
+                    "settings": {"MemoryCards": {"Slot1_Filename": f"{crc}.ps2"}},
+                }
+                for crc in ("AABBCCDD", "11223344")
+            ],
+        }
+
+        assignments = interpret_pcsx2_memory_card_assignments(game, discovery)
+        game_specific = [item for item in assignments if item["scope"] == "per_game"]
+        self.assertEqual(len(game_specific), 2)
+        self.assertTrue(all(item["ambiguous"] for item in game_specific))
+        self.assertTrue(all(item["match_confidence"] == "known_crc" for item in game_specific))
+
+        no_match = interpret_pcsx2_memory_card_assignments(
+            SimpleNamespace(serial="", detected_crcs=[], crcs=[]),
+            {**discovery, "game_settings": discovery["game_settings"]},
+        )
+        self.assertEqual(
+            [item["scope"] for item in no_match],
+            ["shared"],
+        )
 
     def test_game_cache_compatibility_api_uses_shared_inis_root_resolution(self):
         from src.core.game_library import pcsx2_game_cache_path

@@ -60,6 +60,7 @@ Usage::
 from __future__ import annotations
 
 import configparser
+import ntpath
 import os
 import re
 import shutil
@@ -809,6 +810,79 @@ def interpret_pcsx2_game_settings(game, discovery: object) -> List[Dict[str, obj
                 }
         interpreted.append({**entry, "interpretation": details})
     return interpreted
+
+
+def interpret_pcsx2_memory_card_assignments(game, discovery: object) -> List[Dict[str, object]]:
+    """Report explicit shared and identity-matched PCSX2 card-file assignments.
+
+    PCSX2 stores the first two card filenames in the ``MemoryCards`` settings
+    section. Relative filenames are joined to the discovered memory-card
+    directory, matching ``Pcsx2Config::FullpathToMcd``. This is read-only
+    configuration evidence; it does not establish that a card is currently
+    mounted or safe to modify.
+    """
+    if not isinstance(discovery, dict):
+        return []
+    paths = discovery.get("paths", {})
+    card_root = str(paths.get("memcards_path", "") or "") if isinstance(paths, dict) else ""
+
+    def section_options(settings):
+        if not isinstance(settings, dict):
+            return {}
+        return next(
+            (
+                options for section, options in settings.items()
+                if str(section).casefold() == "memorycards" and isinstance(options, dict)
+            ),
+            {},
+        )
+
+    def entries_for(settings, *, scope, match_confidence="", game_settings_path="",
+                    ambiguous=False, crc=""):
+        options = {
+            str(key).casefold(): value for key, value in section_options(settings).items()
+        }
+        entries = []
+        for slot in (1, 2):
+            filename = str(options.get(f"slot{slot}_filename", "") or "").strip()
+            if not filename:
+                continue
+            expanded = os.path.expandvars(filename).replace("\\", os.sep)
+            windows_path = bool(ntpath.splitdrive(filename)[0])
+            if windows_path and os.name != "nt":
+                path = ntpath.normpath(filename)
+            else:
+                configured = Path(expanded).expanduser()
+                if not configured.is_absolute() and card_root:
+                    configured = Path(card_root) / configured
+                path = os.path.normpath(str(configured))
+            entries.append({
+                "slot": slot,
+                "filename": filename,
+                "path": path,
+                "scope": scope,
+                "match_confidence": match_confidence,
+                "game_settings_path": game_settings_path,
+                "game_settings_crc": crc,
+                "ambiguous": ambiguous,
+            })
+        return entries
+
+    assignments = entries_for(
+        discovery.get("settings", {}), scope="shared",
+    )
+    matches = match_pcsx2_game_settings(game, discovery.get("game_settings", []))
+    ambiguous = len(matches) > 1
+    for entry in matches:
+        assignments.extend(entries_for(
+            entry.get("settings", {}),
+            scope="per_game",
+            match_confidence=str(entry.get("match_confidence", "")),
+            game_settings_path=str(entry.get("path", "") or ""),
+            ambiguous=ambiguous,
+            crc=str(entry.get("crc", "") or ""),
+        ))
+    return assignments
 
 
 def discover_pcsx2(selected_path: str = "") -> Dict[str, object]:

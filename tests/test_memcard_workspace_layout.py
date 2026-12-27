@@ -230,6 +230,32 @@ class MemoryCardWorkspaceLayoutTests(unittest.TestCase):
         self.assertIn("unavailable", workspace.capacity_summary.text())
         self.assertTrue(workspace.usage_bar.isHidden())
 
+    def test_library_game_context_shows_read_only_slot_assignments_and_can_clear(self):
+        game = SimpleNamespace(
+            display_name="Dark Cloud · SLUS-20062", serial="SLUS-20062",
+        )
+        assignments = [
+            {
+                "scope": "shared", "slot": 1, "path": str(self.root / "shared.ps2"),
+                "filename": "shared.ps2", "ambiguous": False,
+            },
+            {
+                "scope": "per_game", "slot": 2, "path": str(self.root / "override.ps2"),
+                "filename": "override.ps2", "match_confidence": "serial_only",
+                "ambiguous": True,
+            },
+        ]
+        self.panel.set_game_context(game, assignments)
+        self.assertIn("Dark Cloud", self.panel._game_context_lbl.text())
+        self.assertIn("Slot 1", self.panel._game_context_lbl.text())
+        self.assertIn("Shared config", self.panel._game_context_lbl.text())
+        self.assertIn("ambiguous match", self.panel._game_context_lbl.text())
+        self.assertIn("not confirmed runtime state", self.panel._game_context_lbl.text())
+        self.assertEqual(self.panel._current_card, "")
+        self.panel._clear_game_context_btn.click()
+        self.assertIsNone(self.panel._game_context)
+        self.assertIn("No game selected", self.panel._game_context_lbl.text())
+
     def test_folder_capacity_is_not_mistaken_for_filesystem_free_space(self):
         workspace = install_memcard_workspace_layout(self.panel)
         self.show()

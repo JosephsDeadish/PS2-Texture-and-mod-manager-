@@ -170,6 +170,8 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         self._card_exists = False
         self._card_valid = False
         self._folder_card = False
+        self._game_context = None
+        self._game_assignments = []
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
         self._filter_timer.setInterval(200)
@@ -746,6 +748,20 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
     def _build(self):
         content = self._content_layout
 
+        game_context_row = QHBoxLayout()
+        self._game_context_lbl = QLabel("")
+        self._game_context_lbl.setObjectName("memcard_game_context")
+        self._game_context_lbl.setWordWrap(True)
+        self._game_context_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self._game_context_lbl.setAccessibleName("Game-specific PCSX2 memory card assignments")
+        game_context_row.addWidget(self._game_context_lbl, 1)
+        self._clear_game_context_btn = QPushButton("Clear game")
+        self._clear_game_context_btn.setAccessibleName("Clear selected game memory card context")
+        self._clear_game_context_btn.clicked.connect(self.clear_game_context)
+        game_context_row.addWidget(self._clear_game_context_btn)
+        content.addLayout(game_context_row)
+        self._render_game_context()
+
         # ---- Card selection row ----
         card_row = QHBoxLayout()
         card_row.setSpacing(8)
@@ -1159,6 +1175,62 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             return
         self._remember_selected_save(save_name)
 
+    def set_game_context(self, game, assignments=()):
+        """Show read-only PCSX2 slot assignments for a Library-selected game."""
+        self._game_context = game
+        self._game_assignments = [
+            item for item in assignments if isinstance(item, dict)
+        ]
+        self._render_game_context()
+
+    def clear_game_context(self):
+        self._game_context = None
+        self._game_assignments = []
+        self._render_game_context()
+
+    def _render_game_context(self):
+        label = getattr(self, "_game_context_lbl", None)
+        button = getattr(self, "_clear_game_context_btn", None)
+        if label is None or button is None:
+            return
+        if self._game_context is None:
+            label.setText("No game selected from My Library.")
+            label.setToolTip("")
+            button.setEnabled(False)
+            return
+        button.setEnabled(True)
+        game_name = (
+            getattr(self._game_context, "display_name", "")
+            or getattr(self._game_context, "title", "")
+            or getattr(self._game_context, "filename", "")
+            or "Selected game"
+        )
+        lines = [f"From My Library: {game_name}"]
+        if not self._game_assignments:
+            lines.append(
+                "No explicit Slot 1/2 filename assignment was found in the selected PCSX2 configuration."
+            )
+        else:
+            for item in self._game_assignments:
+                scope = "Shared config" if item.get("scope") == "shared" else "Per-game config"
+                confidence = item.get("match_confidence", "")
+                if item.get("ambiguous"):
+                    scope += " · ambiguous match"
+                elif confidence == "detected_crc":
+                    scope += " · detected CRC match"
+                elif confidence == "known_crc":
+                    scope += " · known CRC only"
+                elif confidence == "serial_only":
+                    scope += " · serial only"
+                lines.append(
+                    f"Slot {item.get('slot')}: {item.get('path') or item.get('filename')} ({scope})"
+                )
+        lines.append(
+            "Read-only config evidence, not confirmed runtime state. Close PCSX2 before any card operation."
+        )
+        label.setText("\n".join(lines))
+        label.setToolTip("\n".join(lines))
+
     def refresh(self):
         """Reload cards from configured, detected, and user-added locations."""
         self._card_combo.blockSignals(True)
@@ -1217,6 +1289,19 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             name_counts[Path(path).name.casefold()] = (
                 name_counts.get(Path(path).name.casefold(), 0) + 1
             )
+        assignment_labels = {}
+        for assignment in self._game_assignments:
+            if assignment.get("ambiguous") or (
+                assignment.get("scope") == "per_game"
+                and assignment.get("match_confidence") != "detected_crc"
+            ):
+                continue
+            assigned_path = assignment.get("path", "")
+            if not assigned_path:
+                continue
+            identity = os.path.normcase(os.path.abspath(assigned_path))
+            label = f"Slot {assignment.get('slot')} configured"
+            assignment_labels.setdefault(identity, []).append(label)
         for path in discovery.cards:
             card_path = Path(path)
             label = card_path.name
@@ -1224,6 +1309,9 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
                 label += " [Folder · read-only experimental]"
             if name_counts[card_path.name.casefold()] > 1:
                 label = f"{label} — {card_path.parent.name}"
+            tags = assignment_labels.get(os.path.normcase(os.path.abspath(path)), [])
+            if tags:
+                label += " [" + ", ".join(dict.fromkeys(tags)) + "]"
             self._card_combo.addItem(label, path)
             set_item_data = getattr(self._card_combo, "setItemData", None)
             if callable(set_item_data):

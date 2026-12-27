@@ -14282,7 +14282,10 @@ class TestMainWindowNavigationState(unittest.TestCase):
                 "src.ui.browse_panel": types.SimpleNamespace(BrowsePanel=stub_panel),
                 "src.ui.cheats_panel": types.SimpleNamespace(CheatsPanel=stub_panel),
                 "src.ui.downloads_panel": types.SimpleNamespace(DownloadsPanel=stub_panel),
-                "src.ui.library_panel": types.SimpleNamespace(LibraryPanel=stub_panel),
+                "src.ui.library_panel": types.SimpleNamespace(
+                    LibraryPanel=stub_panel,
+                    _serial_key=lambda value: str(value or "").strip().upper(),
+                ),
                 "src.ui.memcard_panel": types.SimpleNamespace(MemoryCardPanel=stub_panel),
                 "src.ui.mod_panel": types.SimpleNamespace(ModPanel=stub_panel),
                 "src.ui.settings_panel": types.SimpleNamespace(SettingsPanel=stub_panel),
@@ -14346,6 +14349,32 @@ class TestMainWindowNavigationState(unittest.TestCase):
         self.assertEqual(panel._stack.panel.refresh_count, 1)
         self.assertEqual(panel.config.ui_state["main_window"]["selected_nav_index"], 1)
         save_mock.assert_called_once_with(panel.config)
+
+    def test_library_memory_card_route_passes_read_only_assignments_to_existing_panel(self):
+        module = self._import_main_window()
+        game = SimpleNamespace(serial="SLUS-20062", display_name="Dark Cloud")
+        assignments = [{"slot": 1, "scope": "shared", "path": "/cards/Mcd001.ps2"}]
+        window = SimpleNamespace(
+            config=SimpleNamespace(pcsx2_path="/pcsx2"),
+            _memcard_panel=MagicMock(),
+            _activate_nav=MagicMock(),
+            _show_status=MagicMock(),
+        )
+        with patch(
+            "src.core.pcsx2_layout.discover_pcsx2",
+            return_value={"paths": {}, "settings": {}, "game_settings": []},
+        ) as discover, patch(
+            "src.core.pcsx2_layout.interpret_pcsx2_memory_card_assignments",
+            return_value=assignments,
+        ) as interpret:
+            module.MainWindow._on_library_workspace_requested(
+                window, "memory_cards", game,
+            )
+        discover.assert_called_once_with("/pcsx2")
+        interpret.assert_called_once_with(game, discover.return_value)
+        window._memcard_panel.set_game_context.assert_called_once_with(game, assignments)
+        window._activate_nav.assert_called_once_with(7)
+        self.assertIn("save ownership is not inferred", window._show_status.call_args.args[0])
 
     def test_dashboard_actions_navigate_then_open_the_matching_workflow(self):
         main_window = self._import_main_window()

@@ -578,6 +578,17 @@ class MainWindow(QMainWindow):
 
     def _on_library_workspace_requested(self, action, game):
         if action == "memory_cards":
+            assignments = []
+            try:
+                from src.core.pcsx2_layout import (
+                    discover_pcsx2, interpret_pcsx2_memory_card_assignments,
+                )
+                discovery = discover_pcsx2(getattr(self.config, "pcsx2_path", "") or "")
+                assignments = interpret_pcsx2_memory_card_assignments(game, discovery)
+            except Exception as exc:
+                logger.warning("Could not interpret PCSX2 card assignments for Library game: %s", exc)
+                self._show_status("Could not read PCSX2 memory-card assignment details.")
+            self._memcard_panel.set_game_context(game, assignments)
             self._activate_nav(7)
             serial = getattr(game, "serial", "") or "unknown serial"
             self._show_status(

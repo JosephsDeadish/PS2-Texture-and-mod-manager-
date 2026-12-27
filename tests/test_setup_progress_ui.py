@@ -423,6 +423,14 @@ class SetupProgressUiTests(unittest.TestCase):
         )
         QTest.mouseClick(all_mods_button, Qt.MouseButton.LeftButton)
         self.assertEqual(workspace_actions, [("all_mods", game)])
+        memory_button = next(
+            button for button in buttons if "Memory Cards" in button.text()
+        )
+        QTest.mouseClick(memory_button, Qt.MouseButton.LeftButton)
+        self.assertEqual(
+            workspace_actions[-1],
+            ("memory_cards", game),
+        )
 
         pane.show_game(GameEntry(
             path="/games/other.iso", filename="other.iso",
