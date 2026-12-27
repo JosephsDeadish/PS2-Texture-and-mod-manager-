@@ -700,7 +700,19 @@ def discover_pcsx2(selected_path: str = "") -> Dict[str, object]:
     if root is not None:
         ini_path, settings, game_lists = _read_pcsx2_settings(root)
         paths = detect_pcsx2_subfolders(str(root))
+        for key, value in _configured_folder_paths(root, settings).items():
+            paths[key] = value
+        paths["partial_textures_path"] = paths.get(
+            "textures_path", paths.get("partial_textures_path", ""),
+        )
+        paths["cheats_path"] = paths.get(
+            "cheats_path", paths.get("pnach_path", ""),
+        )
         data_root = root.parent if root.name.casefold() == "inis" else root
+        raw_game_settings = settings.get("Folders", {}).get("GameSettings", "")
+        game_settings_root = Path(os.path.expandvars(raw_game_settings)).expanduser() if raw_game_settings else None
+        if game_settings_root is not None and not game_settings_root.is_absolute():
+            game_settings_root = data_root / game_settings_root
         seen_game_paths = set()
         for key, recursive in (("paths", False), ("recursivepaths", True)):
             for value in game_lists.get(key, []):
@@ -718,11 +730,15 @@ def discover_pcsx2(selected_path: str = "") -> Dict[str, object]:
                     available = path.is_dir()
                 except OSError:
                     available = False
-                game_paths.append({
+                entry = {
                     "path": normalized,
                     "recursive": recursive,
                     "available": available,
-                })
+                }
+                if game_settings_root is not None:
+                    entry["settings_path"] = str(game_settings_root / path.name)
+                    entry["settings_available"] = (game_settings_root / path.name).is_dir()
+                game_paths.append(entry)
 
     return {
         "root": str(root) if root is not None else "",
@@ -802,10 +818,14 @@ def find_pcsx2_config_dirs() -> List[str]:
     return found
 
 
-def _configured_folder_paths(pcsx2_root: Path) -> Dict[str, str]:
+def _configured_folder_paths(
+    pcsx2_root: Path,
+    settings: Optional[Dict[str, Dict[str, str]]] = None,
+) -> Dict[str, str]:
     """Read configured PCSX2 folder overrides without creating or probing targets."""
     data_root = pcsx2_root.parent if pcsx2_root.name.casefold() == "inis" else pcsx2_root
-    _ini_path, settings, _game_lists = _read_pcsx2_settings(pcsx2_root)
+    if settings is None:
+        _ini_path, settings, _game_lists = _read_pcsx2_settings(pcsx2_root)
     folders = settings.get("Folders", {})
     if not folders:
         return {}
