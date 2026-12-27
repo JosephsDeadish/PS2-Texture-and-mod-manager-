@@ -1037,10 +1037,16 @@ class ModManager:
                 serial = rule["game_serial"]
                 if serial not in candidates[key]:
                     continue
-                query_key = (serial, rule["release_crc"])
+                query_key = (
+                    serial, rule["release_crc"], rule["release_region"],
+                    rule["release_revision"],
+                )
                 if query_key not in queries:
                     queries[query_key] = library.find(
-                        TextureMetadataQuery(serial, PurePosixPath(key).name, rule["release_crc"])
+                        TextureMetadataQuery(
+                            serial, PurePosixPath(key).name, rule["release_crc"],
+                            rule["release_region"], rule["release_revision"],
+                        )
                     )
                 field = {"entity": "entity_id", "category": "category", "lod_family": "lod_family"}[rule["kind"]]
                 records = [record for record in queries[query_key]

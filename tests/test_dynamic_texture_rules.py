@@ -18,6 +18,7 @@ KEY = f"{SERIAL}/replacements/{NAME}"
 def rule(id="r", kind="entity", collection="entity", provider="a", enabled=True):
     return {"id": id, "kind": kind, "manifest_id": "catalog",
             "game_serial": SERIAL, "release_crc": "",
+            "release_region": "", "release_revision": "",
             "collection_id": collection, "provider_id": provider, "enabled": enabled}
 
 
@@ -192,6 +193,55 @@ class DynamicRulesTests(unittest.TestCase):
         self.assertTrue(plan["needs_review"])
         self.apply()
         self.assertEqual(self.manager.get_texture_winner(KEY), "a")
+
+    def test_companion_lod_family_export_drives_profile_rule(self):
+        target_id = "F00D0001"
+        relative = f"{SERIAL}/replacements/{target_id}.png"
+        for provider in ("a", "b"):
+            path = self.root / provider / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(provider.encode())
+        manifest = {
+            "manifest_version": 1,
+            "source_catalog_id": "catalog",
+            "textures": [{
+                "id": "exported-texture", "game": "Fable of the Amber Vale",
+                "game_serial": SERIAL, "executable_crc": "F1C71001",
+                "region": "NTSC-U", "revision": "1.00",
+                "file_name": "lod-01.png", "pcsx2_identifier": target_id,
+                "pcsx2_identifier_explicit": True,
+            }],
+            "roles": [{"id": "lod-member", "name": "LOD family member"}],
+            "entities": [{
+                "id": "family", "name": "Tor House wall LOD family",
+                "metadata": {"lod_release_game_id": "serial:SLUS-12345|F1C71001|ntsc-u|1.00"},
+            }],
+            "texture_entity_associations": [{
+                "id": "lod-link", "texture_id": "exported-texture",
+                "entity_id": "family", "role_id": "lod-member",
+                "metadata": {"lod_order": 0, "lod_member_role": "High-detail"},
+            }],
+        }
+        source = self.root / "companion-export.json"
+        source.write_text(json.dumps(manifest), encoding="utf-8")
+        self.library.import_manifest(source)
+
+        selected = dict(
+            rule("companion-lod", "lod_family", "family", "b"),
+            release_crc="F1C71001",
+            release_region="NTSC-U",
+            release_revision="1.00",
+        )
+        plan = self.manager.preview_dynamic_texture_rules(
+            self.profile, [selected], self.library, self.config,
+        )
+        self.assertEqual(plan["targets"][relative]["status"], "resolved", plan)
+        self.assertEqual(plan["targets"][relative]["provider_id"], "b")
+        self.manager.apply_dynamic_texture_rules(
+            self.profile, [selected], self.library, self.config,
+            profiles=self.profiles, expected_plan=plan,
+        )
+        self.assertEqual((self.target / relative).read_bytes(), b"b")
 
     def test_preview_scopes_game_and_refuses_changed_metadata(self):
         other_key = f"SLES-12345/replacements/{NAME}"

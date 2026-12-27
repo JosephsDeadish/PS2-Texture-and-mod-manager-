@@ -85,12 +85,14 @@ def validate_texture_rules(value) -> List[dict]:
     if not isinstance(value, list) or len(value) > 100:
         raise ValueError("Texture rules must be a list of at most 100 rules")
     fields = {"id", "kind", "manifest_id", "game_serial", "release_crc",
-              "collection_id", "provider_id", "enabled"}
+              "release_region", "release_revision", "collection_id", "provider_id", "enabled"}
+    required_fields = fields - {"release_crc", "release_region", "release_revision"}
     rules, ids = [], set()
     for rule in value:
-        if not isinstance(rule, dict) or set(rule) not in (fields, fields - {"release_crc"}):
+        if (not isinstance(rule, dict) or not required_fields.issubset(rule)
+                or set(rule).difference(fields)):
             raise ValueError("Invalid texture rule fields")
-        rule = {"release_crc": "", **rule}
+        rule = {"release_crc": "", "release_region": "", "release_revision": "", **rule}
         if rule["kind"] not in ("entity", "category", "lod_family"):
             raise ValueError("Invalid texture rule kind")
         for key in ("id", "manifest_id", "collection_id", "provider_id"):
@@ -103,6 +105,11 @@ def validate_texture_rules(value) -> List[dict]:
             raise ValueError("Texture rule game_serial must be a canonical PS2 serial")
         if not isinstance(rule["release_crc"], str) or not re.fullmatch(r"(?:[0-9A-Fa-f]{8})?", rule["release_crc"]):
             raise ValueError("Texture rule release_crc must be empty or eight hexadecimal digits")
+        for key in ("release_region", "release_revision"):
+            value = rule[key]
+            if (not isinstance(value, str) or len(value) > 128
+                    or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+                raise ValueError(f"Texture rule {key} must be a safe string of at most 128 characters")
         if rule["id"] in ids:
             raise ValueError("Texture rule IDs must be unique")
         ids.add(rule["id"])

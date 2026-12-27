@@ -76,10 +76,13 @@ class LibraryTests(unittest.TestCase):
         lib = OfflineTextureMetadataLibrary(self.store)
         lib.import_manifest(self.write(manifest(textures=rows)))
         matches = lib.find(TextureMetadataQuery(SERIAL.lower(), FILENAME.upper()))
-        self.assertEqual({m.description for m in matches}, {"Entrance", "Another release", "Generic"})
+        self.assertEqual(
+            {m.description for m in matches},
+            {"Entrance", "Another release", "Generic", "dds"},
+        )
         self.assertTrue(all(m.ambiguous for m in matches))
         exact = lib.find(TextureMetadataQuery(SERIAL, FILENAME, "AABBCCDD"))
-        self.assertEqual({m.description for m in exact}, {"Entrance", "Generic"})
+        self.assertEqual({m.description for m in exact}, {"Entrance", "Generic", "dds"})
         self.assertEqual(lib.find(TextureMetadataQuery(SERIAL, "guess.png")), [])
         self.assertEqual(lib.find(TextureMetadataQuery("SLUS-99999", FILENAME)), [])
         lib.import_manifest(self.write(manifest(textures=[rows[0]])))
@@ -87,6 +90,80 @@ class LibraryTests(unittest.TestCase):
         self.assertTrue(lib.find(TextureMetadataQuery(SERIAL, FILENAME, None))[0].ambiguous)
         self.assertFalse(lib.find(TextureMetadataQuery(SERIAL, FILENAME, "AABBCCDD"))[0].ambiguous)
         self.assertEqual(lib.find(TextureMetadataQuery(SERIAL, FILENAME, "11223344")), [])
+
+    def test_companion_export_identity_release_and_lod_association(self):
+        target_id = "F00D0001"
+        source = manifest(
+            textures=[texture(
+                "exported-texture", file_name="lod-01.png",
+                pcsx2_identifier=target_id, game="Fable of the Amber Vale",
+                executable_crc="F1C71001", region="NTSC-U", revision="1.00",
+            )],
+            contributors=[{"id": "curator", "display_name": "Fixture Curator"}],
+            roles=[
+                {"id": "lod-member", "name": "LOD family member"},
+                {"id": "diffuse", "name": "Diffuse"},
+            ],
+            entities=[
+                {"id": "wall", "name": "Exterior wall"},
+                {"id": "family", "name": "Tor House wall LOD family",
+                 "metadata": {"lod_release_game_id": "serial:SLUS-12345|F1C71001|ntsc-u|1.00"}},
+            ],
+            categories=[
+                {"id": "architecture", "name": "Architecture"},
+                {"id": "building", "name": "Buildings", "parent_id": "architecture"},
+            ],
+            texture_entity_associations=[
+                {"id": "wall-link", "texture_id": "exported-texture",
+                 "entity_id": "wall", "role_id": "diffuse",
+                 "contributor_id": "curator"},
+                {"id": "lod-link", "texture_id": "exported-texture",
+                 "entity_id": "family", "role_id": "lod-member",
+                 "metadata": {"lod_order": 0, "lod_member_role": "High-detail"}},
+            ],
+            texture_categories=[
+                {"texture_id": "exported-texture", "category_id": "building"},
+            ],
+            entity_relationships=[
+                {"source_entity_id": "wall", "target_entity_id": "building",
+                 "relation_type": "part of"},
+            ],
+        )
+        library = OfflineTextureMetadataLibrary(self.store)
+        library.import_manifest(self.write(source))
+
+        claims = library.find(TextureMetadataQuery(SERIAL, "F00D0001.png", "F1C71001"))
+        self.assertEqual(len(claims), 3)
+        lod = next(claim for claim in claims if claim.lod_family)
+        self.assertEqual(lod.lod_family, "family")
+        self.assertEqual(lod.lod_family_name, "Tor House wall LOD family")
+        self.assertEqual(lod.role_name, "LOD family member")
+        self.assertEqual(lod.release_region, "NTSC-U")
+        self.assertEqual(lod.release_revision, "1.00")
+        self.assertEqual(lod.game_name, "Fable of the Amber Vale")
+        self.assertEqual(lod.release_crc, "F1C71001")
+        self.assertEqual(lod.provenance, "catalog")
+        wall = next(claim for claim in claims if claim.entity_id == "wall")
+        self.assertEqual(wall.provenance, "catalog / Fixture Curator")
+        self.assertIn('"relation_type": "part of"', wall.entity_relationships[0])
+        category = next(claim for claim in claims if claim.category)
+        self.assertEqual((category.category_name, category.category_parents), ("Buildings", ("architecture",)))
+        self.assertEqual(
+            library.find(TextureMetadataQuery(SERIAL, "F00D0001.png", "F1C71001", "PAL", "1.00")),
+            [],
+        )
+        self.assertTrue(all(claim.ambiguous for claim in library.find(
+            TextureMetadataQuery(SERIAL, "F00D0001.png")
+        )))
+
+        source["textures"][0]["description"] = "Refreshed from companion export"
+        library.import_manifest(self.write(source))
+        self.assertEqual(
+            {claim.description for claim in library.find(
+                TextureMetadataQuery(SERIAL, "F00D0001.png", "F1C71001")
+            )},
+            {"Refreshed from companion export"},
+        )
 
     def test_independent_sources_and_contributor_disagreement(self):
         data = manifest(contributors=[{"id": "a", "display_name": "Alice"}, {"id": "b", "display_name": "Bob"}],

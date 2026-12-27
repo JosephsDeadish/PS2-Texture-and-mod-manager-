@@ -1639,6 +1639,7 @@ class _ConflictMetadataWorker(QThread):
                         text = " · ".join(str(value) for value in (
                             claim.name, claim.description, claim.entity_id,
                             claim.category, claim.role, claim.lod_family,
+                            getattr(claim, "lod_family_name", ""),
                             claim.relationships, claim.provenance,
                             claim.source_reference,
                             getattr(claim, "entity_name", ""),
@@ -1646,6 +1647,10 @@ class _ConflictMetadataWorker(QThread):
                             getattr(claim, "category_name", ""),
                             getattr(claim, "category_parents", ()),
                             getattr(claim, "entity_relationships", ()),
+                            getattr(claim, "game_name", ""),
+                            getattr(claim, "release_crc", ""),
+                            getattr(claim, "release_region", ""),
+                            getattr(claim, "release_revision", ""),
                         ) if value)
                         text = text[:min(4096, text_budget)]
                         text_budget -= len(text) + 1

@@ -9,10 +9,10 @@ unverified and are never used to infer entity names, relationships, or LODs.
 
 import json
 import os
-import re
 import stat
 import threading
 import uuid
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -27,6 +27,8 @@ class TextureMetadataQuery:
     game_serial: str
     texture_filename: str
     release_crc: str | None = ""
+    release_region: str | None = ""
+    release_revision: str | None = ""
 
 
 @dataclass(frozen=True)
@@ -52,6 +54,10 @@ class TextureMetadataRecord:
     category_name: str = ""
     category_parents: tuple[str, ...] = ()
     entity_relationships: tuple[str, ...] = ()
+    release_region: str = ""
+    release_revision: str = ""
+    game_name: str = ""
+    lod_family_name: str = ""
 
 
 class TextureMetadataProvider(Protocol):
@@ -67,9 +73,6 @@ class TextureMetadataProvider(Protocol):
 MAX_STORE_BYTES = 16 * 1024 * 1024
 MAX_RECORDS = 100_000
 MAX_MANIFESTS = 1_000
-_FILENAME = re.compile(r"([0-9a-f]{8}-[0-9a-f]{16}-[0-9a-f]{8})\.(?:png|dds|bmp|tga|jpg|jpeg)\Z", re.I | re.ASCII)
-
-
 def _pairs(pairs):
     result = {}
     for key, value in pairs:
@@ -198,10 +201,6 @@ def _build_index(manifests):
             seen_keys.add(key)
             for match in manifest.lookup(serial, identifier).matches:
                 item = match.texture
-                filename = _text(item.get("file_name"))
-                filename_match = _FILENAME.fullmatch(filename)
-                if not filename_match or filename_match.group(1).lower() != identifier.lower():
-                    continue
                 related = item.get("related", ())
                 relationships = tuple(json.dumps(_thaw(x), ensure_ascii=True, sort_keys=True)
                                       for x in related) if isinstance(related, tuple) else ()
@@ -210,6 +209,9 @@ def _build_index(manifests):
                               lod_family=_text(item.get("lod_family")), relationships=relationships,
                               game_serial=_text(item.get("game_serial")),
                               release_crc=_text(item.get("release_crc")) or _text(item.get("executable_crc")),
+                              release_region=_text(item.get("region")),
+                              release_revision=_text(item.get("revision")),
+                              game_name=_text(item.get("game")),
                               manifest_id=source)
                 # Association and category rows are distinct claims; never manufacture
                 # cross-products between independent annotations.
@@ -221,12 +223,24 @@ def _build_index(manifests):
                     entity_id = _text(link.get("entity_id")) if not is_category else ""
                     entity = entities.get(entity_id, {})
                     contributor_id = _text(link.get("contributor_id")) or _text(item.get("contributor_id"))
+                    contributor_id = contributor_id or _text(entity.get("contributor_id"))
                     contributor = contributors.get(contributor_id, {})
                     label = _text(contributor.get("display_name")) or contributor_id
                     provenance = source + (" / " + label if label else "")
                     role_id = _text(link.get("role_id")) if not is_category else ""
+                    role_name = _text(roles.get(role_id, {}).get("name"))
                     category_id = _text(link.get("category_id")) if is_category else ""
                     category = category_index.get(category_id, {})
+                    entity_metadata = entity.get("metadata", {})
+                    lod_marker = (
+                        role_name.casefold() == "lod family member"
+                        or (
+                            isinstance(entity_metadata, Mapping)
+                            and bool(entity_metadata.get("lod_release_game_id"))
+                        )
+                    )
+                    lod_family = common["lod_family"] or (entity_id if lod_marker else "")
+                    record_common = {**common, "lod_family": lod_family}
                     if category_id not in parent_cache:
                         parents, visited = [], {category_id}
                         parent = _text(category.get("parent_id"))
@@ -237,19 +251,20 @@ def _build_index(manifests):
                         parent_cache[category_id] = tuple(parents)
                     association_id = _text(link.get("id"))
                     record = TextureMetadataRecord(
-                        name=_text(item.get("name")) or _text(entity.get("name")),
+                        name=_text(item.get("name")),
                         provenance=provenance, entity_id=entity_id,
                         category=category_id, role=role_id,
                         texture_id=item["id"], contributor_id=contributor_id,
                         association_id=association_id,
                         entity_name=_text(entity.get("name")),
-                        role_name=_text(roles.get(role_id, {}).get("name")),
+                        role_name=role_name,
                         category_name=_text(category.get("name")),
                         category_parents=parent_cache[category_id],
-                        entity_relationships=entity_links.get(entity_id, ()), **common)
+                        lod_family_name=_text(entity.get("name")) if lod_marker else "",
+                        entity_relationships=entity_links.get(entity_id, ()), **record_common)
                     identity = (source, item["id"], entity_id, role_id, category_id,
                                 contributor_id, association_id)
-                    index.setdefault((serial.lower(), filename.lower()), {}).setdefault(identity, record)
+                    index.setdefault((serial.lower(), identifier.lower()), {}).setdefault(identity, record)
     return index
 
 
@@ -367,25 +382,69 @@ class OfflineTextureMetadataLibrary:
             return []
         if query.release_crc is not None and not isinstance(query.release_crc, str):
             return []
-        candidates = self._index.get((query.game_serial.lower(), query.texture_filename.lower()), {})
+        if query.release_region is not None and not isinstance(query.release_region, str):
+            return []
+        if query.release_revision is not None and not isinstance(query.release_revision, str):
+            return []
+        basename = query.texture_filename.replace("\\", "/").rsplit("/", 1)[-1]
+        suffix = basename.rsplit(".", 1)[-1].casefold() if "." in basename else ""
+        target_id = (
+            basename[:-(len(suffix) + 1)]
+            if suffix in {"png", "dds", "bmp", "tga", "jpg", "jpeg"}
+            else basename
+        )
+        candidates = self._index.get((query.game_serial.lower(), target_id.lower()), {})
         crc = (query.release_crc or "").lower()
-        claims = [record for record in candidates.values()
-                  if not crc or not record.release_crc or record.release_crc.lower() == crc]
-        # Empty dimensions do not conflict with independently supplied details.
-        # IDs are meaningful only in their source manifest.
+        region = (query.release_region or "").strip().casefold()
+        revision = (query.release_revision or "").strip().casefold()
+        claims = [
+            record for record in candidates.values()
+            if (not crc or not record.release_crc or record.release_crc.lower() == crc)
+            and (not region or not record.release_region or record.release_region.casefold() == region)
+            and (not revision or not record.release_revision or record.release_revision.casefold() == revision)
+        ]
+        # Texture-level claims are compared once per source texture. Multiple
+        # differently scoped entity roles on one texture are valid associations.
         unique_textures = {(r.manifest_id, r.texture_id): r for r in claims}
+        entity_roles = {}
+        for record in claims:
+            if not record.entity_id:
+                continue
+            namespace = record.manifest_id
+            role_key = (record.role_name or record.role).strip().casefold()
+            entity_roles.setdefault((namespace, role_key), set()).add(
+                (record.entity_id, record.entity_name.strip().casefold())
+            )
+        entity_conflict = any(len(values) > 1 for values in entity_roles.values())
+        for namespace in {record.manifest_id for record in claims}:
+            untyped = entity_roles.get((namespace, ""), set())
+            if untyped:
+                all_entities = {
+                    identity for (source, _role), values in entity_roles.items()
+                    if source == namespace for identity in values
+                }
+                entity_conflict = entity_conflict or len(all_entities) > 1
         dimensions = (
-            {r.name for r in claims if r.name},
-            {r.description for r in claims if r.description},
-            {(r.manifest_id, r.entity_id) for r in claims if r.entity_id},
-            {(r.manifest_id, r.category) for r in claims if r.category},
-            {(r.manifest_id, r.role) for r in claims if r.role},
+            {r.name for r in unique_textures.values() if r.name},
+            {r.description for r in unique_textures.values() if r.description},
             {r.lod_family for r in claims if r.lod_family},
             {r.relationships for r in unique_textures.values() if r.relationships},
+            {r.release_region.casefold() for r in claims if r.release_region},
+            {r.release_revision.casefold() for r in claims if r.release_revision},
         )
-        conflicting = any(len(values) > 1 for values in dimensions)
-        return [replace(record, ambiguous=conflicting or (not crc and bool(record.release_crc)))
-                for record in claims]
+        conflicting = entity_conflict or any(len(values) > 1 for values in dimensions)
+        return [
+            replace(
+                record,
+                ambiguous=(
+                    conflicting
+                    or (not crc and bool(record.release_crc))
+                    or (not region and bool(record.release_region))
+                    or (not revision and bool(record.release_revision))
+                ),
+            )
+            for record in claims
+        ]
 
     def close(self):
         """No resources are held open between operations."""

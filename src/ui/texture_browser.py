@@ -295,7 +295,7 @@ class _TextureTask(QRunnable):
         paths = {}
         for claims in claims_by_path.values():
             if cancel_event.is_set():
-                return {}, {}, {}
+                return {}, {}, {}, {}
             if any(getattr(claim, "ambiguous", False) or
                    (not release_crc and getattr(claim, "release_crc", "")) for claim in claims):
                 continue
@@ -317,19 +317,25 @@ class _TextureTask(QRunnable):
                 labels.setdefault((namespace, value), set()).add(" / ".join(chain[:index + 1]))
         labels = {key: next(iter(value)) for key, value in labels.items() if len(value) == 1}
 
-        search_index, group_index = {}, {}
+        search_index, group_index, family_labels = {}, {}, {}
         for record in records:
             if cancel_event.is_set():
-                return {}, {}, {}
+                return {}, {}, {}, {}
             claims = claims_by_path.get(record.path, ())
             values = [record.name]
             for claim in claims:
                 for field in ("name", "description", "provenance", "source_reference",
                               "entity_id", "entity_name", "category", "category_name",
-                              "role", "role_name", "lod_family"):
+                              "role", "role_name", "lod_family", "lod_family_name",
+                              "release_region", "release_revision", "game_name"):
                     values.append(str(getattr(claim, field, "") or ""))
                 for field in ("relationships", "category_parents", "entity_relationships"):
                     values.extend(str(value) for value in (getattr(claim, field, ()) or ()))
+                family_id = str(getattr(claim, "lod_family", "") or "").strip()
+                family_name = str(getattr(claim, "lod_family_name", "") or "").strip()
+                if family_id and family_name:
+                    namespace = str(getattr(claim, "manifest_id", "") or "")
+                    family_labels.setdefault((namespace, family_id), set()).add(family_name)
             search_index[record.path] = "\n".join(values).casefold()
             if not claims or any(getattr(claim, "ambiguous", False) or
                                  (not release_crc and getattr(claim, "release_crc", ""))
@@ -348,7 +354,11 @@ class _TextureTask(QRunnable):
                                                  paths.get((namespace, value), ()))
             group_index[record.path] = tuple(tuple(map(frozenset, fields))
                                              for fields in groups.values())
-        return search_index, group_index, labels
+        family_labels = {
+            key: next(iter(value)) for key, value in family_labels.items()
+            if len(value) == 1
+        }
+        return search_index, group_index, labels, family_labels
 
     @staticmethod
     def _scan(source: str, cancel_event: Event):
@@ -496,7 +506,9 @@ class _DynamicRulesDialog(QDialog):
         for rule in self.rules:
             item = QListWidgetItem(
                 f"{rule['kind']} · {rule['collection_id']} ({rule['manifest_id']}; "
-                f"{rule['game_serial']}; CRC {rule.get('release_crc') or 'any'}) → {rule['provider_id']}"
+                f"{rule['game_serial']}; CRC {rule.get('release_crc') or 'any'}; "
+                f"{rule.get('release_region') or 'any region'}; "
+                f"{rule.get('release_revision') or 'any revision'}) → {rule['provider_id']}"
             )
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Checked if rule["enabled"] else Qt.CheckState.Unchecked)
@@ -528,6 +540,8 @@ class _DynamicRulesDialog(QDialog):
         self.rules.append({
             "id": uuid.uuid4().hex, "kind": kind, "manifest_id": scope[0],
             "game_serial": self.browser._serial, "release_crc": self.browser._release_crc,
+            "release_region": self.browser._release_region,
+            "release_revision": self.browser._release_revision,
             "collection_id": scope[1], "provider_id": provider_id, "enabled": True,
         })
         self._render()
@@ -594,6 +608,7 @@ class TexturePackBrowserDialog(QDialog):
         self._search_index = {}
         self._group_index = {}
         self._category_labels = {}
+        self._lod_labels = {}
         self._metadata_token = -1
         self._index_token = -1
         self._metadata_generation = 0
@@ -610,6 +625,8 @@ class TexturePackBrowserDialog(QDialog):
         self._release_crc = str(getattr(mod, "release_crc", "") or "").strip().upper()
         if not re.fullmatch(r"[0-9A-F]{8}", self._release_crc):
             self._release_crc = ""
+        self._release_region = str(getattr(mod, "release_region", "") or "").strip()
+        self._release_revision = str(getattr(mod, "release_revision", "") or "").strip()
         self._conflicts = conflicts or {}
         self._records = []
         self._filtered_records = []
@@ -665,13 +682,25 @@ class TexturePackBrowserDialog(QDialog):
         root.addLayout(toolbar)
 
         release_row = QHBoxLayout()
-        release_row.addWidget(QLabel("User-supplied release CRC (not detected):"))
+        release_row.addWidget(QLabel("Release identity (user-supplied; not detected):"))
         self._release_edit = QLineEdit(self._release_crc)
         self._release_edit.setPlaceholderText("8 hex digits, or blank if unknown")
         self._release_edit.setAccessibleName("User-supplied release CRC, not detected")
         self._release_edit.setMaxLength(8)
         self._release_edit.editingFinished.connect(self._release_context_changed)
         release_row.addWidget(self._release_edit)
+        self._region_edit = QLineEdit(self._release_region)
+        self._region_edit.setPlaceholderText("Region (optional)")
+        self._region_edit.setAccessibleName("User-supplied release region, not detected")
+        self._region_edit.setMaxLength(128)
+        self._region_edit.editingFinished.connect(self._release_context_changed)
+        release_row.addWidget(self._region_edit)
+        self._revision_edit = QLineEdit(self._release_revision)
+        self._revision_edit.setPlaceholderText("Revision (optional)")
+        self._revision_edit.setAccessibleName("User-supplied release revision, not detected")
+        self._revision_edit.setMaxLength(128)
+        self._revision_edit.editingFinished.connect(self._release_context_changed)
+        release_row.addWidget(self._revision_edit)
         self._release_status = QLabel("")
         release_row.addWidget(self._release_status, 1)
         root.addLayout(release_row)
@@ -998,9 +1027,9 @@ class TexturePackBrowserDialog(QDialog):
                 return
             if error:
                 logger.warning("Could not index texture metadata: %s", error)
-                self._search_index, self._group_index, self._category_labels = {}, {}, {}
+                self._search_index, self._group_index, self._category_labels, self._lod_labels = {}, {}, {}, {}
             else:
-                self._search_index, self._group_index, self._category_labels = result
+                self._search_index, self._group_index, self._category_labels, self._lod_labels = result
             self._metadata_done = True
             self._set_manifest_controls(True)
             self._rebuild_scopes()
@@ -1047,6 +1076,8 @@ class TexturePackBrowserDialog(QDialog):
             self._search_index.clear()
             self._group_index.clear()
             self._category_labels.clear()
+            self._lod_labels.clear()
+            self._lod_labels.clear()
             self._metadata_offset = 0
             self._metadata_done = False
             if self._rules_dialog:
@@ -1086,16 +1117,35 @@ class TexturePackBrowserDialog(QDialog):
     def _release_context_changed(self):
         if self._decision_token != -1 or self._manifest_token != -1:
             self._release_edit.setText(self._release_crc)
+            self._region_edit.setText(self._release_region)
+            self._revision_edit.setText(self._release_revision)
             return
-        value = self._release_edit.text().strip().upper()
-        if value and not re.fullmatch(r"[0-9A-F]{8}", value):
+        crc = self._release_edit.text().strip().upper()
+        region = self._region_edit.text().strip()
+        revision = self._revision_edit.text().strip()
+        if crc and not re.fullmatch(r"[0-9A-F]{8}", crc):
             self._release_status.setText("Enter exactly 8 hexadecimal digits; previous context remains active.")
+            self._release_edit.setText(self._release_crc)
             return
-        self._release_edit.setText(value)
-        self._release_status.setText("User-supplied; not emulator-confirmed." if value else "")
-        if value == self._release_crc:
+        if any(ord(char) < 32 or ord(char) == 127 for char in region + revision):
+            self._release_status.setText("Region and revision cannot contain control characters.")
+            self._region_edit.setText(self._release_region)
+            self._revision_edit.setText(self._release_revision)
             return
-        self._release_crc = value
+        self._release_edit.setText(crc)
+        self._region_edit.setText(region)
+        self._revision_edit.setText(revision)
+        self._release_status.setText(
+            "User-supplied; not emulator-confirmed."
+            if crc or region or revision else ""
+        )
+        if (crc, region, revision) == (
+            self._release_crc, self._release_region, self._release_revision
+        ):
+            return
+        self._release_crc, self._release_region, self._release_revision = (
+            crc, region, revision
+        )
         self._metadata_generation += 1
         self._metadata_offset = 0
         self._metadata_done = False
@@ -1125,7 +1175,10 @@ class TexturePackBrowserDialog(QDialog):
         records = self._records[self._metadata_offset:self._metadata_offset + _METADATA_BATCH_SIZE]
         self._metadata_offset += len(records)
         queries = [
-            (record.path, TextureMetadataQuery(self._serial, record.name, self._release_crc))
+            (record.path, TextureMetadataQuery(
+                self._serial, record.name, self._release_crc,
+                self._release_region, self._release_revision,
+            ))
             for record in records
         ]
         self._batch_generation = self._metadata_generation
@@ -1134,7 +1187,8 @@ class TexturePackBrowserDialog(QDialog):
     def _set_manifest_controls(self, enabled):
         for button in (self._import_manifest, self._refresh_manifest, self._remove_manifest):
             button.setEnabled(enabled and self._decision_token == -1)
-        self._release_edit.setEnabled(self._decision_token == -1 and self._manifest_token == -1)
+        for field in (self._release_edit, self._region_edit, self._revision_edit):
+            field.setEnabled(self._decision_token == -1 and self._manifest_token == -1)
         if enabled and self._selected_path:
             self._show_selected()
 
@@ -1172,7 +1226,14 @@ class TexturePackBrowserDialog(QDialog):
         for claim in claims:
             serial = str(getattr(claim, "game_serial", "") or "").strip().upper()
             crc = str(getattr(claim, "release_crc", "") or "").strip().upper()
-            if serial != self._serial or (self._release_crc and crc and crc != self._release_crc):
+            region = str(getattr(claim, "release_region", "") or "").strip().casefold()
+            revision = str(getattr(claim, "release_revision", "") or "").strip().casefold()
+            if (
+                serial != self._serial
+                or (self._release_crc and crc and crc != self._release_crc)
+                or (self._release_region and region and region != self._release_region.casefold())
+                or (self._release_revision and revision and revision != self._release_revision.casefold())
+            ):
                 continue
             valid.append(claim)
         return tuple(valid)
@@ -1191,6 +1252,7 @@ class TexturePackBrowserDialog(QDialog):
                 if all(not previous[i] or previous[i] in group[i] for i in range(index))
             }, key=lambda value: (
                 (self._category_labels.get(value, value[1]) if index == 1
+                 else self._lod_labels.get(value, value[1]) if index == 2
                  else value[1]).casefold(), value[0].casefold()
             ))
             combo.blockSignals(True)
@@ -1200,6 +1262,8 @@ class TexturePackBrowserDialog(QDialog):
                 namespace, value = choice
                 if index == 1:
                     value = self._category_labels.get(choice, value)
+                elif index == 2:
+                    value = self._lod_labels.get(choice, value)
                 combo.addItem(f"{value} ({namespace})" if namespace else value, choice)
             selected = next((i for i in range(combo.count())
                              if combo.itemData(i) == previous[index]), 0)
@@ -1243,10 +1307,14 @@ class TexturePackBrowserDialog(QDialog):
                                  ("category_name", "Category name"), ("role", "Role"),
                                  ("role_name", "Role name"),
                                  ("lod_family", "LOD family"),
+                                 ("lod_family_name", "LOD family name"),
                                  ("relationships", "Relationships"),
                                  ("category_parents", "Category parents"),
                                  ("entity_relationships", "Entity relationships"),
-                                 ("game_serial", "Game"), ("release_crc", "Release CRC")):
+                                 ("game_name", "Game title"), ("game_serial", "Game"),
+                                 ("release_crc", "Release CRC"),
+                                 ("release_region", "Release region"),
+                                 ("release_revision", "Release revision")):
                 value = getattr(claim, field, "")
                 if value:
                     if field in ("relationships", "category_parents", "entity_relationships"):
@@ -1256,8 +1324,12 @@ class TexturePackBrowserDialog(QDialog):
             details.append(f"Source: {getattr(claim, 'source_reference', '') or 'Not specified'}")
             if getattr(claim, "ambiguous", False) or (
                 not self._release_crc and getattr(claim, "release_crc", "")
+            ) or (
+                not self._release_region and getattr(claim, "release_region", "")
+            ) or (
+                not self._release_revision and getattr(claim, "release_revision", "")
             ):
-                details.append("Ambiguous: conflicting claims or release not identified; not used for collections.")
+                details.append("Ambiguous: conflicting claims or release identity is incomplete; not used for collections.")
             lines.append("\n".join(details))
         if len(claims) > 1 and not self._collection_groups(record):
             lines.append("Claims are ambiguous; no collection grouping was inferred.")
