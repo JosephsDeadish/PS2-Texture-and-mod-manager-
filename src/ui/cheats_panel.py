@@ -22,11 +22,14 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
     QVBoxLayout,
+    QWidget,
 )
 
 from src.core.mod_manager import ModManager
@@ -215,6 +218,10 @@ class CheatsPanel(BasePanel):
         QTimer.singleShot(0, self._refresh_local)
 
     def _build(self):
+        controls = QWidget()
+        controls_layout = QVBoxLayout(controls)
+        controls_layout.setContentsMargins(0, 0, 0, 0)
+        controls_layout.setSpacing(12)
         toolbar = QHBoxLayout()
         self._game_combo = QComboBox()
         self._game_combo.setAccessibleName("Select game for cheats and patches")
@@ -235,7 +242,7 @@ class CheatsPanel(BasePanel):
         self._official_button = QPushButton("Browse official patches")
         self._official_button.clicked.connect(self._browse_official)
         toolbar.addWidget(self._official_button)
-        self._content_layout.addLayout(toolbar)
+        controls_layout.addLayout(toolbar)
 
         filter_row = QHBoxLayout()
         filter_row.addWidget(QLabel("Show:"))
@@ -270,7 +277,7 @@ class CheatsPanel(BasePanel):
         filter_row.addWidget(self._revision_combo)
         self._count_label = QLabel("")
         filter_row.addWidget(self._count_label, 1)
-        self._content_layout.addLayout(filter_row)
+        controls_layout.addLayout(filter_row)
 
         actions = QHBoxLayout()
         self._enable_button = QPushButton("Enable selected")
@@ -282,7 +289,7 @@ class CheatsPanel(BasePanel):
         self._import_button = QPushButton("Import PNACH")
         self._import_button.clicked.connect(self._import_pnach)
         actions.addWidget(self._import_button)
-        self._content_layout.addLayout(actions)
+        controls_layout.addLayout(actions)
 
         editor_actions = QHBoxLayout()
         self._new_cheat_button = QPushButton("New cheat")
@@ -307,7 +314,7 @@ class CheatsPanel(BasePanel):
         self._profiles_button.clicked.connect(self._open_profiles)
         editor_actions.addWidget(self._profiles_button)
         editor_actions.addStretch(1)
-        self._content_layout.addLayout(editor_actions)
+        controls_layout.addLayout(editor_actions)
 
         variant_actions = QHBoxLayout()
         self._mark_exclusive_button = QPushButton("Mark selected as alternatives")
@@ -320,7 +327,18 @@ class CheatsPanel(BasePanel):
         self._clear_exclusive_button.clicked.connect(self._clear_selected_exclusive)
         variant_actions.addWidget(self._clear_exclusive_button)
         variant_actions.addStretch(1)
-        self._content_layout.addLayout(variant_actions)
+        controls_layout.addLayout(variant_actions)
+
+        controls_scroll = self._controls_scroll = QScrollArea()
+        controls_scroll.setWidgetResizable(True)
+        controls_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        controls_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        controls_scroll.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        controls_scroll.setWidget(controls)
+        controls_scroll.setFixedHeight(
+            controls.sizeHint().height() + controls_scroll.horizontalScrollBar().sizeHint().height()
+        )
+        self._content_layout.addWidget(controls_scroll)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         self._table = QTableWidget(0, 7)
