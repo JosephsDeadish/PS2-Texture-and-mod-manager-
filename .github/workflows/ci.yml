@@ -102,6 +102,11 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
+      - name: Use canonical macOS temporary directory
+        if: runner.os == 'macOS'
+        shell: bash
+        run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
       - name: Run focused folder-card filesystem transaction tests
         if: >-
           runner.os != 'macOS' &&

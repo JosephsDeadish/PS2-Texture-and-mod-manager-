@@ -757,7 +757,11 @@ def folder_card_write_support(path):
             "Windows does not provide a portable guarantee that directory-entry changes reached "
             "stable storage; keep the recovery directory."
         )
-    return False, "No verified folder-card write backend exists for this platform."
+    return False, (
+        "No verified folder-card transaction backend exists for this platform. "
+        "Folder-card backup, export, and modification require Linux or local NTFS; "
+        "use a memory-card image for changes."
+    )
 
 
 def _write_all(descriptor, data):

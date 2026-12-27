@@ -1,4 +1,5 @@
 import shutil
+import sys
 import unittest
 import uuid
 from pathlib import Path
@@ -30,6 +31,10 @@ class BatchDeleteTests(unittest.TestCase):
     def preview(self):
         return prepare_batch_delete(str(self.card), self.names[:2])
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "No verified atomic image-card deletion backend exists on macOS.",
+    )
     def test_batch_deletes_selected_and_retains_each_verified_backup(self):
         original = self.card.read_bytes()
         observed = []
@@ -66,6 +71,10 @@ class BatchDeleteTests(unittest.TestCase):
         self.assertEqual([item.status for item in result.items], ["skipped", "skipped"])
         self.assertEqual(self.card.read_bytes(), changed)
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "No verified atomic image-card deletion backend exists on macOS.",
+    )
     def test_cancel_between_items(self):
         preview = self.preview()
         checks = iter((False, True))
@@ -76,6 +85,10 @@ class BatchDeleteTests(unittest.TestCase):
         self.assertEqual({s.dir_name for s in inspect_memory_card(self.card).saves},
                          set(self.names[1:]))
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "No verified atomic image-card deletion backend exists on macOS.",
+    )
     def test_failure_is_ambiguous_and_stops_without_retry(self):
         preview = self.preview()
 
@@ -92,6 +105,10 @@ class BatchDeleteTests(unittest.TestCase):
         self.assertEqual({s.dir_name for s in inspect_memory_card(self.card).saves},
                          set(self.names[1:]))
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "No verified atomic image-card deletion backend exists on macOS.",
+    )
     def test_external_change_after_success_stops_remaining(self):
         preview = self.preview()
 
@@ -123,6 +140,10 @@ class BatchDeleteTests(unittest.TestCase):
         self.assertEqual([item.status for item in result.items], ["skipped", "skipped"])
         self.assertEqual(self.card.read_bytes(), original)
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "No verified atomic image-card deletion backend exists on macOS.",
+    )
     def test_backup_failure_stops_without_deleting_anything(self):
         preview = self.preview()
         original = self.card.read_bytes()
@@ -134,6 +155,10 @@ class BatchDeleteTests(unittest.TestCase):
         self.assertEqual(result.items[0].backup_path, "")
         self.assertEqual(self.card.read_bytes(), original)
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "No verified atomic image-card deletion backend exists on macOS.",
+    )
     def test_content_change_after_first_deletion_stops_batch(self):
         preview = self.preview()
 
@@ -155,6 +180,10 @@ class BatchDeleteTests(unittest.TestCase):
         self.assertEqual([item.status for item in result.items], ["deleted", "skipped"])
         self.assertIn(self.names[1], {s.dir_name for s in inspect_memory_card(self.card).saves})
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "No verified atomic image-card deletion backend exists on macOS.",
+    )
     def test_external_change_during_final_deletion_is_reported(self):
         preview = prepare_batch_delete(str(self.card), self.names[:1])
 
@@ -171,6 +200,10 @@ class BatchDeleteTests(unittest.TestCase):
         self.assertNotEqual(result.stop_reason, "")
         self.assertTrue(result.error)
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "No verified atomic image-card deletion backend exists on macOS.",
+    )
     def test_progress_callback_failure_stops_with_success_and_backup(self):
         preview = self.preview()
         observed = []
@@ -187,6 +220,21 @@ class BatchDeleteTests(unittest.TestCase):
         self.assertTrue(Path(result.items[0].backup_path).is_file())
         self.assertEqual({s.dir_name for s in inspect_memory_card(self.card).saves},
                          set(self.names[1:]))
+
+    @unittest.skipUnless(
+        sys.platform == "darwin",
+        "This safety-refusal check is specific to unsupported macOS transactions.",
+    )
+    def test_unsupported_platform_refuses_delete_without_mutating_image(self):
+        preview = self.preview()
+        original = self.card.read_bytes()
+
+        result = delete_batch(preview, confirm=True)
+
+        self.assertEqual([item.status for item in result.items], ["failed", "skipped"])
+        self.assertIn("unsupported on this platform", result.items[0].error)
+        self.assertEqual(self.card.read_bytes(), original)
+        self.assertEqual(result.items[0].backup_path, "")
 
     def test_progress_reports_failed_attempt_and_retains_both_errors(self):
         preview = self.preview()

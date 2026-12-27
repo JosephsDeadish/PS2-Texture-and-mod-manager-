@@ -23330,6 +23330,10 @@ class TestConflictResolver(unittest.TestCase):
         self.assertEqual(pnach.read_text(encoding="utf-8"), original)
         self.assertEqual([item.name for item in Path(self.tmpdir).iterdir()], [pnach.name])
 
+    @unittest.skipUnless(
+        os.name == "posix",
+        "Windows chmod does not expose POSIX permission bits.",
+    )
     def test_pnach_address_removal_preserves_file_permissions(self):
         from src.core.conflict_resolver import _remove_pnach_addresses
 
@@ -31842,7 +31846,7 @@ class TestWave63PnachEntries(unittest.TestCase):
     def setUpClass(cls):
         import json, pathlib
         cls.db = json.loads(
-            pathlib.Path("data/pnach_db/known_addresses.json").read_text()
+            pathlib.Path("data/pnach_db/known_addresses.json").read_text(encoding="utf-8")
         )
 
     def _entries_for(self, crc):
@@ -43760,7 +43764,7 @@ class TestWave142And143PalGenreFills(unittest.TestCase):
 
     def setUp(self):
         import json
-        with open('data/game_serial_db/ps2_pal.json') as f:
+        with open('data/game_serial_db/ps2_pal.json', encoding="utf-8") as f:
             self.pal_games = json.load(f)['games']
 
     def test_pal_matrix_path_of_neo_genre(self):

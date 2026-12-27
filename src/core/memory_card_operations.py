@@ -11,6 +11,7 @@ import os
 import secrets
 import shutil
 import stat
+import sys
 import tempfile
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
@@ -66,6 +67,25 @@ class SingleSaveMoveResult:
     destination_recovery_record: str = ""
     source_recovery_record: str = ""
     deletion_recovery_record: str = ""
+
+
+def single_save_delete_support():
+    """Report whether this platform has the required image-card commit primitive."""
+    if os.name == "nt":
+        return True, "Windows uses a journaled, handle-relative image-card transaction."
+    if sys.platform.startswith("linux"):
+        libc = ctypes.CDLL(None, use_errno=True)
+        if getattr(libc, "renameat2", None) is not None:
+            return True, "Linux atomic image-card exchange is available."
+        return False, (
+            "Atomic image-card exchange is unavailable because Linux renameat2 is missing. "
+            "No save deletion will be committed."
+        )
+    return False, (
+        "Single-save image-card deletion is unsupported on this platform because atomic "
+        "card exchange is unavailable. No changes will be committed; use Linux or Windows, "
+        "or a dedicated memory-card tool."
+    )
 
 
 def _resolve_delete_card(path):
@@ -798,6 +818,9 @@ def delete_single_save(
         raise TypeError("preview must be a SingleSaveDeletePreview.")
     if confirm is not True:
         raise MemoryCardError("Deletion requires explicit confirmation.")
+    supported, reason = single_save_delete_support()
+    if not supported:
+        raise MemoryCardError(reason)
     card, identity = _resolve_delete_card(preview.card_path)
     if identity != preview.card_identity:
         raise MemoryCardError("Card changed after the delete preview.")
@@ -899,7 +922,10 @@ def delete_single_save(
                 recovery_callback=retain_stage_for_recovery,
             )
         if not _exchange_card_paths(stage, card):
-            raise MemoryCardError("Atomic card exchange is unavailable; deletion was not committed.")
+            raise MemoryCardError(
+                "Atomic card exchange is unavailable; deletion was not committed. "
+                "The original card remains unchanged."
+            )
         stage_inode = identity[:2]
         try:
             installed = card_file_identity(str(card))

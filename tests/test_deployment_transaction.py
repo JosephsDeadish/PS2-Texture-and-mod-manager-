@@ -202,7 +202,10 @@ class DeploymentTransactionTests(unittest.TestCase):
         )
         summaries = self._transaction_summaries()
         self.assertEqual(summaries[0]["status"], "completed")
-        self.assertIn(str(self.target / "one.dds"), summaries[0]["files"])
+        self.assertIn(
+            str((self.target / "one.dds").resolve()),
+            [str(Path(path).resolve()) for path in summaries[0]["files"]],
+        )
         self.assertEqual(summaries[0]["recovery_copies"], 0)
         self.assertFalse(any(
             item.name.startswith(("file-", "metadata-"))

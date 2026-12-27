@@ -110,30 +110,30 @@ class DownloadInstallPolicyTests(unittest.TestCase):
             def groups(self):
                 return []
 
-        entry = {
-            "destination": "/tmp/Pack.part01.rar",
-            "install_metadata": {
-                "mod_type": "cover_art",
-                "game_id": "SLUS-20062",
-            },
-        }
-        self.assertIn(
-            "Group all archive parts",
-            _automatic_install_problem(entry, Queue(), "/tmp"),
-        )
-        entry["destination"] = "/tmp/mod.txt"
-        self.assertIn(
-            "supported",
-            _automatic_install_problem(entry, Queue(), "/tmp"),
-        )
-        entry["destination"] = "/tmp/mod.zip"
-        entry["install_metadata"]["game_id"] = "XXXX-12345"
-        self.assertIn(
-            "reliable",
-            _automatic_install_problem(entry, Queue(), "/tmp"),
-        )
-        with tempfile.TemporaryDirectory() as temporary:
+        with tempfile.TemporaryDirectory(dir=".") as temporary:
             root = Path(temporary)
+            entry = {
+                "destination": str(root / "Pack.part01.rar"),
+                "install_metadata": {
+                    "mod_type": "cover_art",
+                    "game_id": "SLUS-20062",
+                },
+            }
+            self.assertIn(
+                "Group all archive parts",
+                _automatic_install_problem(entry, Queue(), str(root)),
+            )
+            entry["destination"] = str(root / "mod.txt")
+            self.assertIn(
+                "supported",
+                _automatic_install_problem(entry, Queue(), str(root)),
+            )
+            entry["destination"] = str(root / "mod.zip")
+            entry["install_metadata"]["game_id"] = "XXXX-12345"
+            self.assertIn(
+                "reliable",
+                _automatic_install_problem(entry, Queue(), str(root)),
+            )
             target = root / "target"
             target.mkdir()
             link = root / "linked-storage"

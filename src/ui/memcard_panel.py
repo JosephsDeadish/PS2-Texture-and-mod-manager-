@@ -90,6 +90,7 @@ from src.core.memory_card_operations import (
     move_single_save,
     prepare_single_save_delete,
     recover_single_save_delete,
+    single_save_delete_support,
 )
 from src.core.memory_card_max_cbs import export_cbs_save
 from src.core.memory_card_packages import (
@@ -434,9 +435,21 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             selected_count == 1 and item and item.data(Qt.ItemDataRole.UserRole)
         )
         busy = self._export_busy or self._write_busy
+        folder_writes = False
+        folder_write_reason = "Select a validated folder card to check transaction support."
+        if getattr(self, "_folder_card", False) and self._card_valid and self._current_card:
+            folder_writes, folder_write_reason = folder_card_write_support(self._current_card)
         self._export_btn.setEnabled(self._card_valid and selected and not busy)
         if hasattr(self, "_export_folder_btn"):
-            self._export_folder_btn.setEnabled(self._card_valid and selected and not busy)
+            self._export_folder_btn.setEnabled(
+                self._card_valid and selected and not busy
+                and (not self._folder_card or folder_writes)
+            )
+            if self._folder_card:
+                self._export_folder_btn.setToolTip(
+                    "Export a validated save folder without replacing existing output. "
+                    f"{folder_write_reason}"
+                )
         if hasattr(self, "_restore_save_btn"):
             self._restore_save_btn.setEnabled(self._card_valid and selected and not busy)
         if hasattr(self, "_export_psu_btn"):
@@ -447,11 +460,35 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             self._export_cbs_btn.setEnabled(self._card_valid and selected and not busy)
         self._copy_btn.setEnabled(self._card_valid and selected and not busy)
         if hasattr(self, "_copy_filesystem_btn"):
-            self._copy_filesystem_btn.setEnabled(self._card_valid and selected and not busy)
+            self._copy_filesystem_btn.setEnabled(
+                self._card_valid and selected and not busy
+                and (not self._folder_card or folder_writes)
+            )
+            if self._folder_card:
+                self._copy_filesystem_btn.setToolTip(
+                    "Copy a complete save between cards using validated staging and backups. "
+                    f"{folder_write_reason}"
+                )
         if hasattr(self, "_move_filesystem_btn"):
-            self._move_filesystem_btn.setEnabled(self._card_valid and selected and not busy)
+            self._move_filesystem_btn.setEnabled(
+                self._card_valid and selected and not busy
+                and (not self._folder_card or folder_writes)
+            )
+            if self._folder_card:
+                self._move_filesystem_btn.setToolTip(
+                    "Move a complete save between cards only after verified destination "
+                    f"recovery. {folder_write_reason}"
+                )
         if hasattr(self, "_delete_save_btn"):
-            self._delete_save_btn.setEnabled(self._card_valid and selected and not busy)
+            if self._folder_card:
+                delete_supported, delete_reason = folder_writes, folder_write_reason
+            else:
+                delete_supported, delete_reason = single_save_delete_support()
+            self._delete_save_btn.setEnabled(
+                self._card_valid and selected and not busy and delete_supported
+            )
+            if not delete_supported:
+                self._delete_save_btn.setToolTip(delete_reason)
         self._copy_id_btn.setEnabled(self._card_valid and selected)
         if hasattr(self, "_label_btn"):
             self._label_btn.setEnabled(self._card_valid and selected)
@@ -478,9 +515,24 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         self._backup_btn.setEnabled(self._card_exists and not busy)
         if hasattr(self, "_folder_backup_btn"):
             self._folder_backup_btn.setEnabled(
-                getattr(self, "_folder_card", False) and self._card_valid and not busy
+                getattr(self, "_folder_card", False) and self._card_valid
+                and folder_writes and not busy
             )
-            self._folder_restore_btn.setEnabled(not busy)
+            self._folder_backup_btn.setToolTip(
+                "Create a verified, non-overwriting whole-tree backup. "
+                f"{folder_write_reason}"
+            )
+            self._folder_restore_btn.setEnabled(
+                not busy and (
+                    folder_writes if self._folder_card
+                    else sys.platform.startswith("linux") or os.name == "nt"
+                )
+            )
+            if not self._folder_restore_btn.isEnabled() and not self._folder_card:
+                self._folder_restore_btn.setToolTip(
+                    "Restore is unavailable because this platform has no verified "
+                    "folder-card transaction backend. Use Linux or local NTFS."
+                )
         if hasattr(self, "_restore_card_btn"):
             self._restore_card_btn.setEnabled(self._card_valid and not busy)
         if hasattr(self, "_batch_import_btn"):
@@ -510,10 +562,6 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             elif hasattr(button, "_image_tooltip"):
                 button.setToolTip(button._image_tooltip)
                 del button._image_tooltip
-        folder_writes = False
-        folder_write_reason = "Select a validated folder card to check write support."
-        if getattr(self, "_folder_card", False) and self._card_valid and self._current_card:
-            folder_writes, folder_write_reason = folder_card_write_support(self._current_card)
         if hasattr(self, "_delete_save_btn"):
             if getattr(self, "_folder_card", False):
                 self._delete_save_btn.setText("Delete Folder-Card Save… (Experimental)")
@@ -1389,15 +1437,21 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             SimpleNamespace(**vars(save), dir_name=save.name) for save in inspection.saves
         ]
         self._card_valid = True
+        folder_writes, write_reason = folder_card_write_support(card_path)
+        transaction_guidance = (
+            "Folder-card transactions are unavailable: "
+            f"{write_reason} Use a memory-card image for changes.\n"
+            if not folder_writes else
+            "Selected-save deletion, recovery, export, and single-save imports are "
+            "experimental and require the verified filesystem backend. Copy, move, "
+            "batch operations, raw-page operations and whole-card restore remain unavailable.\n"
+        )
         self._info_lbl.setText(
             f"Folder: {card_path.name}\n{inspection.format_name}\n"
             f"Experimental · {len(inspection.saves)} save directory(ies)\n"
             f"Declared virtual capacity: {inspection.physical_capacity_bytes:,} bytes\n"
             f"Stored save files: {inspection.stored_file_bytes:,} bytes\n"
-            "Selected-save deletion and individual recovery are available only on verified "
-            "filesystem backends. Single-save imports are experimental and require the "
-            "verified filesystem backend; copy, move, batch operations, raw-page operations "
-            "and whole-card restore remain unavailable.\n"
+            f"{transaction_guidance}"
             "No independent guest filesystem validation. Unsupported or ambiguous ordering "
             "metadata falls back to deterministic host-name order; index-controlled timestamps "
             "may be unknown. Compatibility is not emulator-verified.\n"
@@ -1614,6 +1668,12 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
 
     def _batch_save_menu_actions(self, selected_count):
         """Extension point for additional selected-save batch workflows."""
+        if getattr(self, "_folder_card", False):
+            if not self._card_valid or not self._current_card:
+                return ()
+            supported, _reason = folder_card_write_support(self._current_card)
+            if not supported:
+                return ()
         actions = (
             (f"Back Up Selected Save Folders… ({selected_count})", self._export_selected_save_folders),
         )

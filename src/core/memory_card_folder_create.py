@@ -128,7 +128,10 @@ def create_folder_memory_card(dest_path):
         elif sys.platform.startswith("linux"):
             backend = _LinuxBackend()
         else:
-            raise FolderCardTransactionError("No verified folder-card creation backend exists.")
+            raise FolderCardTransactionError(
+                "Folder-card creation is unsupported on this platform. "
+                "Use a memory-card image, or create a folder card on Linux or local NTFS."
+            )
         parent_handle = (
             backend.open_directory(dest.parent) if os.name == "nt"
             else _open_linux_parent(dest.parent)

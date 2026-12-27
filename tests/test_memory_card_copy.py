@@ -1,4 +1,5 @@
 import hashlib
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
@@ -145,6 +146,10 @@ class MemoryCardCopyTests(unittest.TestCase):
             with self.assertRaisesRegex(MemoryCardCopyError, "not have enough free space"):
                 copy_single_save(preview)
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "No verified folder-card transaction backend exists on macOS.",
+    )
     def test_image_to_folder_copy_keeps_image_source_unchanged(self):
         destination = _folder_card(
             self.root, "folder-destination", {"OLDSAVE": b"existing"},
@@ -173,6 +178,10 @@ class MemoryCardCopyTests(unittest.TestCase):
             b"save contents" * 300,
         )
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "No verified folder-card transaction backend exists on macOS.",
+    )
     def test_folder_to_image_copy_preserves_source_and_save_metadata(self):
         source = _folder_card(
             self.root, "folder-source", {"SAVE": b"folder save"},
@@ -203,6 +212,10 @@ class MemoryCardCopyTests(unittest.TestCase):
             (source / "SAVE" / "DATA.BIN").read_bytes(), b"folder save",
         )
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "No verified folder-card transaction backend exists on macOS.",
+    )
     def test_folder_to_folder_copy_preserves_file_index_order(self):
         source = _folder_card(
             self.root, "folder-source-order", {"SAVE": b"first"},
@@ -230,6 +243,10 @@ class MemoryCardCopyTests(unittest.TestCase):
         )
         self.assertEqual(preview_folder_card_backup(source), source_before)
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "No verified folder-card transaction backend exists on macOS.",
+    )
     def test_folder_destination_conflict_is_previewed_and_never_overwritten(self):
         destination = _folder_card(
             self.root, "folder-conflict", {"BESLES-COPY00001": b"keep this"},
@@ -249,4 +266,31 @@ class MemoryCardCopyTests(unittest.TestCase):
             (destination / "BESLES-COPY00001" / "DATA.BIN").read_bytes(),
             original,
         )
+
+    @unittest.skipUnless(
+        sys.platform == "darwin",
+        "This safety-refusal check is specific to unsupported macOS transactions.",
+    )
+    def test_folder_card_copy_refuses_without_changing_destination(self):
+        destination = _folder_card(
+            self.root, "unsupported-folder-destination", {"OLDSAVE": b"keep"},
+        )
+        before = {
+            path.relative_to(destination).as_posix(): path.read_bytes()
+            for path in destination.rglob("*") if path.is_file()
+        }
+
+        with self.assertRaisesRegex(
+            MemoryCardCopyError, "No verified folder-card transaction backend",
+        ):
+            prepare_single_save_copy(
+                str(self.source), "BESLES-COPY00001",
+                str(destination), str(self.staging),
+            )
+
+        after = {
+            path.relative_to(destination).as_posix(): path.read_bytes()
+            for path in destination.rglob("*") if path.is_file()
+        }
+        self.assertEqual(after, before)
 
