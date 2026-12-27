@@ -2,15 +2,19 @@
 
 import os
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import (
-    QApplication, QFileDialog, QInputDialog, QLabel, QLineEdit, QScrollArea,
+    QApplication, QFileDialog, QInputDialog, QLabel, QLineEdit, QPushButton, QScrollArea,
 )
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
 
 from src.core.app_info import APP_NAME
 from src.models.mod import AppConfig
@@ -118,6 +122,33 @@ class SetupProgressUiTests(unittest.TestCase):
 
         self.assertEqual(wizard._pcsx2_chooser.get_path(), executable)
         detect.assert_called_once_with()
+
+    def test_selecting_custom_folder_does_not_switch_to_standard_configuration(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            custom = root / "custom"
+            standard = root / "standard"
+            custom.mkdir()
+            standard.mkdir()
+            (standard / "PCSX2.ini").write_text(
+                "[Folders]\nMemoryCards = other-cards\n", encoding="utf-8",
+            )
+            wizard = self.SetupWizard(AppConfig())
+            self.addCleanup(wizard.close)
+            wizard.show()
+            wizard._go_next()
+            self.app.processEvents()
+            with patch("src.core.pcsx2_layout._candidate_paths", return_value=[standard]), \
+                 patch("src.core.pcsx2_layout._pcsx2_executable_candidates", return_value=[]), \
+                 patch.object(QFileDialog, "getExistingDirectory", return_value=str(custom)):
+                QTest.mouseClick(wizard._pcsx2_chooser.browse_button, Qt.MouseButton.LeftButton)
+                button = next(button for button in wizard.findChildren(QPushButton)
+                              if "Auto-detect PCSX2" in button.text())
+                QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+            self.assertEqual(wizard._pcsx2_chooser.get_path(), str(custom))
+            self.assertEqual(wizard._memcards_chooser.get_path(), str(custom / "memcards"))
+            self.assertIn(str(custom / "memcards"), wizard._pcsx2_preview.text())
+            self.assertEqual(list(custom.iterdir()), [])
 
     def test_pcsx2_path_preview_tracks_manual_corrections(self):
         wizard = self.SetupWizard(AppConfig())

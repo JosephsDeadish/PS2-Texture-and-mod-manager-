@@ -77,6 +77,45 @@ class Pcsx2LayoutDefaultsTests(unittest.TestCase):
             self.assertEqual(paths["textures_path"], str(root / "textures"))
             self.assertFalse((root / "textures").exists())
 
+    def test_explicit_config_folder_remains_selected_without_an_ini(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            selected = root / "custom"
+            selected.mkdir()
+            standard = root / "standard"
+            standard.mkdir()
+            (standard / "PCSX2.ini").write_text(
+                "[Folders]\nMemoryCards = other-cards\n", encoding="utf-8",
+            )
+            with patch("src.core.pcsx2_layout._candidate_paths", return_value=[standard]), \
+                 patch("src.core.pcsx2_layout._pcsx2_executable_candidates", return_value=[]):
+                result = discover_pcsx2(str(selected))
+                offline = discover_pcsx2(str(root / "offline"))
+
+            self.assertEqual(result["root"], str(selected))
+            self.assertEqual(result["paths"]["memcards_path"], str(selected / "memcards"))
+            self.assertEqual(result["config_roots"], [str(selected), str(standard)])
+            self.assertEqual(offline["root"], str(root / "offline"))
+            self.assertEqual(offline["paths"]["memcards_path"], str(root / "offline/memcards"))
+            self.assertFalse((root / "offline").exists())
+            self.assertEqual(list(selected.iterdir()), [])
+
+    def test_selected_nonportable_executable_uses_standard_configuration(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            executable = root / "install" / "pcsx2-qt"
+            executable.parent.mkdir()
+            executable.write_bytes(b"fixture")
+            standard = root / "config"
+            standard.mkdir()
+            with patch("src.core.pcsx2_layout._candidate_paths", return_value=[standard]), \
+                 patch("src.core.pcsx2_layout._pcsx2_executable_candidates", return_value=[]):
+                result = discover_pcsx2(str(executable))
+                folder_result = discover_pcsx2(str(executable.parent))
+            self.assertEqual(result["root"], str(standard))
+            self.assertEqual(result["executables"][0], str(executable))
+            self.assertEqual(folder_result["root"], str(standard))
+
     def test_portable_executable_discovers_configured_external_resource_paths_read_only(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

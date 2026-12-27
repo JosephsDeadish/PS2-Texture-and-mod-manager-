@@ -604,6 +604,12 @@ def _is_portable_install(root: Path) -> bool:
     return any((root / marker).is_file() for marker in ("portable.ini", "portable.txt"))
 
 
+def _is_install_folder(root: Path) -> bool:
+    return any((root / name).is_file() for name in (
+        "pcsx2-qt", "pcsx2", "pcsx2-qt.exe", "pcsx2.exe",
+    ))
+
+
 def _read_pcsx2_settings(
     root: Path,
 ) -> tuple[Optional[Path], Dict[str, Dict[str, str]], Dict[str, List[str]]]:
@@ -644,30 +650,40 @@ def _read_pcsx2_settings(
 def discover_pcsx2(selected_path: str = "") -> Dict[str, object]:
     """Return a read-only snapshot of detected PCSX2 installations and paths.
 
-    A selected executable or folder is considered first. Portable installations
-    use the executable's directory when a portable marker is present; otherwise
-    standard user configuration roots remain independent of the install path.
+    A selected configuration folder takes precedence over standard roots.
+    Portable installs use their own configuration; a recognizable nonportable
+    install without local configuration uses the standard user roots instead.
     """
     selected = Path(selected_path).expanduser() if selected_path else None
     executable_candidates = _pcsx2_executable_candidates()
     install_root = None
+    selected_folder = None
     if selected is not None:
         try:
             if selected.is_file():
                 install_root = selected.parent
                 executable_candidates.insert(0, selected)
-            elif selected.is_dir():
+            elif (
+                selected.is_dir()
+                and _is_install_folder(selected)
+                and not _is_portable_install(selected)
+                and not _configuration_ini(selected)
+            ):
                 install_root = selected
+            else:
+                selected_folder = selected
         except OSError:
-            pass
+            selected_folder = selected
 
     config_roots = find_pcsx2_config_dirs()
     roots: List[Path] = []
-    if install_root is not None and (
+    if selected_folder is not None:
+        roots.append(selected_folder)
+    elif install_root is not None and (
         _is_portable_install(install_root) or _configuration_ini(install_root)
     ):
         roots.append(install_root)
-    roots.extend(Path(root) for root in config_roots)
+    roots.extend(Path(root) for root in config_roots if Path(root) not in roots)
     if install_root is not None and not roots:
         roots.append(install_root)
 

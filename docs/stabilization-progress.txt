@@ -4610,3 +4610,24 @@ Windows/macOS focused workflow. Executable/config associations beyond the select
 portable marker and known standard roots, per-game settings interpretation,
 and the rest of the Smart PCSX2 discovery acceptance scope remain outstanding.
 All previous roadmap requirements remain mandatory.
+
+Smart PCSX2 discovery — explicit configuration selection
+
+The shared discovery service now keeps a selected configuration folder ahead
+of standard roots even when its INI is missing or the folder is temporarily
+unavailable. Previously it could silently substitute another installation's
+configuration and card paths. Recognizable nonportable installation folders
+and executable selections still resolve to standard configuration roots;
+portable installs and folders containing an INI retain their local settings.
+Discovery does not create the selected folder or alter PCSX2 files. This does
+not yet persist previously discovered custom folder settings while an external
+configuration is offline, and it does not resolve every installation layout.
+
+Local validation: 50 discovery, memory-card, setup and compatibility tests
+passed, including a real offscreen Qt browse/auto-detect interaction. These are
+focused checks, not a full regression or visual acceptance across platforms.
+Hosted focused run 52097069556 passed at 303bfc9e, before this change. Full
+matrix 52157824227 was dispatched at that same baseline and was in progress
+when recorded; it cannot verify this subsequent change. The remaining Smart
+PCSX2 discovery, game-centric management, All Mods, deployment, interoperability,
+UI, packaged Windows and real PCSX2 requirements remain outstanding.
