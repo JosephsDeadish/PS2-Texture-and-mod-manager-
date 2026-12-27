@@ -4525,3 +4525,29 @@ outstanding. The broader shared discovery system, actual PCSX2 configuration
 parsing, executable and portable-install discovery, external and redirected
 paths, per-game associations, refresh/manual overrides and the remaining
 wizard acceptance requirements are not yet implemented and remain mandatory.
+
+Smart PCSX2 setup — subsequent hosted verification
+
+Full matrix 52083357040 passed all 16 test shards at
+4eb05c449e84cda7c73bf703529a44936174e944. That revision predates
+read-only INI folder parsing (322d2af97674f33c10d5ea362645be49b519288d)
+and editable setup previews (6aaf8530454bce7767d326563c8ef2543dc5616b).
+
+Focused run 52084407272 at 322d2af failed on both platforms. Windows job
+161048434104 expected a literal POSIX absolute path in a fixture; Windows
+interpreted it as a rooted path on the current drive. macOS job 161048434028
+saved "review" but not the next "automatic" selection: the test clicked the
+save button after a fixed 250 ms despite the asynchronous 200 ms validation
+debounce. The log does not prove the exact scheduling cause. Both separate
+download-publication jobs passed. Commit 9c84ec44d4eaaebe4243dfdbf3a594c50a74f872
+uses a native absolute path and waits for the save button to become enabled,
+while retaining the actual save and path assertions.
+
+Locally, all 20 discovery, download-policy and setup-progress tests passed
+after installing the existing requirements and CI Qt libraries. CodeQL
+skipped analysis because the changes are test-only. Focused Windows/macOS
+run 52086683544 was queued for 9c84ec44d4eaaebe4243dfdbf3a594c50a74f872;
+its results are pending. A new complete matrix must not be dispatched until
+both focused jobs pass. The later wizard changes and the remaining shared
+discovery and full roadmap requirements have not been fully validated or
+completed; none are abandoned.
