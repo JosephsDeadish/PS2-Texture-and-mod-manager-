@@ -203,6 +203,61 @@ class SetupProgressUiTests(unittest.TestCase):
         self.assertIn("has no saved discovery", wizard._pcsx2_status.text())
         self.assertNotIn("saved PCSX2 locations", wizard._pcsx2_status.text())
 
+    def test_game_directory_only_cache_is_restored_for_unavailable_root(self):
+        root = "/missing/pcsx2"
+        cache_key = os.path.normcase(os.path.normpath(os.path.abspath(root)))
+        wizard = self.SetupWizard(AppConfig(
+            pcsx2_path=root,
+            pcsx2_discovery_cache={cache_key: {
+                "paths": {},
+                "game_paths": [{"path": "/detached/games", "recursive": True}],
+            }},
+        ))
+        self.addCleanup(wizard.close)
+        wizard._auto_fill_from_path(root)
+        self.assertTrue(wizard._pcsx2_using_cached_discovery)
+        self.assertEqual(wizard._pcsx2_game_paths, [{
+            "path": "/detached/games",
+            "recursive": True,
+            "available": False,
+        }])
+        self.assertIn("/detached/games", wizard._pcsx2_preview.text())
+        self.assertIn("currently unavailable", wizard._pcsx2_preview.text())
+
+    def test_malformed_discovery_cache_does_not_count_as_saved_locations(self):
+        root = "/missing/pcsx2"
+        cache_key = os.path.normcase(os.path.normpath(os.path.abspath(root)))
+        wizard = self.SetupWizard(AppConfig(
+            pcsx2_path=root,
+            pcsx2_discovery_cache={cache_key: {
+                "paths": {"unknown": "/not-a-pcsx2-path", "textures_path": 4},
+                "game_paths": "invalid",
+            }},
+        ))
+        self.addCleanup(wizard.close)
+        wizard._auto_fill_from_path(root)
+        self.assertFalse(wizard._pcsx2_using_cached_discovery)
+
+    def test_legacy_auto_detect_fallback_keeps_offline_warning(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            root = home / ".config" / "PCSX2"
+            root.mkdir(parents=True)
+            cache_key = os.path.normcase(os.path.normpath(os.path.abspath(root)))
+            wizard = self.SetupWizard(AppConfig(pcsx2_discovery_cache={
+                cache_key: {"paths": {"textures_path": "/external/textures"}}
+            }))
+            self.addCleanup(wizard.close)
+            wizard.show()
+            wizard._go_next()
+            self.app.processEvents()
+            with patch("pathlib.Path.home", return_value=home), \
+                 patch("src.core.pcsx2_layout.auto_detect_pcsx2",
+                       side_effect=RuntimeError("use legacy fallback")):
+                self._click_auto_detect(wizard)
+            self.assertIn("saved PCSX2 locations", wizard._pcsx2_status.text())
+            self.assertNotIn("✅ Found", wizard._pcsx2_status.text())
+
     @staticmethod
     def _click_auto_detect(wizard):
         button = next(

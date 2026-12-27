@@ -796,7 +796,12 @@ class SetupWizard(QDialog):
             if candidate.exists():
                 self._pcsx2_chooser.set_path(str(candidate))
                 self._auto_fill_from_path(str(candidate))
-                self._pcsx2_status.setText(f"✅ Found: {candidate}")
+                if self._pcsx2_using_cached_discovery:
+                    self._pcsx2_status.setText(
+                        f"⚠ Showing saved PCSX2 locations; current configuration is unavailable: {candidate}"
+                    )
+                else:
+                    self._pcsx2_status.setText(f"✅ Found: {candidate}")
                 return
         self._pcsx2_status.setText(
             "❌ Could not auto-detect PCSX2. Please browse manually."
@@ -832,13 +837,26 @@ class SetupWizard(QDialog):
             os.path.expanduser(root),
         )))
         cached = cache.get(cache_key)
-        has_cached_paths = (
-            isinstance(cached, dict)
-            and isinstance(cached.get("paths"), dict)
-            and bool(cached["paths"])
+        cached_paths = cached.get("paths", {}) if isinstance(cached, dict) else {}
+        cached_games = cached.get("game_paths", []) if isinstance(cached, dict) else []
+        has_cached_discovery = (
+            isinstance(cached_paths, dict)
+            and any(
+                key in paths and key.endswith("_path")
+                and isinstance(value, str) and value.strip()
+                for key, value in cached_paths.items()
+            )
+        ) or (
+            isinstance(cached_games, list)
+            and any(
+                isinstance(entry, dict)
+                and isinstance(entry.get("path"), str)
+                and entry["path"].strip()
+                for entry in cached_games
+            )
         )
         self._pcsx2_using_cached_discovery = (
-            not discovery.get("config_available", False) and has_cached_paths
+            not discovery.get("config_available", False) and has_cached_discovery
         )
         if discovery.get("config_available"):
             cached_paths = {
@@ -860,17 +878,16 @@ class SetupWizard(QDialog):
             }
             self.config.pcsx2_discovery_cache = cache
             cached = cache[cache_key]
-        elif has_cached_paths:
-            cached_paths = cached.get("paths", {})
+        elif has_cached_discovery:
             if isinstance(cached_paths, dict):
                 paths = {
                     **paths,
                     **{
                         key: value for key, value in cached_paths.items()
-                        if key.endswith("_path") and isinstance(value, str)
+                        if key in paths and key.endswith("_path")
+                        and isinstance(value, str) and value.strip()
                     },
                 }
-            cached_games = cached.get("game_paths", [])
             if isinstance(cached_games, list):
                 self._pcsx2_game_paths = [
                     {
@@ -880,6 +897,7 @@ class SetupWizard(QDialog):
                     }
                     for entry in cached_games
                     if isinstance(entry, dict) and isinstance(entry.get("path"), str)
+                    and entry["path"].strip()
                 ]
             self._pcsx2_config_path = str(cached.get("config_path", "") or "")
         if not self._pcsx2_using_cached_discovery:
