@@ -4396,3 +4396,35 @@ baseline is not declared restored until the targeted Windows and macOS runs
 pass. Afterward, Smart PCSX2 setup and configuration discovery remains the
 next major implementation priority; every other roadmap item above remains
 in scope.
+
+Platform regression follow-up — focused CI run 52063909009
+
+The targeted Windows and macOS jobs both failed; the other 14 matrix jobs
+completed successfully, but their focused test steps were not selected.
+Complete failed-job logs were inspected:
+
+* Windows resumable-download tests reported 24 failures; the install-policy
+  and catalogue-download tests also failed. Queue diagnostics show downloads
+  received all advertised bytes but ended with the generic file I/O error.
+  The underlying OS exception was not included, so the precise cause is not
+  yet established. No network or permissions diagnosis is inferred.
+* Windows texture-browser expectations used POSIX path separators while the
+  application correctly built native paths. Commit 5923080 fixes the
+  fixture; all 6 local Linux texture-browser tests passed.
+* The Windows cheats panel remained 1510 pixels wide after a requested
+  700-pixel resize. Commit a954683 puts its control rows in a horizontally
+  scrollable area so controls remain accessible at compact widths, retaining
+  the real narrow-width column assertions. All 7 local Linux tests passed.
+* macOS image-card deletion preflight correctly rejects an unsupported
+  atomic exchange before backup or staging. Four tests and one error had
+  assumed those later phases ran; two folder-export UI tests clicked controls
+  correctly disabled on macOS. Commit a642509 isolates the capability gate
+  in tests that exercise pre-commit and cancellation safeguards, without
+  enabling unsupported operations in the application. The existing macOS
+  refusal/no-mutation coverage remains. The 56 affected local Linux tests
+  passed, with 7 existing platform-specific skips.
+
+Further hosted Windows/macOS validation and a complete matrix remain
+mandatory. The baseline is not restored and Smart PCSX2 Setup Wizard and
+shared configuration discovery remain the next priority once it is. All
+remaining roadmap requirements are retained.
