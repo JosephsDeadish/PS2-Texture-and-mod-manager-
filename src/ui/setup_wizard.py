@@ -832,8 +832,13 @@ class SetupWizard(QDialog):
             os.path.expanduser(root),
         )))
         cached = cache.get(cache_key)
+        has_cached_paths = (
+            isinstance(cached, dict)
+            and isinstance(cached.get("paths"), dict)
+            and bool(cached["paths"])
+        )
         self._pcsx2_using_cached_discovery = (
-            not discovery.get("config_available", False) and isinstance(cached, dict)
+            not discovery.get("config_available", False) and has_cached_paths
         )
         if discovery.get("config_available"):
             cached_paths = {
@@ -855,7 +860,7 @@ class SetupWizard(QDialog):
             }
             self.config.pcsx2_discovery_cache = cache
             cached = cache[cache_key]
-        elif isinstance(cached, dict):
+        elif has_cached_paths:
             cached_paths = cached.get("paths", {})
             if isinstance(cached_paths, dict):
                 paths = {

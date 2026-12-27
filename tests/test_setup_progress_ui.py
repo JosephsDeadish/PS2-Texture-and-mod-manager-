@@ -163,16 +163,19 @@ class SetupProgressUiTests(unittest.TestCase):
             )
             wizard = self.SetupWizard(AppConfig(pcsx2_path=str(root)))
             self.addCleanup(wizard.close)
+            wizard.show()
+            wizard._go_next()
+            self.app.processEvents()
             with patch("src.core.pcsx2_layout._candidate_paths", return_value=[]), \
                  patch("src.core.pcsx2_layout._pcsx2_executable_candidates", return_value=[]):
-                wizard._auto_fill_from_path(str(root))
+                self._click_auto_detect(wizard)
                 self.assertEqual(
                     wizard._tex_chooser.get_path(),
                     str(root.parent / "external/Texture Library"),
                 )
                 wizard._tex_chooser.set_path("/manual/texture-library")
                 ini.unlink()
-                wizard._auto_detect()
+                self._click_auto_detect(wizard)
 
             restored_config = AppConfig.from_dict(wizard.config.to_dict())
             self.assertEqual(
@@ -193,9 +196,20 @@ class SetupProgressUiTests(unittest.TestCase):
     def test_unavailable_pcsx2_without_saved_discovery_is_not_misreported_as_cached(self):
         wizard = self.SetupWizard(AppConfig(pcsx2_path="/missing/pcsx2"))
         self.addCleanup(wizard.close)
-        wizard._auto_detect()
+        wizard.show()
+        wizard._go_next()
+        self.app.processEvents()
+        self._click_auto_detect(wizard)
         self.assertIn("has no saved discovery", wizard._pcsx2_status.text())
         self.assertNotIn("saved PCSX2 locations", wizard._pcsx2_status.text())
+
+    @staticmethod
+    def _click_auto_detect(wizard):
+        button = next(
+            button for button in wizard.findChildren(QPushButton)
+            if "Auto-detect PCSX2" in button.text()
+        )
+        QTest.mouseClick(button, Qt.MouseButton.LeftButton)
 
     def test_pcsx2_path_preview_tracks_manual_corrections(self):
         wizard = self.SetupWizard(AppConfig())

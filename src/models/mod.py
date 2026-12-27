@@ -128,7 +128,6 @@ class ConflictInfo:
 class AppConfig:
     """Application configuration."""
     pcsx2_path: str = ""
-    pcsx2_discovery_cache: dict = field(default_factory=dict)
     textures_path: str = ""
     pnach_path: str = ""
     cover_art_path: str = ""
@@ -158,6 +157,7 @@ class AppConfig:
     download_history_serial_filter: str = ""
     ui_state: dict = field(default_factory=dict)
     tooltip_mode: str = "normal"  # "normal", "dumbed_down", "no_filter"
+    pcsx2_discovery_cache: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {

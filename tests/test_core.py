@@ -86,6 +86,10 @@ class TestModInfoSerialization(unittest.TestCase):
     def test_appconfig_round_trip(self):
         cfg = AppConfig(
             pcsx2_path="/home/user/pcsx2",
+            pcsx2_discovery_cache={"/home/user/pcsx2": {
+                "paths": {"textures_path": "/external/textures"},
+                "game_paths": [{"path": "/external/games", "recursive": True}],
+            }},
             textures_path="/home/user/pcsx2/textures",
             theme="dark",
             first_run=False,
@@ -93,8 +97,22 @@ class TestModInfoSerialization(unittest.TestCase):
         data = cfg.to_dict()
         restored = AppConfig.from_dict(data)
         self.assertEqual(restored.pcsx2_path, cfg.pcsx2_path)
+        self.assertEqual(restored.pcsx2_discovery_cache, cfg.pcsx2_discovery_cache)
         self.assertEqual(restored.textures_path, cfg.textures_path)
         self.assertFalse(restored.first_run)
+
+    def test_appconfig_rejects_non_mapping_discovery_cache(self):
+        self.assertEqual(
+            AppConfig.from_dict({"pcsx2_discovery_cache": ["unexpected"]})
+            .pcsx2_discovery_cache,
+            {},
+        )
+
+    def test_appconfig_addition_preserves_legacy_positional_arguments(self):
+        cfg = AppConfig("/pcsx2", "/textures")
+        self.assertEqual(cfg.pcsx2_path, "/pcsx2")
+        self.assertEqual(cfg.textures_path, "/textures")
+        self.assertEqual(cfg.pcsx2_discovery_cache, {})
 
     def test_from_dict_ignores_unknown_keys(self):
         """ModInfo.from_dict must silently ignore keys not in the dataclass.

@@ -4619,18 +4619,31 @@ unavailable. Previously it could silently substitute another installation's
 configuration and card paths. Recognizable nonportable installation folders
 and executable selections still resolve to standard configuration roots;
 portable installs and folders containing an INI retain their local settings.
-Discovery does not create the selected folder or alter PCSX2 files. This does
-not yet persist previously discovered custom folder settings while an external
-configuration is offline, and it does not resolve every installation layout.
+Discovery does not create the selected folder or alter PCSX2 files. The
+cross-platform full matrix 52158843681 passed on commit
+1ab5e147be818354f55517be107bc8c2f2b0bcea. The local focused validation for
+this tranche passed 50 tests, including real offscreen Qt browsing and
+auto-detection.
 
-Local validation: 50 discovery, memory-card, setup and compatibility tests
-passed, including a real offscreen Qt browse/auto-detect interaction. These are
-focused checks, not a full regression or visual acceptance across platforms.
-Hosted focused run 52097069556 passed at 303bfc9e, before this change. Full
-matrix 52157824227 was dispatched at that same baseline and was in progress
-when recorded; it cannot verify this subsequent change. Full matrix
-52158843681 was subsequently dispatched at 1ab5e147be818354f55517be107bc8c2f2b0bcea
-and was queued when recorded. CodeQL reported no alerts for the changes.
-The remaining Smart
-PCSX2 discovery, game-centric management, All Mods, deployment, interoperability,
-UI, packaged Windows and real PCSX2 requirements remain outstanding.
+Smart PCSX2 discovery — offline association persistence
+
+AppConfig now persists the last successfully read resource paths and game
+directories keyed by configuration root. If that root's INI becomes missing
+or unreadable, the setup wizard uses those saved associations, recomputes
+availability for game directories, preserves manual path edits, and clearly
+marks the preview as saved locations from an unavailable configuration.
+Malformed cache data is ignored; a missing configuration with no usable saved
+discovery is reported as such. This path is read-only and does not create
+folders or edit PCSX2 files. It does not infer new configuration paths while
+an external drive is detached.
+
+Local validation: 67 discovery, AppConfig serialization, memory-card,
+compatibility and setup tests passed. The offline and recovery path uses
+offscreen Qt button interaction; this is focused local coverage, not a complete
+visual acceptance or cross-platform hosted run. No hosted matrix or packaged
+build was dispatched for this increment under milestone-based verification.
+The next hosted run should follow a substantial milestone or be used for
+platform-specific behavior. CodeQL reported no alerts on the preceding
+selection fix; this offline-association change still requires CodeQL. All
+remaining Smart PCSX2 discovery requirements and the rest of the roadmap
+remain mandatory.
