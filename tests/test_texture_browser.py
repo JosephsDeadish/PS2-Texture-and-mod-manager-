@@ -188,8 +188,8 @@ class TextureBrowserQtTests(unittest.TestCase):
             primary,
             panel.config,
             {"SLUS-20062/replacements/texture-a.png": [
-                ("pack-a", "Pack A", 2, "/tmp/a/SLUS-20062/replacements/texture-a.png"),
-                ("pack-b", "Pack B", 1, "/tmp/b/SLUS-20062/replacements/texture-a.png"),
+                ("pack-a", "Pack A", 2, str(Path("/tmp/a") / "SLUS-20062/replacements/texture-a.png")),
+                ("pack-b", "Pack B", 1, str(Path("/tmp/b") / "SLUS-20062/replacements/texture-a.png")),
             ]},
             panel,
             manager=panel.manager,
