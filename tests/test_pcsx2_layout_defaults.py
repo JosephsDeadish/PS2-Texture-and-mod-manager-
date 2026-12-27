@@ -26,6 +26,74 @@ class Pcsx2LayoutDefaultsTests(unittest.TestCase):
             self.assertEqual(list(first.iterdir()), [])
             self.assertEqual(list(second.iterdir()), [])
 
+    def test_reads_custom_folder_paths_from_pcsx2_ini_without_creating_them(self):
+        from src.core.pcsx2_layout import detect_pcsx2_subfolders
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data_root = root / "config"
+            ini = data_root / "inis" / "PCSX2.ini"
+            ini.parent.mkdir(parents=True)
+            ini.write_text(
+                "[Folders]\n"
+                "Textures = ../external/Texture Library\n"
+                "Patches = /mnt/games/pcsx2-patches\n"
+                "Cheats = ../external/cheats\n"
+                "MemoryCards = ../external/Memory Cards\n"
+                "Covers = ../OneDrive/Documents/PCSX2/covers\n",
+                encoding="utf-8",
+            )
+
+            paths = detect_pcsx2_subfolders(str(data_root))
+
+            self.assertEqual(paths["textures_path"], str(root / "external/Texture Library"))
+            self.assertEqual(paths["partial_textures_path"], paths["textures_path"])
+            self.assertEqual(paths["pnach_path"], "/mnt/games/pcsx2-patches")
+            self.assertEqual(paths["cheats_path"], str(root / "external/cheats"))
+            self.assertEqual(paths["memcards_path"], str(root / "external/Memory Cards"))
+            self.assertEqual(
+                paths["cover_art_path"],
+                str(root / "OneDrive/Documents/PCSX2/covers"),
+            )
+            self.assertFalse((root / "external").exists())
+
+    def test_reads_pcsx2_ini_when_config_root_is_the_inis_directory(self):
+        from src.core.pcsx2_layout import detect_pcsx2_subfolders
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            inis = root / "inis"
+            inis.mkdir()
+            (inis / "PCSX2.ini").write_text(
+                "[Folders]\nMemoryCards = cards\n",
+                encoding="utf-8",
+            )
+
+            paths = detect_pcsx2_subfolders(str(inis))
+
+            self.assertEqual(paths["memcards_path"], str(root / "cards"))
+            self.assertEqual(paths["textures_path"], str(root / "textures"))
+            self.assertFalse((root / "textures").exists())
+
+    def test_malformed_pcsx2_ini_falls_back_to_read_only_folder_inference(self):
+        from src.core.pcsx2_layout import detect_pcsx2_subfolders
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "inis").mkdir()
+            (root / "inis" / "PCSX2.ini").write_text(
+                "this is not a valid INI section\n",
+                encoding="utf-8",
+            )
+            (root / "Textures").mkdir()
+
+            paths = detect_pcsx2_subfolders(str(root))
+
+            self.assertEqual(paths["textures_path"], str(root / "Textures"))
+            self.assertEqual(paths["pnach_path"], str(root / "cheats"))
+            self.assertEqual(paths["cheats_path"], paths["pnach_path"])
+            self.assertEqual(list((root / "inis").iterdir()), [root / "inis" / "PCSX2.ini"])
+
     def test_scaffolds_modern_defaults_without_replacing_legacy_data_or_ini(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

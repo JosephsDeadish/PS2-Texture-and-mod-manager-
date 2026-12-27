@@ -59,6 +59,8 @@ Usage::
 
 from __future__ import annotations
 
+import configparser
+import os
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -594,19 +596,68 @@ def find_pcsx2_config_dirs() -> List[str]:
     return found
 
 
+def _configured_folder_paths(pcsx2_root: Path) -> Dict[str, str]:
+    """Read configured PCSX2 folder overrides without creating or probing targets."""
+    config_root = pcsx2_root
+    if config_root.name.casefold() == "inis":
+        data_root = config_root.parent
+        ini_paths = (config_root / "PCSX2.ini",)
+    else:
+        data_root = config_root
+        ini_paths = (
+            config_root / "inis" / "PCSX2.ini",
+            config_root / "PCSX2.ini",
+        )
+
+    ini_path = next((path for path in ini_paths if path.is_file()), None)
+    if ini_path is None:
+        return {}
+
+    try:
+        with ini_path.open("rb") as stream:
+            contents = stream.read(1024 * 1024 + 1)
+        if len(contents) > 1024 * 1024:
+            return {}
+        parser = configparser.ConfigParser(interpolation=None, strict=False)
+        parser.read_string(contents.decode("utf-8-sig"))
+        folders = parser["Folders"]
+    except (OSError, UnicodeDecodeError, configparser.Error, KeyError):
+        return {}
+
+    configured = {
+        "textures_path": "textures",
+        "pnach_path": "patches",
+        "cover_art_path": "covers",
+        "memcards_path": "memorycards",
+        "cheats_path": "cheats",
+    }
+    result = {}
+    for output_key, setting_key in configured.items():
+        value = folders.get(setting_key, "").strip()
+        if not value:
+            continue
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            path = data_root / path
+        result[output_key] = os.path.normpath(str(path))
+    return result
+
+
 def detect_pcsx2_subfolders(pcsx2_root: str) -> Dict[str, str]:
     """
-    Given a PCSX2 root directory, return a dict of all relevant sub-folder
-    paths (creating fallback defaults for missing ones).
+    Given a PCSX2 root directory, return relevant folder paths.
 
     Keys returned:
         ``textures_path``, ``pnach_path``, ``cover_art_path``,
         ``memcards_path``, ``cheats_path``, ``partial_textures_path``
 
-    Missing folders are returned as their canonical expected path so the
-    caller can create them if desired.
+    Existing PCSX2.ini folder overrides take precedence. Missing or malformed
+    settings fall back to existing sub-folder inference and canonical defaults.
+    This discovery is read-only; it never creates the root or configured paths.
     """
     root = Path(pcsx2_root)
+    configured_paths = _configured_folder_paths(root)
+    folder_root = root.parent if root.name.casefold() == "inis" else root
     # Map config-attribute → list of candidate sub-folder names in priority order
     folder_candidates: Dict[str, List[str]] = {
         "textures_path":         ["textures", "Textures"],
@@ -623,9 +674,12 @@ def detect_pcsx2_subfolders(pcsx2_root: str) -> Dict[str, str]:
 
     result: Dict[str, str] = {}
     for key, names in folder_candidates.items():
+        if key in configured_paths:
+            result[key] = configured_paths[key]
+            continue
         found = ""
         for name in names:
-            p = root / name
+            p = folder_root / name
             if p.exists():
                 # On case-insensitive filesystems, exists() can match a
                 # differently cased name; return the directory's real spelling.
@@ -634,15 +688,19 @@ def detect_pcsx2_subfolders(pcsx2_root: str) -> Dict[str, str]:
                      if entry.casefold() == name.casefold()),
                     name,
                 )
-                found = str(root / actual)
+                found = str(folder_root / actual)
                 break
         if not found:
             # Use the first (canonical) name as the default even if it doesn't exist
-            found = str(root / names[0])
+            found = str(folder_root / names[0])
         result[key] = found
 
-    # cheats_path is the same folder as pnach_path — PCSX2 uses one cheats/ dir
-    result["cheats_path"] = result["pnach_path"]
+    result["partial_textures_path"] = configured_paths.get(
+        "textures_path", result["textures_path"],
+    )
+    result["cheats_path"] = configured_paths.get(
+        "cheats_path", result["pnach_path"],
+    )
 
     return result
 
