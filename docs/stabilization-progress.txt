@@ -4447,8 +4447,10 @@ checks passed; the complete 48-test resumable download module passed locally
 with the existing requirements and Qt runtime. CodeQL reported no alerts.
 Run 52071409338 was dispatched on cad6132 for hosted Windows/macOS
 verification. Its separate download-publication jobs passed on both
-platforms; the broader focused jobs were still running when recorded.
-No new complete matrix has been dispatched, and the cross-platform baseline
-is not restored.
+platforms, and both broader focused regression jobs passed (Windows job
+161006872563 and macOS job 161006872676). The pre-fix focused run
+52070331534 failed on Windows with the same download issue; macOS passed.
+Full matrix run 52073132118 was dispatched at commit 6afabea and is pending.
+The cross-platform baseline is not restored until that matrix passes.
 The Smart PCSX2 Setup Wizard, shared configuration discovery, and the entire
 remaining roadmap remain mandatory after baseline recovery.
