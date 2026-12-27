@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import configparser
 import os
+import re
 import shutil
 import sys
 from collections import defaultdict
@@ -68,6 +69,14 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from src.models.mod import ModType
+
+_GAME_SETTINGS_FILENAME = re.compile(
+    r"(?:(?P<serial>[A-Z]{4}-\d{5})_)?(?P<crc>[0-9A-F]{8})\.ini\Z",
+    re.IGNORECASE,
+)
+_GAME_SETTINGS_FILE_LIMIT = 512
+_GAME_SETTINGS_TOTAL_BYTES_LIMIT = 8 * 1024 * 1024
+_GAME_SETTINGS_FILE_BYTES_LIMIT = 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -647,6 +656,56 @@ def _read_pcsx2_settings(
         return ini_path, {}, {}
 
 
+def _discover_game_settings(directory: str) -> tuple[List[Dict[str, object]], bool]:
+    """Read PCSX2's CRC-named per-game INI files without modifying them."""
+    try:
+        with os.scandir(directory) as entries:
+            candidates = sorted(
+                (entry for entry in entries
+                 if _GAME_SETTINGS_FILENAME.fullmatch(entry.name)
+                 and entry.is_file(follow_symlinks=False)),
+                key=lambda entry: entry.name.casefold(),
+            )
+    except OSError:
+        return [], False
+
+    truncated = len(candidates) > _GAME_SETTINGS_FILE_LIMIT
+    found: List[Dict[str, object]] = []
+    bytes_read = 0
+    for entry in candidates[:_GAME_SETTINGS_FILE_LIMIT]:
+        try:
+            size = entry.stat(follow_symlinks=False).st_size
+            if size > _GAME_SETTINGS_FILE_BYTES_LIMIT:
+                continue
+            if bytes_read + size > _GAME_SETTINGS_TOTAL_BYTES_LIMIT:
+                truncated = True
+                break
+            with open(entry.path, "rb") as stream:
+                content = stream.read(_GAME_SETTINGS_FILE_BYTES_LIMIT + 1)
+            if len(content) > _GAME_SETTINGS_FILE_BYTES_LIMIT:
+                continue
+            bytes_read += len(content)
+            parser = configparser.ConfigParser(interpolation=None, strict=False)
+            parser.read_string(content.decode("utf-8-sig"))
+        except (OSError, UnicodeDecodeError, configparser.Error):
+            continue
+
+        match = _GAME_SETTINGS_FILENAME.fullmatch(entry.name)
+        if match is None:
+            continue
+        found.append({
+            "path": entry.path,
+            "filename": entry.name,
+            "serial": (match.group("serial") or "").upper(),
+            "crc": match.group("crc").upper(),
+            "settings": {
+                section: dict(parser.items(section, raw=True))
+                for section in parser.sections()
+            },
+        })
+    return found, truncated
+
+
 def discover_pcsx2(selected_path: str = "") -> Dict[str, object]:
     """Return a read-only snapshot of detected PCSX2 installations and paths.
 
@@ -696,6 +755,8 @@ def discover_pcsx2(selected_path: str = "") -> Dict[str, object]:
     ini_path = None
     settings: Dict[str, Dict[str, str]] = {}
     game_paths = []
+    game_settings: List[Dict[str, object]] = []
+    game_settings_truncated = False
     paths: Dict[str, str] = {}
     if root is not None:
         ini_path, settings, game_lists = _read_pcsx2_settings(root)
@@ -709,10 +770,13 @@ def discover_pcsx2(selected_path: str = "") -> Dict[str, object]:
             "cheats_path", paths.get("pnach_path", ""),
         )
         data_root = root.parent if root.name.casefold() == "inis" else root
-        raw_game_settings = settings.get("Folders", {}).get("GameSettings", "")
-        game_settings_root = Path(os.path.expandvars(raw_game_settings)).expanduser() if raw_game_settings else None
-        if game_settings_root is not None and not game_settings_root.is_absolute():
-            game_settings_root = data_root / game_settings_root
+        game_settings_root = Path(paths.get(
+            "gamesettings_path", str(data_root / "gamesettings"),
+        ))
+        paths["gamesettings_path"] = str(game_settings_root)
+        game_settings, game_settings_truncated = _discover_game_settings(
+            str(game_settings_root),
+        )
         seen_game_paths = set()
         for key, recursive in (("paths", False), ("recursivepaths", True)):
             for value in game_lists.get(key, []):
@@ -730,15 +794,11 @@ def discover_pcsx2(selected_path: str = "") -> Dict[str, object]:
                     available = path.is_dir()
                 except OSError:
                     available = False
-                entry = {
+                game_paths.append({
                     "path": normalized,
                     "recursive": recursive,
                     "available": available,
-                }
-                if game_settings_root is not None:
-                    entry["settings_path"] = str(game_settings_root / path.name)
-                    entry["settings_available"] = (game_settings_root / path.name).is_dir()
-                game_paths.append(entry)
+                })
 
     return {
         "root": str(root) if root is not None else "",
@@ -746,7 +806,13 @@ def discover_pcsx2(selected_path: str = "") -> Dict[str, object]:
         "config_available": bool(ini_path and settings),
         "settings": settings,
         "paths": paths,
+        "game_cache_path": str(
+            (root.parent if root.name.casefold() == "inis" else root)
+            / "cache" / "gamelist.cache"
+        ) if root is not None else "",
         "game_paths": game_paths,
+        "game_settings": game_settings,
+        "game_settings_truncated": game_settings_truncated,
         "config_roots": [str(path) for path in roots],
         "executables": [str(path) for path in executable_candidates],
     }

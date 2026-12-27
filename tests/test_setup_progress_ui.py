@@ -285,6 +285,38 @@ class SetupProgressUiTests(unittest.TestCase):
         wizard._tex_chooser.set_path("/manual/texture-library")
         self.assertIn("/manual/texture-library", wizard._pcsx2_preview.text())
 
+    def test_wizard_previews_discovered_read_only_per_game_settings(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "PCSX2"
+            settings = root / "gamesettings"
+            settings.mkdir(parents=True)
+            (settings / "SLUS-20062_1234ABCD.ini").write_text(
+                "[EmuCore]\nEnableFastBoot = false\n",
+                encoding="utf-8",
+            )
+            (root / "inis").mkdir()
+            (root / "inis" / "PCSX2.ini").write_text("", encoding="utf-8")
+            wizard = self.SetupWizard(AppConfig())
+            self.addCleanup(wizard.close)
+            with patch("src.core.pcsx2_layout._candidate_paths", return_value=[]), \
+                 patch("src.core.pcsx2_layout._pcsx2_executable_candidates", return_value=[]):
+                wizard._auto_fill_from_path(str(root))
+            self.assertIn("Per-game PCSX2 settings (read-only)", wizard._pcsx2_preview.text())
+            self.assertIn("SLUS-20062 — 1234ABCD (emucore)", wizard._pcsx2_preview.text())
+
+    def test_library_uses_shared_discovery_for_pcsx2_game_cache_path(self):
+        from src.ui.library_panel import _pcsx2_game_cache_path
+
+        with tempfile.TemporaryDirectory() as temporary:
+            data_root = Path(temporary) / "PCSX2"
+            inis = data_root / "inis"
+            inis.mkdir(parents=True)
+            (inis / "PCSX2.ini").write_text("[Folders]\n", encoding="utf-8")
+            with patch("src.core.pcsx2_layout._candidate_paths", return_value=[]), \
+                 patch("src.core.pcsx2_layout._pcsx2_executable_candidates", return_value=[]):
+                cache_path = _pcsx2_game_cache_path(AppConfig(pcsx2_path=str(inis)))
+            self.assertEqual(cache_path, str(data_root / "cache" / "gamelist.cache"))
+
     def test_configuration_refresh_keeps_manual_overrides_and_shows_offline_game_paths(self):
         wizard = self.SetupWizard(AppConfig())
         self.addCleanup(wizard.close)

@@ -130,7 +130,16 @@ def _save_library_config(config: AppConfig, context: str) -> None:
 
 
 def _pcsx2_game_cache_path(config: AppConfig) -> str:
-    return pcsx2_game_cache_path(getattr(config, "pcsx2_path", "") or "")
+    configured_root = getattr(config, "pcsx2_path", "") or ""
+    try:
+        from src.core.pcsx2_layout import discover_pcsx2
+        discovered = discover_pcsx2(configured_root)
+        cache_path = discovered.get("game_cache_path", "")
+        if cache_path:
+            return str(cache_path)
+    except Exception as exc:
+        logger.debug("Could not resolve PCSX2 game cache through shared discovery: %s", exc)
+    return pcsx2_game_cache_path(configured_root)
 
 
 def _game_matches_search(game: GameEntry, terms: list[tuple[str, str]]) -> bool:

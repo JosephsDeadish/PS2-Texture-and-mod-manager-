@@ -191,6 +191,56 @@ class Pcsx2LayoutDefaultsTests(unittest.TestCase):
             self.assertEqual(paths["cheats_path"], paths["pnach_path"])
             self.assertEqual(list((root / "inis").iterdir()), [root / "inis" / "PCSX2.ini"])
 
+    def test_discovers_serial_crc_and_crc_only_game_settings_read_only(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "PCSX2"
+            settings_dir = root / "game-settings"
+            settings_dir.mkdir(parents=True)
+            ini = root / "inis" / "PCSX2.ini"
+            ini.parent.mkdir()
+            ini.write_text(
+                "[Folders]\nGameSettings = game-settings\n",
+                encoding="utf-8",
+            )
+            serial_ini = settings_dir / "SLUS-20062_1234ABCD.ini"
+            crc_only_ini = settings_dir / "ABCDEF01.ini"
+            ignored_ini = settings_dir / "not-a-game.ini"
+            serial_ini.write_text(
+                "[EmuCore]\nEnableFastBoot = false\n[GS]\nRenderer = 12\n",
+                encoding="utf-8",
+            )
+            crc_only_ini.write_text(
+                "[EmuCore]\nEnableFastBoot = true\n",
+                encoding="utf-8",
+            )
+            ignored_ini.write_text("[Game]\nValue = ignored\n", encoding="utf-8")
+            before = {
+                path: path.read_bytes()
+                for path in (ini, serial_ini, crc_only_ini, ignored_ini)
+            }
+
+            with patch("src.core.pcsx2_layout._candidate_paths", return_value=[]), \
+                 patch("src.core.pcsx2_layout._pcsx2_executable_candidates", return_value=[]):
+                result = discover_pcsx2(str(root))
+
+            self.assertEqual(result["paths"]["gamesettings_path"], str(settings_dir))
+            self.assertEqual(
+                [(entry["serial"], entry["crc"]) for entry in result["game_settings"]],
+                [("SLUS-20062", "1234ABCD"), ("", "ABCDEF01")],
+            )
+            self.assertEqual(
+                result["game_settings"][0]["settings"]["emucore"]["enablefastboot"],
+                "false",
+            )
+            self.assertEqual(
+                result["game_settings"][0]["settings"]["gs"]["renderer"], "12",
+            )
+            self.assertFalse(result["game_settings_truncated"])
+            self.assertEqual(
+                {path: path.read_bytes() for path in before},
+                before,
+            )
+
     def test_scaffolds_modern_defaults_without_replacing_legacy_data_or_ini(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

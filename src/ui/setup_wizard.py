@@ -72,6 +72,8 @@ class SetupWizard(QDialog):
         self._setup_summary_lines = None
         self._pcsx2_extra_paths = {}
         self._pcsx2_game_paths = []
+        self._pcsx2_game_settings = []
+        self._pcsx2_game_settings_truncated = False
         self._pcsx2_config_path = ""
         self._pcsx2_detected_paths = {}
         self._pcsx2_detected_game_library = ""
@@ -839,6 +841,7 @@ class SetupWizard(QDialog):
         cached = cache.get(cache_key)
         cached_paths = cached.get("paths", {}) if isinstance(cached, dict) else {}
         cached_games = cached.get("game_paths", []) if isinstance(cached, dict) else []
+        cached_settings = cached.get("game_settings", []) if isinstance(cached, dict) else []
         has_cached_discovery = (
             isinstance(cached_paths, dict)
             and any(
@@ -854,6 +857,15 @@ class SetupWizard(QDialog):
                 and entry["path"].strip()
                 for entry in cached_games
             )
+        ) or (
+            isinstance(cached_settings, list)
+            and any(
+                isinstance(entry, dict)
+                and isinstance(entry.get("crc"), str)
+                and bool(entry["crc"].strip())
+                and isinstance(entry.get("settings"), dict)
+                for entry in cached_settings
+            )
         )
         self._pcsx2_using_cached_discovery = (
             not discovery.get("config_available", False) and has_cached_discovery
@@ -868,11 +880,16 @@ class SetupWizard(QDialog):
                 for entry in discovery.get("game_paths", [])
                 if isinstance(entry, dict) and isinstance(entry.get("path"), str)
             ]
+            cached_settings = discovery.get("game_settings", [])
             cache = {
                 **cache,
                 cache_key: {
                     "paths": cached_paths,
                     "game_paths": cached_games,
+                    "game_settings": cached_settings,
+                    "game_settings_truncated": bool(
+                        discovery.get("game_settings_truncated", False)
+                    ),
                     "config_path": discovery.get("config_path", ""),
                 },
             }
@@ -899,9 +916,22 @@ class SetupWizard(QDialog):
                     if isinstance(entry, dict) and isinstance(entry.get("path"), str)
                     and entry["path"].strip()
                 ]
+            self._pcsx2_game_settings = [
+                entry for entry in cached_settings
+                if isinstance(entry, dict)
+                and isinstance(entry.get("crc"), str)
+                and isinstance(entry.get("settings"), dict)
+            ] if isinstance(cached_settings, list) else []
+            self._pcsx2_game_settings_truncated = bool(
+                cached.get("game_settings_truncated", False)
+            )
             self._pcsx2_config_path = str(cached.get("config_path", "") or "")
         if not self._pcsx2_using_cached_discovery:
             self._pcsx2_game_paths = discovery.get("game_paths", [])
+            self._pcsx2_game_settings = discovery.get("game_settings", [])
+            self._pcsx2_game_settings_truncated = bool(
+                discovery.get("game_settings_truncated", False)
+            )
             self._pcsx2_config_path = discovery.get("config_path", "")
         self._pcsx2_extra_paths = {
             key: value for key, value in paths.items()
@@ -967,6 +997,15 @@ class SetupWizard(QDialog):
                 f"; {'available' if entry['available'] else 'currently unavailable'})"
                 for entry in self._pcsx2_game_paths
             )
+        if self._pcsx2_game_settings:
+            details += "\n\nPer-game PCSX2 settings (read-only):\n" + "\n".join(
+                f"{entry.get('serial') or 'CRC-only'} — {entry.get('crc', '')} "
+                f"({', '.join(sorted(entry.get('settings', {}).keys())) or 'empty settings'})"
+                for entry in self._pcsx2_game_settings
+                if isinstance(entry, dict)
+            )
+        if self._pcsx2_game_settings_truncated:
+            details += "\nAdditional per-game settings were omitted from this preview."
         self._pcsx2_preview.setText(
             "Current PCSX2 resource paths (editable on Advanced Paths):\n" + details
         )
