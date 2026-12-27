@@ -2032,6 +2032,7 @@ class PathChooser(QWidget):
     """Label + line edit + browse button for folder selection."""
 
     path_changed = pyqtSignal(str)
+    path_browsed = pyqtSignal(str)
 
     def __init__(self, label: str = "Path:", placeholder: str = "", parent=None):
         super().__init__(parent)
@@ -2066,6 +2067,7 @@ class PathChooser(QWidget):
         if d:
             self.edit.setText(d)
             self.path_changed.emit(d)
+            self.path_browsed.emit(d)
 
     def get_path(self) -> str:
         return self.edit.text()

@@ -106,6 +106,32 @@ class SetupProgressUiTests(unittest.TestCase):
             wizard._auto_detect()
             self.assertEqual(wizard._pcsx2_chooser.get_path(), candidates[1])
 
+    def test_pcsx2_path_preview_tracks_manual_corrections(self):
+        wizard = self.SetupWizard(AppConfig())
+        self.addCleanup(wizard.close)
+        detected = {
+            "textures_path": "/external/PS2/textures",
+            "pnach_path": "/external/PS2/patches",
+            "cover_art_path": "/cloud/PCSX2/covers",
+            "memcards_path": "/external/PS2/memcards",
+            "cheats_path": "/cloud/PCSX2/cheats",
+            "partial_textures_path": "/external/PS2/textures",
+        }
+        with patch("src.ui.setup_wizard.detect_pcsx2_paths", return_value=detected):
+            wizard._auto_fill_from_path("/config/PCSX2")
+
+        self.assertIn("/external/PS2/textures", wizard._pcsx2_preview.text())
+        self.assertIn("/cloud/PCSX2/cheats", wizard._pcsx2_preview.text())
+        wizard._tex_chooser.set_path("/manual/texture-library")
+        self.assertIn("/manual/texture-library", wizard._pcsx2_preview.text())
+
+    def test_editing_config_root_does_not_replace_manual_resource_paths(self):
+        wizard = self.SetupWizard(AppConfig())
+        self.addCleanup(wizard.close)
+        wizard._tex_chooser.set_path("/manual/texture-library")
+        wizard._pcsx2_chooser.set_path("/another/config/root")
+        self.assertEqual(wizard._tex_chooser.get_path(), "/manual/texture-library")
+
     def test_wizard_scan_replaces_preview_and_ignores_stale_completion(self):
         wizard = self.SetupWizard(AppConfig())
         self.addCleanup(wizard.close)
@@ -154,6 +180,17 @@ class SetupProgressUiTests(unittest.TestCase):
         self.assertEqual(edit.accessibleDescription(), "Select PCSX2 folder")
         self.assertEqual(chooser.browse_button.accessibleName(), "Browse for PCSX2 Config Dir")
         self.assertEqual(chooser.browse_button.toolTip(), "Browse for PCSX2 Config Dir")
+
+    def test_path_chooser_reports_browsed_paths_separately(self):
+        from src.ui.widgets import PathChooser
+
+        chooser = PathChooser("PCSX2 Config Dir:")
+        self.addCleanup(chooser.close)
+        browsed = []
+        chooser.path_browsed.connect(browsed.append)
+        with patch("src.ui.widgets.QFileDialog.getExistingDirectory", return_value="/pcsx2"):
+            chooser._browse()
+        self.assertEqual(browsed, ["/pcsx2"])
 
     def test_library_progress_tracks_both_scans_and_errors(self):
         db = MagicMock()

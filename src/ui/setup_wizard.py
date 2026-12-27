@@ -200,7 +200,7 @@ class SetupWizard(QDialog):
 
         self._pcsx2_chooser = PathChooser("PCSX2 Config Dir:", "e.g. ~/snap/pcsx2/current/.config/PCSX2")
         self._pcsx2_chooser.set_path(self.config.pcsx2_path)
-        self._pcsx2_chooser.path_changed.connect(self._on_pcsx2_path_changed)
+        self._pcsx2_chooser.path_browsed.connect(self._on_pcsx2_path_changed)
         layout.addWidget(self._pcsx2_chooser)
 
         auto_btn = QPushButton("🔍 Auto-detect PCSX2")
@@ -210,6 +210,15 @@ class SetupWizard(QDialog):
         self._pcsx2_status = QLabel("")
         self._pcsx2_status.setWordWrap(True)
         layout.addWidget(self._pcsx2_status)
+
+        self._pcsx2_preview = QLabel(
+            "Detected PCSX2 folder paths will appear here. You can review and "
+            "correct each destination on the Advanced Paths page."
+        )
+        self._pcsx2_preview.setObjectName("pcsx2_path_preview")
+        self._pcsx2_preview.setWordWrap(True)
+        self._pcsx2_preview.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self._pcsx2_preview)
 
         layout.addStretch()
         return w
@@ -245,6 +254,12 @@ class SetupWizard(QDialog):
         self._cheats_chooser = PathChooser("Cheats/WS:", "cheats_ws folder")
         self._cheats_chooser.set_path(self.config.cheats_path)
         layout.addWidget(self._cheats_chooser)
+
+        for chooser in (
+            self._tex_chooser, self._pnach_chooser, self._covers_chooser,
+            self._memcards_chooser, self._cheats_chooser,
+        ):
+            chooser.path_changed.connect(self._update_pcsx2_preview)
 
         layout.addStretch()
         return w
@@ -688,6 +703,18 @@ class SetupWizard(QDialog):
             self._auto_fill_from_path(path)
 
     def _auto_detect(self):
+        selected_path = self._pcsx2_chooser.get_path().strip()
+        if selected_path:
+            if not Path(selected_path).is_dir():
+                self._pcsx2_status.setText(
+                    "⚠ The selected PCSX2 configuration folder is unavailable. "
+                    "Choose an existing folder or clear the field to search known locations."
+                )
+                return
+            self._auto_fill_from_path(selected_path)
+            self._pcsx2_status.setText(f"✅ Read PCSX2 folder settings from: {selected_path}")
+            return
+
         # Try the new comprehensive detector first
         try:
             from src.core.pcsx2_layout import auto_detect_pcsx2, find_pcsx2_config_dirs
@@ -750,6 +777,22 @@ class SetupWizard(QDialog):
         self._cheats_chooser.set_path(paths.get("cheats_path", ""))
         # Store partial_textures_path in config immediately
         self.config.partial_textures_path = paths.get("partial_textures_path", "")
+        self._update_pcsx2_preview()
+
+    def _update_pcsx2_preview(self, _path: str = ""):
+        paths = (
+            ("Textures", self._tex_chooser.get_path()),
+            ("PNACH/Patches", self._pnach_chooser.get_path()),
+            ("Cover art", self._covers_chooser.get_path()),
+            ("Memory cards", self._memcards_chooser.get_path()),
+            ("Cheats/WS", self._cheats_chooser.get_path()),
+        )
+        details = "\n".join(
+            f"{label}: {path or 'Not configured'}" for label, path in paths
+        )
+        self._pcsx2_preview.setText(
+            "Current PCSX2 resource paths (editable on Advanced Paths):\n" + details
+        )
 
 
 # ---------------------------------------------------------------------------
