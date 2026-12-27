@@ -2211,6 +2211,72 @@ remaining consolidated roadmap requirements. Existing per-texture provider
 preferences and ownership checks remain in place and are not represented as
 entity/family-level behavior.
 
+2026-12-27 Follow-up: persistent metadata collections and texture decisions
+-------------------------------------------------------------------------
+Extended the existing optional metadata-provider boundary using the already
+supported Portable Manifest v1 interchange, rather than a second encyclopedia
+or online service. Independently contributed source_catalog_id snapshots are
+stored in the application data directory's texture_metadata/library.json.
+Importing the same source refreshes its snapshot; removing a source affects
+metadata only. Original structured claims, contributors and relationships
+remain available. Corrupt stores fail closed, writers coordinate, and bounded
+JSON is staged/flushed before replacement.
+
+Lookup is indexed by exact game serial and canonical filename with a complete
+explicit PCSX2 identifier. Release-scoped claims without a release context and
+conflicting annotation dimensions are reported as ambiguous. Entities,
+descriptive roles, categories/parents, declared arbitrary LOD families and
+relationships are metadata, not semantic proof of emulator compatibility.
+
+The existing paginated texture browser consumes the offline library, exposes
+manifest import/refresh/removal, searchable collection selectors, attributed
+claims and multi-provider visual comparison. All Mods and managed conflicts
+open that same browser through a shared provider-map function. Managed conflicts
+also read persistent metadata in a bounded worker; their explicit one-off
+Portable Manifest preview remains available.
+
+Collection preferences are explicit snapshots of applicable per-target provider
+choices. Existing different-provider choices take precedence as exceptions.
+Profile-specific persistence, rollback and winner-only deployment reuse the
+existing ModManager operations; no parallel policy store or pack merger was
+introduced. Refresh/removal cannot silently erase unrelated winner choices.
+
+Focused validation recorded by the implementation owners:
+- Offline metadata library and existing Portable Manifest parser: 14 tests
+  passed (8 new library tests and 6 parser tests; no skips).
+- Collection preferences: 7 tests passed, including actual deployment of
+  3,001 overlapping targets across three packs, one write per target, source
+  preservation, uncontested/other-game/LOD paths, exceptions and failure retry.
+- Existing Qt profile winner suite: 5 passed, no skips.
+- Parent-owned shared Library/conflict integration: 12 Qt tests passed;
+  existing installed-search and game-centric safeguards: 103 tests passed.
+- Browser validation and final security results are recorded after the
+  responsiveness follow-up below. No hosted matrix or packaged build was run.
+
+Acceptance still pending: independently sourced companion exports and actual
+PCSX2 runtime acceptance; larger combined end-to-end collections with profile
+switching and interrupted-process recovery; runtime/variant association beyond
+explicit metadata; declarative collection rules that expand to future imports
+(current preferences are intentionally fixed per-target snapshots); more
+comprehensive hierarchy and relationship UX; and every other outstanding
+consolidated roadmap requirement. Metadata does not prove different release
+images are interchangeable, and distinct target filenames/identities are not
+collapsed. Full hosted matrices and packaged builds remain deferred.
+
+Responsiveness follow-up:
+- Browser owner validated 15 real-Qt tests, including bounded metadata batches,
+  cached search/group indexes, category ancestors, explicit user-supplied
+  release CRC context, background collection preparation/deployment, exception
+  preservation, stale-task rejection and manifest-management workflows.
+- Release CRC selection is user-supplied context, never automatically detected
+  from a serial or claimed to be runtime-confirmed.
+- Collection results distinguish requested target keys, preserved exceptions,
+  and reconciled provider counts; they do not mislabel provider counts as files.
+- Existing declared PyQt6 runtime was restored locally and checked against
+  advisories; EGL libraries were extracted under /tmp for offscreen tests.
+  No requirements, hosted workflows or packaged builds were changed.
+- Changed-file secret scanning and post-commit CodeQL are pending.
+
 This phase is not complete. Remaining work includes the full requested
 end-to-end import/edit/profile/restart/recovery acceptance workflow, explicit
 mutually exclusive variants, richer category/source/state filters, persistent

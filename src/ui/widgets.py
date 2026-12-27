@@ -1522,6 +1522,9 @@ class _ConflictMetadataWorker(QThread):
 
     def run(self):
         try:
+            if self.path is None:
+                self._read_persistent_library()
+                return
             from src.core.portable_manifest import PortableManifest
 
             manifest = PortableManifest.load(self.path)
@@ -1602,6 +1605,65 @@ class _ConflictMetadataWorker(QThread):
             logger.warning("Could not import offline texture metadata: %s", exc)
             self.failed.emit(str(exc))
 
+    def _read_persistent_library(self):
+        from src.core.texture_metadata_provider import (
+            OfflineTextureMetadataLibrary, TextureMetadataQuery,
+        )
+
+        library = OfflineTextureMetadataLibrary()
+        try:
+            cache, output = {}, {}
+            remaining = 50_000
+            for key, paths in self.pairs.items():
+                lines, searchable, unknown = [], [], 0
+                text_budget = 100_000
+                for path in sorted(paths):
+                    if text_budget <= 0:
+                        unknown += 1
+                        continue
+                    identity = _metadata_path_identity(path)
+                    if identity is None or remaining <= 0:
+                        unknown += 1
+                        continue
+                    serial, filename, _identifier = identity
+                    query = TextureMetadataQuery(serial, filename)
+                    if query not in cache:
+                        remaining -= 1
+                        cache[query] = tuple(library.find(query))[:100]
+                    claims = cache[query]
+                    if not claims:
+                        unknown += 1
+                        continue
+                    lines.append(f"{path} — attributed metadata; release not verified")
+                    for claim in claims:
+                        text = " · ".join(str(value) for value in (
+                            claim.name, claim.description, claim.entity_id,
+                            claim.category, claim.role, claim.lod_family,
+                            claim.relationships, claim.provenance,
+                            claim.source_reference,
+                            getattr(claim, "entity_name", ""),
+                            getattr(claim, "role_name", ""),
+                            getattr(claim, "category_name", ""),
+                            getattr(claim, "category_parents", ()),
+                            getattr(claim, "entity_relationships", ()),
+                        ) if value)
+                        text = text[:min(4096, text_budget)]
+                        text_budget -= len(text) + 1
+                        searchable.append(text)
+                        lines.append("  " + text)
+                    if len(claims) > 1 or any(
+                        getattr(claim, "ambiguous", False) for claim in claims
+                    ):
+                        lines.append("  Ambiguous claims; no automatic entity/family decision.")
+                output[key] = (
+                    "\n".join(lines)[:30_000],
+                    "\n".join(searchable)[:100_000],
+                    unknown,
+                )
+            self.result.emit(("Persistent offline libraries", output))
+        finally:
+            library.close()
+
 
 class ConflictDialog(QDialog):
     """Review managed-mod overlaps and apply whole-mod changes."""
@@ -1630,6 +1692,9 @@ class ConflictDialog(QDialog):
         self.resize(820, 600)
         self._build_ui()
         self._apply_filters()
+        if self._texture_conflicts:
+            from PyQt6.QtCore import QTimer
+            QTimer.singleShot(0, self._load_persistent_metadata)
 
     @staticmethod
     def _group_conflicts(conflicts, pnach_conflicts):
@@ -1730,6 +1795,14 @@ class ConflictDialog(QDialog):
         layout.addWidget(self._feedback)
         btn_row = QHBoxLayout()
         if self._texture_conflicts:
+            browse_btn = QPushButton("Compare Texture Providers")
+            browse_btn.setAccessibleName("Browse texture providers for the selected conflict")
+            browse_btn.setToolTip(
+                "Open the shared texture browser for visual comparisons and "
+                "metadata collection preferences, without exporting another pack."
+            )
+            browse_btn.clicked.connect(self._browse_texture_providers)
+            btn_row.addWidget(browse_btn)
             tex_picker_btn = QPushButton("Texture Picker")
             tex_picker_btn.setToolTip(
                 "Choose individual textures from all enabled texture conflict pairs and export a merged pack."
@@ -1869,6 +1942,8 @@ class ConflictDialog(QDialog):
 
     def _load_metadata_manifest(self, path):
         if self._metadata_worker is not None:
+            if path is not None:
+                self._pending_metadata_path = path
             return
         pairs = {
             key: tuple(pair["files"]) for key, pair in self._pairs.items()
@@ -1881,9 +1956,30 @@ class ConflictDialog(QDialog):
         worker.failed.connect(self._metadata_failed)
         worker.finished.connect(self._metadata_finished)
         worker.finished.connect(lambda: _metadata_workers.discard(worker))
-        self._metadata_load.setEnabled(False)
+        self._metadata_load.setEnabled(path is None)
         self._metadata_status.setText("Loading local metadata…")
         worker.start()
+
+    def _load_persistent_metadata(self):
+        self._load_metadata_manifest(None)
+
+    def _browse_texture_providers(self):
+        key = self._current_pair()
+        if self._busy or key is None:
+            return
+        mod = self.db.get(key[0])
+        if mod is None or mod.mod_type != ModType.TEXTURE_PACK:
+            return
+        from src.ui.texture_browser import TexturePackBrowserDialog, texture_provider_map
+        try:
+            providers = texture_provider_map(self.db, self.manager, mod.id)
+            TexturePackBrowserDialog(
+                mod, self.config, providers, self, manager=self.manager,
+            ).exec()
+        except Exception as exc:
+            logger.warning("Could not open texture provider comparison: %s", exc)
+            self._feedback.setPlainText(f"Could not open texture comparison: {exc}")
+            self._feedback.show()
 
     def _metadata_loaded(self, result):
         catalog, self._metadata = result
@@ -1900,6 +1996,10 @@ class ConflictDialog(QDialog):
     def _metadata_finished(self):
         self._metadata_worker = None
         self._metadata_load.setEnabled(True)
+        pending = getattr(self, "_pending_metadata_path", None)
+        if pending is not None:
+            self._pending_metadata_path = None
+            self._load_metadata_manifest(pending)
 
     def _apply_action(self, index, action):
         key = self._current_pair()

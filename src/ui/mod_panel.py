@@ -2282,39 +2282,8 @@ class ModPanel(BasePanel):
         mod = self.db.get(mod_id)
         if not mod or mod.mod_type != ModType.TEXTURE_PACK:
             return
-        conflicts = {}
-        ordered_mods = self.db.by_type(ModType.TEXTURE_PACK)
-        mods_by_id = {
-            item.id: item for item in ordered_mods
-            if not getattr(item, "discovered", False)
-            and getattr(item, "author", "") != "Existing Installation"
-        }
-        order = {item.id: index for index, item in enumerate(ordered_mods)}
-        try:
-            for conflict in self.manager.detect_conflicts(ModType.TEXTURE_PACK):
-                if mod_id not in (conflict.mod_a_id, conflict.mod_b_id):
-                    continue
-                for relative_path in conflict.conflicting_files:
-                    path = Path(relative_path)
-                    if path.is_absolute() or ".." in path.parts:
-                        continue
-                    providers = conflicts.setdefault(path.as_posix(), set())
-                    providers.update((conflict.mod_a_id, conflict.mod_b_id))
-            conflicts = {
-                path: [
-                    (item.id, item.name, item.priority,
-                     item.path if Path(item.path).is_file() else str(Path(item.path) / path))
-                    for item in sorted(
-                        (mods_by_id[mod_id] for mod_id in ids if mod_id in mods_by_id),
-                        key=lambda item: (-item.priority, order[item.id]),
-                    )
-                ]
-                for path, ids in conflicts.items()
-            }
-        except Exception as exc:
-            logger.warning("Could not prepare texture conflict details: %s", exc)
-            conflicts = {}
-        from src.ui.texture_browser import TexturePackBrowserDialog
+        from src.ui.texture_browser import TexturePackBrowserDialog, texture_provider_map
+        conflicts = texture_provider_map(self.db, self.manager, mod_id)
         TexturePackBrowserDialog(
             mod, self.config, conflicts, self, manager=self.manager
         ).exec()

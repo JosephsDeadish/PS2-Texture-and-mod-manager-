@@ -1,6 +1,8 @@
 """Real-Qt interaction tests for installed texture-pack browsing."""
 
+import json
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -13,7 +15,7 @@ from PyQt6.QtTest import QSignalSpy, QTest
 from PyQt6.QtWidgets import QApplication, QMessageBox, QPushButton
 
 from src.models.mod import ModType
-from src.ui.texture_browser import TexturePackBrowserDialog
+from src.ui.texture_browser import TexturePackBrowserDialog, texture_provider_map
 from src.ui.widgets import ModDetailsDialog
 
 
@@ -196,6 +198,28 @@ class TextureBrowserQtTests(unittest.TestCase):
         )
         browser.return_value.exec.assert_called_once()
 
+    def test_texture_provider_map_filters_and_orders_conflicts(self):
+        mods = [
+            SimpleNamespace(id="a", name="A", path="a", priority=2),
+            SimpleNamespace(id="b", name="B", path="b", priority=2),
+            SimpleNamespace(id="c", name="C", path="c", priority=5),
+            SimpleNamespace(id="d", name="D", path="d", priority=9, discovered=True),
+            SimpleNamespace(id="e", name="E", path="e", priority=9, author="Existing Installation"),
+        ]
+        db = SimpleNamespace(by_type=lambda _type: mods)
+        manager = SimpleNamespace(detect_conflicts=lambda _type: [
+            SimpleNamespace(mod_a_id="a", mod_b_id=other,
+                            conflicting_files=["folder/shared.png", "../bad.png", "/bad.png"])
+            for other in ("b", "c", "d", "e")
+        ] + [SimpleNamespace(mod_a_id="b", mod_b_id="c", conflicting_files=["ignored.png"])])
+        self.assertEqual(texture_provider_map(db, manager, "a"), {
+            "folder/shared.png": [
+                ("c", "C", 5, "c/folder/shared.png"),
+                ("a", "A", 2, "a/folder/shared.png"),
+                ("b", "B", 2, "b/folder/shared.png"),
+            ],
+        })
+
     def test_conflict_keys_distinguish_relative_paths_and_multiple_providers(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -305,6 +329,490 @@ class TextureBrowserQtTests(unittest.TestCase):
                 )
                 self.assertIn("Manual preference: Alternate", dialog._conflict_label.text())
             finally:
+                dialog.close()
+
+    def test_offline_metadata_scopes_search_ambiguity_and_collection_decision(self):
+        with tempfile.TemporaryDirectory(dir=".") as temp:
+            root = Path(temp)
+            current_root = root / "current"
+            alternate_root = root / "alternate"
+            current_root.mkdir()
+            alternate_root.mkdir()
+            for name in ("a.png", "b.png", "c.png", "d.png"):
+                self._write_png(current_root / name, "red")
+                self._write_png(alternate_root / name, "blue")
+            current = SimpleNamespace(id="current", name="Current", path=str(current_root),
+                                      game_id="SLUS-20062", release_crc="12345678", enabled=True)
+            alternate = SimpleNamespace(id="alternate", name="Alternate", path=str(alternate_root),
+                                        enabled=True)
+            main_thread = threading.get_ident()
+
+            def claim(**kwargs):
+                values = dict(name="Hero", description="Attributed description", provenance="Curator",
+                              source_reference="local:source", entity_id="hero", category="body",
+                              role="diffuse", lod_family="high", relationships=("armor",),
+                              game_serial="SLUS-20062", release_crc="12345678", ambiguous=False)
+                values.update(kwargs)
+                return SimpleNamespace(**values)
+
+            class Provider:
+                calls = []
+
+                def find(self, query):
+                    self.calls.append((query, threading.get_ident()))
+                    return {
+                        "a.png": [claim()],
+                        "b.png": [claim(role="normal")],
+                        "c.png": [claim(ambiguous=True)],
+                        "d.png": [claim(game_serial="OTHER-GAME")],
+                    }[query.texture_filename]
+
+            class Manager:
+                db = SimpleNamespace(get=lambda provider_id: (
+                    alternate if provider_id == "alternate" else current
+                ))
+                choices = {"b.png": "individual"}
+                calls = []
+                error = False
+                warnings = []
+
+                def get_texture_winner(self, key):
+                    return self.choices.get(key)
+
+                def get_texture_winners(self):
+                    return dict(self.choices)
+
+                def _texture_source(self, provider, key):
+                    path = Path(provider.path) / key
+                    return path if path.is_file() else None
+
+                def set_texture_collection_winner(self, keys, provider_id, config,
+                                                  *, preserve_exceptions):
+                    if self.error:
+                        raise RuntimeError("Deployment failed")
+                    self.calls.append((keys, provider_id, config, preserve_exceptions))
+                    if all(self.choices.get(key) not in (None, provider_id) for key in keys):
+                        return 0, self.warnings
+                    for key in keys:
+                        if key not in self.choices:
+                            self.choices[key] = provider_id
+                    return 1, self.warnings
+
+            manager = Manager()
+            provider = Provider()
+            conflicts = {
+                name: [("current", "Current", 1, str(current_root / name)),
+                       ("alternate", "Alternate", 0, str(alternate_root / name))]
+                for name in ("a.png", "b.png", "c.png", "d.png")
+            }
+            dialog = TexturePackBrowserDialog(current, conflicts=conflicts, manager=manager,
+                                              metadata_provider=provider)
+            dialog.show()
+            try:
+                self.assertTrue(self._wait_until(lambda: dialog._metadata_done))
+                self.assertEqual(len(provider.calls), 4)
+                self.assertTrue(all(thread != main_thread for _, thread in provider.calls))
+                self.assertTrue(all(query.game_serial == "SLUS-20062" and
+                                    query.release_crc == "12345678"
+                                    for query, _ in provider.calls))
+                dialog._search.setText("diffuse")
+                self.assertTrue(self._wait_until(lambda: len(dialog._filtered_records) == 2))
+                dialog._search.clear()
+                dialog._search_timer.stop()
+                dialog._apply_filter()
+                dialog._gallery.setCurrentRow(2)
+                self.assertIn("Ambiguous", dialog._claims.text())
+                self.assertIn("local:source", dialog._claims.text())
+                dialog._entity_scope.setCurrentIndex(1)
+                self.assertEqual([r.name for r in dialog._filtered_records], ["a.png", "b.png"])
+                dialog._category_scope.setCurrentIndex(1)
+                dialog._lod_scope.setCurrentIndex(1)
+                dialog._page_size = 1
+                dialog._apply_filter()
+                dialog._gallery.setCurrentRow(0)
+                dialog._comparison.setCurrentIndex(1)
+                with patch("PyQt6.QtWidgets.QMessageBox.question",
+                           return_value=QMessageBox.StandardButton.No) as question:
+                    dialog._choose_collection.click()
+                    self.assertTrue(self._wait_until(lambda: dialog._decision_token == -1))
+                self.assertFalse(manager.calls)
+                self.assertEqual(question.call_args.args[-1], QMessageBox.StandardButton.No)
+                with patch("PyQt6.QtWidgets.QMessageBox.question",
+                           return_value=QMessageBox.StandardButton.Yes), \
+                     patch("PyQt6.QtWidgets.QMessageBox.information") as info:
+                    dialog._choose_collection.click()
+                    self.assertTrue(self._wait_until(lambda: dialog._decision_token == -1))
+                self.assertEqual(manager.calls, [(["a.png", "b.png"], "alternate", None, True)])
+                self.assertEqual(manager.choices["b.png"], "individual")
+                summary = info.call_args.args[-1]
+                self.assertIn("Applicable texture keys requested: 2", summary)
+                self.assertIn("Exception-skipped keys (current saved choices snapshot): 1", summary)
+                self.assertIn("Reconciled providers: 1", summary)
+                self.assertNotIn("texture(s) updated", summary)
+                self.assertEqual(dialog._page_status.text(), "Page 1 of 2")
+                manager.warnings = ["Deployment warning"]
+                with patch("PyQt6.QtWidgets.QMessageBox.question",
+                           return_value=QMessageBox.StandardButton.Yes), \
+                     patch("PyQt6.QtWidgets.QMessageBox.warning") as warning:
+                    dialog._choose_collection.click()
+                    self.assertTrue(self._wait_until(lambda: dialog._decision_token == -1))
+                summary = warning.call_args.args[-1]
+                self.assertIn("Applicable texture keys requested: 2", summary)
+                self.assertIn("Exception-skipped keys (current saved choices snapshot): 1", summary)
+                self.assertIn("Reconciled providers: 1", summary)
+                self.assertIn("Deployment warning", summary)
+                manager.warnings = []
+                manager.choices["a.png"] = "individual"
+                with patch("PyQt6.QtWidgets.QMessageBox.question",
+                           return_value=QMessageBox.StandardButton.Yes), \
+                     patch("PyQt6.QtWidgets.QMessageBox.information") as info:
+                    dialog._choose_collection.click()
+                    self.assertTrue(self._wait_until(lambda: dialog._decision_token == -1))
+                summary = info.call_args.args[-1]
+                self.assertIn("Exception-skipped keys (current saved choices snapshot): 2", summary)
+                self.assertIn("Reconciled providers: 0", summary)
+                manager.error = True
+                with patch("PyQt6.QtWidgets.QMessageBox.question",
+                           return_value=QMessageBox.StandardButton.Yes), \
+                     patch("PyQt6.QtWidgets.QMessageBox.warning") as warning:
+                    dialog._choose_collection.click()
+                    self.assertTrue(self._wait_until(lambda: dialog._decision_token == -1))
+                self.assertIn("Deployment failed", warning.call_args.args[-1])
+                self.assertTrue(dialog._choose_collection.isEnabled())
+                self.assertTrue(dialog._refresh_manifest.isEnabled())
+            finally:
+                dialog.close()
+
+    def test_manifest_controls_run_off_thread_refresh_and_remove(self):
+        with tempfile.TemporaryDirectory(dir=".") as temp:
+            root = Path(temp)
+            self._write_png(root / "a.png", "red")
+            mod = SimpleNamespace(id="p", name="Pack", path=str(root), game_id="SLUS-20062")
+            main_thread = threading.get_ident()
+
+            class Provider:
+                imported = False
+                calls = []
+
+                def find(self, _query):
+                    if not self.imported:
+                        return []
+                    return [SimpleNamespace(
+                        name="Imported", description="", provenance="source", source_reference="ref",
+                        entity_id="hero", category="", role="", lod_family="", relationships=(),
+                        game_serial="SLUS-20062", release_crc="", ambiguous=False, manifest_id="catalog",
+                    )]
+
+                def import_manifest(self, path):
+                    self.calls.append(("import", path, threading.get_ident()))
+                    self.imported = True
+                    return "catalog"
+
+                def list_manifest_ids(self):
+                    self.calls.append(("list", "", threading.get_ident()))
+                    return ("catalog",) if self.imported else ()
+
+                def remove_manifest(self, manifest_id):
+                    self.calls.append(("remove", manifest_id, threading.get_ident()))
+                    self.imported = False
+                    return True
+
+            provider = Provider()
+            dialog = TexturePackBrowserDialog(mod, metadata_provider=provider)
+            dialog.show()
+            try:
+                self.assertTrue(self._wait_until(lambda: dialog._metadata_done))
+                with patch("PyQt6.QtWidgets.QFileDialog.getOpenFileName",
+                           return_value=("portable.json", "")), \
+                     patch("PyQt6.QtWidgets.QMessageBox.information"):
+                    dialog._import_manifest.click()
+                    self.assertTrue(self._wait_until(
+                        lambda: dialog._manifest_token == -1 and dialog._metadata_done
+                        and dialog._entity_scope.count() == 2
+                    ))
+                self.assertEqual(dialog._entity_scope.itemData(1), ("catalog", "hero"))
+                dialog._refresh_manifest.click()
+                self.assertTrue(self._wait_until(
+                    lambda: dialog._manifest_token == -1 and dialog._metadata_done
+                ))
+                with patch("PyQt6.QtWidgets.QInputDialog.getItem", return_value=("catalog", True)), \
+                     patch("PyQt6.QtWidgets.QMessageBox.question",
+                           return_value=QMessageBox.StandardButton.Yes):
+                    dialog._remove_manifest.click()
+                    self.assertTrue(self._wait_until(
+                        lambda: dialog._manifest_token == -1 and dialog._metadata_done
+                        and dialog._entity_scope.count() == 1
+                    ))
+                self.assertEqual([call[0] for call in provider.calls], ["import", "list", "remove"])
+                self.assertTrue(all(call[2] != main_thread for call in provider.calls))
+            finally:
+                dialog.close()
+
+    def test_metadata_without_game_or_release_never_infers_collection(self):
+        with tempfile.TemporaryDirectory(dir=".") as temp:
+            root = Path(temp)
+            self._write_png(root / "a.png", "red")
+            claim = SimpleNamespace(
+                name="Release-specific", description="", provenance="Archive",
+                source_reference="ref", entity_id="hero", category="body", role="",
+                lod_family="lod0", relationships=(), game_serial="SLUS-20062",
+                release_crc="ABCD1234", ambiguous=False,
+            )
+            provider = SimpleNamespace(find=lambda _query: [claim])
+            mod = SimpleNamespace(id="p", name="Pack", path=str(root), game_id="SLUS-20062")
+            dialog = TexturePackBrowserDialog(mod, metadata_provider=provider)
+            dialog.show()
+            try:
+                self.assertTrue(self._wait_until(lambda: dialog._metadata_done))
+                dialog._gallery.setCurrentRow(0)
+                self.assertIn("Ambiguous", dialog._claims.text())
+                self.assertEqual(dialog._entity_scope.count(), 1)
+            finally:
+                dialog.close()
+            mod.game_id = ""
+            provider = SimpleNamespace(find=lambda _query: self.fail("Lookup without a game"))
+            dialog = TexturePackBrowserDialog(mod, metadata_provider=provider)
+            try:
+                self.assertTrue(self._wait_until(lambda: dialog._metadata_done))
+                self.assertEqual(dialog._entity_scope.count(), 1)
+            finally:
+                dialog.close()
+
+    def test_imported_portable_manifest_is_persistent_and_refreshable(self):
+        from src.core.texture_metadata_provider import OfflineTextureMetadataLibrary
+
+        with tempfile.TemporaryDirectory(dir=".") as temp:
+            root = Path(temp)
+            pack = root / "pack"
+            pack.mkdir()
+            identifier = "12345678-1234567890abcdef-12345678"
+            filename = identifier + ".png"
+            self._write_png(pack / filename, "red")
+            source = root / "manifest.json"
+            source.write_text(json.dumps({
+                "manifest_version": 1, "source_catalog_id": "archive",
+                "textures": [{"id": "t", "game_serial": "SLUS-12345",
+                              "pcsx2_identifier": identifier, "pcsx2_identifier_explicit": True,
+                              "file_name": filename, "name": "Door", "lod_family": "lod0"}],
+                "entities": [{"id": "door", "name": "Gate"}],
+                "texture_entity_associations": [{"texture_id": "t", "entity_id": "door",
+                                                  "role_id": "diffuse"}],
+                "texture_categories": [{"texture_id": "t", "category_id": "architecture"}],
+            }), encoding="utf-8")
+            mod = SimpleNamespace(id="p", name="Pack", path=str(pack), game_id="SLUS-12345")
+            with patch("src.core.texture_metadata_provider.config_manager.get_data_dir", return_value=root):
+                dialog = TexturePackBrowserDialog(mod)
+                dialog.show()
+                try:
+                    self.assertTrue(self._wait_until(lambda: dialog._metadata_done))
+                    with patch("PyQt6.QtWidgets.QFileDialog.getOpenFileName",
+                               return_value=(str(source), "")), \
+                         patch("PyQt6.QtWidgets.QMessageBox.information"):
+                        dialog._import_manifest.click()
+                        self.assertTrue(self._wait_until(
+                            lambda: dialog._metadata_done and dialog._entity_scope.count() == 2
+                        ))
+                    self.assertEqual(OfflineTextureMetadataLibrary().list_manifest_ids(), ("archive",))
+                    dialog._entity_scope.setCurrentIndex(1)
+                    self.assertEqual(dialog._category_scope.count(), 2)
+                    dialog._category_scope.setCurrentIndex(1)
+                    self.assertEqual(dialog._lod_scope.count(), 2)
+                    self.assertEqual(len(dialog._filtered_records), 1)
+                    dialog._gallery.setCurrentRow(0)
+                    self.assertIn("Gate", dialog._claims.text())
+                    OfflineTextureMetadataLibrary().remove_manifest("archive")
+                    dialog._refresh_manifest.click()
+                    self.assertTrue(self._wait_until(
+                        lambda: dialog._manifest_token == -1 and dialog._metadata_done
+                        and dialog._entity_scope.count() == 1
+                    ))
+                finally:
+                    dialog.close()
+
+    def test_collection_ids_are_scoped_to_their_manifest(self):
+        with tempfile.TemporaryDirectory(dir=".") as temp:
+            root = Path(temp)
+            for name in ("a.png", "b.png"):
+                self._write_png(root / name, "red")
+            mod = SimpleNamespace(id="p", name="Pack", path=str(root), game_id="SLUS-12345")
+
+            def find(query):
+                return [SimpleNamespace(
+                    name="Hero", description="", provenance="source", source_reference="ref",
+                    entity_id="hero", category="", role="", lod_family="", relationships=(),
+                    game_serial="SLUS-12345", release_crc="", ambiguous=False,
+                    manifest_id="first" if query.texture_filename == "a.png" else "second",
+                )]
+
+            dialog = TexturePackBrowserDialog(mod, metadata_provider=SimpleNamespace(find=find))
+            dialog.show()
+            try:
+                self.assertTrue(self._wait_until(lambda: dialog._metadata_done))
+                self.assertEqual(dialog._entity_scope.count(), 3)
+                dialog._entity_scope.setCurrentIndex(1)
+                self.assertEqual([r.name for r in dialog._filtered_records], ["a.png"])
+                dialog._entity_scope.setCurrentIndex(2)
+                self.assertEqual([r.name for r in dialog._filtered_records], ["b.png"])
+            finally:
+                dialog.close()
+
+    def test_collection_category_parent_scopes_are_source_local(self):
+        with tempfile.TemporaryDirectory(dir=".") as temp:
+            root = Path(temp)
+            for name in ("a.png", "b.png", "c.png"):
+                self._write_png(root / name, "red")
+            mod = SimpleNamespace(id="p", name="Pack", path=str(root), game_id="SLUS-12345")
+
+            def find(query):
+                name = query.texture_filename
+                return [SimpleNamespace(
+                    name=name, description="", provenance="source", source_reference="ref",
+                    entity_id="", category="child" if name == "a.png" else "parent",
+                    category_parents=("parent",) if name == "a.png" else (),
+                    role="", lod_family="", relationships=(), game_serial="SLUS-12345",
+                    release_crc="", ambiguous=False,
+                    manifest_id="other" if name == "c.png" else "catalog",
+                )]
+
+            dialog = TexturePackBrowserDialog(mod, metadata_provider=SimpleNamespace(find=find))
+            dialog.show()
+            try:
+                self.assertTrue(self._wait_until(lambda: dialog._metadata_done))
+                choices = {dialog._category_scope.itemData(i): i
+                           for i in range(1, dialog._category_scope.count())}
+                dialog._category_scope.setCurrentIndex(choices[("catalog", "parent")])
+                self.assertEqual([r.name for r in dialog._filtered_records], ["a.png", "b.png"])
+                dialog._category_scope.setCurrentIndex(choices[("catalog", "child")])
+                self.assertEqual([r.name for r in dialog._filtered_records], ["a.png"])
+                self.assertIn("parent / child", dialog._category_scope.currentText())
+                dialog._search.setText("parent")
+                self.assertTrue(self._wait_until(lambda: len(dialog._filtered_records) == 1))
+            finally:
+                dialog.close()
+
+    def test_user_supplied_release_requeries_and_discards_stale_results(self):
+        with tempfile.TemporaryDirectory(dir=".") as temp:
+            root = Path(temp)
+            self._write_png(root / "a.png", "red")
+            mod = SimpleNamespace(id="p", name="Pack", path=str(root), game_id="SLUS-12345")
+            started, release = threading.Event(), threading.Event()
+            queries = []
+
+            def find(query):
+                queries.append(query.release_crc)
+                if len(queries) == 1:
+                    started.set()
+                    release.wait(5)
+                return [SimpleNamespace(
+                    name="Known release" if query.release_crc else "Unknown release",
+                    description="", provenance="source", source_reference="ref",
+                    entity_id="hero", category="", role="", lod_family="", relationships=(),
+                    game_serial="SLUS-12345", release_crc="AABBCCDD",
+                    ambiguous=not bool(query.release_crc), manifest_id="catalog",
+                )]
+
+            dialog = TexturePackBrowserDialog(mod, metadata_provider=SimpleNamespace(find=find))
+            dialog.show()
+            try:
+                self.assertTrue(self._wait_until(started.is_set))
+                dialog._release_edit.setText("aabbccdd")
+                dialog._release_edit.editingFinished.emit()
+                release.set()
+                self.assertTrue(self._wait_until(lambda: dialog._metadata_done))
+                self.assertEqual(queries, ["", "AABBCCDD"])
+                self.assertEqual(dialog._entity_scope.count(), 2)
+                dialog._gallery.setCurrentRow(0)
+                self.assertIn("Known release", dialog._claims.text())
+                self.assertNotIn("Unknown release", dialog._claims.text())
+                self.assertIn("not emulator-confirmed", dialog._release_status.text())
+                dialog._release_edit.setText("invalid")
+                dialog._release_edit.editingFinished.emit()
+                self.assertEqual(dialog._release_crc, "AABBCCDD")
+                self.assertIn("previous context", dialog._release_status.text())
+                dialog._release_edit.clear()
+                dialog._release_edit.editingFinished.emit()
+                self.assertTrue(self._wait_until(lambda: dialog._metadata_done))
+                self.assertEqual(queries, ["", "AABBCCDD", ""])
+                self.assertEqual(dialog._entity_scope.count(), 1)
+            finally:
+                release.set()
+                dialog.close()
+
+    def test_collection_deployment_is_async_guarded_and_survives_close(self):
+        with tempfile.TemporaryDirectory(dir=".") as temp:
+            root = Path(temp)
+            current_root, alternate_root = root / "current", root / "alternate"
+            current_root.mkdir()
+            alternate_root.mkdir()
+            for folder in (current_root, alternate_root):
+                self._write_png(folder / "a.png", "red")
+            current = SimpleNamespace(id="current", name="Current", path=str(current_root),
+                                      game_id="SLUS-12345", enabled=True)
+            alternate = SimpleNamespace(id="alternate", name="Alternate", path=str(alternate_root),
+                                        enabled=True)
+            started, release, finished = threading.Event(), threading.Event(), threading.Event()
+            threads = []
+
+            class Manager:
+                db = SimpleNamespace(get=lambda provider_id: (
+                    alternate if provider_id == "alternate" else current
+                ))
+
+                def get_texture_winner(self, _key):
+                    return None
+
+                def get_texture_winners(self):
+                    return {}
+
+                def _texture_source(self, provider, key):
+                    path = Path(provider.path) / key
+                    return path if path.is_file() else None
+
+                def set_texture_collection_winner(self, *_args, **_kwargs):
+                    threads.append(threading.get_ident())
+                    started.set()
+                    release.wait(5)
+                    finished.set()
+                    return 1, []
+
+            claim = SimpleNamespace(
+                name="Hero", description="", provenance="source", source_reference="ref",
+                entity_id="hero", category="", role="", lod_family="", relationships=(),
+                game_serial="SLUS-12345", release_crc="", ambiguous=False, manifest_id="catalog",
+            )
+            dialog = TexturePackBrowserDialog(
+                current, conflicts={"a.png": [
+                    ("current", "Current", 1, str(current_root / "a.png")),
+                    ("alternate", "Alternate", 0, str(alternate_root / "a.png")),
+                ]}, manager=Manager(), metadata_provider=SimpleNamespace(find=lambda _query: [claim]),
+            )
+            dialog.show()
+            try:
+                self.assertTrue(self._wait_until(lambda: dialog._metadata_done))
+                dialog._entity_scope.setCurrentIndex(1)
+                dialog._gallery.setCurrentRow(0)
+                dialog._comparison.setCurrentIndex(1)
+                with patch("PyQt6.QtWidgets.QMessageBox.question",
+                           return_value=QMessageBox.StandardButton.Yes), \
+                     patch("PyQt6.QtWidgets.QMessageBox.information") as info, \
+                     patch("PyQt6.QtWidgets.QMessageBox.warning") as warning:
+                    dialog._choose_collection.click()
+                    self.assertTrue(self._wait_until(started.is_set))
+                    self.assertNotEqual(threads[0], threading.get_ident())
+                    self.assertFalse(dialog._choose_winner.isEnabled())
+                    self.assertFalse(dialog._choose_collection.isEnabled())
+                    self.assertFalse(dialog._refresh_manifest.isEnabled())
+                    dialog._apply_collection_winner()
+                    dialog._manifest_action("refresh")
+                    self.assertEqual(len(threads), 1)
+                    dialog.close()
+                    release.set()
+                    self.assertTrue(self._wait_until(finished.is_set))
+                    self.app.processEvents()
+                    info.assert_not_called()
+                    warning.assert_not_called()
+            finally:
+                release.set()
                 dialog.close()
 
 

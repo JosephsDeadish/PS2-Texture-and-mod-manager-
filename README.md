@@ -85,6 +85,14 @@
 - The manual installed-content scanner runs in the background using lightweight texture detection; texture sizes and file counts are shown as not calculated rather than scanning entire packs. Re-scan is unavailable until the current scan finishes, and inaccessible locations are reported as warnings.
 - Manual scans report inaccessible, missing, or invalid configured directories and encountered file-walk errors as incomplete, while retaining results from accessible locations. Unconfigured paths are skipped; diagnostics are limited to a short sample.
 
+### 🧩 Offline Texture Metadata and Collections
+- **Browse Textures** imports independently contributed **Portable Manifest v1** files into an optional persistent offline library. A nonempty `source_catalog_id` identifies each source; importing the same ID refreshes it. **Refresh library** reloads saved sources and **Remove manifest** removes metadata only, never installed packs or saved provider choices.
+- Matching requires the game serial, an explicit complete PCSX2 identifier, and its exact canonical replacement filename. Release-scoped claims without a known CRC and conflicting annotations remain visibly ambiguous; they do not automatically define collections.
+- An optional release CRC context is supplied explicitly by the user; it is not detected from the serial or treated as runtime verification. Metadata searches and collection preparation run in bounded background batches; bulk deployment uses the existing guarded transaction off the UI thread.
+- Search attributed names, descriptions, roles, categories, relationships, and arbitrary explicitly declared LOD families. Collection selectors and pagination reuse the existing browser and its bounded image previews. **All Mods → Textures** and **Managed Mod Conflicts → Compare Texture Providers** open the same browser.
+- Collection choices save an explicit snapshot of applicable target/provider preferences through the existing profile-aware winner store. Existing different-provider per-texture choices are preserved as exceptions; individual choices can be changed or reset afterward. Metadata refresh does not silently add future textures to earlier snapshots.
+- Deployment still selects one available winner per conflicting target, preserves uncontested files, and uses existing ownership checks and transactions. Original packs, distinct LOD filenames, other game paths, and unmanaged outputs are not merged or deleted. Metadata is attribution, not proven emulator compatibility, and no online service or companion encyclopedia is required.
+
 ### ✏️ Mod Metadata
 - Edit names, authors, versions, Game IDs, descriptions, source links, and tags from a mod row or **Details → Edit Metadata**
 - Scrollable fields, inline validation, unsaved-change feedback, and **Revert Changes** keep editing manageable on smaller screens

@@ -198,6 +198,7 @@ class _ModRow(QFrame):
     toggle_requested = pyqtSignal(str, bool)
     manage_game_requested = pyqtSignal(str)
     priority_requested = pyqtSignal(str, int)
+    browse_textures_requested = pyqtSignal(str)
 
     def __init__(
         self, mod: ModInfo, db: ModDatabase, parent=None, *,
@@ -271,6 +272,15 @@ class _ModRow(QFrame):
                 self.manage_game_requested.emit(serial)
             )
             layout.addWidget(game_btn)
+
+        if show_game_action and mod.mod_type == ModType.TEXTURE_PACK:
+            textures_btn = QPushButton("Textures")
+            textures_btn.setAccessibleName(f"Browse textures and providers for {mod.name}")
+            textures_btn.setToolTip("Inspect this pack in the shared texture browser.")
+            textures_btn.clicked.connect(
+                lambda _checked=False, mid=mod.id: self.browse_textures_requested.emit(mid)
+            )
+            layout.addWidget(textures_btn)
 
         if show_priority_action and mod.mod_type in (
             ModType.TEXTURE_PACK, ModType.PNACH, ModType.CHEAT, ModType.COVER_ART,
@@ -970,6 +980,7 @@ class _AllModsPane(QWidget):
     enabled_requested = pyqtSignal(object, str, bool)
     manage_game_requested = pyqtSignal(str)
     priority_requested = pyqtSignal(str, int)
+    browse_textures_requested = pyqtSignal(str)
 
     def __init__(self, db: ModDatabase, config: AppConfig, parent=None):
         super().__init__(parent)
@@ -1186,6 +1197,7 @@ class _AllModsPane(QWidget):
             row.toggle_requested.connect(self._request_mod_enabled)
             row.manage_game_requested.connect(self.manage_game_requested)
             row.priority_requested.connect(self.priority_requested)
+            row.browse_textures_requested.connect(self.browse_textures_requested)
             self._rows.append(row)
             self._list_layout.addWidget(row)
         self._list_layout.addStretch()
@@ -1757,6 +1769,7 @@ class LibraryPanel(BasePanel):
             self._manage_game_from_all_mods,
         )
         self._all_mods_pane.priority_requested.connect(self._apply_mod_priority)
+        self._all_mods_pane.browse_textures_requested.connect(self._browse_mod_textures)
         self._mode_stack.addWidget(self._all_mods_pane)
 
         content.addWidget(self._mode_stack, 1)
@@ -2877,6 +2890,16 @@ class LibraryPanel(BasePanel):
         box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         box.setDefaultButton(QMessageBox.StandardButton.No)
         return box.exec() == QMessageBox.StandardButton.Yes
+
+    def _browse_mod_textures(self, mod_id: str):
+        mod = self.db.get(mod_id)
+        if mod is None or mod.mod_type != ModType.TEXTURE_PACK:
+            return
+        from src.ui.texture_browser import TexturePackBrowserDialog, texture_provider_map
+        providers = texture_provider_map(self.db, self.manager, mod_id)
+        TexturePackBrowserDialog(
+            mod, self.config, providers, self, manager=self.manager,
+        ).exec()
 
     def _apply_mod_priority(self, mod_id: str, priority: int):
         if self._mod_action_busy:

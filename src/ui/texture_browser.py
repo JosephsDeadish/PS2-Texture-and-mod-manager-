@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,12 +18,15 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QGridLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPushButton,
     QSlider,
     QSplitter,
@@ -34,6 +38,7 @@ from PyQt6.QtWidgets import (
 )
 
 from src.core.texture_hash_db import TEXTURE_EXTENSIONS
+from src.models.mod import ModType
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +46,52 @@ _THUMBNAIL_CACHE_LIMIT = 32
 _MAX_PENDING_THUMBNAILS = 12
 _MAX_TEXTURES = 50_000
 _IMAGE_SIZE = 240
+_METADATA_BATCH_SIZE = 256
+_decision_pool_instance = None
+
+
+def _decision_pool():
+    global _decision_pool_instance
+    if _decision_pool_instance is None:
+        _decision_pool_instance = QThreadPool()
+        _decision_pool_instance.setMaxThreadCount(1)
+    return _decision_pool_instance
+
+
+def texture_provider_map(db, manager, mod_id):
+    """Build the browser's ordered, installed texture providers for one pack."""
+    conflicts = {}
+    ordered_mods = db.by_type(ModType.TEXTURE_PACK)
+    mods_by_id = {
+        item.id: item for item in ordered_mods
+        if not getattr(item, "discovered", False)
+        and getattr(item, "author", "") != "Existing Installation"
+    }
+    order = {item.id: index for index, item in enumerate(ordered_mods)}
+    try:
+        for conflict in manager.detect_conflicts(ModType.TEXTURE_PACK):
+            if mod_id not in (conflict.mod_a_id, conflict.mod_b_id):
+                continue
+            for relative_path in conflict.conflicting_files:
+                path = Path(relative_path)
+                if path.is_absolute() or ".." in path.parts:
+                    continue
+                providers = conflicts.setdefault(path.as_posix(), set())
+                providers.update((conflict.mod_a_id, conflict.mod_b_id))
+        return {
+            path: [
+                (item.id, item.name, item.priority,
+                 item.path if Path(item.path).is_file() else str(Path(item.path) / path))
+                for item in sorted(
+                    (mods_by_id[provider_id] for provider_id in ids if provider_id in mods_by_id),
+                    key=lambda item: (-item.priority, order[item.id]),
+                )
+            ]
+            for path, ids in conflicts.items()
+        }
+    except Exception as exc:
+        logger.warning("Could not prepare texture conflict details: %s", exc)
+        return {}
 
 
 class _ImagePreview(QLabel):
@@ -139,13 +190,135 @@ class _TextureTask(QRunnable):
                 return
             if self.kind == "scan":
                 result = self._scan(self.value, self.cancel_event)
+            elif self.kind == "metadata":
+                provider, queries = self.value
+                result = []
+                for path, query in queries:
+                    if self.cancel_event.is_set():
+                        return
+                    try:
+                        result.append((path, tuple(provider.find(query))))
+                    except Exception:
+                        logger.exception("Could not look up texture metadata for %s", path)
+                        result.append((path, ()))
+            elif self.kind == "manifest":
+                operation, provider, fresh, argument = self.value
+                from src.core.texture_metadata_provider import OfflineTextureMetadataLibrary
+                if fresh:
+                    provider = OfflineTextureMetadataLibrary()
+                elif isinstance(provider, OfflineTextureMetadataLibrary):
+                    provider = OfflineTextureMetadataLibrary(provider.path)
+                if operation == "import":
+                    outcome = provider.import_manifest(argument)
+                elif operation == "remove":
+                    outcome = provider.remove_manifest(argument)
+                elif operation == "list":
+                    outcome = provider.list_manifest_ids()
+                else:
+                    outcome = None
+                result = (operation, provider, outcome)
+            elif self.kind == "index":
+                records, claims, release_crc = self.value
+                result = self._index_metadata(records, claims, release_crc, self.cancel_event)
+            elif self.kind == "collection":
+                manager, keys, provider_id, config = self.value
+                count, warnings = manager.set_texture_collection_winner(
+                    keys, provider_id, config, preserve_exceptions=True
+                )
+                try:
+                    saved = manager.get_texture_winners()
+                    skipped = sum(1 for key in keys
+                                  if saved.get(key) not in (None, provider_id))
+                except Exception:
+                    logger.exception("Could not read saved texture choices after collection deployment")
+                    skipped = None
+                result = count, warnings, len(keys), skipped
+            elif self.kind == "collection_prepare":
+                manager, provider, provider_id, root_path, records, conflicts = self.value
+                root = Path(root_path)
+                is_directory = root.is_dir()
+                keys = []
+                for path, name in records:
+                    try:
+                        key = Path(path).relative_to(root).as_posix() if is_directory else name
+                    except ValueError:
+                        continue
+                    providers = conflicts.get(key, ())
+                    if (key and len(providers) > 1
+                            and any(item[0] == provider_id for item in providers)
+                            and manager._texture_source(provider, key) is not None):
+                        keys.append(key)
+                keys = list(dict.fromkeys(keys))
+                result = keys, len(records) - len(keys)
             else:
                 result = self._read_thumbnail(self.value, self.size)
             if self.cancel_event.is_set():
                 return
             self.signals.finished.emit(self.token, result, "")
         except Exception as exc:
+            if self.kind == "collection":
+                logger.exception("Collection preference deployment failed")
             self.signals.finished.emit(self.token, None, str(exc))
+
+    @staticmethod
+    def _index_metadata(records, claims_by_path, release_crc, cancel_event):
+        paths = {}
+        for claims in claims_by_path.values():
+            if cancel_event.is_set():
+                return {}, {}, {}
+            if any(getattr(claim, "ambiguous", False) or
+                   (not release_crc and getattr(claim, "release_crc", "")) for claim in claims):
+                continue
+            for claim in claims:
+                namespace = str(getattr(claim, "manifest_id", "") or "")
+                category = str(getattr(claim, "category", "") or "").strip()
+                if not category:
+                    continue
+                parents = tuple(str(value).strip() for value in
+                                (getattr(claim, "category_parents", ()) or ()))
+                if any(not parent for parent in parents) or len(set((category,) + parents)) != len(parents) + 1:
+                    parents = ()
+                paths.setdefault((namespace, category), set()).add(parents)
+        paths = {key: next(iter(value)) for key, value in paths.items() if len(value) == 1}
+        labels = {}
+        for (namespace, category), parents in paths.items():
+            chain = tuple(reversed(parents)) + (category,)
+            for index, value in enumerate(chain):
+                labels.setdefault((namespace, value), set()).add(" / ".join(chain[:index + 1]))
+        labels = {key: next(iter(value)) for key, value in labels.items() if len(value) == 1}
+
+        search_index, group_index = {}, {}
+        for record in records:
+            if cancel_event.is_set():
+                return {}, {}, {}
+            claims = claims_by_path.get(record.path, ())
+            values = [record.name]
+            for claim in claims:
+                for field in ("name", "description", "provenance", "source_reference",
+                              "entity_id", "entity_name", "category", "category_name",
+                              "role", "role_name", "lod_family"):
+                    values.append(str(getattr(claim, field, "") or ""))
+                for field in ("relationships", "category_parents", "entity_relationships"):
+                    values.extend(str(value) for value in (getattr(claim, field, ()) or ()))
+            search_index[record.path] = "\n".join(values).casefold()
+            if not claims or any(getattr(claim, "ambiguous", False) or
+                                 (not release_crc and getattr(claim, "release_crc", ""))
+                                 for claim in claims):
+                continue
+            groups = {}
+            for claim in claims:
+                namespace = str(getattr(claim, "manifest_id", "") or "")
+                fields = groups.setdefault(namespace, [set(), set(), set()])
+                for index, field in enumerate(("entity_id", "category", "lod_family")):
+                    value = str(getattr(claim, field, "") or "").strip()
+                    if value:
+                        fields[index].add((namespace, value))
+                        if field == "category":
+                            fields[index].update((namespace, parent) for parent in
+                                                 paths.get((namespace, value), ()))
+            group_index[record.path] = tuple(tuple(map(frozenset, fields))
+                                             for fields in groups.values())
+        return search_index, group_index, labels
 
     @staticmethod
     def _scan(source: str, cancel_event: Event):
@@ -211,11 +384,33 @@ class _TextureTask(QRunnable):
 class TexturePackBrowserDialog(QDialog):
     """Browse one installed texture pack without rewriting texture contents."""
 
-    def __init__(self, mod, config=None, conflicts=None, parent=None, manager=None):
+    def __init__(self, mod, config=None, conflicts=None, parent=None, manager=None,
+                 metadata_provider=None):
         super().__init__(parent)
         self.mod = mod
         self.config = config
         self.manager = manager
+        self._default_metadata_provider = metadata_provider is None
+        self._metadata_provider = metadata_provider
+        self._metadata_claims = {}
+        self._search_index = {}
+        self._group_index = {}
+        self._category_labels = {}
+        self._metadata_token = -1
+        self._index_token = -1
+        self._metadata_generation = 0
+        self._batch_generation = 0
+        self._index_generation = 0
+        self._decision_token = -1
+        self._decision_phase = ""
+        self._decision_context = None
+        self._manifest_token = -1
+        self._metadata_offset = 0
+        self._metadata_done = False
+        self._serial = str(getattr(mod, "game_id", "") or "").strip().upper()
+        self._release_crc = str(getattr(mod, "release_crc", "") or "").strip().upper()
+        if not re.fullmatch(r"[0-9A-F]{8}", self._release_crc):
+            self._release_crc = ""
         self._conflicts = conflicts or {}
         self._records = []
         self._filtered_records = []
@@ -230,6 +425,7 @@ class TexturePackBrowserDialog(QDialog):
         self._pending_paths = set()
         self._next_token = 0
         self._scan_token = -1
+        self._scan_complete = False
         self._selected_path = ""
         self._closed = False
         self._pool = QThreadPool(self)
@@ -245,7 +441,7 @@ class TexturePackBrowserDialog(QDialog):
         root = QVBoxLayout(self)
         toolbar = QHBoxLayout()
         self._search = QLineEdit()
-        self._search.setPlaceholderText("Search filenames and texture IDs…")
+        self._search.setPlaceholderText("Search filenames, names, categories, roles and LOD…")
         self._search.setClearButtonEnabled(True)
         self._search.setAccessibleName("Search textures in pack")
         self._search_timer = QTimer(self)
@@ -268,6 +464,47 @@ class TexturePackBrowserDialog(QDialog):
         self._size.valueChanged.connect(self._resize_thumbnails)
         toolbar.addWidget(self._size)
         root.addLayout(toolbar)
+
+        release_row = QHBoxLayout()
+        release_row.addWidget(QLabel("User-supplied release CRC (not detected):"))
+        self._release_edit = QLineEdit(self._release_crc)
+        self._release_edit.setPlaceholderText("8 hex digits, or blank if unknown")
+        self._release_edit.setAccessibleName("User-supplied release CRC, not detected")
+        self._release_edit.setMaxLength(8)
+        self._release_edit.editingFinished.connect(self._release_context_changed)
+        release_row.addWidget(self._release_edit)
+        self._release_status = QLabel("")
+        release_row.addWidget(self._release_status, 1)
+        root.addLayout(release_row)
+
+        scopes = QHBoxLayout()
+        scopes.addWidget(QLabel("Collection:"))
+        self._entity_scope = QComboBox()
+        self._category_scope = QComboBox()
+        self._lod_scope = QComboBox()
+        for combo, label in ((self._entity_scope, "Entity"),
+                             (self._category_scope, "Category"),
+                             (self._lod_scope, "LOD family")):
+            combo.setAccessibleName(f"{label} collection scope")
+            combo.currentIndexChanged.connect(self._scope_changed)
+            scopes.addWidget(combo)
+        root.addLayout(scopes)
+        manifests = QHBoxLayout()
+        manifests.addWidget(QLabel("Offline metadata:"))
+        self._import_manifest = QPushButton("Import manifest…")
+        self._import_manifest.setAccessibleName("Import offline texture metadata manifest")
+        self._import_manifest.clicked.connect(self._choose_manifest)
+        self._refresh_manifest = QPushButton("Refresh library")
+        self._refresh_manifest.setAccessibleName("Refresh offline texture metadata library")
+        self._refresh_manifest.clicked.connect(lambda: self._manifest_action("refresh"))
+        self._remove_manifest = QPushButton("Remove manifest…")
+        self._remove_manifest.setAccessibleName("Remove offline texture metadata manifest")
+        self._remove_manifest.clicked.connect(lambda: self._manifest_action("list"))
+        for button in (self._import_manifest, self._refresh_manifest, self._remove_manifest):
+            button.setEnabled(False)
+            manifests.addWidget(button)
+        manifests.addStretch()
+        root.addLayout(manifests)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         self._gallery = QListWidget()
@@ -310,6 +547,10 @@ class TexturePackBrowserDialog(QDialog):
         self._replacement_title = QLabel("Installed replacement")
         self._comparison = QComboBox()
         self._comparison.setAccessibleName("Compare texture with")
+        self._comparison.setToolTip(
+            "Compare the original dump or any enabled competing pack. "
+            "Choose a pack here before applying an individual or collection preference."
+        )
         self._comparison.currentIndexChanged.connect(self._show_selected)
         self._preview_grid.addWidget(self._replacement_title, 0, 0)
         self._preview_grid.addWidget(self._comparison, 0, 1)
@@ -322,6 +563,10 @@ class TexturePackBrowserDialog(QDialog):
         self._metadata.setWordWrap(True)
         self._metadata.setTextFormat(Qt.TextFormat.PlainText)
         preview_layout.addWidget(self._metadata)
+        self._claims = QLabel("No attributed metadata available.")
+        self._claims.setWordWrap(True)
+        self._claims.setTextFormat(Qt.TextFormat.PlainText)
+        preview_layout.addWidget(self._claims)
         self._conflict_label = QLabel("")
         self._conflict_label.setWordWrap(True)
         self._conflict_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -335,6 +580,16 @@ class TexturePackBrowserDialog(QDialog):
         decision_row.addWidget(self._choose_winner)
         decision_row.addWidget(self._reset_winner)
         preview_layout.addLayout(decision_row)
+        self._choose_collection = QPushButton("Use comparison pack for collection")
+        self._choose_collection.setToolTip(
+            "Apply to the selected metadata collection across all pages, preserving existing individual choices."
+        )
+        self._choose_collection.clicked.connect(self._apply_collection_winner)
+        self._choose_collection.setEnabled(False)
+        preview_layout.addWidget(self._choose_collection)
+        self._collection_progress = QLabel("")
+        self._collection_progress.setWordWrap(True)
+        preview_layout.addWidget(self._collection_progress)
         preview_layout.addStretch()
         splitter.addWidget(preview)
         splitter.setStretchFactor(0, 3)
@@ -356,6 +611,7 @@ class TexturePackBrowserDialog(QDialog):
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
+        self._rebuild_scopes()
 
     @staticmethod
     def _preview_label(text):
@@ -370,7 +626,7 @@ class TexturePackBrowserDialog(QDialog):
         worker = _TextureTask(token, kind, value, size)
         worker.signals.finished.connect(self._task_finished)
         self._workers[token] = worker
-        self._pool.start(worker)
+        (_decision_pool() if kind.startswith("collection") else self._pool).start(worker)
         return token
 
     @pyqtSlot(int, object, str)
@@ -378,14 +634,143 @@ class TexturePackBrowserDialog(QDialog):
         self._workers.pop(token, None)
         if self._closed:
             return
+        if token == self._decision_token:
+            if self._decision_phase == "prepare" and not error:
+                keys, skipped = result
+                provider_id, provider_name = self._decision_context
+                if keys:
+                    answer = QMessageBox.question(
+                        self, "Preview collection winner change",
+                        f"Prefer {provider_name} for {len(keys)} applicable texture(s) in this collection "
+                        "across all pages? Search text does not limit the collection.\n\n"
+                        f"{skipped} texture(s) are not applicable. Existing individual choices will be preserved.",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No,
+                    )
+                    if answer == QMessageBox.StandardButton.Yes and not self._closed:
+                        self._decision_phase = "deploy"
+                        self._decision_token = self._submit(
+                            "collection", (self.manager, keys, provider_id, self.config)
+                        )
+                        self._collection_progress.setText(
+                            "Applying collection preference in the background. Closing will not cancel it."
+                        )
+                        return
+                else:
+                    QMessageBox.information(
+                        self, "No applicable texture decisions",
+                        "The comparison pack does not compete for any texture in this collection.",
+                    )
+                self._decision_token = -1
+                self._decision_phase = ""
+                self._decision_context = None
+                self._collection_progress.clear()
+                self._set_manifest_controls(self._metadata_done)
+                self._show_selected()
+                return
+            self._decision_token = -1
+            self._decision_phase = ""
+            self._decision_context = None
+            self._collection_progress.clear()
+            self._set_manifest_controls(self._metadata_done)
+            self._show_selected()
+            self._refresh_conflict_cells()
+            if error:
+                QMessageBox.warning(self, "Collection decision not completed", error)
+            else:
+                count, warnings, requested, skipped = result
+                skipped_text = str(skipped) if skipped is not None else "unavailable"
+                summary = (
+                    f"Applicable texture keys requested: {requested}\n"
+                    f"Exception-skipped keys (current saved choices snapshot): {skipped_text}\n"
+                    f"Reconciled providers: {count}"
+                )
+                if warnings:
+                    QMessageBox.warning(self, "Collection preference saved with deployment warnings",
+                                        summary + "\n\n" + "\n".join(warnings))
+                else:
+                    QMessageBox.information(
+                        self, "Collection preference applied",
+                        summary,
+                    )
+            return
         if token == self._scan_token:
             if error:
                 logger.warning("Could not scan texture pack %s: %s", self.mod.path, error)
                 self._status.setText(f"Could not scan this pack: {error}")
                 return
             self._records, truncated = result
+            self._scan_complete = True
             self._truncated = truncated
             self._apply_filter()
+            self._start_metadata_batch()
+            return
+        if token == self._metadata_token:
+            self._metadata_token = -1
+            if self._batch_generation != self._metadata_generation:
+                self._start_metadata_batch()
+                return
+            if error:
+                logger.warning("Texture metadata lookup failed: %s", error)
+            for path, claims in result or ():
+                self._metadata_claims[path] = self._validated_claims(claims)
+            self._start_metadata_batch()
+            return
+        if token == self._index_token:
+            self._index_token = -1
+            if self._index_generation != self._metadata_generation:
+                self._start_metadata_batch()
+                return
+            if error:
+                logger.warning("Could not index texture metadata: %s", error)
+                self._search_index, self._group_index, self._category_labels = {}, {}, {}
+            else:
+                self._search_index, self._group_index, self._category_labels = result
+            self._metadata_done = True
+            self._set_manifest_controls(True)
+            self._rebuild_scopes()
+            self._apply_filter()
+            return
+        if token == self._manifest_token:
+            self._manifest_token = -1
+            if error:
+                QMessageBox.warning(self, "Offline metadata library", error)
+                self._set_manifest_controls(True)
+                return
+            operation, self._metadata_provider, outcome = result
+            if operation == "list":
+                if not outcome:
+                    QMessageBox.information(self, "Offline metadata library", "No imported manifests.")
+                    self._set_manifest_controls(True)
+                    return
+                manifest_id, accepted = QInputDialog.getItem(
+                    self, "Remove offline manifest", "Imported manifest:", list(outcome), 0, False
+                )
+                if accepted and QMessageBox.question(
+                    self, "Remove offline manifest",
+                    f"Remove {manifest_id} from the persistent offline library?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                ) == QMessageBox.StandardButton.Yes:
+                    self._manifest_action("remove", manifest_id)
+                else:
+                    self._set_manifest_controls(True)
+                return
+            if operation == "import":
+                QMessageBox.information(self, "Offline metadata library",
+                                        f"Imported manifest: {outcome}")
+            elif operation == "remove" and not outcome:
+                QMessageBox.information(self, "Offline metadata library",
+                                        "The manifest was already absent.")
+            self._metadata_claims.clear()
+            self._search_index.clear()
+            self._group_index.clear()
+            self._category_labels.clear()
+            self._metadata_offset = 0
+            self._metadata_done = False
+            self._rebuild_scopes()
+            self._apply_filter()
+            self._start_metadata_batch()
             return
         if isinstance(result, tuple) and len(result) == 4 and isinstance(result[0], QImage):
             image_data = result
@@ -413,12 +798,195 @@ class TexturePackBrowserDialog(QDialog):
         self._page = 0
         self._search_timer.start()
 
+    def _release_context_changed(self):
+        if self._decision_token != -1 or self._manifest_token != -1:
+            self._release_edit.setText(self._release_crc)
+            return
+        value = self._release_edit.text().strip().upper()
+        if value and not re.fullmatch(r"[0-9A-F]{8}", value):
+            self._release_status.setText("Enter exactly 8 hexadecimal digits; previous context remains active.")
+            return
+        self._release_edit.setText(value)
+        self._release_status.setText("User-supplied; not emulator-confirmed." if value else "")
+        if value == self._release_crc:
+            return
+        self._release_crc = value
+        self._metadata_generation += 1
+        self._metadata_offset = 0
+        self._metadata_done = False
+        self._metadata_claims.clear()
+        self._search_index.clear()
+        self._group_index.clear()
+        self._category_labels.clear()
+        self._set_manifest_controls(False)
+        self._rebuild_scopes()
+        self._apply_filter()
+        if self._metadata_token == -1 and self._index_token == -1 and self._manifest_token == -1:
+            self._start_metadata_batch()
+
+    def _start_metadata_batch(self):
+        if self._closed or not self._scan_complete:
+            return
+        if self._metadata_provider is None and self._default_metadata_provider:
+            self._manifest_action("refresh")
+            return
+        if not self._serial or self._metadata_offset >= len(self._records):
+            self._index_generation = self._metadata_generation
+            self._index_token = self._submit(
+                "index", (tuple(self._records), dict(self._metadata_claims), self._release_crc)
+            )
+            return
+        from src.core.texture_metadata_provider import TextureMetadataQuery
+        records = self._records[self._metadata_offset:self._metadata_offset + _METADATA_BATCH_SIZE]
+        self._metadata_offset += len(records)
+        queries = [
+            (record.path, TextureMetadataQuery(self._serial, record.name, self._release_crc))
+            for record in records
+        ]
+        self._batch_generation = self._metadata_generation
+        self._metadata_token = self._submit("metadata", (self._metadata_provider, queries))
+
+    def _set_manifest_controls(self, enabled):
+        for button in (self._import_manifest, self._refresh_manifest, self._remove_manifest):
+            button.setEnabled(enabled and self._decision_token == -1)
+        self._release_edit.setEnabled(self._decision_token == -1 and self._manifest_token == -1)
+        if enabled and self._selected_path:
+            self._show_selected()
+
+    def _choose_manifest(self):
+        if self._decision_token != -1:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import PortableManifest v1", "", "JSON manifests (*.json);;All files (*)"
+        )
+        if path:
+            self._manifest_action("import", path)
+
+    def _manifest_action(self, operation, argument=""):
+        if (self._manifest_token != -1 or self._metadata_token != -1
+                or self._index_token != -1 or self._decision_token != -1):
+            return
+        if not self._default_metadata_provider and operation != "refresh" and not hasattr(self._metadata_provider, {
+            "import": "import_manifest", "remove": "remove_manifest", "list": "list_manifest_ids"
+        }[operation]):
+            QMessageBox.information(self, "Offline metadata library",
+                                    "This metadata provider does not support manifest management.")
+            return
+        self._set_manifest_controls(False)
+        self._choose_collection.setEnabled(False)
+        self._manifest_token = self._submit("manifest", (
+            operation, self._metadata_provider, self._default_metadata_provider, argument
+        ))
+        self._release_edit.setEnabled(False)
+        if self._selected_path:
+            self._show_selected()
+
+    def _validated_claims(self, claims):
+        valid = []
+        for claim in claims:
+            serial = str(getattr(claim, "game_serial", "") or "").strip().upper()
+            crc = str(getattr(claim, "release_crc", "") or "").strip().upper()
+            if serial != self._serial or (self._release_crc and crc and crc != self._release_crc):
+                continue
+            valid.append(claim)
+        return tuple(valid)
+
+    def _collection_groups(self, record):
+        return self._group_index.get(record.path, ())
+
+    def _rebuild_scopes(self):
+        groups = [group for record in self._records
+                  for group in self._collection_groups(record)]
+        combos = (self._entity_scope, self._category_scope, self._lod_scope)
+        previous = [combo.currentData() or "" for combo in combos]
+        for index, combo in enumerate(combos):
+            choices = sorted({
+                value for group in groups for value in group[index]
+                if all(not previous[i] or previous[i] in group[i] for i in range(index))
+            }, key=lambda value: (
+                (self._category_labels.get(value, value[1]) if index == 1
+                 else value[1]).casefold(), value[0].casefold()
+            ))
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem(("All entities", "All categories", "All LOD families")[index], "")
+            for choice in choices:
+                namespace, value = choice
+                if index == 1:
+                    value = self._category_labels.get(choice, value)
+                combo.addItem(f"{value} ({namespace})" if namespace else value, choice)
+            selected = next((i for i in range(combo.count())
+                             if combo.itemData(i) == previous[index]), 0)
+            combo.setCurrentIndex(max(0, selected))
+            previous[index] = combo.currentData() or ""
+            combo.blockSignals(False)
+
+    def _scope_changed(self, *_):
+        self._page = 0
+        self._rebuild_scopes()
+        self._apply_filter()
+
+    def _has_scope(self):
+        return any(combo.currentData() for combo in (
+            self._entity_scope, self._category_scope, self._lod_scope
+        ))
+
+    def _matches_scope(self, record, scopes=None):
+        if scopes is None:
+            scopes = tuple(combo.currentData() for combo in
+                           (self._entity_scope, self._category_scope, self._lod_scope))
+        if not any(scopes):
+            return True
+        return any(all(
+            not scope or scope in group[index] for index, scope in enumerate(scopes)
+        ) for group in self._collection_groups(record))
+
+    def _search_text(self, record):
+        return self._search_index.get(record.path, record.name.casefold())
+
+    def _claims_text(self, record):
+        claims = self._metadata_claims.get(record.path, ())
+        if not claims:
+            return ("No attributed metadata available." if self._metadata_done
+                    else "Looking up offline metadata…")
+        lines = []
+        for claim in claims:
+            details = [str(getattr(claim, "name", "") or "Unnamed claim")]
+            for field, label in (("description", "Description"), ("entity_id", "Entity"),
+                                 ("entity_name", "Entity name"), ("category", "Category"),
+                                 ("category_name", "Category name"), ("role", "Role"),
+                                 ("role_name", "Role name"),
+                                 ("lod_family", "LOD family"),
+                                 ("relationships", "Relationships"),
+                                 ("category_parents", "Category parents"),
+                                 ("entity_relationships", "Entity relationships"),
+                                 ("game_serial", "Game"), ("release_crc", "Release CRC")):
+                value = getattr(claim, field, "")
+                if value:
+                    if field in ("relationships", "category_parents", "entity_relationships"):
+                        value = ", ".join(value)
+                    details.append(f"{label}: {value}")
+            details.append(f"Provenance: {getattr(claim, 'provenance', '') or 'Not specified'}")
+            details.append(f"Source: {getattr(claim, 'source_reference', '') or 'Not specified'}")
+            if getattr(claim, "ambiguous", False) or (
+                not self._release_crc and getattr(claim, "release_crc", "")
+            ):
+                details.append("Ambiguous: conflicting claims or release not identified; not used for collections.")
+            lines.append("\n".join(details))
+        if len(claims) > 1 and not self._collection_groups(record):
+            lines.append("Claims are ambiguous; no collection grouping was inferred.")
+        return "\n\n".join(lines)
+
     def _apply_filter(self):
         query = self._search.text().strip().casefold()
         selected = self._selected_path
+        scopes = tuple(combo.currentData() for combo in
+                       (self._entity_scope, self._category_scope, self._lod_scope))
         self._filtered_records = [
             record for record in self._records
-            if not query or query in record.name.casefold() or query in Path(record.name).stem.casefold()
+            if self._matches_scope(record, scopes) and (
+                not query or query in self._search_text(record)
+            )
         ]
         page_count = max(1, (len(self._filtered_records) + self._page_size - 1) // self._page_size)
         self._page = min(self._page, page_count - 1)
@@ -482,6 +1050,10 @@ class TexturePackBrowserDialog(QDialog):
             self._selected_path = ""
             self._preview_title.setText("Select a texture")
             self._metadata.setText("Texture dimensions, format, transparency and file size appear here.")
+            self._claims.setText("No attributed metadata available.")
+            self._choose_collection.setEnabled(False)
+            self._choose_winner.setEnabled(False)
+            self._reset_winner.setEnabled(False)
             self._replacement.clear()
             self._replacement.setText("Replacement")
             self._original.clear()
@@ -554,6 +1126,7 @@ class TexturePackBrowserDialog(QDialog):
         if not record:
             return
         self._preview_title.setText(record.name)
+        self._claims.setText(self._claims_text(record))
         conflict = self._conflict_status(record)
         self._conflict_label.setText(conflict)
         providers = self._providers(record)
@@ -562,13 +1135,18 @@ class TexturePackBrowserDialog(QDialog):
             self._conflict_key(item) for item in self._selected_records_for_decision()
         ]
         saved_winner = self.manager.get_texture_winner(key) if self.manager and key else None
+        busy = self._decision_token != -1 or self._manifest_token != -1
         self._choose_winner.setEnabled(
-            bool(self.manager and len(providers) > 1
+            bool(not busy and self.manager and len(providers) > 1
                  and self._comparison.currentData(Qt.ItemDataRole.UserRole + 1))
         )
-        self._reset_winner.setEnabled(bool(self.manager and any(
+        self._reset_winner.setEnabled(bool(not busy and self.manager and any(
             self.manager.get_texture_winner(item_key) for item_key in selected_keys if item_key
         )))
+        self._choose_collection.setEnabled(bool(
+            not busy and self.manager and self._metadata_done and self._has_scope()
+            and self._comparison.currentData(Qt.ItemDataRole.UserRole + 1)
+        ))
         cached = self._cache.get(record.path)
         if cached:
             image, dimensions, fmt, has_alpha = cached
@@ -692,13 +1270,14 @@ class TexturePackBrowserDialog(QDialog):
         return f"Automatic priority winner: {role} · {len(providers)} enabled providers"
 
     def _apply_texture_winner(self):
+        if self._decision_token != -1 or self._manifest_token != -1:
+            return
         provider_id = self._comparison.currentData(Qt.ItemDataRole.UserRole + 1)
         provider = self.manager.db.get(provider_id) if self.manager and provider_id else None
         records = self._selected_records_for_decision()
         if not provider:
             return
         if not records:
-            from PyQt6.QtWidgets import QMessageBox
             QMessageBox.information(self, "No textures selected", "Select one or more textures to change.")
             return
         choices = {}
@@ -724,7 +1303,6 @@ class TexturePackBrowserDialog(QDialog):
             preview += f"\n  … and {len(choices) - 12} more"
         if skipped:
             preview += f"\n\n{len(skipped)} selected texture(s) are not provided by {provider.name} and will be skipped."
-        from PyQt6.QtWidgets import QMessageBox
         answer = QMessageBox.question(
             self, "Preview texture winner change",
             f"Apply {provider.name} as the manual preference for {len(choices)} selected texture(s)?\n\n"
@@ -754,20 +1332,40 @@ class TexturePackBrowserDialog(QDialog):
                 f"{len(choices)} selected texture(s) now prefer {provider.name}.",
             )
 
+    def _apply_collection_winner(self):
+        if (self._decision_token != -1 or self._manifest_token != -1
+                or not self.manager or not self._metadata_done or not self._has_scope()):
+            return
+        provider_id = self._comparison.currentData(Qt.ItemDataRole.UserRole + 1)
+        provider = self.manager.db.get(provider_id) if provider_id else None
+        if not provider:
+            return
+        scopes = tuple(combo.currentData() for combo in
+                       (self._entity_scope, self._category_scope, self._lod_scope))
+        records = [record for record in self._records if self._matches_scope(record, scopes)]
+        self._decision_phase = "prepare"
+        self._decision_context = (provider_id, provider.name)
+        self._decision_token = self._submit(
+            "collection_prepare", (self.manager, provider, provider_id, self.mod.path,
+                                   tuple((record.path, record.name) for record in records),
+                                   self._conflicts)
+        )
+        self._collection_progress.setText("Preparing collection preference…")
+        self._set_manifest_controls(False)
+        self._show_selected()
+
     def _reset_texture_winner(self):
+        if self._decision_token != -1 or self._manifest_token != -1 or not self.manager:
+            return
         keys = [
             self._conflict_key(record)
             for record in self._selected_records_for_decision()
             if self._conflict_key(record)
             and self.manager.get_texture_winner(self._conflict_key(record))
         ]
-        if not self.manager:
-            return
         if not keys:
-            from PyQt6.QtWidgets import QMessageBox
             QMessageBox.information(self, "No texture choices selected", "Select textures with saved choices to reset.")
             return
-        from PyQt6.QtWidgets import QMessageBox
         answer = QMessageBox.question(
             self, "Reset texture winner",
             f"Remove manual choices for {len(keys)} selected texture(s) and deploy by mod priority?",
@@ -889,9 +1487,13 @@ class TexturePackBrowserDialog(QDialog):
 
     def _cancel_tasks(self, *_):
         self._closed = True
-        for worker in self._workers.values():
-            worker.cancel()
+        for token, worker in self._workers.items():
+            if token != self._decision_token:
+                worker.cancel()
         self._pool.clear()
-        self._workers.clear()
+        self._workers = {
+            token: worker for token, worker in self._workers.items()
+            if token == self._decision_token
+        }
         self._task_paths.clear()
         self._pending_paths.clear()

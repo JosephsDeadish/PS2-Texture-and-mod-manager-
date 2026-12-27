@@ -1049,6 +1049,49 @@ class ModManager:
         return self.set_texture_winners({relative_path: provider_id}, config)
 
     @_deployment_operation
+    def set_texture_collection_winner(
+        self, relative_paths, provider_id: str, config, *, preserve_exceptions: bool = True,
+    ) -> Tuple[int, List[str]]:
+        """Apply a provider to explicit metadata-derived paths, without inferring members.
+
+        Existing different-provider per-path choices take precedence when
+        preserving exceptions. Otherwise this snapshot intentionally overrides
+        those choices, including choices made by an earlier collection.
+        """
+        if not isinstance(relative_paths, (list, tuple, set, frozenset)):
+            raise ValueError("Texture collection paths must be an explicit bounded collection")
+        if not relative_paths or len(relative_paths) > 100_000:
+            raise ValueError("Texture collection must contain between 1 and 100000 paths")
+        if not isinstance(preserve_exceptions, bool):
+            raise ValueError("preserve_exceptions must be a boolean")
+        if not isinstance(provider_id, str) or not provider_id.strip():
+            raise ValueError("Texture winner provider ID must be a non-empty string")
+        if config is None:
+            raise ValueError("Configure a PCSX2 texture destination before applying a winner")
+        keys = {_normalise_texture_key(path) for path in relative_paths}
+        if any(not _safe_name(key) for key in keys):
+            raise ValueError("Texture collection contains an unsafe path")
+        provider = next(
+            (mod for mod in self.db.by_type(ModType.TEXTURE_PACK) if mod.id == provider_id),
+            None,
+        )
+        roots = self._configured_live_roots(config)
+        if (
+            provider is None or not provider.enabled or self._existing(provider, config)
+            or not Path(provider.path).exists()
+            or any(root.is_relative_to(Path(provider.path).resolve()) for root in roots)
+        ):
+            raise ValueError(f"Provider {provider_id!r} is unavailable")
+        previous = self._get_texture_winners()
+        choices = {
+            key: provider_id for key in keys
+            if not preserve_exceptions or previous.get(key) in (None, provider_id)
+        }
+        if not choices:
+            return 0, []
+        return self.set_texture_winners(choices, config)
+
+    @_deployment_operation
     def set_texture_winners(
         self, choices: Dict[str, str], config,
     ) -> Tuple[int, List[str]]:
