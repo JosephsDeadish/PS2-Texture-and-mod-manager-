@@ -4347,3 +4347,52 @@ matrix; hosted Windows/macOS validation of the latest fixture corrections
 and a complete Windows, Linux and macOS matrix remain outstanding.
 All outstanding roadmap requirements remain mandatory, including the Smart
 PCSX2 Setup Wizard and configuration discovery.
+
+Platform regression investigation — CI run 52054280138, attempt 2
+
+The run had 8 successful and 8 failed jobs. All Ubuntu Python 3.11 and 3.12
+shards passed. I inspected the actual Windows and macOS job logs, including
+the full failed-step output; the failures do not share one application root
+cause:
+
+* Windows folder-card filesystem transaction and real Qt workspace focused
+  steps passed. Preserve that verified local-NTFS implementation and its
+  recovery behavior.
+* macOS does not provide a verified folder-card transaction backend. Older
+  tests assumed success for folder-card deletion, backup, import, copy and
+  export. The application now disables those operations in the folder-card
+  UI, explains the supported-platform and memory-card-image alternatives,
+  and refuses unsupported image-card save deletion before mutation. UI and
+  creation tests now verify refusal/no mutation; success-path transaction
+  tests are excluded only on macOS, where that backend is unavailable.
+* macOS temporary paths resolve through `/var` → `/private/var`. CI now points
+  `TMPDIR` at `RUNNER_TEMP`; affected tests use canonical paths or a
+  checkout-local temporary root. This retains the existing linked-path
+  protections rather than weakening them.
+* Windows test assumptions included POSIX chmod bits, non-UTF-8 implicit
+  fixture reads, short/long path aliases, and a responsive-layout check that
+  did not ensure a sub-breakpoint widget width. Those fixtures/assertions are
+  now platform-aware. Directory fsync is best-effort on Windows: the
+  durability test still requires file fsync before replacement and requires
+  the parent-directory fsync only on platforms where the implementation
+  supports it.
+* Windows' resumable-download failures span many queue and UI cases: the
+  logs showed downloads ending in `failed` or timing out, but the assertions
+  omitted each queue entry's error. No downloader defect or CI networking
+  cause is inferred yet. Test failures now print queue/group entry errors;
+  the catalogue-download wait does likewise. Targeted hosted Windows
+  verification is required before changing production downloader behavior.
+* The Windows catalogue/install wait and compact cheats-table column tests
+  also failed; the former now includes queue-state details, and the latter
+  explicitly creates a narrow widget independent of the host's minimum
+  window size.
+
+Affected local Linux tests passed after installing the repository's existing
+requirements and Qt runtime library. The focused Windows/macOS platform
+workflow was dispatched as run 52063909009 at commit
+6ebfe5a3860c029251ff61f4721a8a58fad53603; its result is pending at this
+recording. No new complete matrix has been dispatched. The regression
+baseline is not declared restored until the targeted Windows and macOS runs
+pass. Afterward, Smart PCSX2 setup and configuration discovery remains the
+next major implementation priority; every other roadmap item above remains
+in scope.
