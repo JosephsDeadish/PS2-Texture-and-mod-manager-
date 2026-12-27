@@ -4512,3 +4512,16 @@ in the full scope; its Windows and macOS jobs had passed in 52074317526.
 There are no remaining failures in this full regression run. The Smart
 PCSX2 Setup Wizard, shared configuration discovery, and all other unfinished
 roadmap items remain mandatory.
+
+Smart PCSX2 setup — initial follow-on
+
+Commit c747069390e94370f0e6e6b69643ddcbf7b0c7d3 reuses the existing
+read-only configuration-root discovery to let the setup wizard choose
+among multiple detected roots; cancelling leaves its selection unchanged.
+Local offscreen setup, discovery and existing error-handling checks passed
+(11 tests); CodeQL found no alerts. The restored full baseline above
+predates this change. Hosted Windows/macOS checks of this follow-on remain
+outstanding. The broader shared discovery system, actual PCSX2 configuration
+parsing, executable and portable-install discovery, external and redirected
+paths, per-game associations, refresh/manual overrides and the remaining
+wizard acceptance requirements are not yet implemented and remain mandatory.
