@@ -2,10 +2,12 @@
 
 import logging
 import os
+import re
 import stat
 import sys
 import tempfile
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -119,6 +121,21 @@ else:
 logger = logging.getLogger(__name__)
 
 _SAVE_SORTS = ("Card order", "Name (A–Z)", "Largest first")
+_SAVE_GAME_SERIAL = re.compile(r"([A-Z]{4}-\d{5})")
+
+
+@lru_cache(maxsize=2048)
+def _save_game_title(directory_id):
+    """Best-effort offline title hint from a standard serial embedded in the save ID."""
+    match = _SAVE_GAME_SERIAL.search(str(directory_id or "").upper())
+    if match is None:
+        return ""
+    try:
+        from src.core.game_registry import lookup_game_title
+        return lookup_game_title(match.group(1))
+    except Exception:
+        logger.debug("Could not look up title for memory-card save ID %s", directory_id)
+        return ""
 
 
 class _FolderBackupProgress(QObject):
@@ -145,12 +162,17 @@ def _filter_saves(saves, query, sort, labels=None):
     matches = [
         save for save in saves
         if all(
-            term in f"{save.name} {save.dir_name} {labels.get(save.dir_name, '')}".casefold()
+            term in (
+                f"{save.name} {save.dir_name} {labels.get(save.dir_name, '')} "
+                f"{_save_game_title(save.dir_name)}"
+            ).casefold()
             for term in terms
         )
     ]
     if sort == "Name (A–Z)":
-        matches.sort(key=lambda save: (labels.get(save.dir_name) or save.name).casefold())
+        matches.sort(key=lambda save: (
+            labels.get(save.dir_name) or _save_game_title(save.dir_name) or save.name
+        ).casefold())
     elif sort == "Largest first":
         matches.sort(key=lambda save: save.size_bytes, reverse=True)
     return matches
@@ -602,10 +624,12 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
                 )
         save = self._selected_save()
         label = self._save_labels().get(save.dir_name, "") if save else ""
+        game_title = _save_game_title(save.dir_name) if save else ""
         self._selected_save_info.setText(
             (
                 (f"User label: {label}\n" if label else "")
-                + f"Game title: unavailable\nInternal save ID: {save.dir_name}\n"
+                + f"Game title (save-ID hint; unverified): {game_title or 'unavailable'}\n"
+                f"Internal save ID: {save.dir_name}\n"
                 f"Save data size: {save.size_bytes:,} bytes\n"
                 f"Modified: {self._format_save_date(getattr(save, 'modified_at', None))}\n"
                 f"Files: {self._format_save_files(getattr(save, 'files', ()))}"
@@ -732,7 +756,12 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
                         getattr(save, "modified_at", None)
                     )
                     label = labels.get(save.dir_name)
-                    display_name = f"{label} (user label)" if label else "Unknown game"
+                    title = _save_game_title(save.dir_name)
+                    display_name = (
+                        f"{label} (user label)" if label
+                        else f"{title} (save-ID hint)" if title
+                        else "Unknown game"
+                    )
                     item = QListWidgetItem(
                         f"💾  {display_name} · {save.dir_name}\n"
                         f"{save.size_bytes:,} bytes · Modified {modified}"

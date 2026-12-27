@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -255,6 +256,39 @@ class MemoryCardWorkspaceLayoutTests(unittest.TestCase):
         self.panel._clear_game_context_btn.click()
         self.assertIsNone(self.panel._game_context)
         self.assertIn("No game selected", self.panel._game_context_lbl.text())
+
+    def test_save_title_is_an_offline_unverified_hint_from_embedded_serial(self):
+        self.module._save_game_title.cache_clear()
+        save = SimpleNamespace(
+            name="SAVE", dir_name="BASLUS-20062", size_bytes=123,
+        )
+        with patch(
+            "src.core.game_registry.lookup_game_title",
+            return_value="Dark Cloud",
+        ) as lookup:
+            self.assertEqual(self.module._save_game_title(save.dir_name), "Dark Cloud")
+            self.assertEqual(
+                self.module._filter_saves([save], "dark cloud", "Card order"),
+                [save],
+            )
+        lookup.assert_called_once_with("SLUS-20062")
+        self.assertEqual(self.module._save_game_title("USER-DATA"), "")
+
+    def test_detected_card_assignment_is_only_a_contextual_label(self):
+        self.populate()
+        card = self.panel._current_card
+        self.panel.set_game_context(
+            SimpleNamespace(display_name="Dark Cloud", serial="SLUS-20062"),
+            [{
+                "scope": "per_game", "slot": 1, "path": card,
+                "match_confidence": "detected_crc", "ambiguous": False,
+            }],
+        )
+        self.panel.refresh()
+        index = self.panel._card_combo.findData(card)
+        self.assertGreaterEqual(index, 0)
+        self.assertIn("Slot 1 configured", self.panel._card_combo.itemText(index))
+        self.assertEqual(self.panel._current_card, card)
 
     def test_folder_capacity_is_not_mistaken_for_filesystem_free_space(self):
         workspace = install_memcard_workspace_layout(self.panel)

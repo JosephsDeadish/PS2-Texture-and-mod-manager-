@@ -149,6 +149,8 @@
 
 ### 💾 Memory Card & Save File Manager
 - Browse all `.ps2` / `.mcd` memory card images
+- When opened from **My Library**, show PCSX2's explicitly configured shared and release-matched per-game Slot 1/2 filenames using the shared read-only configuration discovery service. These are configuration hints, not confirmed runtime mounts; ambiguous matches are labeled, and no card is selected or modified automatically
+- Save titles are offline, unverified hints only when a standard game serial is embedded in the save-directory ID; other saves remain unidentified unless the user supplies a display label
 - Inspect PCSX2-compatible 8/16/32/64 MiB image-card geometries when their filesystem and ECC checks pass; PCSX2 notes 32/64 MiB compatibility caveats
 - Export a selected save as its complete extracted directory, including icon files; a hidden sidecar preserves PS2 modes, attributes, and timestamps, and existing folders are never overwritten
 - Inspect the selected save's directory ID and listed size; copy the ID without opening a dialog
@@ -157,6 +159,7 @@
 - List and extract individual save directories
 - **Import** a raw dump or **Copy** a save between cards using an exact-source/destination confirmation (defaults to No). These are best-effort raw page writes, not full save-archive operations; close PCSX2 first and use mymc when archive compatibility is needed
 - Raw-page import is not a complete-save operation. Experimental single-save imports from validated extracted-save folders and supported PSU/MAX/CBS/XPS packages are available for PCSX2 folder cards on Linux and local NTFS. Imports never replace an existing save; they validate capacity, retain verified backups, stage and verify native metadata, and preserve supported destination root-index ordering.
+- MAX package import is supported, but MAX export is not. PS1 card/save formats and PSV/PWS are not supported by this workflow; their filename extensions are not treated as evidence of format compatibility.
 - Experimental complete-save **Copy** and **Move** support folder-to-folder, image-to-folder, and folder-to-image transfers. Copies leave the source untouched. Moves independently verify the destination before deleting the source and retain transaction journals and recovery data. Save metadata, timestamps, game-directory IDs, and supported folder index ordering are preserved and checked. Folder-card conflicts are never replaced; image-card replacement requires explicit confirmation. Folder-card writes require Linux or local NTFS. Close PCSX2 first, retain every reported backup/recovery path, and verify results in PCSX2; independent emulator interoperability is not established.
 - Confirmed raw-page image writes create and byte-verify a full destination-card image in its adjacent `backups` folder before writing; backup failure cancels the write. Complete-save transfers use their image or folder transaction's verified destination/source backups and recovery journals. Success and failure messages identify recovery paths. External changes can still race the operation; close PCSX2 first.
 - Imports that would extend past the end of the card fail rather than silently truncating the save
