@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -437,8 +438,14 @@ class _GameDetailPane(QWidget):
             header_row.addWidget(serial_lbl)
 
         if self._game.serial:
-            game_actions = QHBoxLayout()
+            actions_label = QLabel("Manage this game")
+            actions_label.setStyleSheet("font-size: 12px; font-weight: bold; color: #a0a0d0;")
+            layout.addWidget(actions_label)
+            game_actions = QGridLayout()
+            game_actions.setHorizontalSpacing(8)
+            game_actions.setVerticalSpacing(6)
             browse_btn = QPushButton("🌐 Browse Catalogue")
+            browse_btn.setAccessibleName(f"Browse catalogue for {self._game.serial}")
             browse_btn.setToolTip(
                 f"Open the Browse panel filtered to mods for {self._game.serial}"
             )
@@ -448,9 +455,10 @@ class _GameDetailPane(QWidget):
             )
             _serial = self._game.serial
             browse_btn.clicked.connect(lambda: self.browse_requested.emit(_serial))
-            game_actions.addWidget(browse_btn)
+            game_actions.addWidget(browse_btn, 0, 0)
 
             load_order_btn = QPushButton("⬆⬇ Load Order")
+            load_order_btn.setAccessibleName(f"Manage load order for {self._game.serial}")
             load_order_btn.setToolTip(
                 "Set the priority order for mods installed for this game.\n"
                 "Mods listed lower override those above (last-write wins)."
@@ -460,14 +468,15 @@ class _GameDetailPane(QWidget):
                 "font-size:11px; padding:4px 10px;"
             )
             load_order_btn.clicked.connect(lambda: self._open_load_order(_serial))
-            game_actions.addWidget(load_order_btn)
+            game_actions.addWidget(load_order_btn, 0, 1)
             patches_btn = QPushButton("🔧 Cheats && Patches")
+            patches_btn.setAccessibleName(f"Manage cheats and patches for {self._game.serial}")
             patches_btn.setToolTip(
                 "Find official widescreen PNACH patches using this game's known CRCs."
             )
             patches_btn.setEnabled(bool(self._game.crcs))
             patches_btn.clicked.connect(self._open_game_patches)
-            game_actions.addWidget(patches_btn)
+            game_actions.addWidget(patches_btn, 1, 0)
 
             textures_btn = QPushButton("🎨 Textures & Conflicts")
             textures_btn.setAccessibleName(
@@ -485,8 +494,12 @@ class _GameDetailPane(QWidget):
             textures_btn.clicked.connect(
                 lambda: self._open_game_textures(texture_mods)
             )
-            game_actions.addWidget(textures_btn)
-            game_actions.addStretch()
+            game_actions.addWidget(textures_btn, 1, 1)
+            for button in (browse_btn, load_order_btn, patches_btn, textures_btn):
+                button.setMinimumHeight(30)
+                button.setSizePolicy(
+                    QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred,
+                )
 
         layout.addLayout(header_row)
         if self._game.serial:
