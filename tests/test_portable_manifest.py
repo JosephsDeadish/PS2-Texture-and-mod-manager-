@@ -97,6 +97,11 @@ class PortableManifestTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original)
             with self.assertRaises(ManifestError):
                 PortableManifest.load(directory)
+            with patch("src.core.portable_manifest.os.open", side_effect=PermissionError):
+                with self.assertRaisesRegex(ManifestError, "regular file"):
+                    PortableManifest.load(directory)
+                with self.assertRaises(PermissionError):
+                    PortableManifest.load(path)
 
     def test_optional_source_and_unassigned_textures_remain_unindexed(self):
         unassigned = texture("missing")

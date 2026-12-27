@@ -112,7 +112,12 @@ class PortableManifest:
     def load(cls, path: str | os.PathLike[str]) -> PortableManifest:
         """Read a regular UTF-8 JSON file, rejecting files over 16 MiB."""
         flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-        fd = os.open(Path(path), flags)
+        try:
+            fd = os.open(Path(path), flags)
+        except PermissionError as exc:
+            if Path(path).is_dir():
+                raise ManifestError("Manifest must be a regular file") from exc
+            raise
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise ManifestError("Manifest must be a regular file")

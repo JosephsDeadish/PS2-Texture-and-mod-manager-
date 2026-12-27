@@ -68,7 +68,7 @@ class ArchiveLinkSafetyTests(unittest.TestCase):
         source = self.root / "source"
         source.mkdir()
         (self.root / "outside").write_bytes(b"outside")
-        (source / "link").symlink_to("../outside")
+        (source / "link").symlink_to(self.root / "outside")
         archive = self.root / "input.7z"
         with py7zr.SevenZipFile(archive, "w", dereference=False) as writer:
             writer.write(source / "link", "link")

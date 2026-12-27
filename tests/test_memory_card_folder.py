@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 import hashlib
+import os
 from pathlib import Path
 import struct
 import sys
@@ -8,6 +9,8 @@ import unittest
 
 from src.core.memory_card_folder import (
     FolderMemoryCardError,
+    _check_collision,
+    _safe_component,
     export_folder_save_directory,
     inspect_folder_memory_card,
 )
@@ -140,7 +143,14 @@ class FolderMemoryCardTests(unittest.TestCase):
             inspect_folder_memory_card(self.card)
         (self.card / "LINKSAVE").unlink()
         (self.card / "SAVE").mkdir()
-        (self.card / "save").mkdir()
+        try:
+            (self.card / "save").mkdir()
+        except FileExistsError:
+            names = set()
+            _check_collision(names, "SAVE")
+            with self.assertRaisesRegex(FolderMemoryCardError, "ambiguous"):
+                _check_collision(names, "save")
+            return
         with self.assertRaisesRegex(FolderMemoryCardError, "ambiguous"):
             inspect_folder_memory_card(self.card)
 
@@ -153,6 +163,10 @@ class FolderMemoryCardTests(unittest.TestCase):
         (save / "_pcsx2_meta" / "RAWNAME.BIN").write_bytes(
             _entry("DATA.BIN", mode=0x8497, length=21)
         )
+        if os.name == "nt":
+            with self.assertRaisesRegex(FolderMemoryCardError, "unsafe"):
+                _safe_component("bad\\name")
+            return
         (save / "bad\\name").write_bytes(b"x")
         with self.assertRaisesRegex(FolderMemoryCardError, "unsafe"):
             inspect_folder_memory_card(self.card)
