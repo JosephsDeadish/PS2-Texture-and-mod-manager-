@@ -50,6 +50,7 @@ from __future__ import annotations
 import logging
 import json
 import os
+import re
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -77,6 +78,50 @@ def _profile_texture_winners(value) -> Optional[Dict[str, str]]:
             raise ValueError("Texture winner provider IDs must be non-empty strings")
         winners[PurePosixPath(key).as_posix()] = provider_id
     return winners
+
+
+def validate_texture_rules(value) -> List[dict]:
+    """Validate and copy ordered, explicitly identified dynamic texture rules."""
+    if not isinstance(value, list) or len(value) > 100:
+        raise ValueError("Texture rules must be a list of at most 100 rules")
+    fields = {"id", "kind", "manifest_id", "game_serial", "release_crc",
+              "collection_id", "provider_id", "enabled"}
+    rules, ids = [], set()
+    for rule in value:
+        if not isinstance(rule, dict) or set(rule) not in (fields, fields - {"release_crc"}):
+            raise ValueError("Invalid texture rule fields")
+        rule = {"release_crc": "", **rule}
+        if rule["kind"] not in ("entity", "category", "lod_family"):
+            raise ValueError("Invalid texture rule kind")
+        for key in ("id", "manifest_id", "collection_id", "provider_id"):
+            item = rule[key]
+            if not isinstance(item, str) or not item.strip() or len(item) > 4096 or "\x00" in item:
+                raise ValueError(f"Invalid texture rule {key}")
+        if type(rule["enabled"]) is not bool:
+            raise ValueError("Texture rule enabled must be a boolean")
+        if not isinstance(rule["game_serial"], str) or not re.fullmatch(r"[A-Z]{4}-[0-9]{5}", rule["game_serial"]):
+            raise ValueError("Texture rule game_serial must be a canonical PS2 serial")
+        if not isinstance(rule["release_crc"], str) or not re.fullmatch(r"(?:[0-9A-Fa-f]{8})?", rule["release_crc"]):
+            raise ValueError("Texture rule release_crc must be empty or eight hexadecimal digits")
+        if rule["id"] in ids:
+            raise ValueError("Texture rule IDs must be unique")
+        ids.add(rule["id"])
+        rules.append(dict(rule))
+    return rules
+
+
+def _texture_rule_snapshot(value) -> dict:
+    if not isinstance(value, dict) or len(value) > 100_000:
+        raise ValueError("Invalid dynamic texture snapshot")
+    result = {}
+    for path, entry in value.items():
+        if not isinstance(entry, dict) or set(entry) != {"provider_id", "rule_id"}:
+            raise ValueError("Invalid dynamic texture snapshot entry")
+        _profile_texture_winners({path: entry["provider_id"]})
+        if not isinstance(entry["rule_id"], str) or not entry["rule_id"].strip():
+            raise ValueError("Invalid dynamic texture snapshot rule ID")
+        result[path] = dict(entry)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -111,6 +156,8 @@ class ModProfile:
     load_order: Dict[str, List[str]] = field(default_factory=dict)
     priorities: Dict[str, int] = field(default_factory=dict)
     texture_winners: Optional[Dict[str, str]] = None
+    texture_rules: List[dict] = field(default_factory=list)
+    texture_rule_snapshot: Dict[str, dict] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         data = {
@@ -118,6 +165,8 @@ class ModProfile:
             "enabled_mods": list(self.enabled_mods),
             "load_order": {k: list(v) for k, v in self.load_order.items()},
             "priorities": dict(self.priorities),
+            "texture_rules": validate_texture_rules(self.texture_rules),
+            "texture_rule_snapshot": _texture_rule_snapshot(self.texture_rule_snapshot),
         }
         if self.texture_winners is not None:
             data["texture_winners"] = dict(self.texture_winners)
@@ -146,6 +195,8 @@ class ModProfile:
                 if isinstance(mod_id, str) and mod_id and type(priority) is int
             },
             texture_winners=_profile_texture_winners(texture_winners),
+            texture_rules=validate_texture_rules(data.get("texture_rules", [])),
+            texture_rule_snapshot=_texture_rule_snapshot(data.get("texture_rule_snapshot", {})),
         )
 
     def is_mod_enabled(self, mod_id: str) -> bool:
@@ -225,9 +276,13 @@ class ModProfile:
         referenced_ids = set(self.enabled_mods).union(self.priorities)
         if self.texture_winners:
             referenced_ids.update(self.texture_winners.values())
+        referenced_ids.update(rule["provider_id"] for rule in validate_texture_rules(self.texture_rules))
+        referenced_ids.update(item["provider_id"] for item in self.texture_rule_snapshot.values())
         referenced_ids.update(
             mod_id for order in self.load_order.values() for mod_id in order
         )
+        if len({mapping.get(mod_id, mod_id) for mod_id in referenced_ids}) != len(referenced_ids):
+            raise ValueError("A mapping would collide with another referenced profile mod")
         changed = sum(
             1 for mod_id in referenced_ids
             if mod_id in mapping and mapping[mod_id] != mod_id
@@ -239,7 +294,20 @@ class ModProfile:
         }
         self.priorities = remapped_priorities
         self.texture_winners = remapped_texture_winners
+        self.texture_rules = [
+            {**rule, "provider_id": mapping.get(rule["provider_id"], rule["provider_id"])}
+            for rule in self.texture_rules
+        ]
+        self.texture_rule_snapshot = {
+            path: {**item, "provider_id": mapping.get(item["provider_id"], item["provider_id"])}
+            for path, item in self.texture_rule_snapshot.items()
+        }
         return changed
+
+    def compare_texture_rules(self, other: "ModProfile") -> tuple:
+        """Return ordered rule snapshots when they differ, otherwise an empty tuple."""
+        left, right = validate_texture_rules(self.texture_rules), validate_texture_rules(other.texture_rules)
+        return (left, right) if left != right else ()
 
     def compare_texture_winners(self, other: "ModProfile") -> Dict[str, tuple]:
         """Return changed texture paths mapped to (this provider, other provider)."""
@@ -286,6 +354,8 @@ def map_unmatched_profile_mods(
         *(mod_id for order in profile.load_order.values() for mod_id in order),
         *profile.priorities,
         *(profile.texture_winners.values() if profile.texture_winners else ()),
+        *(rule["provider_id"] for rule in validate_texture_rules(profile.texture_rules)),
+        *(entry["provider_id"] for entry in _texture_rule_snapshot(profile.texture_rule_snapshot).values()),
     ]))
     missing = [mod_id for mod_id in referenced_ids if mod_id not in available]
     used = set(referenced_ids).intersection(available)
@@ -470,6 +540,8 @@ class ModProfileManager:
         load_order = data.get("load_order", {})
         priorities = data.get("priorities", {})
         texture_winners = data.get("texture_winners")
+        texture_rules = validate_texture_rules(data.get("texture_rules", []))
+        texture_rule_snapshot = _texture_rule_snapshot(data.get("texture_rule_snapshot", {}))
         if not isinstance(name, str) or not name.strip():
             raise ValueError("Profile name must be a non-empty string")
         if not isinstance(description, str):
@@ -501,6 +573,8 @@ class ModProfileManager:
             "load_order": load_order,
             "priorities": priorities,
             "texture_winners": texture_winners,
+            "texture_rules": texture_rules,
+            "texture_rule_snapshot": texture_rule_snapshot,
         })
         self._profiles[name] = profile
         return profile
@@ -670,6 +744,8 @@ class ModProfileManager:
                 dict(source.texture_winners)
                 if source.texture_winners is not None else None
             ),
+            texture_rules=validate_texture_rules(source.texture_rules),
+            texture_rule_snapshot=_texture_rule_snapshot(source.texture_rule_snapshot),
         )
         self._profiles[new_name] = clone
         return clone

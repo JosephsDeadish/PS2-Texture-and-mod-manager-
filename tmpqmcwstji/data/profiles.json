@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "active_profile": "A",
+  "profiles": {
+    "A": {
+      "description": "",
+      "enabled_mods": [
+        "pack-a",
+        "pack-b"
+      ],
+      "load_order": {},
+      "priorities": {},
+      "texture_rules": [
+        {
+          "release_crc": "",
+          "id": "rule-A",
+          "kind": "entity",
+          "manifest_id": "offline-catalog",
+          "game_serial": "SLUS-12345",
+          "collection_id": "hero",
+          "provider_id": "pack-a",
+          "enabled": true
+        }
+      ],
+      "texture_rule_snapshot": {
+        "SLUS-12345/replacements/12345678-1234567890abcdef-12345678.png": {
+          "provider_id": "pack-a",
+          "rule_id": "rule-A"
+        }
+      },
+      "texture_winners": {}
+    },
+    "B": {
+      "description": "",
+      "enabled_mods": [
+        "pack-a",
+        "pack-b"
+      ],
+      "load_order": {},
+      "priorities": {},
+      "texture_rules": [
+        {
+          "release_crc": "",
+          "id": "rule-B",
+          "kind": "entity",
+          "manifest_id": "offline-catalog",
+          "game_serial": "SLUS-12345",
+          "collection_id": "hero",
+          "provider_id": "pack-b",
+          "enabled": true
+        }
+      ],
+      "texture_rule_snapshot": {}
+    }
+  }
+}

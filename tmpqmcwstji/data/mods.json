@@ -1,0 +1,80 @@
+{
+  "pack-a": {
+    "id": "pack-a",
+    "name": "pack-a",
+    "mod_type": "texture_pack",
+    "path": "/home/runner/work/PS2-Texture-and-mod-manager-/PS2-Texture-and-mod-manager-/tmpqmcwstji/pack-a",
+    "enabled": true,
+    "version": "1.0.0",
+    "author": "Unknown",
+    "description": "",
+    "game_id": "SLUS-12345",
+    "thumbnail_url": "",
+    "thumbnail_path": "",
+    "source_url": "",
+    "download_queue_id": "",
+    "catalogue_id": "",
+    "priority": 0,
+    "files": [],
+    "tags": [],
+    "mutually_exclusive_with": [],
+    "category": "",
+    "favorite": false,
+    "size_bytes": 0,
+    "installed": true,
+    "has_update": false,
+    "installed_at": 1798409088.1838303,
+    "discovered": false,
+    "deployed_files": {
+      "/home/runner/work/PS2-Texture-and-mod-manager-/PS2-Texture-and-mod-manager-/tmpqmcwstji/pcsx2-textures/SLUS-12345/replacements/12345678-1234567890abcdef-12345678.png": {
+        "stat": [
+          66305,
+          4529674,
+          6,
+          1798409088183128406,
+          1798409088188648205
+        ],
+        "sources": [
+          [
+            "/home/runner/work/PS2-Texture-and-mod-manager-/PS2-Texture-and-mod-manager-/tmpqmcwstji/pack-a/SLUS-12345/replacements/12345678-1234567890abcdef-12345678.png",
+            [
+              66305,
+              4529662,
+              6,
+              1798409088183128406,
+              1798409088183128406
+            ]
+          ]
+        ]
+      }
+    }
+  },
+  "pack-b": {
+    "id": "pack-b",
+    "name": "pack-b",
+    "mod_type": "texture_pack",
+    "path": "/home/runner/work/PS2-Texture-and-mod-manager-/PS2-Texture-and-mod-manager-/tmpqmcwstji/pack-b",
+    "enabled": true,
+    "version": "1.0.0",
+    "author": "Unknown",
+    "description": "",
+    "game_id": "SLUS-12345",
+    "thumbnail_url": "",
+    "thumbnail_path": "",
+    "source_url": "",
+    "download_queue_id": "",
+    "catalogue_id": "",
+    "priority": 0,
+    "files": [],
+    "tags": [],
+    "mutually_exclusive_with": [],
+    "category": "",
+    "favorite": false,
+    "size_bytes": 0,
+    "installed": true,
+    "has_update": false,
+    "installed_at": 1798409088.1845288,
+    "discovered": false,
+    "deployed_files": {}
+  }
+}

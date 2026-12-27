@@ -1,0 +1,90 @@
+{
+  "allowed_roots": [
+    "/home/runner/work/PS2-Texture-and-mod-manager-/PS2-Texture-and-mod-manager-/tmpqmcwstji/pcsx2-textures"
+  ],
+  "before_mods": {
+    "pack-a": {
+      "author": "Unknown",
+      "catalogue_id": "",
+      "category": "",
+      "deployed_files": {},
+      "description": "",
+      "discovered": false,
+      "download_queue_id": "",
+      "enabled": true,
+      "favorite": false,
+      "files": [],
+      "game_id": "SLUS-12345",
+      "has_update": false,
+      "id": "pack-a",
+      "installed": true,
+      "installed_at": 1798409088.1838303,
+      "mod_type": "texture_pack",
+      "mutually_exclusive_with": [],
+      "name": "pack-a",
+      "path": "/home/runner/work/PS2-Texture-and-mod-manager-/PS2-Texture-and-mod-manager-/tmpqmcwstji/pack-a",
+      "priority": 0,
+      "size_bytes": 0,
+      "source_url": "",
+      "tags": [],
+      "thumbnail_path": "",
+      "thumbnail_url": "",
+      "version": "1.0.0"
+    },
+    "pack-b": {
+      "author": "Unknown",
+      "catalogue_id": "",
+      "category": "",
+      "deployed_files": {},
+      "description": "",
+      "discovered": false,
+      "download_queue_id": "",
+      "enabled": true,
+      "favorite": false,
+      "files": [],
+      "game_id": "SLUS-12345",
+      "has_update": false,
+      "id": "pack-b",
+      "installed": true,
+      "installed_at": 1798409088.1845288,
+      "mod_type": "texture_pack",
+      "mutually_exclusive_with": [],
+      "name": "pack-b",
+      "path": "/home/runner/work/PS2-Texture-and-mod-manager-/PS2-Texture-and-mod-manager-/tmpqmcwstji/pack-b",
+      "priority": 0,
+      "size_bytes": 0,
+      "source_url": "",
+      "tags": [],
+      "thumbnail_path": "",
+      "thumbnail_url": "",
+      "version": "1.0.0"
+    }
+  },
+  "before_texture_winners": {},
+  "completed": [],
+  "created_at": "2026-12-27T22:04:48.186625+00:00",
+  "diagnostics": [],
+  "files": {
+    "/home/runner/work/PS2-Texture-and-mod-manager-/PS2-Texture-and-mod-manager-/tmpqmcwstji/pcsx2-textures/SLUS-12345/replacements/12345678-1234567890abcdef-12345678.png": {
+      "before": null,
+      "intended_sha256": "6b257e16389924362f71c099f41f7daf4b88c79c3ed905f43edc3b205437844a",
+      "kind": "file"
+    }
+  },
+  "id": "229af146-4c2a-4d20-bf03-be7179ad6676",
+  "metadata": {
+    "/home/runner/work/PS2-Texture-and-mod-manager-/PS2-Texture-and-mod-manager-/tmpqmcwstji/data/mods.json": {
+      "before": {
+        "backup": "metadata-0000.json",
+        "mode": 384,
+        "sha256": "30a7a2ec9274c52036b10f46122d21d87a95da71278e441d4ac2be4a9f82b71c"
+      },
+      "known_sha256": [
+        "0d1918956988853ff7b771f1b00613c29c2b15ac81f24e70ba8dedb01119d445"
+      ]
+    }
+  },
+  "operation": "deploy",
+  "status": "completed",
+  "version": 1
+}

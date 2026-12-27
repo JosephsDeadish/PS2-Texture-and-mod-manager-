@@ -1,0 +1,123 @@
+{
+  "allowed_roots": [
+    "/home/runner/work/PS2-Texture-and-mod-manager-/PS2-Texture-and-mod-manager-/tmpqmcwstji/pcsx2-textures"
+  ],
+  "before_mods": {
+    "pack-a": {
+      "author": "Unknown",
+      "catalogue_id": "",
+      "category": "",
+      "deployed_files": {
+        "/home/runner/work/PS2-Texture-and-mod-manager-/PS2-Texture-and-mod-manager-/tmpqmcwstji/pcsx2-textures/SLUS-12345/replacements/12345678-1234567890abcdef-12345678.png": {
+          "sources": [
+            [
+              "/home/runner/work/PS2-Texture-and-mod-manager-/PS2-Texture-and-mod-manager-/tmpqmcwstji/pack-a/SLUS-12345/replacements/12345678-1234567890abcdef-12345678.png",
+              [
+                66305,
+                4529662,
+                6,
+                1798409088183128406,
+                1798409088183128406
+              ]
+            ]
+          ],
+          "stat": [
+            66305,
+            4529674,
+            6,
+            1798409088183128406,
+            1798409088188648205
+          ]
+        }
+      },
+      "description": "",
+      "discovered": false,
+      "download_queue_id": "",
+      "enabled": true,
+      "favorite": false,
+      "files": [],
+      "game_id": "SLUS-12345",
+      "has_update": false,
+      "id": "pack-a",
+      "installed": true,
+      "installed_at": 1798409088.1838303,
+      "mod_type": "texture_pack",
+      "mutually_exclusive_with": [],
+      "name": "pack-a",
+      "path": "/home/runner/work/PS2-Texture-and-mod-manager-/PS2-Texture-and-mod-manager-/tmpqmcwstji/pack-a",
+      "priority": 0,
+      "size_bytes": 0,
+      "source_url": "",
+      "tags": [],
+      "thumbnail_path": "",
+      "thumbnail_url": "",
+      "version": "1.0.0"
+    },
+    "pack-b": {
+      "author": "Unknown",
+      "catalogue_id": "",
+      "category": "",
+      "deployed_files": {},
+      "description": "",
+      "discovered": false,
+      "download_queue_id": "",
+      "enabled": true,
+      "favorite": false,
+      "files": [],
+      "game_id": "SLUS-12345",
+      "has_update": false,
+      "id": "pack-b",
+      "installed": true,
+      "installed_at": 1798409088.1845288,
+      "mod_type": "texture_pack",
+      "mutually_exclusive_with": [],
+      "name": "pack-b",
+      "path": "/home/runner/work/PS2-Texture-and-mod-manager-/PS2-Texture-and-mod-manager-/tmpqmcwstji/pack-b",
+      "priority": 0,
+      "size_bytes": 0,
+      "source_url": "",
+      "tags": [],
+      "thumbnail_path": "",
+      "thumbnail_url": "",
+      "version": "1.0.0"
+    }
+  },
+  "before_texture_winners": {},
+  "completed": [],
+  "created_at": "2026-12-27T22:04:48.218951+00:00",
+  "diagnostics": [],
+  "files": {},
+  "id": "398ac77c-8a99-43e5-b6a2-bcfa4b772b70",
+  "metadata": {
+    "/home/runner/work/PS2-Texture-and-mod-manager-/PS2-Texture-and-mod-manager-/tmpqmcwstji/data/mods.json": {
+      "before": {
+        "backup": "metadata-0000.json",
+        "mode": 384,
+        "sha256": "0d1918956988853ff7b771f1b00613c29c2b15ac81f24e70ba8dedb01119d445"
+      },
+      "known_sha256": [
+        "0d1918956988853ff7b771f1b00613c29c2b15ac81f24e70ba8dedb01119d445"
+      ]
+    },
+    "/home/runner/work/PS2-Texture-and-mod-manager-/PS2-Texture-and-mod-manager-/tmpqmcwstji/data/profiles.json": {
+      "before": {
+        "backup": "metadata-0001.json",
+        "mode": 384,
+        "sha256": "c863e51410925d36fea7c6b2d77f33981e63a160f40a67c41af95fb1b18058d9"
+      },
+      "known_sha256": [
+        "51c0f37310abdcda1698dfbc4824fb5a1646bcf1d353cdfc267e197277ee4945",
+        "897f8e11db47c5fb0949521d36a8b22cb09c2f453d0526fa5ca787743177303f"
+      ]
+    },
+    "/home/runner/work/PS2-Texture-and-mod-manager-/PS2-Texture-and-mod-manager-/tmpqmcwstji/data/texture_winners.json": {
+      "before": null,
+      "known_sha256": [
+        "f5ebbde03dc38aac48fdd7de00199d9d91d4f1460728a5034f7c34b3fdc89343"
+      ]
+    }
+  },
+  "operation": "profile_switch",
+  "status": "completed",
+  "version": 1
+}

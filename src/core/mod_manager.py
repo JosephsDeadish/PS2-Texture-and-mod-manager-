@@ -915,7 +915,7 @@ class ModManager:
         setter(winners)
 
     @staticmethod
-    def _sync_active_profile_texture_winners(winners: Dict[str, str]):
+    def _sync_active_profile_texture_winners(winners: Dict[str, str], previous=None, keys=None):
         """Keep the active profile snapshot aligned with texture-browser edits."""
         from src.core.config_manager import PROFILES_FILE
         from src.core.mod_profile import ModProfileManager
@@ -929,15 +929,24 @@ class ModManager:
         active = profiles.get_active()
         if active is None:
             return
-        active.texture_winners = dict(winners)
+        if active.texture_rules and previous is not None:
+            fixed = dict(active.texture_winners or {})
+            for key in keys if keys is not None else set(winners) | set(previous):
+                if key in winners:
+                    fixed[key] = winners[key]
+                else:
+                    fixed.pop(key, None)
+            active.texture_winners = fixed
+        else:
+            active.texture_winners = dict(winners)
         profiles.save()
 
     def _store_texture_winners_and_profile(
-        self, winners: Dict[str, str], previous: Dict[str, str],
+        self, winners: Dict[str, str], previous: Dict[str, str], keys=None,
     ):
         self._store_texture_winners(winners)
         try:
-            self._sync_active_profile_texture_winners(winners)
+            self._sync_active_profile_texture_winners(winners, previous, keys)
         except Exception as exc:
             try:
                 self._store_texture_winners(previous)
@@ -961,6 +970,214 @@ class ModManager:
                 raise ValueError("Texture winner provider IDs must be non-empty strings")
             normalized[normalized_key] = provider_id
         return normalized
+
+    def preview_dynamic_texture_rules(self, profile, rules=None, metadata=None, config=None, *, enabled_ids=None):
+        """Evaluate exact manifest-scoped rules; fixed paths win, then first rule wins.
+
+        Returns ``targets`` (path to provider_id/status/reason/rule_id) and
+        ``warnings``. Unresolved decisions never authorize changing a winner.
+        Default metadata is freshly loaded on every call.
+        """
+        from src.core.mod_profile import validate_texture_rules
+        from src.core.texture_metadata_provider import OfflineTextureMetadataLibrary, TextureMetadataQuery
+
+        rules = validate_texture_rules(profile.texture_rules if rules is None else rules)
+        fixed = self._validate_texture_winner_snapshot(profile.texture_winners or {})
+        library = metadata if metadata is not None else OfflineTextureMetadataLibrary()
+        active = [rule for rule in rules if rule["enabled"]]
+        warnings = []
+        manifests = {rule["manifest_id"]: library.get_manifest(rule["manifest_id"]) for rule in active}
+        missing = {key for key, value in manifests.items() if value is None}
+        warnings.extend(f"Metadata manifest {key!r} is unavailable." for key in sorted(missing))
+        serials = {rule["game_serial"] for rule in active}
+        serial_lookup = {serial.casefold(): serial for serial in serials}
+        roots = self._configured_live_roots(config)
+        mods = [mod for mod in self.db.by_type(ModType.TEXTURE_PACK)
+                if mod.installed and not mod.discovered and mod.author != "Existing Installation"
+                and not self._existing(mod, config)
+                and not any(root.is_relative_to(Path(mod.path).resolve()) for root in roots)]
+        by_id = {mod.id: mod for mod in mods}
+        if enabled_ids is not None:
+            if not isinstance(enabled_ids, (list, tuple, set, frozenset)) or any(
+                not isinstance(id, str) or not id for id in enabled_ids
+            ):
+                raise ValueError("Enabled IDs must be a collection of mod IDs")
+            enabled_ids = set(enabled_ids)
+        def enabled(mod):
+            return mod.enabled if enabled_ids is None else mod.id in enabled_ids
+
+        unavailable = {rule["id"] for rule in active
+                       if rule["provider_id"] not in by_id or not enabled(by_id[rule["provider_id"]])}
+        warnings.extend(f"Texture rule {id!r} has an unavailable provider." for id in sorted(unavailable))
+        candidates = {}
+        for mod in mods:
+            source = Path(mod.path)
+            files = (path for path in source.rglob("*") if path.is_file()) if source.is_dir() else [source]
+            for path in files:
+                try:
+                    key = _normalise_texture_key(path.relative_to(source).as_posix() if source.is_dir() else path.name)
+                except ValueError:
+                    continue
+                if self._texture_source(mod, key) is None:
+                    continue
+                scoped = {serial_lookup[part.casefold()] for part in PurePosixPath(key).parts[:-1]
+                          if part.casefold() in serial_lookup}
+                game_id = getattr(mod, "game_id", "")
+                if isinstance(game_id, str) and game_id.casefold() in serial_lookup:
+                    scoped.add(serial_lookup[game_id.casefold()])
+                if scoped:
+                    candidates.setdefault(key, set()).update(scoped)
+                    if len(candidates) > 100_000:
+                        raise ValueError("Too many dynamic texture targets")
+        targets = {}
+        for key in sorted(candidates):
+            matching = []
+            queries = {}
+            for rule in active:
+                serial = rule["game_serial"]
+                if serial not in candidates[key]:
+                    continue
+                query_key = (serial, rule["release_crc"])
+                if query_key not in queries:
+                    queries[query_key] = library.find(
+                        TextureMetadataQuery(serial, PurePosixPath(key).name, rule["release_crc"])
+                    )
+                field = {"entity": "entity_id", "category": "category", "lod_family": "lod_family"}[rule["kind"]]
+                records = [record for record in queries[query_key]
+                           if record.manifest_id == rule["manifest_id"]
+                           and getattr(record, field) == rule["collection_id"]]
+                if records:
+                    matching.append((rule, records))
+            if not matching:
+                continue
+            rule, records = matching[0]
+            if len(matching) > 1:
+                warnings.append(f"Overlapping texture rules for {key}; first rule {rule['id']!r} takes precedence.")
+            if key in fixed:
+                targets[key] = {"provider_id": fixed[key], "status": "fixed",
+                                "reason": "Explicit path choice takes precedence.", "rule_id": rule["id"]}
+            elif len(candidates[key]) > 1 or any(record.ambiguous for record in records):
+                targets[key] = {"provider_id": rule["provider_id"], "status": "unresolved",
+                                "reason": "Ambiguous metadata or game scope.", "rule_id": rule["id"]}
+            else:
+                provider = by_id.get(rule["provider_id"])
+                if provider is None or not enabled(provider) or self._texture_source(provider, key) is None:
+                    targets[key] = {"provider_id": rule["provider_id"], "status": "unresolved",
+                                    "reason": "Provider unavailable or missing target.", "rule_id": rule["id"]}
+                else:
+                    targets[key] = {"provider_id": rule["provider_id"], "status": "resolved",
+                                    "reason": "Matching dynamic rule.", "rule_id": rule["id"]}
+            if targets[key]["status"] == "unresolved":
+                warnings.append(f"Unresolved texture rule for {key}: {targets[key]['reason']}")
+        rules_by_id = {rule["id"]: rule for rule in active}
+        for key, entry in profile.texture_rule_snapshot.items():
+            old_rule = rules_by_id.get(entry["rule_id"])
+            if old_rule is None or key in targets or key in fixed:
+                continue
+            provider = by_id.get(old_rule["provider_id"])
+            if (old_rule["manifest_id"] in missing or provider is None or not enabled(provider)
+                    or self._texture_source(provider, key) is None):
+                targets[key] = {"provider_id": old_rule["provider_id"], "status": "unresolved",
+                                "reason": "Previous rule target is unavailable.", "rule_id": old_rule["id"]}
+                warnings.append(f"Unresolved texture rule for {key}: Previous rule target is unavailable.")
+        proposed = {
+            key: {"provider_id": item["provider_id"], "rule_id": item["rule_id"]}
+            for key, item in targets.items() if item["status"] == "resolved"
+        }
+        missing_rule_ids = {rule["id"] for rule in active if rule["manifest_id"] in missing}
+        for key, value in profile.texture_rule_snapshot.items():
+            if (value["rule_id"] in missing_rule_ids or
+                    (key in targets and targets[key]["status"] == "unresolved")) and key not in fixed:
+                proposed.setdefault(key, dict(value))
+        current_winners = self._get_texture_winners()
+        desired = dict(fixed)
+        desired.update({key: value["provider_id"] for key, value in proposed.items()})
+        return {"profile_name": profile.name, "rules": rules, "fixed": fixed,
+                "targets": targets, "warnings": warnings,
+                "current_winners": current_winners,
+                "needs_apply": (proposed != profile.texture_rule_snapshot
+                                or any(current_winners.get(key) != value for key, value in desired.items())),
+                "needs_review": bool(missing or unavailable or any(item["status"] == "unresolved" for item in targets.values()))}
+
+    @_deployment_operation
+    def apply_dynamic_texture_rules(self, profile, rules=None, metadata=None, config=None, *, profiles=None,
+                                    expected_plan=None, expected_active=None):
+        """Persist a profile's rules and apply its fixed and resolved dynamic snapshot.
+
+        ``profiles`` may supply the owning ModProfileManager. Otherwise the
+        configured profile store is loaded. Other profiles are not modified.
+        """
+        from src.core.mod_profile import ModProfileManager, validate_texture_rules
+        from src.core.texture_metadata_provider import OfflineTextureMetadataLibrary
+        if config is None:
+            raise ValueError("Configure a PCSX2 texture destination before applying rules")
+        rules = validate_texture_rules(profile.texture_rules if rules is None else rules)
+        if profiles is None:
+            profiles = ModProfileManager(str(_cfg.PROFILES_FILE))
+        if profiles.load_error:
+            raise ValueError(f"Could not load profiles: {profiles.load_error}")
+        supplied = profiles.get_profile(profile.name)
+        current = ModProfileManager(str(profiles._path))
+        if current.load_error:
+            raise ValueError(f"Could not load profiles: {current.load_error}")
+        if expected_active is not None and current.get_active_name() != expected_active:
+            raise ValueError("Active profile changed; reload and preview before applying rules")
+        stored = current.get_profile(profile.name)
+        if stored is None or supplied is None:
+            raise ValueError("Profile is not present in the profile store")
+        if stored.to_dict() != profile.to_dict():
+            raise ValueError("Profile changed; reload and preview before applying rules")
+        library = metadata if metadata is not None else OfflineTextureMetadataLibrary()
+        plan = self.preview_dynamic_texture_rules(stored, rules, library, config)
+        if expected_plan is None:
+            raise ValueError("A confirmed dynamic texture preview is required")
+        if expected_plan != plan:
+            raise ValueError("Dynamic texture preview is stale; preview again")
+        previous = self._get_texture_winners()
+        snapshot = dict(profile.texture_winners or {})
+        missing_rule_ids = {
+            rule["id"] for rule in rules if rule["enabled"]
+            and library.get_manifest(rule["manifest_id"]) is None
+        }
+        dynamic = {key: dict(value) for key, value in stored.texture_rule_snapshot.items()
+                   if value["rule_id"] in missing_rule_ids and key not in snapshot}
+        snapshot.update({key: value["provider_id"] for key, value in dynamic.items()})
+        for key, decision in plan["targets"].items():
+            if decision["status"] == "resolved":
+                snapshot[key] = decision["provider_id"]
+                dynamic[key] = {"provider_id": decision["provider_id"], "rule_id": decision["rule_id"]}
+            elif decision["status"] == "unresolved" and key in previous:
+                snapshot[key] = previous[key]
+                old = stored.texture_rule_snapshot.get(key)
+                if old and old["provider_id"] == previous[key]:
+                    dynamic[key] = dict(old)
+        old_rules, old_snapshot = stored.texture_rules, stored.texture_rule_snapshot
+        try:
+            stored.texture_rules = validate_texture_rules(rules)
+            stored.texture_rule_snapshot = dynamic
+            current.save()
+            count, warnings = self.apply_texture_winner_snapshot(snapshot, config)
+        except BaseException:
+            stored.texture_rules = old_rules
+            stored.texture_rule_snapshot = old_snapshot
+            raise
+        profile.texture_rules = validate_texture_rules(rules)
+        profile.texture_rule_snapshot = deepcopy(dynamic)
+        supplied.texture_rules = validate_texture_rules(rules)
+        supplied.texture_rule_snapshot = deepcopy(dynamic)
+        return count, list(dict.fromkeys(plan["warnings"] + warnings))
+
+    def refresh_dynamic_texture_rules(self, config, *, metadata=None, profiles=None):
+        """Preview active rules after changes, without deploying or persisting."""
+        from src.core.mod_profile import ModProfileManager
+        if profiles is None:
+            profiles = ModProfileManager(str(_cfg.PROFILES_FILE))
+        if profiles.load_error:
+            raise ValueError(f"Could not load profiles: {profiles.load_error}")
+        active = profiles.get_active()
+        if active is None or not (active.texture_rules or active.texture_rule_snapshot):
+            return None
+        return self.preview_dynamic_texture_rules(active, metadata=metadata, config=config)
 
     @_deployment_operation
     def apply_texture_winner_snapshot(
@@ -1121,7 +1338,7 @@ class ModManager:
         winners = dict(previous)
         winners.update(normalized)
         try:
-            self._store_texture_winners_and_profile(winners, previous)
+            self._store_texture_winners_and_profile(winners, previous, set(normalized))
         except Exception as exc:
             raise RuntimeError("Texture preference could not be saved; deployment was not started.") from exc
         try:
@@ -1161,7 +1378,7 @@ class ModManager:
         for key in changed:
             del winners[key]
         try:
-            self._store_texture_winners_and_profile(winners, previous)
+            self._store_texture_winners_and_profile(winners, previous, changed)
         except Exception as exc:
             raise RuntimeError("Texture preference could not be saved; deployment was not started.") from exc
         sources = [mod for mod in self.db.by_type(ModType.TEXTURE_PACK) if mod.enabled and any(
@@ -1792,6 +2009,12 @@ class ModManager:
 
         live_roots = self._configured_live_roots(config)
         warnings = []
+        if (only_texture_paths is None
+                and any(mod.mod_type == ModType.TEXTURE_PACK for mod in mods)
+                and Path(_cfg.PROFILES_FILE).exists()):
+            plan = self.refresh_dynamic_texture_rules(config)
+            if plan is not None and (plan["needs_apply"] or plan["needs_review"]):
+                warnings.append("Dynamic texture rules need review; preview and confirm before applying changes.")
         safe_mods = []
         for mod in mods:
             if self._existing(mod, roots=live_roots):
@@ -1895,7 +2118,7 @@ class ModManager:
                         for path in mod.deployed_files:
                             if path not in desired[mod.id] and Path(path).exists():
                                 warnings.append(f"Previous deployment left in place for review: {path}")
-            return count, warnings
+            return count, list(dict.fromkeys(warnings))
         finally:
             self._affected_paths = previous
             self._live_roots = previous_roots

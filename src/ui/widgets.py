@@ -6800,6 +6800,68 @@ class ModProfilesDialog(QDialog):
         _current_winners, _desired_winners, texture_changes, unresolved_winners = (
             ModProfilesDialog._profile_texture_preview(self, profile)
         )
+        manager = ModManager(self._db)
+        previous_active = self._pm.get_active()
+        dynamic_rules_in_play = bool(
+            getattr(profile, "texture_rules", [])
+            or getattr(profile, "texture_rule_snapshot", {})
+            or (
+                previous_active
+                and (
+                    getattr(previous_active, "texture_rules", [])
+                    or getattr(previous_active, "texture_rule_snapshot", {})
+                )
+            )
+        )
+        metadata_library = None
+        dynamic_plan = None
+        active_name = previous_active.name if previous_active else None
+        if dynamic_rules_in_play:
+            try:
+                from src.core.texture_metadata_provider import OfflineTextureMetadataLibrary
+                metadata_library = OfflineTextureMetadataLibrary()
+                dynamic_plan = manager.preview_dynamic_texture_rules(
+                    profile, metadata=metadata_library, config=self._config,
+                    enabled_ids=available,
+                )
+            except Exception as exc:
+                logger.warning("Could not preview dynamic texture rules for %s: %s", name, exc)
+                QMessageBox.warning(
+                    self, "Dynamic Texture Rules Need Review",
+                    f"Could not safely preview this profile's collection rules: {exc}",
+                )
+                return
+        dynamic_targets = (
+            dynamic_plan.get("targets", {}) if isinstance(dynamic_plan, dict) else {}
+        )
+        dynamic_resolved = sum(
+            item.get("status") == "resolved" for item in dynamic_targets.values()
+        )
+        dynamic_unresolved = sum(
+            item.get("status") == "unresolved" for item in dynamic_targets.values()
+        )
+        dynamic_summary = ""
+        if dynamic_rules_in_play:
+            dynamic_preview = []
+            for path, decision in sorted(dynamic_targets.items())[:8]:
+                provider_id = decision.get("provider_id", "")
+                provider = mods.get(provider_id)
+                if decision.get("status") == "unresolved":
+                    description = f"unresolved: {decision.get('reason', 'needs review')}"
+                else:
+                    description = (
+                        f"{getattr(provider, 'name', provider_id)} [{provider_id}]"
+                    )
+                dynamic_preview.append(f"{path} → {description}")
+            remaining = max(0, len(dynamic_targets) - len(dynamic_preview))
+            dynamic_summary = (
+                f"<br>Dynamic collection preview: {dynamic_resolved} resolved; "
+                f"{dynamic_unresolved} unresolved or ambiguous."
+                + ("<br>" + "<br>".join(escape(item) for item in dynamic_preview)
+                   if dynamic_preview else "")
+                + (f"<br>…and {remaining} more target(s)." if remaining else "")
+                + "<br>Unresolved targets keep their current choice for review."
+            )
         reply = QMessageBox.question(
             self,
             "Apply Profile",
@@ -6813,6 +6875,8 @@ class ModProfilesDialog(QDialog):
             f"Change {len(texture_changes)} individual texture choice(s); "
             f"{len(unresolved_winners)} provider preference(s) are unresolved: "
             f"{escape(ModProfilesDialog._profile_texture_change_names(self, texture_changes))}.<br>"
+            + dynamic_summary
+            +
             f"{len(missing)} enabled mod(s) and {len(missing_priorities)} priority target(s) "
             f"are missing and will be skipped.</p>"
             + ("Configured PCSX2 folders will be updated for affected content. "
@@ -6824,9 +6888,10 @@ class ModProfilesDialog(QDialog):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        manager = ModManager(self._db)
         warnings = []
-        previous_profile_manager = self._pm
+        previous_profile_manager = (
+            deepcopy(self._pm) if dynamic_rules_in_play else self._pm
+        )
         structured_cheats = [
             mod for mod_id, mod in mods.items()
             if "ps2mm-structured-cheat-v1" in (getattr(mod, "tags", None) or [])
@@ -6870,14 +6935,26 @@ class ModProfilesDialog(QDialog):
                             + "; ".join(deployment_warnings)
                         )
                     warnings = list(dict.fromkeys(warnings + priority_warnings))
-                texture_result = manager.apply_texture_winner_snapshot(
-                    desired_winners, self._config,
-                )
+                if dynamic_rules_in_play:
+                    texture_result = manager.apply_dynamic_texture_rules(
+                        profile, metadata=metadata_library, config=self._config,
+                        profiles=self._pm, expected_plan=dynamic_plan,
+                        expected_active=active_name,
+                    )
+                else:
+                    texture_result = manager.apply_texture_winner_snapshot(
+                        desired_winners, self._config,
+                    )
                 texture_warnings = (
                     texture_result[1]
                     if isinstance(texture_result, tuple) and len(texture_result) == 2
                     else []
                 )
+                if dynamic_rules_in_play:
+                    warnings = [
+                        warning for warning in warnings
+                        if warning != "Dynamic texture rules need review; preview and confirm before applying changes."
+                    ]
                 if structured_cheats and texture_warnings:
                     raise RuntimeError(
                         "Could not safely restore profile texture choices: "
@@ -6888,7 +6965,13 @@ class ModProfilesDialog(QDialog):
                 def activate_profile(pm):
                     previous_active = pm.get_active()
                     if previous_active and previous_active.name != name:
-                        previous_active.texture_winners = dict(current_winners)
+                        prior_fixed = dict(current_winners)
+                        prior_dynamic = set(
+                            getattr(previous_active, "texture_rule_snapshot", {})
+                        ).difference(getattr(previous_active, "texture_winners", {}) or {})
+                        for path in prior_dynamic:
+                            prior_fixed.pop(path, None)
+                        previous_active.texture_winners = prior_fixed
                     target = pm.get_profile(name)
                     if target:
                         target.texture_winners = dict(desired_winners)
@@ -6902,6 +6985,14 @@ class ModProfilesDialog(QDialog):
                     raise RuntimeError("The active profile could not be saved.")
         except Exception as exc:
             self._pm = previous_profile_manager
+            if dynamic_rules_in_play:
+                try:
+                    self._pm.save()
+                except Exception as rollback_exc:
+                    if hasattr(exc, "add_note"):
+                        exc.add_note(
+                            f"Could not restore saved dynamic profile rules: {rollback_exc}"
+                        )
             logger.warning("Could not apply profile %s: %s", name, exc)
             rollback_warnings = getattr(exc, "__notes__", [])
             if rollback_warnings:

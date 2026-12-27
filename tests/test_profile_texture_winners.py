@@ -1,5 +1,6 @@
 """Profile-scoped per-texture decisions deploy independently for the same packs."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -254,6 +255,114 @@ class ProfileTextureWinnerTests(unittest.TestCase):
                     self.assertEqual(db.get("pack-a").priority, 10)
                 dialog.close()
                 self.app.processEvents()
+
+    def test_profile_dialog_switches_dynamic_collection_winners_without_freezing_paths(self):
+        with tempfile.TemporaryDirectory(dir=".") as temporary:
+            root = Path(temporary)
+            data = root / "data"
+            target = root / "pcsx2-textures"
+            target.mkdir()
+            serial = "SLUS-12345"
+            identifier = "12345678-1234567890abcdef-12345678"
+            relative = f"{serial}/replacements/{identifier}.png"
+            sources = {}
+            for provider in ("pack-a", "pack-b"):
+                sources[provider] = root / provider
+                texture = sources[provider] / relative
+                texture.parent.mkdir(parents=True)
+                texture.write_bytes(provider.encode())
+            manifest_file = root / "metadata.json"
+            manifest_file.write_text(json.dumps({
+                "manifest_version": 1,
+                "source_catalog_id": "offline-catalog",
+                "textures": [{
+                    "id": "texture", "game_serial": serial,
+                    "pcsx2_identifier": identifier,
+                    "pcsx2_identifier_explicit": True,
+                    "file_name": f"{identifier}.png",
+                }],
+                "entities": [{"id": "hero", "name": "Hero"}],
+                "texture_entity_associations": [{
+                    "id": "association", "texture_id": "texture",
+                    "entity_id": "hero",
+                }],
+            }), encoding="utf-8")
+            profiles_path = data / "profiles.json"
+            with patch("src.core.config_manager.MODS_DB_FILE", data / "mods.json"), patch(
+                "src.core.config_manager.get_data_dir", return_value=data,
+            ), patch("src.core.config_manager.ensure_dirs"), patch(
+                "src.core.config_manager.PROFILES_FILE", profiles_path,
+            ):
+                db = ModDatabase()
+                for provider in ("pack-a", "pack-b"):
+                    db.add(ModInfo(
+                        provider, provider, ModType.TEXTURE_PACK, str(sources[provider]),
+                        enabled=True, game_id=serial,
+                    ))
+                config = AppConfig(textures_path=str(target))
+                manager = ModManager(db)
+                manager.deploy(ModType.TEXTURE_PACK, str(target))
+                from src.core.texture_metadata_provider import OfflineTextureMetadataLibrary
+                metadata = OfflineTextureMetadataLibrary()
+                metadata.import_manifest(manifest_file)
+                profiles = ModProfileManager(str(profiles_path))
+                for name, provider in (("A", "pack-a"), ("B", "pack-b")):
+                    profile = profiles.create_profile(
+                        name, enabled_mods=["pack-a", "pack-b"],
+                    )
+                    profile.texture_rules = [{
+                        "id": f"rule-{name}", "kind": "entity",
+                        "manifest_id": "offline-catalog", "game_serial": serial,
+                        "release_crc": "", "collection_id": "hero",
+                        "provider_id": provider, "enabled": True,
+                    }]
+                profiles.set_active("A")
+                profiles.save()
+                dialog = ModProfilesDialog(db, config)
+                self.addCleanup(dialog.close)
+
+                def select_and_apply(name):
+                    row = next(
+                        row for row in range(dialog._profile_list.count())
+                        if dialog._profile_list.item(row).data(256) == name
+                    )
+                    dialog._profile_list.setCurrentRow(row)
+                    with patch("src.ui.widgets.QMessageBox.warning") as warning, patch(
+                        "src.ui.widgets.QMessageBox.question",
+                        return_value=QMessageBox.StandardButton.Yes,
+                    ):
+                        dialog._on_apply()
+                    self.assertFalse(warning.called, warning.call_args)
+
+                with patch.object(dialog, "_persist_profiles", return_value=False), patch(
+                    "src.ui.widgets.QMessageBox.critical",
+                ):
+                    select_and_apply("A")
+                after_rollback = ModProfileManager(str(profiles_path))
+                self.assertEqual(after_rollback.get_active_name(), "A")
+                self.assertEqual(
+                    after_rollback.get_profile("A").texture_rule_snapshot, {},
+                )
+                self.assertEqual(manager.get_texture_winners(), {})
+
+                select_and_apply("A")
+                self.assertEqual((target / relative).read_bytes(), b"pack-a")
+                select_and_apply("B")
+                self.assertEqual((target / relative).read_bytes(), b"pack-b")
+                select_and_apply("A")
+                self.assertEqual((target / relative).read_bytes(), b"pack-a")
+
+                reopened = ModProfileManager(str(profiles_path))
+                self.assertEqual(reopened.get_active_name(), "A")
+                self.assertEqual(reopened.get_profile("A").texture_winners, {})
+                self.assertEqual(
+                    reopened.get_profile("A").texture_rule_snapshot[relative]["provider_id"],
+                    "pack-a",
+                )
+                self.assertEqual(
+                    reopened.get_profile("B").texture_rule_snapshot[relative]["provider_id"],
+                    "pack-b",
+                )
 
     def test_unavailable_profile_provider_is_preserved_and_falls_back_to_priority(self):
         with tempfile.TemporaryDirectory(dir=".") as temporary:

@@ -815,6 +815,129 @@ class TextureBrowserQtTests(unittest.TestCase):
                 release.set()
                 dialog.close()
 
+    def test_dynamic_rules_stage_preview_cancel_apply_and_refresh(self):
+        from src.core.mod_profile import ModProfileManager
+
+        with tempfile.TemporaryDirectory(dir=".") as temp:
+            root = Path(temp)
+            self._write_png(root / "a.png", "red")
+            profiles_path = root / "profiles.json"
+            profiles = ModProfileManager(str(profiles_path))
+            profiles.create_profile("Active")
+            profiles.create_profile("Other")
+            profiles.set_active("Active")
+            profiles.save()
+            mod = SimpleNamespace(id="current", name="Current", path=str(root),
+                                  game_id="SLUS-12345", enabled=True)
+            other = SimpleNamespace(id="other", name="Other", enabled=True)
+            calls = []
+
+            class Manager:
+                db = SimpleNamespace(get=lambda key: other if key == "other" else mod)
+                stale = False
+
+                def get_texture_winner(self, _key):
+                    return None
+
+                def preview_dynamic_texture_rules(self, profile, rules, metadata, config):
+                    calls.append(("preview", threading.get_ident()))
+                    return {"targets": {"a.png": {
+                        "provider_id": "other", "status": "unresolved",
+                        "reason": "Ambiguous metadata", "rule_id": rules[0]["id"] if rules else "",
+                    }}, "warnings": ["Overlapping rules; first wins"]}
+
+                def apply_dynamic_texture_rules(self, profile, rules, metadata, config,
+                                                *, profiles, expected_plan, expected_active):
+                    calls.append(("apply", threading.get_ident()))
+                    assert expected_plan["warnings"]
+                    assert expected_active == "Active"
+                    if self.stale:
+                        raise ValueError("Dynamic texture preview is stale; preview again")
+                    profile.texture_rules = rules
+                    profiles.save()
+                    return 1, []
+
+            claim = SimpleNamespace(
+                name="Hero", description="", provenance="source", source_reference="ref",
+                entity_id="hero", category="body", role="", lod_family="", relationships=(),
+                game_serial="SLUS-12345", release_crc="", ambiguous=False, manifest_id="catalog",
+            )
+            with patch("src.core.config_manager.PROFILES_FILE", profiles_path):
+                manager = Manager()
+                dialog = TexturePackBrowserDialog(
+                    mod, config=object(), conflicts={"a.png": [
+                        ("current", "Current", 1, str(root / "a.png")),
+                        ("other", "Other", 0, str(root / "a.png")),
+                    ]}, manager=manager, metadata_provider=SimpleNamespace(find=lambda _query: [claim]),
+                )
+                dialog.show()
+                try:
+                    self.assertTrue(self._wait_until(
+                        lambda: dialog._metadata_done and dialog._decision_token == -1
+                    ))
+                    dialog._gallery.setCurrentRow(0)
+                    dialog._comparison.setCurrentIndex(1)
+                    dialog._entity_scope.setCurrentIndex(1)
+                    dialog._category_scope.setCurrentIndex(1)
+                    with patch("PyQt6.QtWidgets.QInputDialog.getItem",
+                               return_value=("category: body (catalog)", True)):
+                        dialog._add_dynamic_rule.click()
+                    rules = dialog._rules_dialog
+                    self.assertTrue(self._wait_until(lambda: dialog._decision_token == -1))
+                    self.assertEqual(len(rules.rules), 1)
+                    self.assertEqual(rules.rules[0]["kind"], "category")
+                    self.assertEqual(rules.rules[0]["game_serial"], "SLUS-12345")
+                    self.assertEqual(rules.rules[0]["release_crc"], "")
+                    self.assertIn("Ambiguous", rules.results.toPlainText())
+                    self.assertIn("Overlapping", rules.results.toPlainText())
+                    self.assertEqual(ModProfileManager(str(profiles_path)).get_active().texture_rules, [])
+                    rules.rule_list.item(0).setCheckState(Qt.CheckState.Unchecked)
+                    self.assertFalse(rules.rules[0]["enabled"])
+                    rules.rule_list.item(0).setCheckState(Qt.CheckState.Checked)
+                    with patch("PyQt6.QtWidgets.QMessageBox.question",
+                               return_value=QMessageBox.StandardButton.No) as confirm:
+                        rules.apply_button.click()
+                        self.assertTrue(self._wait_until(lambda: dialog._decision_token == -1))
+                        self.assertEqual(confirm.call_args.args[-1], QMessageBox.StandardButton.No)
+                    self.assertNotIn("apply", [call[0] for call in calls])
+                    with patch("PyQt6.QtWidgets.QMessageBox.question",
+                               return_value=QMessageBox.StandardButton.Yes):
+                        rules.apply_button.click()
+                        self.assertTrue(self._wait_until(lambda: dialog._decision_token == -1))
+                    self.assertEqual(ModProfileManager(str(profiles_path)).get_active().texture_rules,
+                                     rules.rules)
+                    self.assertEqual(ModProfileManager(str(profiles_path)).get_profile("Other").texture_rules, [])
+                    self.assertTrue(all(thread != threading.get_ident() for _, thread in calls))
+                    rules.rule_list.setCurrentRow(0)
+                    rules.remove_button.click()
+                    self.assertEqual(rules.rules, [])
+                    with patch("PyQt6.QtWidgets.QMessageBox.question",
+                               return_value=QMessageBox.StandardButton.No):
+                        rules.refresh_button.click()
+                    self.assertEqual(rules.rules, [])
+                    with patch("PyQt6.QtWidgets.QMessageBox.question",
+                               return_value=QMessageBox.StandardButton.Yes):
+                        rules.refresh_button.click()
+                    self.assertTrue(self._wait_until(lambda: dialog._decision_token == -1))
+                    self.assertEqual(len(rules.rules), 1)
+                    self.assertEqual([call[0] for call in calls].count("apply"), 1)
+                    rules.rule_list.item(0).setCheckState(Qt.CheckState.Unchecked)
+                    manager.stale = True
+                    with patch("PyQt6.QtWidgets.QMessageBox.question",
+                               return_value=QMessageBox.StandardButton.Yes):
+                        rules.apply_button.click()
+                        self.assertTrue(self._wait_until(lambda: dialog._decision_token == -1))
+                    self.assertIn("preview is stale", rules.results.toPlainText())
+                    self.assertTrue(ModProfileManager(str(profiles_path)).get_active().texture_rules[0]["enabled"])
+                    profiles = ModProfileManager(str(profiles_path))
+                    profiles.set_active("Other")
+                    profiles.save()
+                    rules.preview()
+                    self.assertTrue(self._wait_until(lambda: dialog._decision_token == -1))
+                    self.assertIn("Active profile changed", rules.results.toPlainText())
+                finally:
+                    dialog.close()
+
 
 if __name__ == "__main__":
     unittest.main()

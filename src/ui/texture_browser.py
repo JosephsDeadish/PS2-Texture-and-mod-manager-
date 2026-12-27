@@ -5,8 +5,11 @@ from __future__ import annotations
 import logging
 import os
 import re
+import uuid
 from collections import OrderedDict
+from copy import deepcopy
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from threading import Event
 
@@ -33,6 +36,7 @@ from PyQt6.QtWidgets import (
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -250,6 +254,32 @@ class _TextureTask(QRunnable):
                         keys.append(key)
                 keys = list(dict.fromkeys(keys))
                 result = keys, len(records) - len(keys)
+            elif self.kind in ("dynamic_preview", "dynamic_apply"):
+                manager, config, metadata, name, baseline, rules, plan = self.value
+                from src.core import config_manager
+                from src.core.mod_profile import ModProfileManager
+                from src.core.texture_metadata_provider import OfflineTextureMetadataLibrary
+                profiles = ModProfileManager(str(config_manager.PROFILES_FILE))
+                if profiles.load_error:
+                    raise ValueError(f"Could not load profiles: {profiles.load_error}")
+                profile = profiles.get_active()
+                if profile is None or profile.name != name:
+                    raise ValueError("Active profile changed; refresh the rule manager.")
+                if profile.texture_rules != baseline:
+                    raise ValueError("Profile rules changed; refresh the rule manager.")
+                if isinstance(metadata, QObject):
+                    raise ValueError("This metadata provider cannot be evaluated in a background worker.")
+                if isinstance(metadata, OfflineTextureMetadataLibrary):
+                    metadata = OfflineTextureMetadataLibrary(metadata.path)
+                if self.kind == "dynamic_preview":
+                    result = manager.preview_dynamic_texture_rules(
+                        profile, rules=rules, metadata=metadata, config=config
+                    )
+                else:
+                    result = manager.apply_dynamic_texture_rules(
+                        profile, rules=rules, metadata=metadata, config=config,
+                        profiles=profiles, expected_plan=plan, expected_active=name,
+                    )
             else:
                 result = self._read_thumbnail(self.value, self.size)
             if self.cancel_event.is_set():
@@ -381,6 +411,174 @@ class _TextureTask(QRunnable):
         return image, dimensions, fmt, image.hasAlphaChannel()
 
 
+class _DynamicRulesDialog(QDialog):
+    """Stage active-profile rule edits and preview them before deployment."""
+
+    def __init__(self, browser, *, preview=True):
+        super().__init__(browser)
+        self.browser = browser
+        self.name = ""
+        self.baseline = []
+        self.rules = []
+        self._pending_rules = None
+        self.setWindowTitle("Dynamic texture rules")
+        self.resize(760, 550)
+        layout = QVBoxLayout(self)
+        self.profile_label = QLabel()
+        layout.addWidget(self.profile_label)
+        explanation = QLabel(
+            "Rules match currently indexed identities from their exact metadata manifest. "
+            "They are reevaluated on refresh and plan/apply, not saved as fixed path choices. "
+            "Fixed individual choices take precedence; overlapping rules use the first rule."
+        )
+        explanation.setWordWrap(True)
+        layout.addWidget(explanation)
+        self.rule_list = QListWidget()
+        self.rule_list.itemChanged.connect(self._enabled_changed)
+        layout.addWidget(self.rule_list)
+        row = QHBoxLayout()
+        self.remove_button = QPushButton("Remove selected rule")
+        self.remove_button.clicked.connect(self._remove)
+        self.refresh_button = QPushButton("Reload profile and refresh evaluation")
+        self.refresh_button.clicked.connect(self._reload_requested)
+        self.preview_button = QPushButton("Preview rules")
+        self.preview_button.clicked.connect(self.preview)
+        for button in (self.remove_button, self.refresh_button, self.preview_button):
+            row.addWidget(button)
+        layout.addLayout(row)
+        self.results = QTextEdit()
+        self.results.setReadOnly(True)
+        self.results.setAccessibleName("Dynamic rule preview")
+        layout.addWidget(self.results)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        self.apply_button = buttons.addButton("Preview and apply…", QDialogButtonBox.ButtonRole.ActionRole)
+        self.apply_button.clicked.connect(lambda: self.preview(apply=True))
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.reload(preview=preview)
+
+    def reload(self, *, preview=True):
+        from src.core import config_manager
+        from src.core.mod_profile import ModProfileManager
+        profiles = ModProfileManager(str(config_manager.PROFILES_FILE))
+        profile = profiles.get_active()
+        if profiles.load_error or profile is None:
+            self.name = ""
+            self.baseline = []
+            self.rules = []
+            self.profile_label.setText(
+                f"Profiles unavailable: {profiles.load_error}" if profiles.load_error
+                else "Select an active profile before using dynamic rules."
+            )
+            self._render()
+            return
+        self.name = profile.name
+        self.baseline = deepcopy(profile.texture_rules)
+        self.rules = deepcopy(self.baseline)
+        self.profile_label.setText(f"Active profile: {self.name}")
+        self._render()
+        if preview:
+            self.preview()
+
+    def _reload_requested(self):
+        if self.rules != self.baseline and QMessageBox.question(
+            self, "Discard staged rule edits?",
+            "Reloading the active profile discards edits that have not been applied.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self.reload()
+
+    def _render(self):
+        self.rule_list.blockSignals(True)
+        self.rule_list.clear()
+        for rule in self.rules:
+            item = QListWidgetItem(
+                f"{rule['kind']} · {rule['collection_id']} ({rule['manifest_id']}; "
+                f"{rule['game_serial']}; CRC {rule.get('release_crc') or 'any'}) → {rule['provider_id']}"
+            )
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if rule["enabled"] else Qt.CheckState.Unchecked)
+            self.rule_list.addItem(item)
+        self.rule_list.blockSignals(False)
+        self._set_busy(False)
+
+    def _set_busy(self, busy):
+        self.rule_list.setEnabled(not busy and bool(self.name))
+        self.remove_button.setEnabled(not busy and bool(self.name))
+        self.refresh_button.setEnabled(not busy)
+        self.preview_button.setEnabled(not busy and bool(self.name))
+        self.apply_button.setEnabled(not busy and bool(self.name))
+
+    def _enabled_changed(self, item):
+        self.rules[self.rule_list.row(item)]["enabled"] = item.checkState() == Qt.CheckState.Checked
+        self.results.setPlainText("Rules changed. Preview again before applying.")
+
+    def _remove(self):
+        row = self.rule_list.currentRow()
+        if row >= 0:
+            del self.rules[row]
+            self._render()
+            self.results.setPlainText("Rules changed. Preview again before applying.")
+
+    def add_scope(self, kind, scope, provider_id):
+        if not self.name:
+            return
+        self.rules.append({
+            "id": uuid.uuid4().hex, "kind": kind, "manifest_id": scope[0],
+            "game_serial": self.browser._serial, "release_crc": self.browser._release_crc,
+            "collection_id": scope[1], "provider_id": provider_id, "enabled": True,
+        })
+        self._render()
+        self.results.setPlainText("Rule added. Preview before applying.")
+
+    def preview(self, apply=False):
+        if not self.name or self.browser._decision_token != -1:
+            return
+        self._pending_rules = deepcopy(self.rules)
+        self.browser._start_dynamic(self, "dynamic_preview", self._pending_rules, None, apply)
+        self._set_busy(True)
+        self.results.setPlainText("Evaluating indexed identities in the background…")
+
+    def finished_task(self, kind, result, error, apply):
+        self._set_busy(False)
+        if error:
+            self.results.setPlainText(f"Evaluation failed: {error}")
+            return
+        if kind == "dynamic_apply":
+            count, warnings = result
+            self.baseline = deepcopy(self._pending_rules)
+            self.results.setPlainText(
+                f"Applied: {count} reconciled provider(s).\n" + "\n".join(warnings)
+            )
+            self.browser._refresh_conflict_cells()
+            self.browser._show_selected()
+            return
+        targets = result["targets"]
+        lines = [f"{len(targets)} indexed target(s):"]
+        for path, decision in islice(targets.items(), 1000):
+            lines.append(f"{path}: {decision['status']} — {decision['provider_id']} "
+                         f"(rule {decision['rule_id']}; {decision['reason']})")
+        if len(targets) > 1000:
+            lines.append(f"… {len(targets) - 1000} additional targets not displayed.")
+        if result["warnings"]:
+            warnings = result["warnings"]
+            lines.append("\nWarnings:\n" + "\n".join(warnings[:1000]))
+            if len(warnings) > 1000:
+                lines.append(f"… {len(warnings) - 1000} additional warnings not displayed.")
+        self.results.setPlainText("\n".join(lines))
+        if apply and QMessageBox.question(
+            self, "Apply dynamic texture rules?",
+            f"Apply the previewed rules to {self.name}? Review the preview and warnings first.\n"
+            "Fixed path choices take precedence. Closing will not cancel deployment.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes and not self.browser._closed:
+            self._set_busy(True)
+            self.browser._start_dynamic(self, "dynamic_apply", self._pending_rules, result, False)
+
+
 class TexturePackBrowserDialog(QDialog):
     """Browse one installed texture pack without rewriting texture contents."""
 
@@ -404,6 +602,7 @@ class TexturePackBrowserDialog(QDialog):
         self._decision_token = -1
         self._decision_phase = ""
         self._decision_context = None
+        self._rules_dialog = None
         self._manifest_token = -1
         self._metadata_offset = 0
         self._metadata_done = False
@@ -587,6 +786,16 @@ class TexturePackBrowserDialog(QDialog):
         self._choose_collection.clicked.connect(self._apply_collection_winner)
         self._choose_collection.setEnabled(False)
         preview_layout.addWidget(self._choose_collection)
+        self._add_dynamic_rule = QPushButton("Add dynamic rule for comparison pack…")
+        self._add_dynamic_rule.clicked.connect(self._add_rule_from_scope)
+        self._add_dynamic_rule.setEnabled(False)
+        preview_layout.addWidget(self._add_dynamic_rule)
+        self._manage_dynamic_rules = QPushButton("Manage dynamic profile rules…")
+        self._manage_dynamic_rules.setEnabled(bool(
+            self.manager and hasattr(self.manager, "preview_dynamic_texture_rules")
+        ))
+        self._manage_dynamic_rules.clicked.connect(lambda: self._open_dynamic_rules())
+        preview_layout.addWidget(self._manage_dynamic_rules)
         self._collection_progress = QLabel("")
         self._collection_progress.setWordWrap(True)
         preview_layout.addWidget(self._collection_progress)
@@ -626,8 +835,64 @@ class TexturePackBrowserDialog(QDialog):
         worker = _TextureTask(token, kind, value, size)
         worker.signals.finished.connect(self._task_finished)
         self._workers[token] = worker
-        (_decision_pool() if kind.startswith("collection") else self._pool).start(worker)
+        (_decision_pool() if kind.startswith(("collection", "dynamic")) else self._pool).start(worker)
         return token
+
+    def _open_dynamic_rules(self, *, preview=True):
+        if self._decision_token != -1 or self._manifest_token != -1:
+            return None
+        if self._rules_dialog is None:
+            self._rules_dialog = _DynamicRulesDialog(self, preview=preview)
+        elif not self._rules_dialog.isVisible() and self._rules_dialog.rules == self._rules_dialog.baseline:
+            self._rules_dialog.reload(preview=preview)
+        self._rules_dialog.show()
+        self._rules_dialog.raise_()
+        return self._rules_dialog
+
+    def _add_rule_from_scope(self):
+        provider_id = self._comparison.currentData(Qt.ItemDataRole.UserRole + 1)
+        scopes = [(kind, combo.currentData(), combo.currentText()) for kind, combo in (
+            ("entity", self._entity_scope), ("category", self._category_scope),
+            ("lod_family", self._lod_scope),
+        ) if combo.currentData()]
+        if not provider_id or not scopes:
+            return
+        if not re.fullmatch(r"[A-Z]{4}-[0-9]{5}", self._serial):
+            QMessageBox.warning(self, "Game serial required",
+                                "Select a pack with a valid game serial before adding a rule.")
+            return
+        if self._release_edit.text().strip().upper() != self._release_crc:
+            QMessageBox.warning(self, "Release context changed",
+                                "Finish editing the release CRC and wait for metadata to refresh.")
+            return
+        selected = 0
+        if len(scopes) > 1:
+            labels = [f"{kind}: {label}" for kind, _scope, label in scopes]
+            choice, accepted = QInputDialog.getItem(
+                self, "Choose rule scope", "Create a rule for:", labels, 0, False
+            )
+            if not accepted:
+                return
+            selected = labels.index(choice)
+        if not scopes[selected][1][0]:
+            QMessageBox.warning(self, "Manifest required",
+                                "Dynamic rules require an identified offline metadata manifest.")
+            return
+        dialog = self._open_dynamic_rules(preview=False)
+        if dialog:
+            kind, scope, _label = scopes[selected]
+            dialog.add_scope(kind, scope, provider_id)
+            dialog.preview()
+
+    def _start_dynamic(self, dialog, kind, rules, plan, apply):
+        self._decision_phase = kind
+        self._decision_context = (dialog, apply)
+        self._decision_token = self._submit(kind, (
+            self.manager, self.config, self._metadata_provider, dialog.name,
+            deepcopy(dialog.baseline), deepcopy(rules), plan,
+        ))
+        self._set_manifest_controls(False)
+        self._show_selected()
 
     @pyqtSlot(int, object, str)
     def _task_finished(self, token, result, error):
@@ -635,6 +900,16 @@ class TexturePackBrowserDialog(QDialog):
         if self._closed:
             return
         if token == self._decision_token:
+            if self._decision_phase.startswith("dynamic"):
+                kind = self._decision_phase
+                dialog, apply = self._decision_context
+                self._decision_token = -1
+                self._decision_phase = ""
+                self._decision_context = None
+                self._set_manifest_controls(self._metadata_done)
+                self._show_selected()
+                dialog.finished_task(kind, result, error, apply and dialog.isVisible())
+                return
             if self._decision_phase == "prepare" and not error:
                 keys, skipped = result
                 provider_id, provider_name = self._decision_context
@@ -730,6 +1005,12 @@ class TexturePackBrowserDialog(QDialog):
             self._set_manifest_controls(True)
             self._rebuild_scopes()
             self._apply_filter()
+            if (self._rules_dialog is None and self.manager
+                    and hasattr(self.manager, "preview_dynamic_texture_rules")
+                    and self._decision_token == -1):
+                self._rules_dialog = _DynamicRulesDialog(self)
+            elif self._rules_dialog:
+                self._rules_dialog.preview()
             return
         if token == self._manifest_token:
             self._manifest_token = -1
@@ -768,6 +1049,10 @@ class TexturePackBrowserDialog(QDialog):
             self._category_labels.clear()
             self._metadata_offset = 0
             self._metadata_done = False
+            if self._rules_dialog:
+                self._rules_dialog.results.setPlainText(
+                    "Metadata changed; evaluation needs refresh before applying."
+                )
             self._rebuild_scopes()
             self._apply_filter()
             self._start_metadata_batch()
@@ -874,6 +1159,7 @@ class TexturePackBrowserDialog(QDialog):
             return
         self._set_manifest_controls(False)
         self._choose_collection.setEnabled(False)
+        self._add_dynamic_rule.setEnabled(False)
         self._manifest_token = self._submit("manifest", (
             operation, self._metadata_provider, self._default_metadata_provider, argument
         ))
@@ -1145,6 +1431,11 @@ class TexturePackBrowserDialog(QDialog):
         )))
         self._choose_collection.setEnabled(bool(
             not busy and self.manager and self._metadata_done and self._has_scope()
+            and self._comparison.currentData(Qt.ItemDataRole.UserRole + 1)
+        ))
+        self._add_dynamic_rule.setEnabled(bool(
+            not busy and self.manager and hasattr(self.manager, "preview_dynamic_texture_rules")
+            and self._metadata_done and self._has_scope()
             and self._comparison.currentData(Qt.ItemDataRole.UserRole + 1)
         ))
         cached = self._cache.get(record.path)
