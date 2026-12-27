@@ -4454,3 +4454,20 @@ Full matrix run 52073132118 was dispatched at commit 6afabea and is pending.
 The cross-platform baseline is not restored until that matrix passes.
 The Smart PCSX2 Setup Wizard, shared configuration discovery, and the entire
 remaining roadmap remain mandatory after baseline recovery.
+
+Full matrix 52073132118 — follow-up
+
+The macOS shard 161012314103 failed in
+test_selected_save_deletion_defaults_no_and_requires_backup: its fixture
+clicked an intentionally disabled image-card delete button, then indexed an
+empty results list. macOS lacks the verified atomic exchange backend, and
+preflight refuses before creating a backup. This is a fixture assumption,
+not a reason to enable unsupported writes.
+
+Commit 7b0f936 checks the disabled action and unchanged card explicitly,
+and exercises the default-No confirmation separately from the real macOS
+backend preflight. It retains the actual backup/success assertions on
+supported platforms. All 8 XPS workspace tests passed locally. That module
+is now included in the targeted platform workflow, dispatched as run
+52073554469. The rest of the full matrix remains in progress; the baseline
+is not restored and the wizard and discovery work remain mandatory.
