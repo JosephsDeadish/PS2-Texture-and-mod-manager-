@@ -70,6 +70,10 @@ class SetupWizard(QDialog):
         self._game_lib_scan_active = None
         self._game_lib_scan_pending = None
         self._setup_summary_lines = None
+        self._pcsx2_extra_paths = {}
+        self._pcsx2_game_paths = []
+        self._pcsx2_detected_paths = {}
+        self._pcsx2_detected_game_library = ""
         self._build_ui()
 
     # ------------------------------------------------------------------
@@ -206,6 +210,10 @@ class SetupWizard(QDialog):
         auto_btn = QPushButton("🔍 Auto-detect PCSX2")
         auto_btn.clicked.connect(self._auto_detect)
         layout.addWidget(auto_btn)
+
+        executable_btn = QPushButton("Browse for PCSX2 executable…")
+        executable_btn.clicked.connect(self._browse_pcsx2_executable)
+        layout.addWidget(executable_btn)
 
         self._pcsx2_status = QLabel("")
         self._pcsx2_status.setWordWrap(True)
@@ -705,14 +713,28 @@ class SetupWizard(QDialog):
     def _auto_detect(self):
         selected_path = self._pcsx2_chooser.get_path().strip()
         if selected_path:
-            if not Path(selected_path).is_dir():
+            selected = Path(selected_path)
+            if not selected.is_dir() and not selected.is_file():
                 self._pcsx2_status.setText(
-                    "⚠ The selected PCSX2 configuration folder is unavailable. "
-                    "Choose an existing folder or clear the field to search known locations."
+                    "⚠ The selected PCSX2 location is unavailable. "
+                    "Choose an existing folder or executable, or clear the field to search known locations."
                 )
                 return
-            self._auto_fill_from_path(selected_path)
-            self._pcsx2_status.setText(f"✅ Read PCSX2 folder settings from: {selected_path}")
+            try:
+                from src.core.pcsx2_layout import auto_detect_pcsx2
+                found = auto_detect_pcsx2(selected_path)
+            except Exception as exc:
+                logger.warning("Could not inspect selected PCSX2 location %s: %s", selected_path, exc)
+                found = ""
+            if not found:
+                self._pcsx2_status.setText(
+                    "⚠ Could not locate a PCSX2 configuration for this selection. "
+                    "Choose a configuration folder or clear the field to search known locations."
+                )
+                return
+            self._pcsx2_chooser.set_path(found)
+            self._auto_fill_from_path(found)
+            self._pcsx2_status.setText(f"✅ Read PCSX2 folder settings from: {found}")
             return
 
         # Try the new comprehensive detector first
@@ -760,9 +782,22 @@ class SetupWizard(QDialog):
             "❌ Could not auto-detect PCSX2. Please browse manually."
         )
 
+    def _browse_pcsx2_executable(self):
+        path, _filter = QFileDialog.getOpenFileName(
+            self,
+            "Select PCSX2 executable",
+            self._pcsx2_chooser.get_path(),
+            "PCSX2 executable (pcsx2*);;All files (*)",
+        )
+        if path:
+            self._pcsx2_chooser.set_path(path)
+            self._auto_detect()
+
     def _auto_fill_from_path(self, path: str):
         try:
-            paths = detect_pcsx2_paths(path)
+            from src.core.pcsx2_layout import discover_pcsx2
+            discovery = discover_pcsx2(path)
+            paths = detect_pcsx2_paths(path) or discovery.get("paths", {})
         except Exception as exc:
             logger.warning("Could not auto-fill PCSX2 subfolders from %s: %s", path, exc)
             self._pcsx2_status.setText(
@@ -770,13 +805,40 @@ class SetupWizard(QDialog):
                 "Please browse for the folder manually."
             )
             return
-        self._tex_chooser.set_path(paths.get("textures_path", ""))
-        self._pnach_chooser.set_path(paths.get("pnach_path", ""))
-        self._covers_chooser.set_path(paths.get("cover_art_path", ""))
-        self._memcards_chooser.set_path(paths.get("memcards_path", ""))
-        self._cheats_chooser.set_path(paths.get("cheats_path", ""))
-        # Store partial_textures_path in config immediately
-        self.config.partial_textures_path = paths.get("partial_textures_path", "")
+        self._pcsx2_extra_paths = {
+            key: value for key, value in paths.items()
+            if key.endswith("_path") and key not in {
+                "textures_path", "pnach_path", "cover_art_path", "memcards_path",
+                "cheats_path", "partial_textures_path",
+            }
+        }
+        self._pcsx2_game_paths = discovery.get("game_paths", [])
+        chooser_fields = (
+            (self._tex_chooser, "textures_path"),
+            (self._pnach_chooser, "pnach_path"),
+            (self._covers_chooser, "cover_art_path"),
+            (self._memcards_chooser, "memcards_path"),
+            (self._cheats_chooser, "cheats_path"),
+        )
+        for chooser, key in chooser_fields:
+            current = chooser.get_path().strip()
+            if not current or current == self._pcsx2_detected_paths.get(key, ""):
+                chooser.set_path(paths.get(key, ""))
+        current_partial = self.config.partial_textures_path
+        detected_partial = self._pcsx2_detected_paths.get("partial_textures_path", "")
+        if not current_partial or current_partial == detected_partial:
+            self.config.partial_textures_path = paths.get("partial_textures_path", "")
+        self._pcsx2_detected_paths = {
+            key: paths.get(key, "") for _chooser, key in chooser_fields
+        }
+        self._pcsx2_detected_paths["partial_textures_path"] = paths.get(
+            "partial_textures_path", "",
+        )
+        if len(self._pcsx2_game_paths) == 1:
+            current_library = self._game_lib_chooser.get_path().strip()
+            if not current_library or current_library == self._pcsx2_detected_game_library:
+                self._game_lib_chooser.set_path(self._pcsx2_game_paths[0]["path"])
+                self._pcsx2_detected_game_library = self._pcsx2_game_paths[0]["path"]
         self._update_pcsx2_preview()
 
     def _update_pcsx2_preview(self, _path: str = ""):
@@ -790,6 +852,17 @@ class SetupWizard(QDialog):
         details = "\n".join(
             f"{label}: {path or 'Not configured'}" for label, path in paths
         )
+        if self._pcsx2_extra_paths:
+            details += "\n\nOther PCSX2 folders:\n" + "\n".join(
+                f"{key.removesuffix('_path').replace('_', ' ').title()}: {path}"
+                for key, path in sorted(self._pcsx2_extra_paths.items())
+            )
+        if self._pcsx2_game_paths:
+            details += "\n\nPCSX2 game directories:\n" + "\n".join(
+                f"{entry['path']} ({'recursive' if entry['recursive'] else 'not recursive'}"
+                f"; {'available' if entry['available'] else 'currently unavailable'})"
+                for entry in self._pcsx2_game_paths
+            )
         self._pcsx2_preview.setText(
             "Current PCSX2 resource paths (editable on Advanced Paths):\n" + details
         )

@@ -250,11 +250,11 @@ def detect_pcsx2_paths(pcsx2_root: str) -> dict:
     ``textures_path``, ``pnach_path``, ``cover_art_path``, ``memcards_path``,
     ``cheats_path``, ``partial_textures_path``.
     """
-    from src.core.pcsx2_layout import detect_pcsx2_subfolders
-    return detect_pcsx2_subfolders(pcsx2_root)
+    from src.core.pcsx2_layout import discover_pcsx2
+    return discover_pcsx2(pcsx2_root)["paths"]
 
 
-def auto_detect_pcsx2() -> str:
+def auto_detect_pcsx2(selected_path: str = "") -> str:
     """
     Probe all known platform-specific PCSX2 install locations and return the
     first valid config directory found, or ``""`` if PCSX2 cannot be located.
@@ -262,4 +262,4 @@ def auto_detect_pcsx2() -> str:
     Delegates to :func:`src.core.pcsx2_layout.auto_detect_pcsx2`.
     """
     from src.core.pcsx2_layout import auto_detect_pcsx2 as _detect
-    return _detect()
+    return _detect(selected_path)

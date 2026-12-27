@@ -6,7 +6,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from src.core.pcsx2_layout import (
-    PCSX2_HIERARCHY, create_pcsx2_directories, find_pcsx2_config_dirs,
+    PCSX2_HIERARCHY, create_pcsx2_directories, discover_pcsx2,
+    find_pcsx2_config_dirs,
 )
 
 
@@ -75,6 +76,62 @@ class Pcsx2LayoutDefaultsTests(unittest.TestCase):
             self.assertEqual(paths["memcards_path"], str(root / "cards"))
             self.assertEqual(paths["textures_path"], str(root / "textures"))
             self.assertFalse((root / "textures").exists())
+
+    def test_portable_executable_discovers_configured_external_resource_paths_read_only(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            install = root / "portable-pcsx2"
+            executable = install / "pcsx2-qt"
+            executable.parent.mkdir()
+            executable.write_bytes(b"fixture")
+            (install / "portable.ini").write_text("", encoding="utf-8")
+            ini = install / "inis" / "PCSX2.ini"
+            ini.parent.mkdir()
+            ini.write_text(
+                "[Folders]\n"
+                "Textures = ../external/Texture Library\n"
+                "MemoryCards = ../external/Cards\n"
+                "Patches = ../cloud/PCSX2/patches\n"
+                "Covers = ../cloud/PCSX2/covers\n"
+                "Savestates = ../external/states\n"
+                "Snapshots = ../external/snaps\n"
+                "GameSettings = ../external/game-settings\n"
+                "[GameList]\n"
+                f"Paths = {root / 'external' / 'games'}\n"
+                f"RecursivePaths = {root / 'missing' / 'library'}\n",
+                encoding="utf-8",
+            )
+            before = ini.read_bytes()
+
+            with patch("src.core.pcsx2_layout._candidate_paths", return_value=[]):
+                result = discover_pcsx2(str(executable))
+
+            self.assertEqual(result["root"], str(install))
+            self.assertEqual(result["config_path"], str(ini))
+            self.assertTrue(result["config_available"])
+            paths = result["paths"]
+            self.assertEqual(paths["textures_path"], str(root / "external/Texture Library"))
+            self.assertEqual(paths["memcards_path"], str(root / "external/Cards"))
+            self.assertEqual(paths["pnach_path"], str(root / "cloud/PCSX2/patches"))
+            self.assertEqual(paths["cover_art_path"], str(root / "cloud/PCSX2/covers"))
+            self.assertEqual(paths["savestates_path"], str(root / "external/states"))
+            self.assertEqual(paths["snapshots_path"], str(root / "external/snaps"))
+            self.assertEqual(paths["gamesettings_path"], str(root / "external/game-settings"))
+            self.assertEqual(result["game_paths"], [
+                {
+                    "path": str(root / "external/games"),
+                    "recursive": False,
+                    "available": False,
+                },
+                {
+                    "path": str(root / "missing/library"),
+                    "recursive": True,
+                    "available": False,
+                },
+            ])
+            self.assertTrue(result["executables"][0].endswith("pcsx2-qt"))
+            self.assertEqual(ini.read_bytes(), before)
+            self.assertFalse((root / "external").exists())
 
     def test_malformed_pcsx2_ini_falls_back_to_read_only_folder_inference(self):
         from src.core.pcsx2_layout import detect_pcsx2_subfolders
