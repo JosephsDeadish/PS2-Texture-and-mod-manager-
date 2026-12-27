@@ -256,6 +256,7 @@ jobs:
             tests.test_memory_card_batch_delete \
             tests.test_memcard_folder_workspace_ui \
             tests.test_memcard_folder_create_qt \
+            tests.test_memcard_xps_ui \
             tests.test_cheats_panel \
             tests.test_discover_workspace \
             tests.test_texture_browser

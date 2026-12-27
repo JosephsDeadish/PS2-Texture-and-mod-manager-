@@ -107,7 +107,24 @@ class XpsUiTests(unittest.TestCase):
         imported = next(save for save in saves if save.dir_name == "BESLES-TEST")
         self.assertEqual([entry.name for entry in imported.files], ["IMPORTED.BIN"])
 
+    def test_unsupported_image_deletion_is_disabled_and_preserves_card(self):
+        with patch.object(self.module, "single_save_delete_support",
+                          return_value=(False, "Atomic exchange unavailable")):
+            self.select_card()
+            original = self.card.read_bytes()
+            self.assertFalse(self.panel._delete_save_btn.isEnabled())
+            self.assertIn("Atomic exchange unavailable", self.panel._delete_save_btn.toolTip())
+            self.panel._delete_save_btn.click()
+            self.assertEqual(self.card.read_bytes(), original)
+            self.assertFalse(self.results)
+            self.assertFalse((self.root / "backups").exists())
+
     def test_selected_save_deletion_defaults_no_and_requires_backup(self):
+        if sys.platform == "darwin":
+            capability = patch.object(self.module, "single_save_delete_support",
+                                      return_value=(True, "test UI confirmation"))
+            capability.start()
+            self.addCleanup(capability.stop)
         self.select_card()
         with patch.object(QMessageBox, "question") as question:
             question.return_value = QMessageBox.StandardButton.No
@@ -122,7 +139,7 @@ class XpsUiTests(unittest.TestCase):
             self.assertEqual(self.results[-1][0][0], "Save Deletion Failed")
             self.assertIn("exchange is unavailable", self.results[-1][0][1])
             self.assertEqual(self.card.read_bytes(), original)
-            self.assertTrue(list((self.root / "backups").glob("*.ps2")))
+            self.assertFalse((self.root / "backups").exists())
             return
         self.assertEqual(self.results[-1][0][0], "Experimental Save Deletion Finished")
         self.assertEqual(inspect_memory_card(self.card).saves, ())
