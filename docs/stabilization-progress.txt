@@ -4489,3 +4489,24 @@ to the targeted platform workflow. Locally, 21 batch UI and 31 notes tests
 passed. Run 52074317526 targets that commit and is pending; the last
 Windows shard of full run 52073132118 was still running when recorded.
 The earlier CodeQL scan reported no alerts; a subsequent scan timed out.
+
+Platform verification and full-matrix status
+
+Focused run 52074317526 passed at 9a695549c0c91daea0d1963db95171a25dcc6ab3:
+the Windows and macOS download-publication jobs (161016062368 and
+161016062622), and the focused Windows and macOS regression jobs
+(161016062762 and 161016063070), all passed. Other matrix entries did not
+run the focused test step and are not evidence of full-suite coverage.
+
+Full run 52073132118 at 6afabeafdebb130fa20fbfa69af1ecd0ce3a39a4
+completed with six failed jobs: the folder-menu fixture on all four
+platform/Python variants, the Windows notes timestamp fixture, and the
+macOS image-card deletion fixture. Their fixes are 9a69554 and 7b0f936,
+respectively, and are included in the passing focused run above.
+
+After those hosted targeted checks, full matrix run 52077204553 was
+dispatched at 3b97676c77cfdd33a460adb7669f3f74d4267490. It is queued
+at this recording; no full-matrix pass is claimed. Investigate and fix
+any remaining failures before declaring the baseline restored. The Smart
+PCSX2 Setup Wizard, shared configuration discovery, and all other
+unfinished roadmap items remain mandatory.
