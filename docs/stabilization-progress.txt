@@ -4257,3 +4257,93 @@ validation of the new no-replace transaction, restart recovery, batch
 transfers, and Qt workspace is pending. This implementation does not complete
 the application roadmap. Smart PCSX2 setup/discovery and all other outstanding
 requirements above remain mandatory.
+
+Hosted CI failure investigation and follow-up
+----------------------------------------------
+Full run 52018260775 at 8896c28031e047ff98f4d9d10d5eb459944c484c
+failed all 16 jobs. The following groups come from the job logs, not the
+last passing unittest summary in each shard. Some logs were limited to their
+last 5,000 lines; for those jobs the first error below is the first visible
+failure, not necessarily the first chronologically.
+
+* Ubuntu 3.11/3.12 shard 1 (jobs 160836339106/160836339512) and shard 4
+  (160836339361/160836339397): batch package import and batch restore
+  respectively raised "too many values to unpack" because wrappers still
+  expected the old two-value card resolver. Shard 3
+  (160836339333/160836339478) surfaced the same mismatch through batch-move
+  UI failures. These are shared application regressions from the changed
+  resolver contract, not evidence that the Windows rollback cleanup in
+  commit 8896c28 caused all failures.
+* Ubuntu shard 2 (160836339412/160836339472) aborted the isolated real-Qt
+  XPS UI module: its confirmation callback expected a message box while
+  another modal dialog was active. Its other displayed suites passed.
+* Windows job 160836339469 failed the focused single-save deletion
+  rollback test because the expected text did not match "original was
+  restored"; the test's byte and backup assertions were not reached in
+  that run. Other focused backend, batch-copy and batch-move modules ran.
+  Windows job 160836339371 showed deployment fsync errors, backup timestamp
+  and path expectations, and a fixture attempting to replace an open backup.
+  In the available tail of 160836339323, deployment copies repeatedly failed
+  with EBADF at fsync; archive path separators, Unicode fixture decoding,
+  and dangling-symlink expectations also failed. Windows job 160836339349
+  first reported a 7z symlink fixture error before extraction, followed by
+  host-incompatible folder-name fixtures, a directory-open PermissionError,
+  and non-UTF-8 test fixture reads. These are separate deployment,
+  application error-contract, and fixture/host-compatibility issues.
+* macOS job 160836339354 showed the same batch-import resolver mismatch;
+  job 160836339340 showed batch-restore mismatch and backup failures at the
+  system /var alias; job 160836339455 included batch-move UI mismatch and
+  unsupported deletion paths; job 160836339481 included unsupported
+  folder-card backup/write paths, case-insensitive directory fixtures and a
+  300-second isolated-core timeout. The image-delete and folder-card
+  backends are deliberately unavailable where the required verified
+  publication primitives do not exist; this is a platform limitation, not
+  a reason to perform an unsafe fallback. Windows folder writes remain
+  experimental and local-NTFS-only.
+* All jobs warned about Node 20 action deprecation (checkout v4 and
+  setup-python v5); this was not the cause of the test failures. Later
+  workflow changes moved checkout and setup-python to v7 in CI and build.
+  This dependency update was included in 82393234 alongside other fixes;
+  it was not itself a separate application fix.
+
+The existing follow-up commits corrected the resolver adapters, Windows
+deployment fsync mode, platform-specific backup and path expectations,
+macOS system aliases, and Windows deletion rollback wording. This follow-up
+also corrects the XPS test's destination-type selection and asynchronous
+dialog handling, validates safe macOS refusal instead of asserting an
+unsupported deletion succeeded, uses a resolvable 7z symlink fixture, checks
+folder-name guards on filesystems unable to create those names, and reports
+directory manifest inputs consistently on Windows. The folder-card and image
+transaction safety checks and default-No confirmations remain in place.
+
+Hosted focused workflow run 52045814220 at 4da15af95adedcedcd7bb4f821455521bf9de73d
+passed, but was memory-card-focused, not a full matrix: only three jobs
+actually ran tests; the remaining 13 jobs skipped their test steps. Windows
+job 160925015660 passed 23 backend tests, 31 image-operation tests (2
+skipped), 17 batch-copy tests, 7 batch-move tests, 14 batch-move UI tests,
+and 24 real Qt folder-workspace tests. It passed image rollback, displaced
+original and published-replacement recovery, collision refusal, and folder
+process-termination recovery tests. Ubuntu Python 3.11 job 160925015636
+passed the same module counts, with 6 operation tests skipped, and all 24
+real Qt folder-workspace tests. Both verified the actual offscreen Qt
+runtime. The coupled card-restore suite ran 85 tests (Windows 2 skipped;
+Linux none), and the focused core regression suite ran 313 tests on each.
+Ubuntu Python 3.12 job 160925015623 also passed the focused workflow.
+These results predate the later XPS and archive/manifest corrections and do
+not establish that a complete hosted matrix is green.
+
+Local Linux Python 3.12 validation on the follow-up:
+* 16 batch package-import and restore tests passed.
+* 7 real offscreen Qt XPS workspace tests passed after installing the
+  existing requirements and the CI's libegl1 runtime.
+* 33 archive-link, folder-card and portable-manifest tests passed.
+* Python compilation, pip check, git diff --check and secret scanning passed.
+
+A full hosted rerun has not been confirmed. Attempts to dispatch it were
+interrupted without a recorded result, and the subsequent workflow listing
+showed no new full dispatch. Pull-request run 52054056470 was action_required,
+not a completed validation. Do not treat either result as a passing full
+matrix; hosted Windows/macOS validation of the latest fixture corrections
+and a complete Windows, Linux and macOS matrix remain outstanding.
+All outstanding roadmap requirements remain mandatory, including the Smart
+PCSX2 Setup Wizard and configuration discovery.
