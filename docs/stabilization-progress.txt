@@ -4546,8 +4546,10 @@ while retaining the actual save and path assertions.
 Locally, all 20 discovery, download-policy and setup-progress tests passed
 after installing the existing requirements and CI Qt libraries. CodeQL
 skipped analysis because the changes are test-only. Focused Windows/macOS
-run 52086683544 was queued for 9c84ec44d4eaaebe4243dfdbf3a594c50a74f872;
-its results are pending. A new complete matrix must not be dispatched until
-both focused jobs pass. The later wizard changes and the remaining shared
+run 52086683544 is in progress for 9c84ec44d4eaaebe4243dfdbf3a594c50a74f872.
+Its Windows and macOS download-publication jobs 161055649208 and
+161055649719 passed; focused regression jobs 161055649885 and 161055649669
+are still running. A new complete matrix must not be dispatched until both
+focused jobs pass. The later wizard changes and the remaining shared
 discovery and full roadmap requirements have not been fully validated or
 completed; none are abandoned.
