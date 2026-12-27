@@ -4643,7 +4643,10 @@ offscreen Qt button interaction; this is focused local coverage, not a complete
 visual acceptance or cross-platform hosted run. No hosted matrix or packaged
 build was dispatched for this increment under milestone-based verification.
 The next hosted run should follow a substantial milestone or be used for
-platform-specific behavior. CodeQL reported no alerts on the preceding
-selection fix; this offline-association change still requires CodeQL. All
-remaining Smart PCSX2 discovery requirements and the rest of the roadmap
-remain mandatory.
+platform-specific behavior. Follow-up review expanded coverage to 71 passing
+focused tests, including game-directory-only cache entries, malformed cache
+rejection, legacy detector fallback status, positional AppConfig compatibility,
+and real Qt button interaction. Secret scanning found no secrets. CodeQL
+timed out on this tranche; it did not report an alert or complete analysis, so
+security verification remains pending. All remaining Smart PCSX2 discovery
+requirements and the rest of the roadmap remain mandatory.
