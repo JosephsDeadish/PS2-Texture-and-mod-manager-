@@ -8,7 +8,9 @@ from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication, QInputDialog, QLabel, QLineEdit, QScrollArea
+from PyQt6.QtWidgets import (
+    QApplication, QFileDialog, QInputDialog, QLabel, QLineEdit, QScrollArea,
+)
 
 from src.core.app_info import APP_NAME
 from src.models.mod import AppConfig
@@ -106,6 +108,17 @@ class SetupProgressUiTests(unittest.TestCase):
             wizard._auto_detect()
             self.assertEqual(wizard._pcsx2_chooser.get_path(), candidates[1])
 
+    def test_executable_picker_passes_selected_path_to_detection(self):
+        wizard = self.SetupWizard(AppConfig())
+        self.addCleanup(wizard.close)
+        executable = "/portable/PCSX2/pcsx2-qt"
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(executable, "")), \
+             patch.object(wizard, "_auto_detect") as detect:
+            wizard._browse_pcsx2_executable()
+
+        self.assertEqual(wizard._pcsx2_chooser.get_path(), executable)
+        detect.assert_called_once_with()
+
     def test_pcsx2_path_preview_tracks_manual_corrections(self):
         wizard = self.SetupWizard(AppConfig())
         self.addCleanup(wizard.close)
@@ -147,7 +160,7 @@ class SetupProgressUiTests(unittest.TestCase):
                 "available": False,
             }],
         }
-        with patch("src.ui.setup_wizard.discover_pcsx2", return_value=discovery), \
+        with patch("src.core.pcsx2_layout.discover_pcsx2", return_value=discovery), \
              patch("src.ui.setup_wizard.detect_pcsx2_paths", side_effect=[first, second]):
             wizard._auto_fill_from_path("/config")
             wizard._tex_chooser.set_path("/manual/my-textures")

@@ -198,7 +198,8 @@ class SetupWizard(QDialog):
 
         layout.addWidget(_h("PCSX2 Installation"))
         layout.addWidget(_p(
-            "Select your PCSX2 installation or config directory.\n"
+            "Select a PCSX2 installation or config directory, or browse for its executable. "
+            "Settings are inspected without changing PCSX2 files.\n"
             f"{APP_NAME} will automatically detect sub-folders "
             "(textures, covers, memory cards, etc.)."
         ))

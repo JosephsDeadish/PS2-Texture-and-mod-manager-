@@ -2568,8 +2568,8 @@ class ModPanel(BasePanel):
             cfg = AppConfig.load()
             pcsx2_root = cfg.pcsx2_path or ""
             if pcsx2_root:
-                from src.core.pcsx2_layout import detect_pcsx2_subfolders
-                paths = detect_pcsx2_subfolders(pcsx2_root)
+                from src.core.config_manager import detect_pcsx2_paths
+                paths = detect_pcsx2_paths(pcsx2_root)
                 cheats_dir = paths.get("pnach_path", "")
         except Exception as exc:
             logger.warning("Could not determine cheats folder for PNACH code builder: %s", exc)
