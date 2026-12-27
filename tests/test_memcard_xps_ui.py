@@ -1,6 +1,7 @@
 """Offscreen Qt acceptance for selected-save XPS/SPS actions."""
 
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -52,11 +53,19 @@ class XpsUiTests(unittest.TestCase):
         self.output.mkdir()
 
     def respond(self, answer):
+        timer = QTimer(self.panel)
+        timer.setInterval(10)
+
         def callback():
             box = self.app.activeModalWidget()
+            if not isinstance(box, QMessageBox):
+                return
+            timer.stop()
             self.prompts.append((box.text(), box.standardButton(box.defaultButton())))
             box.done(answer)
-        QTimer.singleShot(0, callback)
+        timer.timeout.connect(callback)
+        self.addCleanup(timer.stop)
+        timer.start()
 
     def select_card(self):
         self.panel._select_card_path(str(self.card))
@@ -106,8 +115,15 @@ class XpsUiTests(unittest.TestCase):
             self.panel._delete_save_btn.click()
         self.assertEqual(len(inspect_memory_card(self.card).saves), 1)
 
+        original = self.card.read_bytes()
         self.respond(QMessageBox.StandardButton.Yes)
         self.panel._delete_save_btn.click()
+        if sys.platform == "darwin":
+            self.assertEqual(self.results[-1][0][0], "Save Deletion Failed")
+            self.assertIn("exchange is unavailable", self.results[-1][0][1])
+            self.assertEqual(self.card.read_bytes(), original)
+            self.assertTrue(list((self.root / "backups").glob("*.ps2")))
+            return
         self.assertEqual(self.results[-1][0][0], "Experimental Save Deletion Finished")
         self.assertEqual(inspect_memory_card(self.card).saves, ())
         backup = Path(self.results[-1][0][1].split("Verified pre-deletion full-card backup:\n", 1)[1]
@@ -134,15 +150,29 @@ class XpsUiTests(unittest.TestCase):
         destination = self.root / "destination.ps2"
         build_card(str(destination_saves), str(destination), size_mb=8)
         self.select_card()
-        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(destination), "")):
+        with patch.object(QInputDialog, "getItem", return_value=("Image memory card", True)), \
+                patch.object(QFileDialog, "getOpenFileName", return_value=(str(destination), "")):
             self.respond(QMessageBox.StandardButton.Yes)
             self.panel._move_filesystem_btn.click()
         self.assertEqual(self.prompts[-1][1], QMessageBox.StandardButton.No)
+        if sys.platform == "darwin":
+            self.assertEqual(self.results[-1][0][0], "Save Move Failed or Partial")
+            self.assertIn("exchange is unavailable", self.results[-1][0][1])
+            self.assertIn("Recovery record:", self.results[-1][0][1])
+            self.assertEqual(
+                {save.dir_name for save in inspect_memory_card(self.card).saves},
+                {"BESLES-TEST"},
+            )
+            self.assertEqual(
+                {save.dir_name for save in inspect_memory_card(destination).saves},
+                {"BESLES-DEST0001", "BESLES-TEST"},
+            )
+            return
         self.assertEqual(inspect_memory_card(self.card).saves, ())
         saves = inspect_memory_card(destination).saves
         self.assertEqual({save.dir_name for save in saves},
                          {"BESLES-DEST0001", "BESLES-TEST"})
-        self.assertIn("Durable recovery record", self.results[-1][0][1])
+        self.assertIn("Durable move recovery record", self.results[-1][0][1])
 
     def test_selected_save_cbs_export_requires_loss_confirmation(self):
         self.select_card()
