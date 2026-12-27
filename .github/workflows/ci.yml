@@ -23,6 +23,27 @@ permissions:
   contents: read
 
 jobs:
+  download-publication:
+    if: inputs.test_scope == 'platform-regression-focused'
+    name: Download publication (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Verify completed download publication
+        run: >-
+          python -m unittest -v
+          tests.test_resumable_downloads.ResumableDownloadTests.test_completed_transfer_publishes_without_replacing_existing_files
+
   test:
     name: Tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}

@@ -115,6 +115,23 @@ class ResumableDownloadTests(unittest.TestCase):
         wait_for(lambda: queue.entries()[0]["status"] == "paused")
         return queue, entry_id
 
+    def test_completed_transfer_publishes_without_replacing_existing_files(self):
+        self.server.hold = False
+        queue = DownloadQueue(self.store)
+        entry_id = queue.add(self.url, str(self.dest))
+        entry = queue._entries[entry_id]
+        part = queue._part(entry)
+        queue._transfer(entry, self.url, threading.Event())
+        self.assertEqual(self.dest.read_bytes(), DATA)
+        self.assertFalse(part.exists())
+        other = self.root / "existing.bin"
+        other_id = queue.add(self.url, str(other))
+        other.write_bytes(b"existing")
+        with self.assertRaises(FileExistsError):
+            queue._transfer(queue._entries[other_id], self.url, threading.Event())
+        self.assertEqual(other.read_bytes(), b"existing")
+        self.assertTrue(queue._part(queue._entries[other_id]).exists())
+
     def test_real_http_pause_restart_and_resume_without_persisting_url(self):
         _, entry_id = self.pause_partial()
         stored = self.store.read_text()
