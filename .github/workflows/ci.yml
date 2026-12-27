@@ -262,6 +262,7 @@ jobs:
             tests.test_discover_workspace \
             tests.test_setup_progress_ui \
             tests.test_pcsx2_layout_defaults \
+            tests.test_memory_card_discovery \
             tests.test_texture_browser
           do
             python -m tests.ci_unittest_shard --timed-module "$module" || failed=1

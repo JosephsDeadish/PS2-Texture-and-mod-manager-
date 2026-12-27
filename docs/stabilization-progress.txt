@@ -4572,10 +4572,10 @@ completed successfully on commit c3430afc882bfad04d3f502a9792bdf8936e3b2a.
 The Windows and macOS focused regression jobs 161068695869 and 161068695870
 passed, as did the focused download-publication jobs 161068695656 and
 161068695367. Full matrix 52095214026 was dispatched after that focused pass
-at 89ee812d4caed51bb892294b4842a4ba552d83f1. At this update, 12 jobs have
-passed, 4 Ubuntu/Windows shards remain in progress, and no failures have been
-reported. This is a full-matrix run on the validated fixture baseline, not a
-verification of the later PCSX2 discovery changes.
+at 89ee812d4caed51bb892294b4842a4ba552d83f1. It completed successfully:
+16 test jobs passed and the separate download-publication job was skipped as
+expected for the `full` test scope. This restores the full regression baseline
+at that commit, but does not verify later PCSX2 discovery changes.
 
 Smart PCSX2 discovery — shared read-only service tranche
 
@@ -4599,8 +4599,14 @@ discovery adapter. Local offscreen Qt and layout regression suites passed:
 41 tests across `tests.test_pcsx2_layout_defaults`,
 `tests.test_setup_progress_ui`, and `tests.test_core.TestPcsx2Layout`.
 The first test run exposed only a missing test import; after fixing it, the
-full targeted command passed. This does not establish hosted verification of
-these newer changes. Executable/config associations beyond the selected
+full targeted command passed. The service also feeds configured
+`[Folders] MemoryCards` paths into memory-card discovery, preserving external
+card locations without creating directories or editing PCSX2 configuration.
+Local focused coverage now passes 49 tests across memory-card discovery, PCSX2
+layout, setup wizard and compatibility suites, including the INI-configured
+external-card test. These local results do not establish hosted verification of
+the newer changes; the dedicated discovery suite is now included in the
+Windows/macOS focused workflow. Executable/config associations beyond the selected
 portable marker and known standard roots, per-game settings interpretation,
 and the rest of the Smart PCSX2 discovery acceptance scope remain outstanding.
 All previous roadmap requirements remain mandatory.
