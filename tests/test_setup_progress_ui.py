@@ -318,6 +318,83 @@ class SetupProgressUiTests(unittest.TestCase):
             self.assertIn("Per-game PCSX2 settings (read-only)", wizard._pcsx2_preview.text())
             self.assertIn("SLUS-20062 — 1234ABCD (EmuCore)", wizard._pcsx2_preview.text())
 
+    def test_game_detail_interprets_matching_pcsx2_settings_read_only(self):
+        from src.core.game_library import GameEntry
+        from src.ui.library_panel import _GameDetailPane
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "PCSX2"
+            settings = root / "gamesettings"
+            settings.mkdir(parents=True)
+            ini = settings / "SLUS-20062_1234ABCD.ini"
+            ini.write_text(
+                "[EmuCore]\nEnableFastBoot = false\n",
+                encoding="utf-8",
+            )
+            config_ini = root / "inis" / "PCSX2.ini"
+            config_ini.parent.mkdir()
+            config_ini.write_text("[Folders]\n", encoding="utf-8")
+            before = {path: path.read_bytes() for path in (ini, config_ini)}
+
+            game = GameEntry(
+                path="/games/dark-cloud.iso",
+                filename="dark-cloud.iso",
+                serial="SLUS-20062",
+                title="Dark Cloud",
+                detected_crcs=["1234ABCD"],
+            )
+            pane = _GameDetailPane(
+                SimpleNamespace(all=lambda: []),
+                AppConfig(pcsx2_path=str(root)),
+            )
+            self.addCleanup(pane.close)
+            with patch("src.core.pcsx2_layout._candidate_paths", return_value=[]), \
+                 patch("src.core.pcsx2_layout._pcsx2_executable_candidates", return_value=[]):
+                pane.show_game(game)
+
+            text = "\n".join(label.text() for label in pane._scroll.findChildren(QLabel))
+            self.assertIn("PCSX2 per-game settings (read-only)", text)
+            self.assertIn("CRC matches the local PCSX2 game-list identity", text)
+            self.assertIn("EnableFastBoot = false", text)
+            self.assertEqual({path: path.read_bytes() for path in before}, before)
+
+    def test_all_mods_game_action_requests_existing_game_management(self):
+        from src.models.mod import ModInfo, ModType
+        from src.ui.library_panel import _AllModsPane
+
+        mod = ModInfo(
+            id="fixture", name="Fixture patch", path="/fixture.pnach",
+            mod_type=ModType.PNACH, game_id="SLUS-20062",
+        )
+        pane = _AllModsPane(SimpleNamespace(all=lambda: [mod]), AppConfig())
+        self.addCleanup(pane.close)
+        requests = []
+        pane.manage_game_requested.connect(requests.append)
+        button = next(
+            button for button in pane._rows[0].findChildren(QPushButton)
+            if button.accessibleName() == "Manage SLUS-20062 in By Game"
+        )
+        QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+        self.assertEqual(requests, ["SLUS-20062"])
+
+        game = SimpleNamespace(serial="SLUS-20062")
+        panel = SimpleNamespace(
+            _switch_to_by_game=MagicMock(),
+            _game_filter=MagicMock(),
+            _game_search=MagicMock(),
+            _game_search_timer=MagicMock(),
+            _apply_game_filters=MagicMock(),
+            _shown_cards=[SimpleNamespace(game=game)],
+            _on_game_clicked=MagicMock(),
+            _scroll=MagicMock(),
+        )
+        self.LibraryPanel._manage_game_from_all_mods(panel, "slus20062")
+        panel._switch_to_by_game.assert_called_once_with()
+        panel._game_search.setText.assert_called_once_with("SLUS-20062")
+        panel._apply_game_filters.assert_called_once_with()
+        panel._on_game_clicked.assert_called_once_with(game)
+        panel._scroll.ensureWidgetVisible.assert_called_once()
+
     def test_library_uses_shared_discovery_for_pcsx2_game_cache_path(self):
         from src.ui.library_panel import _pcsx2_game_cache_path
 

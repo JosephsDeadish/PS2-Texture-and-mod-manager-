@@ -706,6 +706,65 @@ def _discover_game_settings(directory: str) -> tuple[List[Dict[str, object]], bo
     return found, truncated
 
 
+def match_pcsx2_game_settings(game, entries: object) -> List[Dict[str, object]]:
+    """Associate discovered per-game INIs with a game using available identity.
+
+    A CRC from PCSX2's local game-list cache is strongest. Registry CRCs are
+    reported separately because they describe known releases, not the user's
+    actual disc. Serial-only matches are retained with an explicit warning
+    confidence rather than being presented as confirmed settings.
+    """
+    if not isinstance(entries, list):
+        return []
+
+    def serial_key(value: object) -> str:
+        if not isinstance(value, str):
+            return ""
+        normalized = value.strip().upper().replace("_", "-")
+        return normalized if re.fullmatch(r"[A-Z]{4}-\d{5}", normalized) else ""
+
+    def crc_keys(values: object) -> set[str]:
+        if not isinstance(values, (list, tuple, set)):
+            return set()
+        return {
+            value.strip().upper()
+            for value in values
+            if isinstance(value, str)
+            and re.fullmatch(r"[0-9A-Fa-f]{8}", value.strip())
+        }
+
+    game_serial = serial_key(getattr(game, "serial", ""))
+    detected_crcs = crc_keys(getattr(game, "detected_crcs", []))
+    known_crcs = crc_keys(getattr(game, "crcs", []))
+    matched = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        crc = str(entry.get("crc", "")).strip().upper()
+        if not re.fullmatch(r"[0-9A-F]{8}", crc):
+            continue
+        entry_serial = serial_key(entry.get("serial", ""))
+        if entry_serial and game_serial and entry_serial != game_serial:
+            continue
+
+        if detected_crcs:
+            if crc not in detected_crcs:
+                continue
+            confidence = "detected_crc"
+        elif crc in known_crcs:
+            confidence = "known_crc"
+        elif entry_serial and entry_serial == game_serial:
+            confidence = "serial_only"
+        else:
+            continue
+
+        settings = entry.get("settings")
+        if not isinstance(settings, dict):
+            continue
+        matched.append({**entry, "match_confidence": confidence})
+    return matched
+
+
 def discover_pcsx2(selected_path: str = "") -> Dict[str, object]:
     """Return a read-only snapshot of detected PCSX2 installations and paths.
 

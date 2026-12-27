@@ -227,8 +227,9 @@ class _ModRow(QFrame):
     """A compact row showing a mod with an enable/disable toggle."""
 
     toggle_requested = pyqtSignal(str, bool)
+    manage_game_requested = pyqtSignal(str)
 
-    def __init__(self, mod: ModInfo, db: ModDatabase, parent=None):
+    def __init__(self, mod: ModInfo, db: ModDatabase, parent=None, *, show_game_action=False):
         super().__init__(parent)
         self.mod = mod
         self.db = db
@@ -266,6 +267,18 @@ class _ModRow(QFrame):
         type_lbl.setStyleSheet("color: #50507a; font-size: 10px;")
         type_lbl.setFixedWidth(100)
         layout.addWidget(type_lbl)
+
+        if show_game_action and _serial_key(mod.game_id):
+            game_btn = QPushButton("🎮")
+            game_btn.setAccessibleName(f"Manage {mod.game_id} in By Game")
+            game_btn.setToolTip(
+                "Open this game's shared By Game management view, including all content types."
+            )
+            game_btn.clicked.connect(
+                lambda _checked=False, serial=mod.game_id:
+                self.manage_game_requested.emit(serial)
+            )
+            layout.addWidget(game_btn)
 
         # Enable/disable toggle button
         self._toggle_btn = QPushButton()
@@ -470,6 +483,8 @@ class _GameDetailPane(QWidget):
             path_lbl.setToolTip(self._game.path)
             layout.addWidget(path_lbl)
 
+        self._add_pcsx2_game_settings(layout)
+
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
         sep.setStyleSheet("color: #0f3460;")
@@ -573,6 +588,92 @@ class _GameDetailPane(QWidget):
 
         layout.addStretch()
         self._scroll.setWidget(container)
+
+    def _add_pcsx2_game_settings(self, layout):
+        heading = QLabel("PCSX2 per-game settings (read-only)")
+        heading.setStyleSheet("font-size: 13px; font-weight: bold; color: #a0a0d0;")
+        layout.addWidget(heading)
+        try:
+            from src.core.pcsx2_layout import (
+                discover_pcsx2, match_pcsx2_game_settings,
+            )
+            discovery = discover_pcsx2(getattr(self.config, "pcsx2_path", "") or "")
+            matches = match_pcsx2_game_settings(
+                self._game, discovery.get("game_settings", []),
+            )
+        except Exception as exc:
+            logger.debug("Could not inspect per-game PCSX2 settings: %s", exc)
+            matches = []
+            discovery = {}
+
+        if not matches:
+            message = "No matching per-game configuration was discovered for this game."
+            if discovery.get("game_settings_truncated"):
+                message += " The bounded settings scan was truncated."
+            label = QLabel(message)
+            label.setWordWrap(True)
+            label.setStyleSheet("color: #7070a0; font-size: 11px;")
+            layout.addWidget(label)
+            return
+
+        confidence_labels = {
+            "detected_crc": "CRC matches the local PCSX2 game-list identity",
+            "known_crc": "CRC matches a known release; local disc CRC is unconfirmed",
+            "serial_only": "Serial matches; CRC is unconfirmed",
+        }
+        rendered_values = 0
+        rendered_lines = 0
+        preview_truncated = False
+        for entry in matches[:5]:
+            if rendered_lines >= 60:
+                preview_truncated = True
+                break
+            lines = [
+                f"{entry.get('filename', 'Per-game INI')} — "
+                f"{confidence_labels.get(entry.get('match_confidence'), 'Identity unconfirmed')}",
+            ]
+            rendered_lines += 1
+            settings = entry.get("settings", {})
+            for section, options in sorted(
+                settings.items(), key=lambda item: str(item[0]),
+            ):
+                if not isinstance(options, dict):
+                    continue
+                if rendered_lines >= 60:
+                    preview_truncated = True
+                    break
+                lines.append(f"[{str(section)[:160]}]")
+                rendered_lines += 1
+                for key, value in sorted(
+                    options.items(), key=lambda item: str(item[0]),
+                ):
+                    if rendered_values >= 40 or rendered_lines >= 60:
+                        preview_truncated = True
+                        break
+                    lines.append(f"{str(key)[:120]} = {str(value)[:240]}")
+                    rendered_values += 1
+                    rendered_lines += 1
+                if rendered_values >= 40 or rendered_lines >= 60:
+                    break
+            label = QLabel("\n".join(lines))
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setWordWrap(True)
+            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            label.setStyleSheet("color: #8080b0; font-size: 11px;")
+            layout.addWidget(label)
+            if rendered_values >= 40 or rendered_lines >= 60:
+                preview_truncated = True
+                break
+
+        if len(matches) > 5 or preview_truncated:
+            omitted = QLabel("Additional settings were omitted from this preview.")
+            omitted.setWordWrap(True)
+            omitted.setStyleSheet("color: #7070a0; font-size: 10px;")
+            layout.addWidget(omitted)
+        if discovery.get("game_settings_truncated"):
+            truncated = QLabel("The bounded PCSX2 settings scan was truncated.")
+            truncated.setStyleSheet("color: #a08050; font-size: 10px;")
+            layout.addWidget(truncated)
 
     def _request_mod_enabled(self, mod_id, enabled):
         self.enabled_requested.emit({mod_id: enabled}, "Single mod in By Game", False)
@@ -835,6 +936,7 @@ class _AllModsPane(QWidget):
     """Flat list of every mod in the database with search/filter controls."""
 
     enabled_requested = pyqtSignal(object, str, bool)
+    manage_game_requested = pyqtSignal(str)
 
     def __init__(self, db: ModDatabase, config: AppConfig, parent=None):
         super().__init__(parent)
@@ -1002,8 +1104,9 @@ class _AllModsPane(QWidget):
 
         all_mods = self.db.all()
         for mod in sorted(all_mods, key=lambda m: (m.name or "").lower()):
-            row = _ModRow(mod, self.db)
+            row = _ModRow(mod, self.db, show_game_action=True)
             row.toggle_requested.connect(self._request_mod_enabled)
+            row.manage_game_requested.connect(self.manage_game_requested)
             self._rows.append(row)
             self._list_layout.addWidget(row)
         self._list_layout.addStretch()
@@ -1482,6 +1585,9 @@ class LibraryPanel(BasePanel):
         # ── All-Mods widget ───────────────────────────────────────────────
         self._all_mods_pane = _AllModsPane(self.db, self.config)
         self._all_mods_pane.enabled_requested.connect(self._run_mod_action)
+        self._all_mods_pane.manage_game_requested.connect(
+            self._manage_game_from_all_mods,
+        )
         self._mode_stack.addWidget(self._all_mods_pane)
 
         content.addWidget(self._mode_stack, 1)
@@ -1518,6 +1624,29 @@ class LibraryPanel(BasePanel):
             f"Tracked mods in library: {total} total  •  {enabled} enabled"
         )
         self._save_view_state("switching library view to all-mods")
+
+    def _manage_game_from_all_mods(self, serial: str):
+        serial = _serial_key(serial)
+        if not serial:
+            return
+        self._switch_to_by_game()
+        self._game_filter.setCurrentIndex(0)
+        self._game_search.setText(serial)
+        self._game_search_timer.stop()
+        self._apply_game_filters()
+        card = next(
+            (item for item in self._shown_cards
+             if _serial_key(item.game.serial) == serial),
+            None,
+        )
+        if card is None:
+            self.emit_status(
+                f"No game record is currently available for {serial}; "
+                "the mod remains accessible in All Mods."
+            )
+            return
+        self._on_game_clicked(card.game)
+        self._scroll.ensureWidgetVisible(card)
 
     def _restore_view_state(self):
         state = _library_ui_state(self.config)

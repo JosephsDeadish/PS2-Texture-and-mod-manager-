@@ -3,15 +3,47 @@
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from src.core.pcsx2_layout import (
     PCSX2_HIERARCHY, create_pcsx2_directories, discover_pcsx2,
-    find_pcsx2_config_dirs,
+    find_pcsx2_config_dirs, match_pcsx2_game_settings,
 )
 
 
 class Pcsx2LayoutDefaultsTests(unittest.TestCase):
+    def test_game_settings_match_only_with_explicit_identity_confidence(self):
+        game = SimpleNamespace(
+            serial="SLUS-20062",
+            detected_crcs=["1234abcd"],
+            crcs=["AABBCCDD"],
+        )
+        entries = [
+            {"serial": "SLUS-20062", "crc": "AABBCCDD", "settings": {"GS": {}}},
+            {"serial": "slus_20062", "crc": "1234ABCD", "settings": {"GS": {}}},
+            {"serial": "SLUS-20062", "crc": "87654321", "settings": {"GS": {}}},
+            {"serial": "", "crc": "1234ABCD", "settings": {"GS": {}}},
+            {"serial": "SLES-50000", "crc": "1234ABCD", "settings": {"GS": {}}},
+            {"serial": "SLUS-20062", "crc": "bad-crc", "settings": {"GS": {}}},
+        ]
+
+        matches = match_pcsx2_game_settings(game, entries)
+
+        self.assertEqual(len(matches), 2)
+        self.assertEqual(
+            [entry["match_confidence"] for entry in matches],
+            ["detected_crc", "detected_crc"],
+        )
+        self.assertEqual(entries[1]["serial"], "slus_20062")
+
+        game.detected_crcs = []
+        matches = match_pcsx2_game_settings(game, entries)
+        self.assertEqual(
+            [entry["match_confidence"] for entry in matches],
+            ["known_crc", "serial_only", "serial_only"],
+        )
+
     def test_discovers_multiple_existing_config_roots_without_creating_missing_ones(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
