@@ -481,6 +481,10 @@ class FolderWorkspaceUiTests(unittest.TestCase):
         self.assertFalse(self.panel._export_busy)
 
     def test_single_export_selection_change_in_chooser_stops_export(self):
+        support = patch.object(self.module, "folder_card_write_support",
+                               return_value=(True, "test export cancellation"))
+        support.start()
+        self.addCleanup(support.stop)
         second = self.card / "SECOND"
         second.mkdir()
         (second / "DATA").write_bytes(b"second")
@@ -499,6 +503,11 @@ class FolderWorkspaceUiTests(unittest.TestCase):
         self.assertFalse(self.panel._export_busy)
 
     def test_cancel_single_export_during_source_check_never_opens_chooser(self):
+        support = patch.object(self.module, "folder_card_write_support",
+                               return_value=(True, "test export cancellation"))
+        support.start()
+        self.addCleanup(support.stop)
+        self.panel._update_save_actions()
         entered, release = threading.Event(), threading.Event()
         original = batch._export_identity
 

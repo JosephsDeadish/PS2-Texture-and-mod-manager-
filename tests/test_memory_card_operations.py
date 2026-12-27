@@ -82,7 +82,9 @@ class SingleSaveDeleteTests(unittest.TestCase):
             output.close()
             mc.close()
 
-    def test_requires_confirmation_and_rejects_stale_preview(self):
+    @patch("src.core.memory_card_operations.single_save_delete_support",
+           return_value=(True, "test pre-commit safeguards"))
+    def test_requires_confirmation_and_rejects_stale_preview(self, _support):
         preview = self.preview()
         original = self.card.read_bytes()
         with self.assertRaisesRegex(MemoryCardError, "confirmation"):
@@ -104,7 +106,9 @@ class SingleSaveDeleteTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(MemoryCardError):
                 prepare_single_save_delete(str(self.card), name)
 
-    def test_backup_failure_and_bad_backup_leave_original_unchanged(self):
+    @patch("src.core.memory_card_operations.single_save_delete_support",
+           return_value=(True, "test pre-commit safeguards"))
+    def test_backup_failure_and_bad_backup_leave_original_unchanged(self, _support):
         preview = self.preview()
         original = self.card.read_bytes()
         for result in (OSError("backup failed"), str(self.root / "missing"), str(self.card)):
@@ -117,7 +121,9 @@ class SingleSaveDeleteTests(unittest.TestCase):
                     delete_single_save(preview, confirm=True)
                 self.assertEqual(self.card.read_bytes(), original)
 
-    def test_staged_validation_failure_leaves_original_unchanged(self):
+    @patch("src.core.memory_card_operations.single_save_delete_support",
+           return_value=(True, "test pre-commit safeguards"))
+    def test_staged_validation_failure_leaves_original_unchanged(self, _support):
         preview = self.preview()
         original = self.card.read_bytes()
         with patch("src.core.memory_card_operations._save_snapshots",
@@ -127,7 +133,9 @@ class SingleSaveDeleteTests(unittest.TestCase):
         self.assertEqual(self.card.read_bytes(), original)
         self.assertFalse((self.root / "backups").exists())
 
-    def test_staged_write_failure_leaves_original_unchanged(self):
+    @patch("src.core.memory_card_operations.single_save_delete_support",
+           return_value=(True, "test pre-commit safeguards"))
+    def test_staged_write_failure_leaves_original_unchanged(self, _support):
         preview = self.preview()
         original = self.card.read_bytes()
         with patch.object(ps2mc, "remove", side_effect=OSError("write failed")):
@@ -136,7 +144,9 @@ class SingleSaveDeleteTests(unittest.TestCase):
         self.assertEqual(self.card.read_bytes(), original)
         self.assertFalse(list(self.root.glob(".card.ps2.save-delete-*.tmp")))
 
-    def test_changed_card_during_backup_is_not_replaced(self):
+    @patch("src.core.memory_card_operations.single_save_delete_support",
+           return_value=(True, "test pre-commit safeguards"))
+    def test_changed_card_during_backup_is_not_replaced(self, _support):
         preview = self.preview()
 
         def change_card(*_args, source_descriptor):
@@ -151,7 +161,9 @@ class SingleSaveDeleteTests(unittest.TestCase):
         self.assertTrue(self.card.read_bytes().endswith(b"external change"))
 
     @unittest.skipIf(os.name == "nt", "Windows uses its journaled no-replace transaction")
-    def test_unsupported_exchange_leaves_original_and_backup(self):
+    @patch("src.core.memory_card_operations.single_save_delete_support",
+           return_value=(True, "test exchange failure after staging"))
+    def test_unsupported_exchange_leaves_original_and_backup(self, _support):
         preview = self.preview()
         original = self.card.read_bytes()
         with patch("src.core.memory_card_operations._exchange_card_paths", return_value=False):
