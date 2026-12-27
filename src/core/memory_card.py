@@ -186,23 +186,28 @@ def discover_memcards(config, custom_directories=()) -> MemoryCardDiscovery:
             root = Path(root).expanduser()
             if root.is_file():
                 root = root.parent
-            standard = root / "memcards"
-            alternate = root / "MemoryCards"
+            data_root = root.parent if root.name.casefold() == "inis" else root
+            standard = data_root / "memcards"
+            alternate = data_root / "MemoryCards"
+            configured = ""
+            try:
+                from src.core.pcsx2_layout import discover_pcsx2
+                configured = discover_pcsx2(str(root))["paths"].get("memcards_path", "")
+            except (ImportError, OSError, TypeError, ValueError):
+                logger.debug("Could not read PCSX2 memory-card folder settings for %s", root)
+            conventional = alternate if alternate.is_dir() else standard
+            configured_is_custom = bool(
+                configured and os.path.normcase(os.path.abspath(configured))
+                != os.path.normcase(os.path.abspath(conventional))
+            )
+            if configured_is_custom:
+                add(configured, "PCSX2-configured memory-card directory")
             if standard.is_dir():
                 add(standard, source)
             elif alternate.is_dir():
                 add(alternate, source)
-            elif report_missing:
+            elif report_missing and not configured_is_custom:
                 add(standard, source)
-            try:
-                from src.core.pcsx2_layout import discover_pcsx2
-                configured = discover_pcsx2(str(root))["paths"].get("memcards_path", "")
-                if configured and os.path.normcase(os.path.abspath(configured)) != os.path.normcase(
-                    os.path.abspath(standard if standard.is_dir() or not alternate.is_dir() else alternate)
-                ):
-                    add(configured, "PCSX2-configured memory-card directory")
-            except (ImportError, OSError, TypeError, ValueError):
-                logger.debug("Could not read PCSX2 memory-card folder settings for %s", root)
         except (OSError, TypeError, ValueError):
             return
 

@@ -70,7 +70,9 @@
 - Filter games with/without installed mods, disc images, or tracked-only games; sort by title, mod count, disc size, or serial, with shown/total counts
 - Search/filter/sort preferences are remembered separately from **All Mods**. Filtering reuses existing cards without rescanning; hidden selections return when shown again, and **Clear Filters** recovers no-match results
 - Per-game details compare matching PCSX2 GameSettings INIs with `PCSX2.ini` read-only; CRC matches are distinguished from known-release or serial-only associations, settings are never edited, and emulator defaults/runtime behavior are not inferred
-- **All Mods** can open a mod's existing game record in **By Game** so management stays unified across content types without duplicating records
+- **All Mods** combines installed texture packs, patches, cheats, cover art, and save records with saved game/profile filters; it can open a linked game in **By Game** without creating duplicate records
+- All Mods marks declared game associations separately from unknown compatibility; this is metadata context, not CRC or emulator-runtime verification. Priority controls are available for texture packs, PNACH/cheat mods, and cover art; save records remain outside deployment priority controls
+- PCSX2 game-cache, memory-card, setup, settings, and PNACH-builder paths reuse shared read-only discovery, including `inis` roots and executable-path selection
 - Toggles in **By Game** and **All Mods** now reconcile deployed files as well as saved flags. **Enable Game Mods / Disable Game Mods** preview only that game's changed flags, across content types, with default-No confirmation
 - Library action results remain copyable across filters and view changes. Warnings/failures offer **Retry Original Action** for the original IDs and requested states, including already-saved flags; removed mods are skipped and later imports never join
 - Retries use current Settings and require confirmation; a different action asks before replacing an earlier retry snapshot. **Dismiss Result** forgets the session's retry without undoing changes

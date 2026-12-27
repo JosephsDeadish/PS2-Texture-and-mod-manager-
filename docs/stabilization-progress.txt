@@ -2178,6 +2178,39 @@ Verification:
   analysis was skipped because no Actions files changed.
 - Implementation commit: `de86c7c`.
 
+2026-12-27 Follow-up: shared discovery and unified library inventory
+--------------------------------------------------------------------
+PCSX2 path consumers now use shared read-only discovery for the game-list
+cache, memory cards (including a selected `inis` root and configured external
+memory-card paths), Settings executable-path autodetection, and the PNACH code
+builder's current configuration. Existing explicit paths remain preferred;
+discovery does not create missing folders.
+
+All Mods now filters by game and saved profile, remembers those filters with its
+existing search/type/status preferences, and exposes priority controls only
+where existing deployment logic uses them (texture packs, PNACH/cheats, cover
+art; not save records). Game association is shown as metadata context and
+explicitly does not claim CRC or runtime compatibility. Image entries that
+share a serial remain separate, favorites/selection use image paths when
+available, and serial-only navigation asks the user to choose if multiple
+distinct images match. Filter preference state follows Settings config
+replacement without writing to a stale config snapshot.
+
+Validation:
+- 127 focused PCSX2, memory-card, installed-search, and library tests passed.
+- 24 local offscreen Qt setup/library tests passed using the declared PyQt6
+  runtime and locally extracted EGL runtime libraries.
+- Python compilation and `git diff --check` passed.
+- Full hosted matrices and packaged builds remain deferred until a broader
+  milestone. CodeQL and changed-file secret scanning are pending for this pass.
+
+Still outstanding: companion PS2 Texture Database interoperability; persistent
+entity/category/LOD-family conflict preferences and winner-only deployment;
+broader compatibility verification beyond declared game associations; and the
+remaining consolidated roadmap requirements. Existing per-texture provider
+preferences and ownership checks remain in place and are not represented as
+entity/family-level behavior.
+
 This phase is not complete. Remaining work includes the full requested
 end-to-end import/edit/profile/restart/recovery acceptance workflow, explicit
 mutually exclusive variants, richer category/source/state filters, persistent

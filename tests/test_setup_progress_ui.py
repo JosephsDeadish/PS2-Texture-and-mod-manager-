@@ -12,6 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import (
     QApplication, QFileDialog, QInputDialog, QLabel, QLineEdit, QPushButton, QScrollArea,
+    QSpinBox,
 )
 from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
@@ -399,6 +400,59 @@ class SetupProgressUiTests(unittest.TestCase):
         panel._apply_game_filters.assert_called_once_with()
         panel._on_game_clicked.assert_called_once_with(game)
         panel._scroll.ensureWidgetVisible.assert_called_once()
+
+    def test_all_mods_game_profile_filters_and_type_appropriate_priority_controls(self):
+        from src.models.mod import ModInfo, ModType
+        from src.ui.library_panel import _AllModsPane
+
+        mods = [
+            ModInfo("texture", "Texture", ModType.TEXTURE_PACK, "/texture",
+                    game_id="SLUS-20062"),
+            ModInfo("patch", "Patch", ModType.PNACH, "/patch",
+                    game_id="SLUS-20062"),
+            ModInfo("cover", "Cover", ModType.COVER_ART, "/cover",
+                    game_id="SLUS-20062"),
+            ModInfo("save", "Save", ModType.SAVE_FILE, "/save",
+                    game_id="SLUS-20062"),
+            ModInfo("other", "Other game", ModType.CHEAT, "/other",
+                    game_id="SLES-50000"),
+            ModInfo("unknown", "Unassigned", ModType.CHEAT, "/unknown"),
+        ]
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "src.core.config_manager.PROFILES_FILE", Path(temporary) / "profiles.json",
+        ):
+            Path(temporary, "profiles.json").write_text(
+                '{"active_profile":"Visual","profiles":{"Visual":'
+                '{"enabled_mods":["texture","cover"],"load_order":{},"priorities":{}}}}',
+                encoding="utf-8",
+            )
+            pane = _AllModsPane(SimpleNamespace(all=lambda: mods), AppConfig())
+            self.addCleanup(pane.close)
+
+            pane._game_combo.setCurrentIndex(
+                pane._game_combo.findData("SLUS-20062"),
+            )
+            pane._profile_combo.setCurrentIndex(
+                pane._profile_combo.findData("active"),
+            )
+            shown = {
+                row.mod.id for row in pane._rows if not row.isHidden()
+            }
+            self.assertEqual(shown, {"texture", "cover"})
+            rows = {row.mod.id: row for row in pane._rows}
+            self.assertIsInstance(rows["texture"].findChild(QSpinBox), QSpinBox)
+            self.assertIsInstance(rows["patch"].findChild(QSpinBox), QSpinBox)
+            self.assertIsInstance(rows["cover"].findChild(QSpinBox), QSpinBox)
+            self.assertIsNone(rows["save"].findChild(QSpinBox))
+            self.assertIsInstance(rows["other"].findChild(QSpinBox), QSpinBox)
+            self.assertIn(
+                "Linked game",
+                rows["texture"].findChild(QLabel, "mod_compatibility").text(),
+            )
+            self.assertIn(
+                "Compatibility unknown",
+                rows["unknown"].findChild(QLabel, "mod_compatibility").text(),
+            )
 
     def test_library_uses_shared_discovery_for_pcsx2_game_cache_path(self):
         from src.ui.library_panel import _pcsx2_game_cache_path

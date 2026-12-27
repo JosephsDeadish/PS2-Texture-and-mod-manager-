@@ -54,9 +54,18 @@ def _cache_path_key(path: str) -> str:
 
 
 def pcsx2_game_cache_path(pcsx2_root: str) -> str:
-    """Return the supported PCSX2 game-list cache path for a configured root."""
+    """Return the PCSX2 game-list cache resolved by shared discovery."""
     root = str(pcsx2_root or "").strip()
-    return str(Path(root) / "cache" / "gamelist.cache") if root else ""
+    if not root:
+        return ""
+    try:
+        from src.core.pcsx2_layout import discover_pcsx2
+        discovered = discover_pcsx2(root).get("game_cache_path", "")
+        if isinstance(discovered, str) and discovered:
+            return discovered
+    except (ImportError, OSError, TypeError, ValueError):
+        log.debug("Could not resolve PCSX2 game cache through shared discovery")
+    return str(Path(root) / "cache" / "gamelist.cache")
 
 
 def _load_pcsx2_game_cache(path: str) -> dict:

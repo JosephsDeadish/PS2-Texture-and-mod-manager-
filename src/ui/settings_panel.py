@@ -667,13 +667,15 @@ class SettingsPanel(BasePanel):
         if not path:
             QMessageBox.warning(self, "No Path", "Please set the PCSX2 config directory first.")
             return
-        if not Path(path).is_dir():
+        selected = Path(path).expanduser()
+        executable = selected.is_file() and selected.name.casefold().startswith("pcsx2")
+        if not selected.is_dir() and not executable:
             logger.warning("PCSX2 config directory not found: %s", path)
             QMessageBox.warning(
                 self,
                 "PCSX2 Path Not Found",
                 "Could not auto-detect PCSX2 subfolders because the selected "
-                f"folder does not exist:\n{path}",
+                f"folder does not exist or is not a PCSX2 executable:\n{path}",
             )
             return
         try:

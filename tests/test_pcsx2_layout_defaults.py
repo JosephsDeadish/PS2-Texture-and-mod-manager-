@@ -79,6 +79,19 @@ class Pcsx2LayoutDefaultsTests(unittest.TestCase):
         self.assertEqual(interpreted["vsync"]["relation"], "game_specific")
         self.assertNotIn("effective", result[0])
 
+    def test_game_cache_compatibility_api_uses_shared_inis_root_resolution(self):
+        from src.core.game_library import pcsx2_game_cache_path
+
+        with tempfile.TemporaryDirectory() as temporary:
+            data_root = Path(temporary) / "PCSX2"
+            inis = data_root / "inis"
+            inis.mkdir(parents=True)
+            (inis / "PCSX2.ini").write_text("[Folders]\n", encoding="utf-8")
+            with patch("src.core.pcsx2_layout._candidate_paths", return_value=[]), \
+                 patch("src.core.pcsx2_layout._pcsx2_executable_candidates", return_value=[]):
+                result = pcsx2_game_cache_path(str(inis))
+            self.assertEqual(result, str(data_root / "cache" / "gamelist.cache"))
+
     def test_discovers_multiple_existing_config_roots_without_creating_missing_ones(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

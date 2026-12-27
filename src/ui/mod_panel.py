@@ -2560,17 +2560,17 @@ class ModPanel(BasePanel):
     def _open_code_builder(self):
         """Open the PNACH Code Builder dialog for the current game context."""
         from src.ui.widgets import PnachCodeBuilderDialog
-        from src.core.config_manager import AppConfig
-
-        # Try to determine cheats dir from config
-        cheats_dir = ""
+        cheats_dir = (
+            getattr(self.config, "cheats_path", "")
+            or getattr(self.config, "pnach_path", "")
+            or ""
+        )
         try:
-            cfg = AppConfig.load()
-            pcsx2_root = cfg.pcsx2_path or ""
-            if pcsx2_root:
-                from src.core.config_manager import detect_pcsx2_paths
-                paths = detect_pcsx2_paths(pcsx2_root)
-                cheats_dir = paths.get("pnach_path", "")
+            pcsx2_root = getattr(self.config, "pcsx2_path", "") or ""
+            if pcsx2_root and not cheats_dir:
+                from src.core.pcsx2_layout import discover_pcsx2
+                paths = discover_pcsx2(pcsx2_root).get("paths", {})
+                cheats_dir = paths.get("cheats_path") or paths.get("pnach_path") or cheats_dir
         except Exception as exc:
             logger.warning("Could not determine cheats folder for PNACH code builder: %s", exc)
 

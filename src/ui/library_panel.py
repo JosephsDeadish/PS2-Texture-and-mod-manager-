@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QSplitter,
     QStackedWidget,
     QTextEdit,
@@ -183,40 +184,8 @@ def _game_cover_candidates(game: GameEntry, config: AppConfig) -> list[Path]:
 
 
 def _reconcile_disc_entries(games: list[GameEntry]) -> list[GameEntry]:
-    """Combine only images with the same verified serial; keep unknown paths distinct."""
-    grouped: dict[str, GameEntry] = {}
-    result = []
-    for game in games:
-        serial = _serial_key(game.serial)
-        if not serial:
-            result.append(game)
-            continue
-        current = grouped.get(serial)
-        if current is None:
-            current = GameEntry(
-                path=game.path,
-                filename=game.filename,
-                serial=game.serial,
-                title=game.title or lookup_game_title(game.serial),
-                size_bytes=game.size_bytes,
-                crcs=list(dict.fromkeys([*game.crcs, *game.detected_crcs])),
-                identity_source=game.identity_source,
-                disc_paths=list(game.disc_paths or ([game.path] if game.path else [])),
-                detected_crcs=list(game.detected_crcs),
-            )
-            grouped[serial] = current
-            result.append(current)
-            continue
-        paths = game.disc_paths or ([game.path] if game.path else [])
-        current.disc_paths = list(dict.fromkeys([*current.disc_paths, *paths]))
-        current.size_bytes += game.size_bytes
-        current.crcs = list(dict.fromkeys([*current.crcs, *game.crcs, *game.detected_crcs]))
-        current.detected_crcs = list(dict.fromkeys([*current.detected_crcs, *game.detected_crcs]))
-        if not current.title and game.title:
-            current.title = game.title
-        if len(current.disc_paths) > 1:
-            current.identity_source = f"{current.identity_source or 'Verified serial'} · {len(current.disc_paths)} discs"
-    return result
+    """Keep each image distinct; serial/CRC overlap cannot prove identical variants."""
+    return list(games)
 
 
 # ---------------------------------------------------------------------------
@@ -228,8 +197,12 @@ class _ModRow(QFrame):
 
     toggle_requested = pyqtSignal(str, bool)
     manage_game_requested = pyqtSignal(str)
+    priority_requested = pyqtSignal(str, int)
 
-    def __init__(self, mod: ModInfo, db: ModDatabase, parent=None, *, show_game_action=False):
+    def __init__(
+        self, mod: ModInfo, db: ModDatabase, parent=None, *,
+        show_game_action=False, show_priority_action=False,
+    ):
         super().__init__(parent)
         self.mod = mod
         self.db = db
@@ -260,6 +233,25 @@ class _ModRow(QFrame):
             auth_lbl.setStyleSheet("color: #6070a0; font-size: 10px;")
             auth_lbl.setWordWrap(True)
             info.addWidget(auth_lbl)
+        if show_game_action:
+            serial = _serial_key(mod.game_id)
+            game_title = lookup_game_title(serial) if serial else ""
+            game_text = (
+                f"Linked game · {game_title or serial} · {serial}"
+                if serial else "Compatibility unknown · no game association"
+            )
+            game_lbl = QLabel(game_text)
+            game_lbl.setObjectName("mod_compatibility")
+            game_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            game_lbl.setStyleSheet("color: #707090; font-size: 10px;")
+            game_lbl.setWordWrap(True)
+            game_lbl.setToolTip(
+                "The saved game association is metadata only; this view does not "
+                "verify CRC or runtime compatibility."
+                if serial else
+                "This mod has no saved game association, so compatibility cannot be inferred."
+            )
+            info.addWidget(game_lbl)
         layout.addLayout(info, 1)
 
         # Type label
@@ -279,6 +271,28 @@ class _ModRow(QFrame):
                 self.manage_game_requested.emit(serial)
             )
             layout.addWidget(game_btn)
+
+        if show_priority_action and mod.mod_type in (
+            ModType.TEXTURE_PACK, ModType.PNACH, ModType.CHEAT, ModType.COVER_ART,
+        ):
+            priority = QSpinBox()
+            priority.setRange(-1000000, 1000000)
+            priority.setValue(int(mod.priority))
+            priority.setAccessibleName(f"Priority for {mod.name}")
+            priority.setToolTip(
+                "Higher priority wins applicable deployment conflicts. "
+                "Changing priority reconciles deployed files."
+            )
+            priority.setFixedWidth(88)
+            self._priority_spin = priority
+            layout.addWidget(priority)
+            priority_btn = QPushButton("Apply")
+            priority_btn.setAccessibleName(f"Apply priority for {mod.name}")
+            priority_btn.clicked.connect(
+                lambda _checked=False, mid=mod.id, spin=priority:
+                self.priority_requested.emit(mid, spin.value())
+            )
+            layout.addWidget(priority_btn)
 
         # Enable/disable toggle button
         self._toggle_btn = QPushButton()
@@ -805,7 +819,7 @@ class _GameCard(QFrame):
         self._favorite_button = favorite_btn
         favorite_btn.clicked.connect(
             lambda checked, serial=game.serial, path=game.path:
-                self.favorite_requested.emit(serial or path, checked)
+                self.favorite_requested.emit(path or serial, checked)
         )
         title_row.addWidget(favorite_btn)
         layout.addLayout(title_row)
@@ -955,6 +969,7 @@ class _AllModsPane(QWidget):
 
     enabled_requested = pyqtSignal(object, str, bool)
     manage_game_requested = pyqtSignal(str)
+    priority_requested = pyqtSignal(str, int)
 
     def __init__(self, db: ModDatabase, config: AppConfig, parent=None):
         super().__init__(parent)
@@ -1012,6 +1027,18 @@ class _AllModsPane(QWidget):
         filter_bar.addWidget(self._status_combo)
 
         layout.addLayout(filter_bar)
+        scope_bar = QHBoxLayout()
+        scope_bar.addWidget(QLabel("Game:"))
+        self._game_combo = QComboBox()
+        self._game_combo.setAccessibleName("Filter installed mods by game")
+        self._game_combo.currentIndexChanged.connect(self._apply_filter)
+        scope_bar.addWidget(self._game_combo, 1)
+        scope_bar.addWidget(QLabel("Profile:"))
+        self._profile_combo = QComboBox()
+        self._profile_combo.setAccessibleName("Filter installed mods by profile")
+        self._profile_combo.currentIndexChanged.connect(self._apply_filter)
+        scope_bar.addWidget(self._profile_combo, 1)
+        layout.addLayout(scope_bar)
         help_row = QHBoxLayout()
         hint = QLabel(MOD_SEARCH_HINT)
         hint.setWordWrap(True)
@@ -1056,9 +1083,15 @@ class _AllModsPane(QWidget):
             return
 
         should_save = False
-        _block_signals(self._search_edit, True)
-        _block_signals(self._type_combo, True)
-        _block_signals(self._status_combo, True)
+        controls = [
+            widget for widget in (
+                self._search_edit, self._type_combo, self._status_combo,
+                getattr(self, "_game_combo", None),
+                getattr(self, "_profile_combo", None),
+            ) if widget is not None
+        ]
+        for widget in controls:
+            _block_signals(widget, True)
         try:
             self._search_edit.setText(str(state.get("search", "")))
 
@@ -1089,10 +1122,24 @@ class _AllModsPane(QWidget):
                 self._status_combo.setCurrentIndex(0)
                 state["status"] = "all"
                 should_save = True
+            for widget, key, default in (
+                (getattr(self, "_game_combo", None), "game", ""),
+                (getattr(self, "_profile_combo", None), "profile", ""),
+            ):
+                if widget is None:
+                    continue
+                value = str(state.get(key, default) or default)
+                index = widget.findData(value)
+                if index >= 0:
+                    widget.setCurrentIndex(index)
+                    state[key] = value
+                else:
+                    widget.setCurrentIndex(0)
+                    state[key] = default
+                    should_save = should_save or bool(value)
         finally:
-            _block_signals(self._search_edit, False)
-            _block_signals(self._type_combo, False)
-            _block_signals(self._status_combo, False)
+            for widget in controls:
+                _block_signals(widget, False)
 
         if should_save:
             _save_library_config(self.config, "sanitizing library panel filter state")
@@ -1102,6 +1149,14 @@ class _AllModsPane(QWidget):
             "search": self._search_edit.text(),
             "type": self._type_combo.currentData() or "",
             "status": self._status_combo.currentData() or "all",
+            "game": (
+                self._game_combo.currentData() or ""
+                if hasattr(self, "_game_combo") else ""
+            ),
+            "profile": (
+                self._profile_combo.currentData() or ""
+                if hasattr(self, "_profile_combo") else ""
+            ),
         }
 
     def _save_filter_state(self, context: str) -> None:
@@ -1113,6 +1168,8 @@ class _AllModsPane(QWidget):
     # ------------------------------------------------------------------
     def refresh(self):
         """Reload all mods from the DB and re-apply the filter."""
+        game_value = self._game_combo.currentData() or ""
+        profile_value = self._profile_combo.currentData() or ""
         # Clear existing rows
         while self._list_layout.count():
             item = self._list_layout.takeAt(0)
@@ -1121,15 +1178,70 @@ class _AllModsPane(QWidget):
         self._rows.clear()
 
         all_mods = self.db.all()
+        self._populate_scope_filters(all_mods, game_value, profile_value)
         for mod in sorted(all_mods, key=lambda m: (m.name or "").lower()):
-            row = _ModRow(mod, self.db, show_game_action=True)
+            row = _ModRow(
+                mod, self.db, show_game_action=True, show_priority_action=True,
+            )
             row.toggle_requested.connect(self._request_mod_enabled)
             row.manage_game_requested.connect(self.manage_game_requested)
+            row.priority_requested.connect(self.priority_requested)
             self._rows.append(row)
             self._list_layout.addWidget(row)
         self._list_layout.addStretch()
 
         self._apply_filter()
+
+    def _populate_scope_filters(self, mods, game_value, profile_value):
+        self._game_combo.blockSignals(True)
+        self._profile_combo.blockSignals(True)
+        try:
+            self._game_combo.clear()
+            self._game_combo.addItem("All games", "")
+            game_ids = sorted({
+                _serial_key(mod.game_id)
+                for mod in mods if _serial_key(mod.game_id)
+            })
+            for serial in game_ids:
+                title = lookup_game_title(serial)
+                self._game_combo.addItem(
+                    f"{title} · {serial}" if title and title != serial else serial,
+                    serial,
+                )
+            if any(not _serial_key(mod.game_id) for mod in mods):
+                self._game_combo.addItem("Unassigned", "__unassigned__")
+            game_index = self._game_combo.findData(game_value)
+            self._game_combo.setCurrentIndex(max(0, game_index))
+
+            self._profile_combo.clear()
+            self._profile_combo.addItem("Any profile", "")
+            self._profile_mod_ids = {}
+            try:
+                from src.core.config_manager import PROFILES_FILE
+                from src.core.mod_profile import ModProfileManager
+                profiles = ModProfileManager(str(PROFILES_FILE))
+                active_name = profiles.get_active_name()
+                if active_name:
+                    active = profiles.get_active()
+                    if active is not None:
+                        self._profile_mod_ids["active"] = set(active.enabled_mods)
+                        self._profile_combo.addItem(
+                            f"Active profile · {active_name}", "active",
+                        )
+                for name in profiles.list_profiles():
+                    profile = profiles.get_profile(name)
+                    if profile is None:
+                        continue
+                    key = f"profile:{name}"
+                    self._profile_mod_ids[key] = set(profile.enabled_mods)
+                    self._profile_combo.addItem(name, key)
+            except Exception as exc:
+                logger.warning("Could not load profiles for All Mods filtering: %s", exc)
+            profile_index = self._profile_combo.findData(profile_value)
+            self._profile_combo.setCurrentIndex(max(0, profile_index))
+        finally:
+            self._game_combo.blockSignals(False)
+            self._profile_combo.blockSignals(False)
 
     def focus_mod(self, mod_id: str) -> bool:
         mod = self.db.get(mod_id)
@@ -1145,12 +1257,18 @@ class _AllModsPane(QWidget):
     def _request_mod_enabled(self, mod_id, enabled):
         self.enabled_requested.emit({mod_id: enabled}, "Single mod in All Mods", False)
 
+    def _request_priority(self, mod_id, priority):
+        self.priority_requested.emit(mod_id, priority)
+
     # ------------------------------------------------------------------
     def _apply_filter(self):
         needle = self._search_edit.text().strip()
         search = compile_mod_query(needle)
         type_filter = self._type_combo.currentData() or ""
         status_filter = self._status_combo.currentData() or "all"
+        game_filter = self._game_combo.currentData() or ""
+        profile_filter = self._profile_combo.currentData() or ""
+        profile_mod_ids = getattr(self, "_profile_mod_ids", {}).get(profile_filter)
 
         shown = 0
         for row in self._rows:
@@ -1158,6 +1276,19 @@ class _AllModsPane(QWidget):
 
             # Rich metadata search across local mod and game fields
             if not search.matches(mod):
+                row.setVisible(False)
+                continue
+
+            game_id = _serial_key(mod.game_id)
+            if game_filter == "__unassigned__" and game_id:
+                row.setVisible(False)
+                continue
+            if game_filter and game_filter != "__unassigned__" and game_id != game_filter:
+                row.setVisible(False)
+                continue
+            if profile_filter and (
+                profile_mod_ids is None or mod.id not in profile_mod_ids
+            ):
                 row.setVisible(False)
                 continue
 
@@ -1190,14 +1321,22 @@ class _AllModsPane(QWidget):
         self._save_filter_state("updating all-mods filters")
 
     def _clear_filters(self):
-        for widget in (self._search_edit, self._type_combo, self._status_combo):
+        for widget in (
+            self._search_edit, self._type_combo, self._status_combo,
+            self._game_combo, self._profile_combo,
+        ):
             _block_signals(widget, True)
         try:
             self._search_edit.clear()
             self._type_combo.setCurrentIndex(0)
             self._status_combo.setCurrentIndex(0)
+            self._game_combo.setCurrentIndex(0)
+            self._profile_combo.setCurrentIndex(0)
         finally:
-            for widget in (self._search_edit, self._type_combo, self._status_combo):
+            for widget in (
+                self._search_edit, self._type_combo, self._status_combo,
+                self._game_combo, self._profile_combo,
+            ):
                 _block_signals(widget, False)
         self._apply_filter()
 
@@ -1243,6 +1382,17 @@ class LibraryPanel(BasePanel):
     # Emitted when the user clicks "Browse Catalogue" for a specific serial
     browse_game = pyqtSignal(str)  # emits game serial
     manage_game_patches = pyqtSignal(object)  # emits the selected GameEntry
+
+    @property
+    def config(self):
+        return self._config
+
+    @config.setter
+    def config(self, config):
+        self._config = config
+        all_mods_pane = getattr(self, "_all_mods_pane", None)
+        if all_mods_pane is not None:
+            all_mods_pane.config = config
 
     def __init__(self, db: ModDatabase, config: AppConfig, parent=None):
         super().__init__("🎮  My Library", "Enable and disable mods for each game", parent)
@@ -1606,6 +1756,7 @@ class LibraryPanel(BasePanel):
         self._all_mods_pane.manage_game_requested.connect(
             self._manage_game_from_all_mods,
         )
+        self._all_mods_pane.priority_requested.connect(self._apply_mod_priority)
         self._mode_stack.addWidget(self._all_mods_pane)
 
         content.addWidget(self._mode_stack, 1)
@@ -1652,17 +1803,23 @@ class LibraryPanel(BasePanel):
         self._game_search.setText(serial)
         self._game_search_timer.stop()
         self._apply_game_filters()
-        card = next(
-            (item for item in self._shown_cards
-             if _serial_key(item.game.serial) == serial),
-            None,
-        )
-        if card is None:
+        cards = [
+            item for item in self._shown_cards
+            if _serial_key(item.game.serial) == serial
+        ]
+        if not cards:
             self.emit_status(
                 f"No game record is currently available for {serial}; "
                 "the mod remains accessible in All Mods."
             )
             return
+        if len(cards) > 1:
+            self.emit_status(
+                f"Several distinct images match {serial}. Choose the intended "
+                "variant in By Game; they were not combined."
+            )
+            return
+        card = cards[0]
         self._on_game_clicked(card.game)
         self._scroll.ensureWidgetVisible(card)
 
@@ -1976,11 +2133,11 @@ class LibraryPanel(BasePanel):
 
     @staticmethod
     def _game_key(game):
-        serial = _serial_key(str(getattr(game, "serial", "") or ""))
-        if serial:
-            return f"serial:{serial}"
         path = str(getattr(game, "path", "") or "")
-        return f"path:{os.path.normcase(os.path.abspath(path))}" if path else ""
+        if path:
+            return f"path:{os.path.normcase(os.path.abspath(path))}"
+        serial = _serial_key(str(getattr(game, "serial", "") or ""))
+        return f"serial:{serial}" if serial else ""
 
     def _render_game_table(self):
         if "_game_table" not in self.__dict__:
@@ -2720,6 +2877,45 @@ class LibraryPanel(BasePanel):
         box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         box.setDefaultButton(QMessageBox.StandardButton.No)
         return box.exec() == QMessageBox.StandardButton.Yes
+
+    def _apply_mod_priority(self, mod_id: str, priority: int):
+        if self._mod_action_busy:
+            return
+        mod = self.db.get(mod_id)
+        if mod is None:
+            self.emit_status("That mod is no longer installed; priority was not changed.")
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Review Deployment Priority")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(
+            f"Set {mod.name} priority from {mod.priority} to {priority}?"
+        )
+        box.setInformativeText(
+            "The priority is saved to the existing mod record. If enabled, affected "
+            "deployment files are reconciled using all enabled mods of this type. "
+            "Save files and live memory cards are not modified."
+        )
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            count, warnings = self.manager.set_priority(mod_id, priority, self.config)
+        except Exception as exc:
+            logger.warning("Could not change priority for %s: %s", mod_id, exc)
+            self.emit_status(f"Priority was not changed: {exc or type(exc).__name__}")
+            return
+        if warnings:
+            self.emit_status(
+                f"Priority saved; deployment needs attention: {'; '.join(warnings)}"
+            )
+        else:
+            self.emit_status(f"Priority saved and deployment reconciled ({count} item(s)).")
+        if self._mode_stack.currentIndex() == 1:
+            self._switch_to_all_mods()
+        else:
+            self._populate()
 
     def _run_mod_action(self, states, scope, confirm=True, *, retry=False, skipped=0):
         if self._mod_action_busy:

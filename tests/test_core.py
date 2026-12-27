@@ -2621,6 +2621,7 @@ class TestInstalledSearchPanels(unittest.TestCase):
         module = TestLibraryPanelStatePersistence()._import_library_panel()
         pane = SimpleNamespace(
             _search_edit=MagicMock(), _type_combo=MagicMock(), _status_combo=MagicMock(),
+            _game_combo=MagicMock(), _profile_combo=MagicMock(), _profile_mod_ids={},
             _rows=[SimpleNamespace(mod=mod, setVisible=MagicMock()) for mod in self.mods],
             _count_lbl=MagicMock(), _empty_lbl=MagicMock(), _save_filter_state=MagicMock(),
         )
@@ -2628,7 +2629,12 @@ class TestInstalledSearchPanels(unittest.TestCase):
         pane._search_edit.clear.side_effect = lambda: setattr(pane._search_edit.text, "return_value", "")
         pane._type_combo.currentData.return_value = ""
         pane._status_combo.currentData.return_value = "all"
-        for combo, value in ((pane._type_combo, ""), (pane._status_combo, "all")):
+        pane._game_combo.currentData.return_value = ""
+        pane._profile_combo.currentData.return_value = ""
+        for combo, value in (
+            (pane._type_combo, ""), (pane._status_combo, "all"),
+            (pane._game_combo, ""), (pane._profile_combo, ""),
+        ):
             combo.setCurrentIndex.side_effect = lambda index, combo=combo, value=value: setattr(
                 combo.currentData, "return_value", value,
             )
@@ -2671,6 +2677,20 @@ class TestInstalledSearchPanels(unittest.TestCase):
         pane._empty_lbl.setVisible.assert_called_once_with(False)
         self.assertIn("Showing 1 of 3", pane._count_lbl.setText.call_args.args[0])
 
+    def test_all_mods_filters_compose_game_and_saved_profile_membership(self):
+        _module, pane = self._all_mods_pane()
+        pane._game_combo.currentData.return_value = "SLUS-20062"
+        pane._profile_combo.currentData.return_value = "profile:HD"
+        pane._profile_mod_ids = {"profile:HD": {"b", "c"}}
+
+        pane._apply_filter()
+
+        self.assertEqual(
+            [row.setVisible.call_args.args[0] for row in pane._rows],
+            [False, True, False],
+        )
+        self.assertIn("Showing 1 of 3", pane._count_lbl.setText.call_args.args[0])
+
     def test_empty_library_search_explains_recovery(self):
         _module, pane = self._all_mods_pane()
         pane._search_edit.text.return_value = "author:nobody"
@@ -2692,7 +2712,10 @@ class TestInstalledSearchPanels(unittest.TestCase):
         pane._empty_lbl.setVisible.assert_called_with(False)
         for row in pane._rows:
             row.setVisible.assert_called_once_with(True)
-        for widget in (pane._search_edit, pane._type_combo, pane._status_combo):
+        for widget in (
+            pane._search_edit, pane._type_combo, pane._status_combo,
+            pane._game_combo, pane._profile_combo,
+        ):
             self.assertEqual(widget.blockSignals.call_args_list, [unittest.mock.call(True), unittest.mock.call(False)])
 
     def test_empty_database_explains_where_to_import(self):
@@ -16587,7 +16610,7 @@ class TestLibraryPanelStatePersistence(unittest.TestCase):
         qtwidgets = types.ModuleType("PyQt6.QtWidgets")
         for name in (
             "QCheckBox", "QComboBox", "QFrame", "QHBoxLayout", "QLabel", "QLineEdit",
-            "QMessageBox", "QPushButton", "QScrollArea", "QSizePolicy", "QSplitter",
+            "QMessageBox", "QPushButton", "QScrollArea", "QSizePolicy", "QSpinBox", "QSplitter",
             "QStackedWidget", "QTextEdit", "QToolButton", "QVBoxLayout", "QWidget",
         ):
             setattr(qtwidgets, name, type(name, (), {}))
@@ -17081,7 +17104,7 @@ class TestLibraryPanelStatePersistence(unittest.TestCase):
         )
         self.assertNotEqual(module._serial_key("prefix SCUS-97213"), "SCUS-97213")
 
-    def test_disc_reconciliation_uses_exact_serial_and_keeps_all_disc_paths(self):
+    def test_disc_reconciliation_keeps_distinct_images_with_same_serial(self):
         module = self._import_library_panel()
         entries = [
             module.GameEntry(
@@ -17102,15 +17125,26 @@ class TestLibraryPanelStatePersistence(unittest.TestCase):
         ]
         reconciled = module._reconcile_disc_entries(entries)
         self.assertEqual([game.serial for game in reconciled], [
-            "SCUS-97213", "SCUS-97331", "",
+            "SCUS-97213", "SCUS-97213", "SCUS-97331", "",
         ])
-        self.assertEqual(reconciled[0].disc_paths, [
-            "/games/Dark Cloud 2 disc 1.chd",
-            "/games/Dark Cloud 2 disc 2.chd",
-        ])
-        self.assertEqual(reconciled[0].size_bytes, 300)
-        self.assertEqual(reconciled[0].detected_crcs, ["11111111", "22222222"])
-        self.assertEqual(reconciled[2].path, "/games/unknown.iso")
+        self.assertEqual(reconciled[0].path, "/games/Dark Cloud 2 disc 1.chd")
+        self.assertEqual(reconciled[0].size_bytes, 100)
+        self.assertEqual(reconciled[0].detected_crcs, ["11111111"])
+        self.assertEqual(reconciled[1].path, "/games/Dark Cloud 2 disc 2.chd")
+        self.assertEqual(reconciled[1].detected_crcs, ["22222222"])
+        self.assertEqual(reconciled[3].path, "/games/unknown.iso")
+
+    def test_config_replacement_updates_all_mods_filter_persistence_target(self):
+        module = self._import_library_panel()
+        panel = module.LibraryPanel.__new__(module.LibraryPanel)
+        pane = SimpleNamespace(config=object())
+        panel._all_mods_pane = pane
+        replacement = object()
+
+        panel.config = replacement
+
+        self.assertIs(panel.config, replacement)
+        self.assertIs(pane.config, replacement)
 
     def test_all_mods_filter_state_round_trip(self):
         library_panel = self._import_library_panel()
@@ -17163,19 +17197,34 @@ class TestLibraryPanelStatePersistence(unittest.TestCase):
             ("Enabled", "enabled"),
             ("Disabled", "disabled"),
         ])
+        pane._game_combo = FakeComboBox([
+            ("All games", ""),
+            ("Dark Cloud 2", "SLUS-20287"),
+        ])
+        pane._profile_combo = FakeComboBox([
+            ("Any profile", ""),
+            ("HD", "profile:HD"),
+        ])
 
         pane.restore_filter_state({
             "search": "gta",
             "type": "texture_pack",
             "status": "enabled",
+            "game": "SLUS-20287",
+            "profile": "profile:HD",
         })
 
         self.assertEqual(pane._search_edit.text(), "gta")
         self.assertEqual(pane._type_combo.currentData(), "texture_pack")
         self.assertEqual(pane._status_combo.currentData(), "enabled")
+        self.assertEqual(pane._game_combo.currentData(), "SLUS-20287")
+        self.assertEqual(pane._profile_combo.currentData(), "profile:HD")
         self.assertEqual(
             pane.current_filter_state(),
-            {"search": "gta", "type": "texture_pack", "status": "enabled"},
+            {
+                "search": "gta", "type": "texture_pack", "status": "enabled",
+                "game": "SLUS-20287", "profile": "profile:HD",
+            },
         )
 
     def test_all_mods_filter_state_sanitizes_stale_values(self):
@@ -17221,6 +17270,8 @@ class TestLibraryPanelStatePersistence(unittest.TestCase):
             "search": "gta",
             "type": "obsolete_type",
             "status": "archived",
+            "game": "removed-game",
+            "profile": "profile:removed",
         }
 
         pane = AllModsPane.__new__(AllModsPane)
@@ -17236,6 +17287,8 @@ class TestLibraryPanelStatePersistence(unittest.TestCase):
             ("Enabled", "enabled"),
             ("Disabled", "disabled"),
         ])
+        pane._game_combo = FakeComboBox([("All games", ""), ("Dark Cloud 2", "SLUS-20287")])
+        pane._profile_combo = FakeComboBox([("Any profile", "")])
 
         with patch.object(library_panel, "save_config") as save_mock:
             with self.assertLogs("src.ui.library_panel", level="WARNING") as logs:
@@ -17244,7 +17297,11 @@ class TestLibraryPanelStatePersistence(unittest.TestCase):
         self.assertEqual(pane._search_edit.text(), "gta")
         self.assertEqual(pane._type_combo.currentData(), "")
         self.assertEqual(pane._status_combo.currentData(), "all")
-        self.assertEqual(state, {"search": "gta", "type": "", "status": "all"})
+        self.assertEqual(pane._game_combo.currentData(), "")
+        self.assertEqual(pane._profile_combo.currentData(), "")
+        self.assertEqual(state, {
+            "search": "gta", "type": "", "status": "all", "game": "", "profile": "",
+        })
         save_mock.assert_called_once_with(pane.config)
         self.assertTrue(
             any("library-panel type filter" in msg for msg in logs.output),
@@ -18132,6 +18189,29 @@ class TestLibraryPanelStatePersistence(unittest.TestCase):
         panel._apply_game_filters.assert_called_once_with()
         panel._on_game_clicked.assert_called_once_with(game)
         panel._scroll.ensureWidgetVisible.assert_called_once()
+
+    def test_all_mods_handoff_does_not_choose_between_same_serial_images(self):
+        from types import SimpleNamespace
+
+        library_panel = self._import_library_panel()
+        panel = SimpleNamespace(
+            _switch_to_by_game=MagicMock(),
+            _game_filter=MagicMock(),
+            _game_search=MagicMock(),
+            _game_search_timer=MagicMock(),
+            _apply_game_filters=MagicMock(),
+            _shown_cards=[
+                SimpleNamespace(game=SimpleNamespace(serial="SLUS-20062", path="/image-a.iso")),
+                SimpleNamespace(game=SimpleNamespace(serial="SLUS-20062", path="/image-b.iso")),
+            ],
+            _on_game_clicked=MagicMock(),
+            emit_status=MagicMock(),
+        )
+
+        library_panel.LibraryPanel._manage_game_from_all_mods(panel, "SLUS-20062")
+
+        panel._on_game_clicked.assert_not_called()
+        self.assertIn("Several distinct images", panel.emit_status.call_args.args[0])
 
 
 class TestLibraryModActions(unittest.TestCase):
