@@ -128,6 +128,23 @@ jobs:
           python -m unittest discover -v -p test_00_config_isolation.py
           python -m unittest discover -s tests -q -p test_00_config_isolation.py
 
+      - name: Run focused regressions from the failed CI matrix
+        if: >-
+          inputs.test_scope == 'memory-card-focused' &&
+          runner.os != 'macOS' &&
+          matrix.shard == 0
+        shell: bash
+        run: |
+          failed=0
+          python -m tests.ci_unittest_shard --memcard-restore-coupled || failed=1
+          python -m tests.ci_unittest_shard --isolated-classes \
+            tests.test_core.TestModProfileBatchDeployment \
+            tests.test_core.TestModManagerAutoImportUnmanagedContent \
+            tests.test_core.TestPnachBrowserFlows \
+            tests.test_core.TestWave140PalGenreAndDevFills \
+            tests.test_core.TestWave144PalDevPubFills || failed=1
+          exit "$failed"
+
       - name: Run focused card backend, batch transfer, and real Qt workspace tests
         if: runner.os != 'macOS' && matrix.shard == 0
         shell: bash
