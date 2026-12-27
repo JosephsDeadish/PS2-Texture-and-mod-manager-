@@ -4428,3 +4428,23 @@ Further hosted Windows/macOS validation and a complete matrix remain
 mandatory. The baseline is not restored and Smart PCSX2 Setup Wizard and
 shared configuration discovery remain the next priority once it is. All
 remaining roadmap requirements are retained.
+
+Platform regression follow-up — download publication
+
+The focused Windows publication test in run 52070331534, commit 3a6377c,
+identified the download failure precisely: after receiving and verifying the
+full payload, the application hard-linked it to the destination and tried
+to unlink the still-open partial file. Windows returned PermissionError
+WinError 32. This is an application defect, not evidence of network or CI
+permission trouble. The matching macOS publication job passed, as did the
+focused macOS regression job. The pre-fix Windows focused regression job was
+still running when recorded.
+
+Commit cad6132 closes the partial file before removing its name, while keeping
+the no-overwrite hard link and rechecking both file identities after close.
+Local targeted publication, existing-destination, external-edit and replacement
+checks passed; CodeQL reported no alerts. Run 52071409338 was dispatched on
+cad6132 for hosted Windows/macOS verification and is pending. No new complete
+matrix has been dispatched, and the cross-platform baseline is not restored.
+The Smart PCSX2 Setup Wizard, shared configuration discovery, and the entire
+remaining roadmap remain mandatory after baseline recovery.
