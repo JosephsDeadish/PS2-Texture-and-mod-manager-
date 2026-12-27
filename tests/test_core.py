@@ -1973,7 +1973,7 @@ class TestArchiveExtraction(unittest.TestCase):
                 name="My Textures",
             )
             # Files list should show extracted file, NOT the archive itself
-            self.assertIn("tex/a.png", mod.files)
+            self.assertIn("tex/a.png", {Path(path).as_posix() for path in mod.files})
             self.assertNotIn("textures.zip", mod.files)
             # Extracted file should exist on disk
             self.assertTrue((Path(mod.path) / "tex" / "a.png").exists())

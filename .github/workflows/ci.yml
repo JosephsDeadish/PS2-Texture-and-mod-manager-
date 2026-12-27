@@ -138,10 +138,21 @@ jobs:
           failed=0
           python -m tests.ci_unittest_shard --memcard-restore-coupled || failed=1
           python -m tests.ci_unittest_shard --isolated-classes \
+            tests.test_core.TestManagedConflictDeployment \
+            tests.test_core.TestCoverArtDeploy \
+            tests.test_core.TestArchiveExtraction \
+            tests.test_core.TestMemoryCard \
+            tests.test_core.TestMemoryCardWrite \
+            tests.test_core.TestLibraryModActions \
+            tests.test_core.TestModPanelBatchActions \
+            tests.test_core.TestModProfilesDialogWorkflows \
             tests.test_core.TestModProfileBatchDeployment \
             tests.test_core.TestModManagerAutoImportUnmanagedContent \
             tests.test_core.TestPnachBrowserFlows \
+            tests.test_core.TestWave87ConnectivityAndDbFixes \
+            tests.test_core.TestWave137TargetedSeriesFills \
             tests.test_core.TestWave140PalGenreAndDevFills \
+            tests.test_core.TestWave45AltSerials \
             tests.test_core.TestWave144PalDevPubFills || failed=1
           exit "$failed"
 

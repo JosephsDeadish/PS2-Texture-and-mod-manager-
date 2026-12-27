@@ -185,7 +185,7 @@ class SingleSaveDeleteTests(unittest.TestCase):
             "src.core.memory_card_operations._sync_directory",
             side_effect=sync_side_effect,
         ):
-            with self.assertRaisesRegex(MemoryCardError, "original restored"):
+            with self.assertRaisesRegex(MemoryCardError, r"original (?:was )?restored"):
                 delete_single_save(preview, confirm=True)
         self.assertEqual(self.card.read_bytes(), original)
         self.assertEqual(next((self.root / "backups").iterdir()).read_bytes(), original)
