@@ -2275,7 +2275,9 @@ Responsiveness follow-up:
 - Existing declared PyQt6 runtime was restored locally and checked against
   advisories; EGL libraries were extracted under /tmp for offscreen tests.
   No requirements, hosted workflows or packaged builds were changed.
-- Changed-file secret scanning and post-commit CodeQL are pending.
+- Changed-file secret scanning passed. Post-commit CodeQL reported zero
+  Python or Actions alerts for this milestone. Full acceptance limitations
+  above remain outstanding; these scans are not emulator/packaging validation.
 
 This phase is not complete. Remaining work includes the full requested
 end-to-end import/edit/profile/restart/recovery acceptance workflow, explicit
