@@ -4568,6 +4568,39 @@ limitation. Commit c3430afc882bfad04d3f502a9792bdf8936e3b2a supplies an
 empty selection, asserts the detector was called, and includes the 39-test
 error-handling class in focused platform verification. All 39 passed locally.
 CodeQL reported no alerts. Focused run 52090740719 targets that commit and
-is in progress. A new complete
-matrix remains dependent on passing hosted Windows/macOS focused checks;
-the setup/discovery work and all other roadmap requirements remain mandatory.
+completed successfully on commit c3430afc882bfad04d3f502a9792bdf8936e3b2a.
+The Windows and macOS focused regression jobs 161068695869 and 161068695870
+passed, as did the focused download-publication jobs 161068695656 and
+161068695367. Full matrix 52095214026 was dispatched after that focused pass
+at 89ee812d4caed51bb892294b4842a4ba552d83f1. At this update, 12 jobs have
+passed, 4 Ubuntu/Windows shards remain in progress, and no failures have been
+reported. This is a full-matrix run on the validated fixture baseline, not a
+verification of the later PCSX2 discovery changes.
+
+Smart PCSX2 discovery — shared read-only service tranche
+
+Commits 73f5db3 and f5dbef5 introduce `discover_pcsx2()` as a shared
+read-only snapshot: config root and INI path, parsed settings, configured
+folder paths, installed executables, and PCSX2 game-list directories.
+Detection now considers PATH/system executable locations, portable markers,
+multiple standard configs, redirected Windows Documents from the user-shell
+folder registry, and PCSX2's repeated `[GameList]` `Paths` and
+`RecursivePaths` entries. `Folders` path overrides are resolved against the
+PCSX2 data root and cover textures, patches, cheats, cards, covers, BIOS,
+snapshots, savestates, logs, game settings, resources, cache, input profiles,
+and videos. Missing external game-library paths remain in the result with
+`available: false`; discovery does not create folders or rewrite PCSX2 files.
+Existing `config_manager` APIs remain compatibility adapters.
+
+The wizard can browse for an executable, previews the INI and extra folders,
+shows recursive/offline game-library entries, and retains user-edited paths
+when refreshing detection. The Mod panel uses the same config-manager
+discovery adapter. Local offscreen Qt and layout regression suites passed:
+41 tests across `tests.test_pcsx2_layout_defaults`,
+`tests.test_setup_progress_ui`, and `tests.test_core.TestPcsx2Layout`.
+The first test run exposed only a missing test import; after fixing it, the
+full targeted command passed. This does not establish hosted verification of
+these newer changes. Executable/config associations beyond the selected
+portable marker and known standard roots, per-game settings interpretation,
+and the rest of the Smart PCSX2 discovery acceptance scope remain outstanding.
+All previous roadmap requirements remain mandatory.
