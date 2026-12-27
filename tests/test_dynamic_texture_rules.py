@@ -100,9 +100,15 @@ class DynamicRulesTests(unittest.TestCase):
         reopened.export_profile("test", str(exported))
         imported = ModProfileManager(str(self.root / "other.json")).import_profile(str(exported))
         self.assertEqual(imported.texture_rules, original.texture_rules)
+        legacy = {key: value for key, value in rule().items()
+                  if key not in ("release_region", "release_revision")}
+        migrated = ModProfile.from_dict("legacy", {"texture_rules": [legacy]})
+        self.assertEqual(migrated.texture_rules[0]["release_region"], "")
+        self.assertEqual(migrated.texture_rules[0]["release_revision"], "")
         for invalid in ([rule(enabled=1)], [rule(), rule()], [dict(rule(), kind="unknown")],
                         [dict(rule(), provider_id="")], [dict(rule(), game_serial="slus-12345")],
-                        [dict(rule(), release_crc="bad")], [rule()] * 101):
+                        [dict(rule(), release_crc="bad")],
+                        [dict(rule(), release_region="x" * 129)], [rule()] * 101):
             with self.subTest(invalid=invalid):
                 with self.assertRaises(ValueError):
                     ModProfile.from_dict("bad", {"texture_rules": invalid})

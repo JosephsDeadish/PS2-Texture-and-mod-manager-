@@ -690,6 +690,41 @@ class TextureBrowserQtTests(unittest.TestCase):
             finally:
                 dialog.close()
 
+    def test_exported_lod_family_uses_human_readable_scope_label(self):
+        with tempfile.TemporaryDirectory(dir=".") as temp:
+            root = Path(temp)
+            self._write_png(root / "lod.png", "red")
+            mod = SimpleNamespace(id="p", name="Pack", path=str(root), game_id="SLUS-12345")
+            claim = SimpleNamespace(
+                name="", description="", provenance="catalog / Curator",
+                source_reference="companion", entity_id="family", entity_name="",
+                category="", category_name="", category_parents=(),
+                role="lod-member", role_name="LOD family member",
+                lod_family="family-id", lod_family_name="Tor House wall LOD family",
+                relationships=(), entity_relationships=(), game_serial="SLUS-12345",
+                release_crc="F1C71001", release_region="NTSC-U",
+                release_revision="1.00", game_name="Fable of the Amber Vale",
+                ambiguous=False, manifest_id="catalog",
+            )
+            dialog = TexturePackBrowserDialog(
+                mod, metadata_provider=SimpleNamespace(find=lambda _query: [claim]),
+            )
+            dialog.show()
+            try:
+                self.assertTrue(self._wait_until(lambda: dialog._metadata_done))
+                self.assertEqual(dialog._lod_scope.count(), 2)
+                self.assertEqual(
+                    dialog._lod_scope.itemData(1), ("catalog", "family-id"),
+                )
+                dialog._lod_scope.setCurrentIndex(1)
+                self.assertIn("Tor House wall LOD family", dialog._lod_scope.currentText())
+                self.assertEqual([item.name for item in dialog._filtered_records], ["lod.png"])
+                dialog._gallery.setCurrentRow(0)
+                self.assertIn("Release region: NTSC-U", dialog._claims.text())
+                self.assertIn("LOD family name: Tor House wall LOD family", dialog._claims.text())
+            finally:
+                dialog.close()
+
     def test_user_supplied_release_requeries_and_discards_stale_results(self):
         with tempfile.TemporaryDirectory(dir=".") as temp:
             root = Path(temp)
@@ -699,7 +734,9 @@ class TextureBrowserQtTests(unittest.TestCase):
             queries = []
 
             def find(query):
-                queries.append(query.release_crc)
+                queries.append((
+                    query.release_crc, query.release_region, query.release_revision,
+                ))
                 if len(queries) == 1:
                     started.set()
                     release.wait(5)
@@ -708,6 +745,7 @@ class TextureBrowserQtTests(unittest.TestCase):
                     description="", provenance="source", source_reference="ref",
                     entity_id="hero", category="", role="", lod_family="", relationships=(),
                     game_serial="SLUS-12345", release_crc="AABBCCDD",
+                    release_region="NTSC-U", release_revision="1.00",
                     ambiguous=not bool(query.release_crc), manifest_id="catalog",
                 )]
 
@@ -716,10 +754,15 @@ class TextureBrowserQtTests(unittest.TestCase):
             try:
                 self.assertTrue(self._wait_until(started.is_set))
                 dialog._release_edit.setText("aabbccdd")
+                dialog._region_edit.setText("NTSC-U")
+                dialog._revision_edit.setText("1.00")
                 dialog._release_edit.editingFinished.emit()
                 release.set()
                 self.assertTrue(self._wait_until(lambda: dialog._metadata_done))
-                self.assertEqual(queries, ["", "AABBCCDD"])
+                self.assertEqual(
+                    queries,
+                    [("", "", ""), ("AABBCCDD", "NTSC-U", "1.00")],
+                )
                 self.assertEqual(dialog._entity_scope.count(), 2)
                 dialog._gallery.setCurrentRow(0)
                 self.assertIn("Known release", dialog._claims.text())
@@ -728,11 +771,20 @@ class TextureBrowserQtTests(unittest.TestCase):
                 dialog._release_edit.setText("invalid")
                 dialog._release_edit.editingFinished.emit()
                 self.assertEqual(dialog._release_crc, "AABBCCDD")
+                self.assertEqual(dialog._release_region, "NTSC-U")
+                self.assertEqual(dialog._release_revision, "1.00")
                 self.assertIn("previous context", dialog._release_status.text())
                 dialog._release_edit.clear()
                 dialog._release_edit.editingFinished.emit()
                 self.assertTrue(self._wait_until(lambda: dialog._metadata_done))
-                self.assertEqual(queries, ["", "AABBCCDD", ""])
+                self.assertEqual(
+                    queries,
+                    [
+                        ("", "", ""),
+                        ("AABBCCDD", "NTSC-U", "1.00"),
+                        ("", "NTSC-U", "1.00"),
+                    ],
+                )
                 self.assertEqual(dialog._entity_scope.count(), 1)
             finally:
                 release.set()
@@ -888,6 +940,8 @@ class TextureBrowserQtTests(unittest.TestCase):
                     self.assertEqual(rules.rules[0]["kind"], "category")
                     self.assertEqual(rules.rules[0]["game_serial"], "SLUS-12345")
                     self.assertEqual(rules.rules[0]["release_crc"], "")
+                    self.assertEqual(rules.rules[0]["release_region"], "")
+                    self.assertEqual(rules.rules[0]["release_revision"], "")
                     self.assertIn("Ambiguous", rules.results.toPlainText())
                     self.assertIn("Overlapping", rules.results.toPlainText())
                     self.assertEqual(ModProfileManager(str(profiles_path)).get_active().texture_rules, [])

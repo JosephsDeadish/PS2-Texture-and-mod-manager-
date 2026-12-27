@@ -132,7 +132,9 @@ class LibraryTests(unittest.TestCase):
         library = OfflineTextureMetadataLibrary(self.store)
         library.import_manifest(self.write(source))
 
-        claims = library.find(TextureMetadataQuery(SERIAL, "F00D0001.png", "F1C71001"))
+        claims = library.find(TextureMetadataQuery(
+            SERIAL, "F00D0001.png", "F1C71001", "NTSC-U", "1.00",
+        ))
         self.assertEqual(len(claims), 3)
         lod = next(claim for claim in claims if claim.lod_family)
         self.assertEqual(lod.lod_family, "family")
@@ -143,6 +145,7 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(lod.game_name, "Fable of the Amber Vale")
         self.assertEqual(lod.release_crc, "F1C71001")
         self.assertEqual(lod.provenance, "catalog")
+        self.assertTrue(all(not claim.ambiguous for claim in claims))
         wall = next(claim for claim in claims if claim.entity_id == "wall")
         self.assertEqual(wall.provenance, "catalog / Fixture Curator")
         self.assertIn('"relation_type": "part of"', wall.entity_relationships[0])
