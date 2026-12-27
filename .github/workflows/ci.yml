@@ -252,6 +252,7 @@ jobs:
             tests.test_memory_card_batch_copy \
             tests.test_memory_card_batch_move \
             tests.test_memcard_batch_move_ui \
+            tests.test_memcard_batch_ui \
             tests.test_memcard_copy_ui \
             tests.test_memory_card_batch_delete \
             tests.test_memcard_folder_workspace_ui \
@@ -265,6 +266,7 @@ jobs:
           done
           python -m tests.ci_unittest_shard --isolated-classes \
             tests.test_core.TestConflictResolver \
+            tests.test_core.TestModNotes \
             tests.test_core.TestWave63PnachEntries \
             tests.test_core.TestWave142And143PalGenreFills || failed=1
           exit "$failed"

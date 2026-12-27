@@ -25140,11 +25140,18 @@ class TestModNotes(unittest.TestCase):
         self.assertEqual(results[0].entry_id, "a")
 
     def test_list_notes_sorted_by_updated_desc(self):
+        import datetime
         from src.core.mod_notes import upsert_note, list_notes
-        upsert_note(self.cfg, entry_id="a", entry_title="A",
-                    mod_type="pnach", text="first")
-        upsert_note(self.cfg, entry_id="b", entry_title="B",
-                    mod_type="pnach", text="second")
+        times = [
+            datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc),
+            datetime.datetime(2025, 1, 2, tzinfo=datetime.timezone.utc),
+        ]
+        with patch("src.core.mod_notes.datetime.datetime") as clock:
+            clock.now.side_effect = times
+            upsert_note(self.cfg, entry_id="a", entry_title="A",
+                        mod_type="pnach", text="first")
+            upsert_note(self.cfg, entry_id="b", entry_title="B",
+                        mod_type="pnach", text="second")
         notes = list_notes(self.cfg)
         # Most recently upserted (b) should appear first
         self.assertEqual(notes[0].entry_id, "b")

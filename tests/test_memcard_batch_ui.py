@@ -442,7 +442,7 @@ class BatchWriteUiTests(unittest.TestCase):
         self.panel._folder_card = True
         with patch.object(self.module, "folder_card_write_support", return_value=(False, "unsupported")):
             actions = self.panel._batch_save_menu_actions(3)
-            self.assertEqual(len(actions), 1)
+            self.assertEqual(actions, ())
         with patch.object(self.module, "folder_card_write_support", return_value=(False, "unsupported")), \
                 patch.object(batch, "prepare_batch_delete") as preview_delete, \
                 patch.object(QFileDialog, "getOpenFileName") as chooser:
