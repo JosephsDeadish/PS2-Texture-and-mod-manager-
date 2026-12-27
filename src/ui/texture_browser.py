@@ -64,6 +64,11 @@ def _decision_pool():
 
 def texture_provider_map(db, manager, mod_id):
     """Build the browser's ordered, installed texture providers for one pack."""
+    return texture_provider_map_for_mods(db, manager, {mod_id})
+
+
+def texture_provider_map_for_mods(db, manager, mod_ids):
+    """Build provider comparisons for targets claimed by any of the given packs."""
     conflicts = {}
     ordered_mods = db.by_type(ModType.TEXTURE_PACK)
     mods_by_id = {
@@ -73,14 +78,21 @@ def texture_provider_map(db, manager, mod_id):
     }
     order = {item.id: index for index, item in enumerate(ordered_mods)}
     try:
-        for conflict in manager.detect_conflicts(ModType.TEXTURE_PACK):
-            if mod_id not in (conflict.mod_a_id, conflict.mod_b_id):
-                continue
+        detected = manager.detect_conflicts(ModType.TEXTURE_PACK)
+        relevant_paths = {
+            Path(relative_path).as_posix()
+            for conflict in detected
+            if mod_ids.intersection((conflict.mod_a_id, conflict.mod_b_id))
+            for relative_path in conflict.conflicting_files
+            if not Path(relative_path).is_absolute() and ".." not in Path(relative_path).parts
+        }
+        for conflict in detected:
             for relative_path in conflict.conflicting_files:
                 path = Path(relative_path)
-                if path.is_absolute() or ".." in path.parts:
+                key = path.as_posix()
+                if path.is_absolute() or ".." in path.parts or key not in relevant_paths:
                     continue
-                providers = conflicts.setdefault(path.as_posix(), set())
+                providers = conflicts.setdefault(key, set())
                 providers.update((conflict.mod_a_id, conflict.mod_b_id))
         return {
             path: [
@@ -169,6 +181,8 @@ class _Texture:
     path: str
     name: str
     size: int
+    conflict_key: str = ""
+    source_mod_id: str = ""
 
 
 class _WorkerSignals(QObject):
@@ -242,11 +256,15 @@ class _TextureTask(QRunnable):
                 root = Path(root_path)
                 is_directory = root.is_dir()
                 keys = []
-                for path, name in records:
-                    try:
-                        key = Path(path).relative_to(root).as_posix() if is_directory else name
-                    except ValueError:
-                        continue
+                for record in records:
+                    path, name = record[:2]
+                    if len(record) > 2 and record[2]:
+                        key = record[2]
+                    else:
+                        try:
+                            key = Path(path).relative_to(root).as_posix() if is_directory else name
+                        except ValueError:
+                            continue
                     providers = conflicts.get(key, ())
                     if (key and len(providers) > 1
                             and any(item[0] == provider_id for item in providers)
@@ -362,41 +380,61 @@ class _TextureTask(QRunnable):
 
     @staticmethod
     def _scan(source: str, cancel_event: Event):
-        root = Path(source)
-        if root.is_file():
-            paths = [root] if root.suffix.lower() in TEXTURE_EXTENSIONS else []
-        elif root.is_dir():
-            paths = []
-            for directory, dirs, names in os.walk(root, followlinks=False):
-                if cancel_event.is_set():
-                    return [], False
-                dirs[:] = [
-                    name for name in dirs
-                    if not (Path(directory) / name).is_symlink()
-                ]
-                for name in names:
+        sources = source if isinstance(source, (tuple, list)) else ((None, source),)
+        records = []
+        seen = set()
+        truncated = False
+        for mod_id, source_path in sources:
+            root = Path(source_path)
+            if root.is_file():
+                paths = [root] if root.suffix.lower() in TEXTURE_EXTENSIONS else []
+            elif root.is_dir():
+                paths = []
+                for directory, dirs, names in os.walk(root, followlinks=False):
                     if cancel_event.is_set():
                         return [], False
-                    path = Path(directory) / name
-                    try:
-                        if path.suffix.lower() in TEXTURE_EXTENSIONS and not path.is_symlink():
-                            paths.append(path)
-                    except OSError:
-                        continue
-                    if len(paths) >= _MAX_TEXTURES:
+                    dirs[:] = [
+                        name for name in dirs
+                        if not (Path(directory) / name).is_symlink()
+                    ]
+                    for name in names:
+                        if cancel_event.is_set():
+                            return [], False
+                        path = Path(directory) / name
+                        try:
+                            if path.suffix.lower() in TEXTURE_EXTENSIONS and not path.is_symlink():
+                                paths.append(path)
+                        except OSError:
+                            continue
+                        if len(records) + len(paths) >= _MAX_TEXTURES:
+                            truncated = True
+                            break
+                    if truncated:
                         break
-                if len(paths) >= _MAX_TEXTURES:
-                    break
-        else:
-            return [], False
-
-        records = []
-        for path in sorted(paths, key=lambda item: str(item).casefold()):
-            try:
-                records.append(_Texture(str(path), path.name, path.stat().st_size))
-            except OSError:
+            else:
                 continue
-        return records, len(paths) >= _MAX_TEXTURES
+
+            for path in sorted(paths, key=lambda item: str(item).casefold()):
+                if len(records) >= _MAX_TEXTURES:
+                    truncated = True
+                    break
+                normalized = str(path)
+                if normalized in seen:
+                    continue
+                seen.add(normalized)
+                try:
+                    key = (
+                        path.relative_to(root).as_posix()
+                        if root.is_dir() else path.name
+                    )
+                    records.append(_Texture(
+                        normalized, path.name, path.stat().st_size, key, mod_id or "",
+                    ))
+                except (OSError, ValueError):
+                    continue
+            if truncated:
+                break
+        return records, truncated
 
     @staticmethod
     def _read_thumbnail(path: str, size: int):
@@ -597,13 +635,14 @@ class TexturePackBrowserDialog(QDialog):
     """Browse one installed texture pack without rewriting texture contents."""
 
     def __init__(self, mod, config=None, conflicts=None, parent=None, manager=None,
-                 metadata_provider=None):
+                 metadata_provider=None, source_mods=None):
         super().__init__(parent)
         self.mod = mod
         self.config = config
         self.manager = manager
         self._default_metadata_provider = metadata_provider is None
         self._metadata_provider = metadata_provider
+        self._source_mods = tuple(source_mods or ())
         self._metadata_claims = {}
         self._search_index = {}
         self._group_index = {}
@@ -856,7 +895,10 @@ class TexturePackBrowserDialog(QDialog):
         return _ImagePreview(text)
 
     def _start_scan(self):
-        self._scan_token = self._submit("scan", self.mod.path)
+        sources = tuple((item.id, item.path) for item in self._source_mods)
+        self._scan_token = self._submit(
+            "scan", sources if sources else self.mod.path,
+        )
 
     def _submit(self, kind, value, size=_IMAGE_SIZE):
         self._next_token += 1
@@ -1571,16 +1613,14 @@ class TexturePackBrowserDialog(QDialog):
     def _providers(self, record):
         if record is None:
             return []
-        root = Path(self.mod.path)
-        try:
-            key = Path(record.path).relative_to(root).as_posix() if root.is_dir() else record.name
-        except ValueError:
-            return []
+        key = self._conflict_key(record)
         return self._conflicts.get(key, [])
 
     def _conflict_key(self, record):
         if record is None:
             return ""
+        if record.conflict_key:
+            return record.conflict_key
         try:
             root = Path(self.mod.path)
             return Path(record.path).relative_to(root).as_posix() if root.is_dir() else record.name
@@ -1710,7 +1750,8 @@ class TexturePackBrowserDialog(QDialog):
         self._decision_context = (provider_id, provider.name)
         self._decision_token = self._submit(
             "collection_prepare", (self.manager, provider, provider_id, self.mod.path,
-                                   tuple((record.path, record.name) for record in records),
+                                   tuple((record.path, record.name, self._conflict_key(record))
+                                         for record in records),
                                    self._conflicts)
         )
         self._collection_progress.setText("Preparing collection preference…")

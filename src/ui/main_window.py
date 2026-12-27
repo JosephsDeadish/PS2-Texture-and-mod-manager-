@@ -309,6 +309,9 @@ class MainWindow(QMainWindow):
         self._library_panel = LibraryPanel(self.db, self.config)
         self._library_panel.browse_game.connect(self._on_library_browse_game)
         self._library_panel.manage_game_patches.connect(self._on_library_manage_patches)
+        self._library_panel.open_workspace_requested.connect(
+            self._on_library_workspace_requested,
+        )
         self._stack.addWidget(self._library_panel)      # index 2
 
         self._downloads_panel = DownloadsPanel(self.config, db=self.db)
@@ -572,6 +575,31 @@ class MainWindow(QMainWindow):
     def _on_library_manage_patches(self, game):
         self._pnach_panel.set_game(game)
         self._activate_nav(5)
+
+    def _on_library_workspace_requested(self, action, game):
+        if action == "memory_cards":
+            self._activate_nav(7)
+            serial = getattr(game, "serial", "") or "unknown serial"
+            self._show_status(
+                f"Memory cards and saves opened for {getattr(game, 'display_name', 'game')}; "
+                f"save ownership is not inferred from serial {serial}."
+            )
+        elif action == "cover_art":
+            self._activate_nav(6)
+            serial = str(getattr(game, "serial", "") or "").casefold()
+            matches = [
+                mod for mod in self.db.by_type(ModType.COVER_ART)
+                if serial and str(getattr(mod, "game_id", "") or "").casefold() == serial
+                and not getattr(mod, "discovered", False)
+            ]
+            if len(matches) == 1 and hasattr(self._cover_panel, "focus_mod"):
+                self._cover_panel.focus_mod(matches[0].id)
+            elif len(matches) > 1:
+                self._show_status(
+                    "Cover artwork is associated by serial; several items match, so none was selected."
+                )
+        elif action == "settings":
+            self._activate_nav(8)
 
     def _on_settings_saved(self, config: AppConfig):
         self.config = config

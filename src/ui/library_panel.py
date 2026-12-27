@@ -366,6 +366,8 @@ class _GameDetailPane(QWidget):
     enabled_requested = pyqtSignal(object, str, bool)
     browse_requested = pyqtSignal(str)  # emits game serial
     browse_textures_requested = pyqtSignal(str)  # emits an existing texture-pack ID
+    browse_game_textures_requested = pyqtSignal(object)  # emits the selected GameEntry
+    workspace_requested = pyqtSignal(str, object)  # emits workspace key and GameEntry
     manage_game_patches = pyqtSignal(object)  # emits the selected GameEntry
 
     def __init__(self, db: ModDatabase, config: AppConfig, parent=None):
@@ -437,73 +439,103 @@ class _GameDetailPane(QWidget):
             )
             header_row.addWidget(serial_lbl)
 
-        if self._game.serial:
-            actions_label = QLabel("Manage this game")
-            actions_label.setStyleSheet("font-size: 12px; font-weight: bold; color: #a0a0d0;")
-            layout.addWidget(actions_label)
-            game_actions = QGridLayout()
-            game_actions.setHorizontalSpacing(8)
-            game_actions.setVerticalSpacing(6)
-            browse_btn = QPushButton("🌐 Browse Catalogue")
-            browse_btn.setAccessibleName(f"Browse catalogue for {self._game.serial}")
-            browse_btn.setToolTip(
-                f"Open the Browse panel filtered to mods for {self._game.serial}"
-            )
-            browse_btn.setStyleSheet(
-                "background:#1a2a4a; color:#6090d0; border-radius:4px;"
-                "font-size:11px; padding:4px 10px;"
-            )
-            _serial = self._game.serial
-            browse_btn.clicked.connect(lambda: self.browse_requested.emit(_serial))
-            game_actions.addWidget(browse_btn, 0, 0)
+        actions_label = QLabel("Manage this game")
+        actions_label.setStyleSheet("font-size: 12px; font-weight: bold; color: #a0a0d0;")
+        layout.addWidget(actions_label)
+        game_actions = QGridLayout()
+        game_actions.setHorizontalSpacing(8)
+        game_actions.setVerticalSpacing(6)
+        serial = self._game.serial or ""
+        linked_enabled = bool(serial)
 
-            load_order_btn = QPushButton("⬆⬇ Load Order")
-            load_order_btn.setAccessibleName(f"Manage load order for {self._game.serial}")
-            load_order_btn.setToolTip(
-                "Set the priority order for mods installed for this game.\n"
-                "Mods listed lower override those above (last-write wins)."
-            )
-            load_order_btn.setStyleSheet(
-                "background:#1a1a3a; color:#9090d0; border-radius:4px;"
-                "font-size:11px; padding:4px 10px;"
-            )
-            load_order_btn.clicked.connect(lambda: self._open_load_order(_serial))
-            game_actions.addWidget(load_order_btn, 0, 1)
-            patches_btn = QPushButton("🔧 Cheats && Patches")
-            patches_btn.setAccessibleName(f"Manage cheats and patches for {self._game.serial}")
-            patches_btn.setToolTip(
-                "Find official widescreen PNACH patches using this game's known CRCs."
-            )
-            patches_btn.setEnabled(bool(self._game.crcs))
-            patches_btn.clicked.connect(self._open_game_patches)
-            game_actions.addWidget(patches_btn, 1, 0)
+        summary_parts = [
+            f"{len(game_mods)} serial-linked mod(s)",
+            f"{sum(bool(mod.enabled) for mod in game_mods)} enabled",
+            f"{len(texture_mods)} texture pack(s)",
+            f"{sum(mod.mod_type == ModType.PNACH for mod in game_mods)} cheats/patches",
+            f"{sum(mod.mod_type == ModType.COVER_ART for mod in game_mods)} cover item(s)",
+        ]
+        summary = QLabel(" • ".join(summary_parts))
+        summary.setObjectName("game_mod_summary")
+        summary.setWordWrap(True)
+        summary.setAccessibleName(f"Installed content summary for {self._game.display_name}")
+        summary.setToolTip(
+            "Installed mods are associated by game serial, not verified against this exact release."
+        )
+        layout.addWidget(summary)
+        identity_note = QLabel(
+            "Serial association only; release compatibility is unverified. "
+            "Different modified disc images remain separate library entries."
+            if serial else
+            "This game has no verified serial, so installed-mod associations are unavailable."
+        )
+        identity_note.setObjectName("game_association_notice")
+        identity_note.setWordWrap(True)
+        identity_note.setStyleSheet("color:#a0a0b0; font-size:10px;")
+        layout.addWidget(identity_note)
 
-            textures_btn = QPushButton("🎨 Textures & Conflicts")
-            textures_btn.setAccessibleName(
-                f"Browse texture collections and compare providers for {self._game.display_name}"
+        def add_action(text, accessible, tooltip, row, column, callback, enabled=True):
+            button = QPushButton(text)
+            button.setAccessibleName(accessible)
+            button.setToolTip(tooltip)
+            button.setEnabled(enabled)
+            button.setMinimumHeight(34)
+            button.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred,
             )
-            textures_btn.setToolTip(
-                "Open the existing texture browser for an installed pack linked to this game's serial. "
-                "Collection preferences and provider comparisons are managed there."
+            button.clicked.connect(callback)
+            game_actions.addWidget(button, row, column)
+            return button
+
+        add_action(
+            "🌐 Browse Catalogue", f"Browse catalogue for {serial or self._game.display_name}",
+            "Open Discover filtered to this game's serial.", 0, 0,
+            lambda _checked=False, value=serial: self.browse_requested.emit(value),
+            linked_enabled,
+        )
+        add_action(
+            "⬆⬇ Load Order", f"Manage load order for {serial or self._game.display_name}",
+            "Manage priorities for mods associated with this serial.", 0, 1,
+            lambda: self._open_load_order(serial), linked_enabled,
+        )
+        patches_btn = add_action(
+            "🔧 Cheats && Patches", f"Manage cheats and patches for {serial or self._game.display_name}",
+            "Open the existing cheats and patches workspace for this game.",
+            1, 0, self._open_game_patches, bool(self._game.crcs),
+        )
+        patches_btn.setToolTip(
+            "A known disc CRC is required for game-specific patch lookup."
+            if not self._game.crcs else patches_btn.toolTip()
+        )
+        textures_btn = add_action(
+            "🎨 Textures & Conflicts",
+            f"Compare all texture providers for {self._game.display_name}",
+            "Browse collections and compare all installed packs linked to this game's serial.",
+            1, 1,
+            lambda: self.browse_game_textures_requested.emit(self._game),
+            bool(texture_mods),
+        )
+        textures_btn.setToolTip(
+            "No installed texture pack is associated with this game's serial."
+            if not texture_mods else textures_btn.toolTip()
+        )
+        workspace_actions = (
+            ("📦 All Mods", "all_mods", "Show installed mods filtered to this serial."),
+            ("👤 Profiles", "profiles", "Manage the existing mod profiles."),
+            ("💾 Memory Cards & Saves", "memory_cards", "Open memory cards and save management."),
+            ("🖼 Cover Artwork", "cover_art", "Open installed cover artwork for this game."),
+            ("⚙ Emulator Settings", "settings", "Open emulator and application settings."),
+        )
+        for index, (label, key, tooltip) in enumerate(workspace_actions, start=4):
+            add_action(
+                label, f"{label.split(' ', 1)[-1]} for {self._game.display_name}",
+                tooltip, index // 2, index % 2,
+                lambda _checked=False, action=key: self.workspace_requested.emit(action, self._game),
+                key != "all_mods" or linked_enabled,
             )
-            textures_btn.setEnabled(bool(texture_mods))
-            if not texture_mods:
-                textures_btn.setToolTip(
-                    "No installed texture pack is associated with this game's serial."
-                )
-            textures_btn.clicked.connect(
-                lambda: self._open_game_textures(texture_mods)
-            )
-            game_actions.addWidget(textures_btn, 1, 1)
-            for button in (browse_btn, load_order_btn, patches_btn, textures_btn):
-                button.setMinimumHeight(30)
-                button.setSizePolicy(
-                    QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred,
-                )
 
         layout.addLayout(header_row)
-        if self._game.serial:
-            layout.addLayout(game_actions)
+        layout.addLayout(game_actions)
 
         # ── Identity row: serial, region, disc type, CRCs, file path ────────
         id_parts: list[str] = []
@@ -1229,6 +1261,17 @@ class _AllModsPane(QWidget):
             ),
         }
 
+    def filter_by_game(self, serial: str) -> bool:
+        """Show the serial-linked inventory without changing other saved filters."""
+        key = _serial_key(serial)
+        if not key:
+            return False
+        index = self._game_combo.findData(key)
+        if index < 0:
+            return False
+        self._game_combo.setCurrentIndex(index)
+        return True
+
     def _save_filter_state(self, context: str) -> None:
         if not getattr(self, "_state_persistence_enabled", False):
             return
@@ -1453,6 +1496,7 @@ class LibraryPanel(BasePanel):
     # Emitted when the user clicks "Browse Catalogue" for a specific serial
     browse_game = pyqtSignal(str)  # emits game serial
     manage_game_patches = pyqtSignal(object)  # emits the selected GameEntry
+    open_workspace_requested = pyqtSignal(str, object)
 
     @property
     def config(self):
@@ -1813,6 +1857,8 @@ class LibraryPanel(BasePanel):
         self._detail.enabled_requested.connect(self._run_mod_action)
         self._detail.browse_requested.connect(self.browse_game)
         self._detail.browse_textures_requested.connect(self._browse_mod_textures)
+        self._detail.browse_game_textures_requested.connect(self._browse_game_textures)
+        self._detail.workspace_requested.connect(self._on_game_workspace_requested)
         self._detail.manage_game_patches.connect(self.manage_game_patches)
 
         self._splitter.addWidget(left_widget)
@@ -2961,6 +3007,52 @@ class LibraryPanel(BasePanel):
         TexturePackBrowserDialog(
             mod, self.config, providers, self, manager=self.manager,
         ).exec()
+
+    def _browse_game_textures(self, game):
+        serial = _serial_key(getattr(game, "serial", ""))
+        if not serial:
+            return
+        texture_mods = sorted(
+            (
+                mod for mod in self.db.by_type(ModType.TEXTURE_PACK)
+                if mod.game_id and _serial_key(mod.game_id) == serial
+                and not getattr(mod, "discovered", False)
+                and getattr(mod, "author", "") != "Existing Installation"
+            ),
+            key=lambda mod: (not mod.enabled, (mod.name or mod.id).casefold(), mod.id),
+        )
+        if not texture_mods:
+            self.emit_status(f"No installed texture packs are linked to {serial}.")
+            return
+        from src.ui.texture_browser import (
+            TexturePackBrowserDialog, texture_provider_map_for_mods,
+        )
+        providers = texture_provider_map_for_mods(
+            self.db, self.manager, {mod.id for mod in texture_mods},
+        )
+        TexturePackBrowserDialog(
+            texture_mods[0], self.config, providers, self, manager=self.manager,
+            source_mods=texture_mods,
+        ).exec()
+
+    def _on_game_workspace_requested(self, action, game):
+        if action == "all_mods":
+            serial = getattr(game, "serial", "")
+            if not _serial_key(serial):
+                return
+            self._mode_stack.setCurrentIndex(1)
+            self._all_mods_pane.refresh()
+            self._all_mods_pane.filter_by_game(serial)
+            return
+        if action == "profiles":
+            self._open_profiles_dialog()
+            return
+        if action == "discover":
+            serial = getattr(game, "serial", "")
+            if serial:
+                self.browse_game.emit(serial)
+            return
+        self.open_workspace_requested.emit(action, game)
 
     def _apply_mod_priority(self, mod_id: str, priority: int):
         if self._mod_action_busy:
