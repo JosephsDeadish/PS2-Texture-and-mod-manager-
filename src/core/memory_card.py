@@ -240,7 +240,7 @@ def discover_memcards(config, custom_directories=()) -> MemoryCardDiscovery:
 
     result = MemoryCardDiscovery()
     seen_cards = set()
-    extensions = {".ps2", ".mcd", ".mc2", ".bin"}
+    extensions = {".ps2", ".mcd", ".mc2", ".bin", ".mcr"}
     from .memory_card_folder import FolderMemoryCardError, inspect_folder_memory_card
 
     def add_folder_card(folder, source):

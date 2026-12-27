@@ -95,6 +95,7 @@ from src.core.memory_card_operations import (
     single_save_delete_support,
 )
 from src.core.memory_card_max_cbs import export_cbs_save
+from src.core.memory_card_ps1 import PS1CardError, export_ps1_mcs, inspect_ps1_card
 from src.core.memory_card_packages import (
     convert_save_package,
     extract_save_package,
@@ -192,6 +193,7 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         self._card_exists = False
         self._card_valid = False
         self._folder_card = False
+        self._ps1_card = False
         self._game_context = None
         self._game_assignments = []
         self._filter_timer = QTimer(self)
@@ -459,6 +461,10 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             selected_count == 1 and item and item.data(Qt.ItemDataRole.UserRole)
         )
         busy = self._export_busy or self._write_busy
+        if hasattr(self, "_export_mcs_btn"):
+            self._export_mcs_btn.setEnabled(
+                getattr(self, "_ps1_card", False) and selected and not busy
+            )
         folder_writes = False
         folder_write_reason = "Select a validated folder card to check transaction support."
         if getattr(self, "_folder_card", False) and self._card_valid and self._current_card:
@@ -719,7 +725,7 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             save_config(self.config)
         except Exception as exc:
             logger.warning("Could not save memory card search settings: %s", exc)
-        if self._card_valid:
+        if self._card_valid or getattr(self, "_ps1_card", False):
             self._apply_save_filters()
 
     def hideEvent(self, event):
@@ -741,7 +747,9 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
                 f"Showing {len(saves)} of {total} saves · "
                 f"{sum(save.size_bytes for save in self._all_saves):,} bytes listed"
             )
-            if not self._all_saves:
+            if not self._all_saves and getattr(self, "_ps1_card", False):
+                self._show_saves_empty("No saves found on this PS1 card.", "browse", "Browse Cards")
+            elif not self._all_saves:
                 self._show_saves_empty(
                     "No saves found on this validated card.",
                     "import",
@@ -760,6 +768,7 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
                     display_name = (
                         f"{label} (user label)" if label
                         else f"{title} (save-ID hint)" if title
+                        else save.name if getattr(self, "_ps1_card", False)
                         else "Unknown game"
                     )
                     item = QListWidgetItem(
@@ -993,6 +1002,13 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         right_layout.addWidget(self._label_btn)
 
         save_action_buttons = []
+        self._export_mcs_btn = QPushButton("Export PS1 Save as MCS… (Experimental)")
+        self._export_mcs_btn.setToolTip(
+            "Export the selected complete PS1 save without replacing an existing file. "
+            "Close PCSX2 first; interoperability needs additional independent testing."
+        )
+        self._export_mcs_btn.clicked.connect(self._export_ps1_save)
+        save_action_buttons.append(self._export_mcs_btn)
         export_folder_btn = QPushButton("Back Up / Export Save Folder…")
         export_folder_btn.setToolTip(
             "Extract all save files and preserve PS2 metadata in a hidden sidecar; "
@@ -1404,7 +1420,7 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             self,
             "Open Memory Card",
             last_paths.get("memcard_card_dir", self.config.memcards_path or ""),
-            "Memory Cards (*.ps2 *.mcd *.mc2 *.bin);;All Files (*)",
+            "Memory Cards (*.ps2 *.mcd *.mc2 *.bin *.mcr);;All Files (*)",
         )
         if path:
             self._remember_last_path("memcard_card_dir", str(Path(path).parent))
@@ -1449,6 +1465,7 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         self._card_exists = False
         self._card_valid = False
         self._folder_card = False
+        self._ps1_card = False
         self._saves_summary.setText("")
         try:
             self._saves_list.clear()
@@ -1477,6 +1494,25 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             self._card_exists = True
             card_stat = card_path.stat()
             size_bytes = card_stat.st_size
+            if size_bytes == 131072:
+                try:
+                    inspection = inspect_ps1_card(card_path)
+                except PS1CardError as exc:
+                    self._info_lbl.setText(
+                        f"File: {card_path.name}\n128 KiB image; PS1 inspection failed: {exc}"
+                    )
+                    self._show_saves_empty("PS1 card is invalid or unsupported.", "browse", "Choose Another Card")
+                    return
+                self._ps1_card = True
+                self._card_exists = False
+                self._all_saves = list(inspection.saves)
+                self._info_lbl.setText(
+                    f"File: {card_path.name}\nPS1 raw card · 128 KiB · experimental read-only\n"
+                    f"{len(inspection.saves)} saves · {inspection.free_blocks} of 15 blocks free\n"
+                    "Close PCSX2 before reading. PS1 card writes are unavailable."
+                )
+                self._apply_save_filters()
+                return
             valid = is_valid_memcard(self._current_card)
             self._set_saves_placeholder_visible(False)
 
@@ -1704,6 +1740,26 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             QMessageBox.information(self, "No Selection", "Please select a save to export.")
             return
         self._export_saves("Selected Save", [save])
+
+    def _export_ps1_save(self):
+        save = self._selected_save()
+        if not self._ps1_card or save is None or self._export_busy or self._write_busy:
+            return
+        card = self._current_card
+        try:
+            identity = card_file_identity(card)
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Export PS1 Save", "save.mcs", "PS1 MCS Save (*.mcs)",
+            )
+            if not path:
+                return
+            if (self._current_card != card or self._selected_save() != save
+                    or card_file_identity(card) != identity):
+                raise PS1CardError("Card or selection changed; refresh and try again.")
+            export_ps1_mcs(card, save.dir_name, path)
+            self.emit_status("PS1 save exported; existing files were not replaced.")
+        except (PS1CardError, MemoryCardError, OSError) as exc:
+            QMessageBox.warning(self, "PS1 Export Failed", str(exc))
 
     def _export_save_folder(self):
         if self._export_busy or self._write_busy or not self._card_valid:
