@@ -69,6 +69,7 @@ def texture_provider_map(db, manager, mod_id):
 
 def texture_provider_map_for_mods(db, manager, mod_ids):
     """Build provider comparisons for targets claimed by any of the given packs."""
+    mod_ids = set(mod_ids)
     conflicts = {}
     ordered_mods = db.by_type(ModType.TEXTURE_PACK)
     mods_by_id = {
@@ -183,6 +184,9 @@ class _Texture:
     size: int
     conflict_key: str = ""
     source_mod_id: str = ""
+    release_crc: str = ""
+    release_region: str = ""
+    release_revision: str = ""
 
 
 class _WorkerSignals(QObject):
@@ -311,11 +315,14 @@ class _TextureTask(QRunnable):
     @staticmethod
     def _index_metadata(records, claims_by_path, release_crc, cancel_event):
         paths = {}
-        for claims in claims_by_path.values():
+        records_by_path = {record.path: record for record in records}
+        for path, claims in claims_by_path.items():
             if cancel_event.is_set():
                 return {}, {}, {}, {}
+            record = records_by_path.get(path)
+            scoped_crc = (getattr(record, "release_crc", "") or release_crc)
             if any(getattr(claim, "ambiguous", False) or
-                   (not release_crc and getattr(claim, "release_crc", "")) for claim in claims):
+                   (not scoped_crc and getattr(claim, "release_crc", "")) for claim in claims):
                 continue
             for claim in claims:
                 namespace = str(getattr(claim, "manifest_id", "") or "")
@@ -340,6 +347,7 @@ class _TextureTask(QRunnable):
             if cancel_event.is_set():
                 return {}, {}, {}, {}
             claims = claims_by_path.get(record.path, ())
+            scoped_crc = record.release_crc or release_crc
             values = [record.name]
             for claim in claims:
                 for field in ("name", "description", "provenance", "source_reference",
@@ -356,7 +364,7 @@ class _TextureTask(QRunnable):
                     family_labels.setdefault((namespace, family_id), set()).add(family_name)
             search_index[record.path] = "\n".join(values).casefold()
             if not claims or any(getattr(claim, "ambiguous", False) or
-                                 (not release_crc and getattr(claim, "release_crc", ""))
+                                 (not scoped_crc and getattr(claim, "release_crc", ""))
                                  for claim in claims):
                 continue
             groups = {}
@@ -384,8 +392,20 @@ class _TextureTask(QRunnable):
         records = []
         seen = set()
         truncated = False
-        for mod_id, source_path in sources:
+        for source_info in sources:
+            if len(source_info) == 2:
+                mod_id, source_path = source_info
+                release_crc = release_region = release_revision = ""
+            else:
+                (
+                    mod_id, source_path, release_crc, release_region, release_revision,
+                ) = source_info
             root = Path(source_path)
+            release_crc = str(release_crc or "").strip().upper()
+            if not re.fullmatch(r"[0-9A-F]{8}", release_crc):
+                release_crc = ""
+            release_region = str(release_region or "").strip()
+            release_revision = str(release_revision or "").strip()
             if root.is_file():
                 paths = [root] if root.suffix.lower() in TEXTURE_EXTENSIONS else []
             elif root.is_dir():
@@ -429,6 +449,7 @@ class _TextureTask(QRunnable):
                     )
                     records.append(_Texture(
                         normalized, path.name, path.stat().st_size, key, mod_id or "",
+                        release_crc, release_region, release_revision,
                     ))
                 except (OSError, ValueError):
                     continue
@@ -666,6 +687,18 @@ class TexturePackBrowserDialog(QDialog):
             self._release_crc = ""
         self._release_region = str(getattr(mod, "release_region", "") or "").strip()
         self._release_revision = str(getattr(mod, "release_revision", "") or "").strip()
+        if self._source_mods:
+            contexts = {
+                (
+                    str(getattr(item, "release_crc", "") or "").strip().upper(),
+                    str(getattr(item, "release_region", "") or "").strip(),
+                    str(getattr(item, "release_revision", "") or "").strip(),
+                )
+                for item in self._source_mods
+            }
+            if len(contexts) > 1:
+                self._release_crc = self._release_region = self._release_revision = ""
+        self._release_context_override = False
         self._conflicts = conflicts or {}
         self._records = []
         self._filtered_records = []
@@ -721,7 +754,11 @@ class TexturePackBrowserDialog(QDialog):
         root.addLayout(toolbar)
 
         release_row = QHBoxLayout()
-        release_row.addWidget(QLabel("Release identity (user-supplied; not detected):"))
+        release_row.addWidget(QLabel(
+            "Per-pack release identity (user override applies to all):"
+            if self._source_mods else
+            "Release identity (user-supplied; not runtime-detected):"
+        ))
         self._release_edit = QLineEdit(self._release_crc)
         self._release_edit.setPlaceholderText("8 hex digits, or blank if unknown")
         self._release_edit.setAccessibleName("User-supplied release CRC, not detected")
@@ -741,6 +778,10 @@ class TexturePackBrowserDialog(QDialog):
         self._revision_edit.editingFinished.connect(self._release_context_changed)
         release_row.addWidget(self._revision_edit)
         self._release_status = QLabel("")
+        if self._source_mods:
+            self._release_status.setText(
+                "Each pack uses its own saved identity; entered values override all packs."
+            )
         release_row.addWidget(self._release_status, 1)
         root.addLayout(release_row)
 
@@ -895,7 +936,10 @@ class TexturePackBrowserDialog(QDialog):
         return _ImagePreview(text)
 
     def _start_scan(self):
-        sources = tuple((item.id, item.path) for item in self._source_mods)
+        sources = tuple((
+            item.id, item.path, getattr(item, "release_crc", ""),
+            getattr(item, "release_region", ""), getattr(item, "release_revision", ""),
+        ) for item in self._source_mods)
         self._scan_token = self._submit(
             "scan", sources if sources else self.mod.path,
         )
@@ -1058,8 +1102,11 @@ class TexturePackBrowserDialog(QDialog):
                 return
             if error:
                 logger.warning("Texture metadata lookup failed: %s", error)
+            records_by_path = {record.path: record for record in self._records}
             for path, claims in result or ():
-                self._metadata_claims[path] = self._validated_claims(claims)
+                self._metadata_claims[path] = self._validated_claims(
+                    claims, records_by_path.get(path),
+                )
             self._start_metadata_batch()
             return
         if token == self._index_token:
@@ -1185,6 +1232,7 @@ class TexturePackBrowserDialog(QDialog):
             self._release_crc, self._release_region, self._release_revision
         ):
             return
+        self._release_context_override = True
         self._release_crc, self._release_region, self._release_revision = (
             crc, region, revision
         )
@@ -1209,8 +1257,12 @@ class TexturePackBrowserDialog(QDialog):
             return
         if not self._serial or self._metadata_offset >= len(self._records):
             self._index_generation = self._metadata_generation
+            index_release_crc = (
+                self._release_crc
+                if not self._source_mods or self._release_context_override else ""
+            )
             self._index_token = self._submit(
-                "index", (tuple(self._records), dict(self._metadata_claims), self._release_crc)
+                "index", (tuple(self._records), dict(self._metadata_claims), index_release_crc)
             )
             return
         from src.core.texture_metadata_provider import TextureMetadataQuery
@@ -1218,8 +1270,13 @@ class TexturePackBrowserDialog(QDialog):
         self._metadata_offset += len(records)
         queries = [
             (record.path, TextureMetadataQuery(
-                self._serial, record.name, self._release_crc,
-                self._release_region, self._release_revision,
+                self._serial, record.name,
+                self._release_crc if self._release_context_override or not self._source_mods
+                else record.release_crc,
+                self._release_region if self._release_context_override or not self._source_mods
+                else record.release_region,
+                self._release_revision if self._release_context_override or not self._source_mods
+                else record.release_revision,
             ))
             for record in records
         ]
@@ -1263,8 +1320,14 @@ class TexturePackBrowserDialog(QDialog):
         if self._selected_path:
             self._show_selected()
 
-    def _validated_claims(self, claims):
+    def _validated_claims(self, claims, record=None):
         valid = []
+        per_pack_context = bool(
+            record is not None and self._source_mods and not self._release_context_override
+        )
+        release_crc = record.release_crc if per_pack_context else self._release_crc
+        release_region = record.release_region if per_pack_context else self._release_region
+        release_revision = record.release_revision if per_pack_context else self._release_revision
         for claim in claims:
             serial = str(getattr(claim, "game_serial", "") or "").strip().upper()
             crc = str(getattr(claim, "release_crc", "") or "").strip().upper()
@@ -1272,9 +1335,9 @@ class TexturePackBrowserDialog(QDialog):
             revision = str(getattr(claim, "release_revision", "") or "").strip().casefold()
             if (
                 serial != self._serial
-                or (self._release_crc and crc and crc != self._release_crc)
-                or (self._release_region and region and region != self._release_region.casefold())
-                or (self._release_revision and revision and revision != self._release_revision.casefold())
+                or (release_crc and crc and crc != release_crc)
+                or (release_region and region and region != release_region.casefold())
+                or (release_revision and revision and revision != release_revision.casefold())
             ):
                 continue
             valid.append(claim)

@@ -489,7 +489,7 @@ class _GameDetailPane(QWidget):
             return button
 
         add_action(
-            "🌐 Browse Catalogue", f"Browse catalogue for {serial or self._game.display_name}",
+            "🔍 Discover Mods", f"Discover mods for {serial or self._game.display_name}",
             "Open Discover filtered to this game's serial.", 0, 0,
             lambda _checked=False, value=serial: self.browse_requested.emit(value),
             linked_enabled,
@@ -809,30 +809,6 @@ class _GameDetailPane(QWidget):
         if not self._game:
             return
         self.manage_game_patches.emit(self._game)
-
-    def _open_game_textures(self, texture_mods):
-        if not self._game or not texture_mods:
-            return
-        if len(texture_mods) == 1:
-            self.browse_textures_requested.emit(texture_mods[0].id)
-            return
-        from PyQt6.QtWidgets import QInputDialog
-
-        labels = [
-            f"{mod.name or mod.id} [{mod.id}]"
-            for mod in texture_mods
-        ]
-        selected, accepted = QInputDialog.getItem(
-            self, "Browse Game Textures",
-            "Choose an installed texture pack to inspect. Provider comparison "
-            "will include the other available packs for the same targets.",
-            labels, 0, False,
-        )
-        if accepted and selected in labels:
-            self.browse_textures_requested.emit(
-                texture_mods[labels.index(selected)].id
-            )
-
 
 # ---------------------------------------------------------------------------
 # Game card shown in the left list

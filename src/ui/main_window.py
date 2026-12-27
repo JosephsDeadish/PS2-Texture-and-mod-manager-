@@ -27,7 +27,7 @@ from src.ui.browse_panel import BrowsePanel
 from src.ui.cheats_panel import CheatsPanel
 from src.ui.dashboard import DashboardPanel
 from src.ui.downloads_panel import DownloadsPanel
-from src.ui.library_panel import LibraryPanel
+from src.ui.library_panel import LibraryPanel, _serial_key
 from src.ui.memcard_panel import MemoryCardPanel
 from src.ui.mod_panel import ModPanel
 from src.ui.settings_panel import SettingsPanel
@@ -586,10 +586,10 @@ class MainWindow(QMainWindow):
             )
         elif action == "cover_art":
             self._activate_nav(6)
-            serial = str(getattr(game, "serial", "") or "").casefold()
+            serial = _serial_key(getattr(game, "serial", ""))
             matches = [
                 mod for mod in self.db.by_type(ModType.COVER_ART)
-                if serial and str(getattr(mod, "game_id", "") or "").casefold() == serial
+                if serial and _serial_key(getattr(mod, "game_id", "")) == serial
                 and not getattr(mod, "discovered", False)
             ]
             if len(matches) == 1 and hasattr(self._cover_panel, "focus_mod"):

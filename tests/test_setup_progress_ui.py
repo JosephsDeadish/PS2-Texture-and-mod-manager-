@@ -471,6 +471,23 @@ class SetupProgressUiTests(unittest.TestCase):
         panel._on_game_clicked.assert_called_once_with(game)
         panel._scroll.ensureWidgetVisible.assert_called_once()
 
+    def test_all_mods_game_filter_can_be_opened_from_game_management(self):
+        from src.models.mod import ModInfo, ModType
+        from src.ui.library_panel import _AllModsPane
+
+        mods = [
+            ModInfo("a", "Pack A", ModType.TEXTURE_PACK, "/a", game_id="SLUS-20062"),
+            ModInfo("b", "Pack B", ModType.PNACH, "/b", game_id="SLES-50000"),
+        ]
+        pane = _AllModsPane(SimpleNamespace(all=lambda: mods), AppConfig())
+        self.addCleanup(pane.close)
+        self.assertTrue(pane.filter_by_game("slus20062"))
+        self.assertEqual(pane._game_combo.currentData(), "SLUS-20062")
+        self.assertEqual(
+            [row.mod.id for row in pane._rows if not row.isHidden()],
+            ["a"],
+        )
+
     def test_all_mods_game_profile_filters_and_type_appropriate_priority_controls(self):
         from src.models.mod import ModInfo, ModType
         from src.ui.library_panel import _AllModsPane

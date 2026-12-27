@@ -16,7 +16,8 @@ from PyQt6.QtWidgets import QApplication, QMessageBox, QPushButton
 
 from src.models.mod import ModType
 from src.ui.texture_browser import (
-    TexturePackBrowserDialog, texture_provider_map, texture_provider_map_for_mods,
+    TexturePackBrowserDialog, _TextureTask, texture_provider_map,
+    texture_provider_map_for_mods,
 )
 from src.ui.widgets import ModDetailsDialog
 
@@ -251,14 +252,56 @@ class TextureBrowserQtTests(unittest.TestCase):
                 pack.mkdir()
                 self._write_png(pack / "shared.png", color)
                 packs.append((mod_id, str(pack)))
-            records, truncated = TexturePackBrowserDialog._scan(
-                tuple(packs), threading.Event(),
+            records, truncated = _TextureTask._scan(
+                (
+                    ("a", packs[0][1], "1234ABCD", "USA", "Rev 1"),
+                    ("b", packs[1][1], "ABCD1234", "Japan", "Rev 2"),
+                ),
+                threading.Event(),
             )
             self.assertFalse(truncated)
             self.assertEqual(
                 {(record.source_mod_id, record.conflict_key) for record in records},
                 {("a", "shared.png"), ("b", "shared.png")},
             )
+            self.assertEqual(
+                {record.release_crc for record in records},
+                {"1234ABCD", "ABCD1234"},
+            )
+
+    def test_game_browser_filters_metadata_by_each_pack_release_identity(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            packs = []
+            for mod_id, crc in (("a", "1234ABCD"), ("b", "ABCD1234")):
+                pack = root / mod_id
+                pack.mkdir()
+                self._write_png(pack / "shared.png", "red")
+                packs.append(SimpleNamespace(
+                    id=mod_id, name=mod_id, path=str(pack), game_id="SLUS-20062",
+                    release_crc=crc, release_region="", release_revision="",
+                ))
+            dialog = TexturePackBrowserDialog(
+                packs[0], source_mods=packs,
+                metadata_provider=SimpleNamespace(find=lambda _query: ()),
+            )
+            self.addCleanup(dialog.close)
+            from src.ui.texture_browser import _Texture
+            record = _Texture(
+                str(root / "a" / "shared.png"), "shared.png", 1,
+                "shared.png", "a", "1234ABCD",
+            )
+            correct = SimpleNamespace(
+                game_serial="SLUS-20062", release_crc="1234ABCD",
+                release_region="", release_revision="", ambiguous=False,
+            )
+            other_release = SimpleNamespace(
+                game_serial="SLUS-20062", release_crc="ABCD1234",
+                release_region="", release_revision="", ambiguous=False,
+            )
+            self.assertEqual(dialog._release_crc, "")
+            self.assertEqual(dialog._validated_claims([correct], record), (correct,))
+            self.assertEqual(dialog._validated_claims([other_release], record), ())
 
     def test_conflict_keys_distinguish_relative_paths_and_multiple_providers(self):
         with tempfile.TemporaryDirectory() as temp:
