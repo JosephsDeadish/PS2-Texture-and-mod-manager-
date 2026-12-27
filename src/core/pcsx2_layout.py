@@ -765,6 +765,52 @@ def match_pcsx2_game_settings(game, entries: object) -> List[Dict[str, object]]:
     return matched
 
 
+def interpret_pcsx2_game_settings(game, discovery: object) -> List[Dict[str, object]]:
+    """Compare each matching game INI value with the shared PCSX2 setting.
+
+    This identifies explicit overrides and values that match or are absent from
+    ``PCSX2.ini``. It deliberately does not infer PCSX2 defaults or claim the
+    emulator's fully resolved runtime configuration.
+    """
+    if not isinstance(discovery, dict):
+        return []
+    shared = discovery.get("settings", {})
+    if not isinstance(shared, dict):
+        shared = {}
+    shared_sections = {
+        str(section).casefold(): options
+        for section, options in shared.items()
+        if isinstance(options, dict)
+    }
+    interpreted = []
+    for entry in match_pcsx2_game_settings(
+        game, discovery.get("game_settings", []),
+    ):
+        details = {}
+        for section, options in entry.get("settings", {}).items():
+            if not isinstance(options, dict):
+                continue
+            shared_options = shared_sections.get(str(section).casefold(), {})
+            normalized_options = {
+                str(key).casefold(): value for key, value in shared_options.items()
+            }
+            details[section] = {}
+            for key, value in options.items():
+                shared_value = normalized_options.get(str(key).casefold())
+                relation = (
+                    "matches_shared" if shared_value == value
+                    else "overrides_shared" if shared_value is not None
+                    else "game_specific"
+                )
+                details[section][key] = {
+                    "value": value,
+                    "shared_value": shared_value,
+                    "relation": relation,
+                }
+        interpreted.append({**entry, "interpretation": details})
+    return interpreted
+
+
 def discover_pcsx2(selected_path: str = "") -> Dict[str, object]:
     """Return a read-only snapshot of detected PCSX2 installations and paths.
 

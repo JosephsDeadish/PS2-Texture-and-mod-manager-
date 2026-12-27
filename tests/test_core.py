@@ -18107,6 +18107,32 @@ class TestLibraryPanelStatePersistence(unittest.TestCase):
         self.assertTrue(event.accepted)
         self.assertEqual(card.clicked.emitted, [(card.game,)])
 
+    def test_all_mods_handoff_selects_existing_by_game_record(self):
+        from types import SimpleNamespace
+
+        library_panel = self._import_library_panel()
+        game = SimpleNamespace(serial="SLUS-20062")
+        panel = SimpleNamespace(
+            _switch_to_by_game=MagicMock(),
+            _game_filter=MagicMock(),
+            _game_search=MagicMock(),
+            _game_search_timer=MagicMock(),
+            _apply_game_filters=MagicMock(),
+            _shown_cards=[SimpleNamespace(game=game)],
+            _on_game_clicked=MagicMock(),
+            _scroll=MagicMock(),
+        )
+
+        library_panel.LibraryPanel._manage_game_from_all_mods(panel, "slus20062")
+
+        panel._switch_to_by_game.assert_called_once_with()
+        panel._game_filter.setCurrentIndex.assert_called_once_with(0)
+        panel._game_search.setText.assert_called_once_with("SLUS-20062")
+        panel._game_search_timer.stop.assert_called_once_with()
+        panel._apply_game_filters.assert_called_once_with()
+        panel._on_game_clicked.assert_called_once_with(game)
+        panel._scroll.ensureWidgetVisible.assert_called_once()
+
 
 class TestLibraryModActions(unittest.TestCase):
     def setUp(self):

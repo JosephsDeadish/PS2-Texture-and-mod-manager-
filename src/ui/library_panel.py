@@ -595,12 +595,10 @@ class _GameDetailPane(QWidget):
         layout.addWidget(heading)
         try:
             from src.core.pcsx2_layout import (
-                discover_pcsx2, match_pcsx2_game_settings,
+                discover_pcsx2, interpret_pcsx2_game_settings,
             )
             discovery = discover_pcsx2(getattr(self.config, "pcsx2_path", "") or "")
-            matches = match_pcsx2_game_settings(
-                self._game, discovery.get("game_settings", []),
-            )
+            matches = interpret_pcsx2_game_settings(self._game, discovery)
         except Exception as exc:
             logger.debug("Could not inspect per-game PCSX2 settings: %s", exc)
             matches = []
@@ -621,6 +619,11 @@ class _GameDetailPane(QWidget):
             "known_crc": "CRC matches a known release; local disc CRC is unconfirmed",
             "serial_only": "Serial matches; CRC is unconfirmed",
         }
+        relation_labels = {
+            "overrides_shared": "per-game override",
+            "matches_shared": "same as shared PCSX2.ini value",
+            "game_specific": "not present in shared PCSX2.ini",
+        }
         rendered_values = 0
         rendered_lines = 0
         preview_truncated = False
@@ -633,7 +636,7 @@ class _GameDetailPane(QWidget):
                 f"{confidence_labels.get(entry.get('match_confidence'), 'Identity unconfirmed')}",
             ]
             rendered_lines += 1
-            settings = entry.get("settings", {})
+            settings = entry.get("interpretation", {})
             for section, options in sorted(
                 settings.items(), key=lambda item: str(item[0]),
             ):
@@ -650,7 +653,15 @@ class _GameDetailPane(QWidget):
                     if rendered_values >= 40 or rendered_lines >= 60:
                         preview_truncated = True
                         break
-                    lines.append(f"{str(key)[:120]} = {str(value)[:240]}")
+                    if not isinstance(value, dict):
+                        continue
+                    relation = relation_labels.get(
+                        value.get("relation"), "unclassified setting",
+                    )
+                    line = f"{str(key)[:120]} = {str(value.get('value', ''))[:240]}"
+                    if value.get("relation") == "overrides_shared":
+                        line += f" (shared: {str(value.get('shared_value', ''))[:120]})"
+                    lines.append(f"{line} — {relation}")
                     rendered_values += 1
                     rendered_lines += 1
                 if rendered_values >= 40 or rendered_lines >= 60:
@@ -674,6 +685,13 @@ class _GameDetailPane(QWidget):
             truncated = QLabel("The bounded PCSX2 settings scan was truncated.")
             truncated.setStyleSheet("color: #a08050; font-size: 10px;")
             layout.addWidget(truncated)
+        note = QLabel(
+            "Explicit INI values are compared with PCSX2.ini; emulator defaults "
+            "and fully resolved runtime behavior are not inferred."
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #7070a0; font-size: 10px;")
+        layout.addWidget(note)
 
     def _request_mod_enabled(self, mod_id, enabled):
         self.enabled_requested.emit({mod_id: enabled}, "Single mod in By Game", False)

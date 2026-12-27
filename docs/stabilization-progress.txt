@@ -4677,3 +4677,43 @@ resolution, memory-card discovery, and existing configuration suites. No full
 hosted matrix or packaged build was dispatched, consistent with milestone
 verification. CodeQL remains pending after its timeout in the preceding
 tranche. All roadmap requirements remain mandatory.
+
+Smart PCSX2 settings interpretation and unified game management
+---------------------------------------------------------------
+Per-game GameSettings files are now associated with existing GameEntry records
+using the strongest available identity: a CRC observed in PCSX2's local game
+cache, then a known serial-database CRC, then an explicitly labeled serial-only
+match when no CRC can be confirmed. Contradictory serials and non-matching
+observed CRCs are excluded. Library game details show a bounded, read-only
+preview comparing each per-game value with the matching shared PCSX2.ini value;
+the preview labels overrides, unchanged values, and per-game-only keys. It does
+not infer emulator defaults or claim the final resolved runtime configuration.
+The setup wizard, Library game-cache/details, memory-card discovery, and
+Settings/Mod-panel path adapters continue to use the shared discovery service;
+the legacy config_manager path APIs remain compatibility adapters.
+
+All Mods rows for serial-associated mods now offer a direct handoff to the
+existing By Game record and its cross-content management controls. This reuses
+the existing database and game records; it does not create or copy mods. The
+handoff focuses the requested serial, selects its existing game detail, and
+leaves the independent All Mods filter state intact.
+
+Focused local checks passed: 108 PCSX2-layout, library state, existing All Mods,
+and mod-action tests, including CRC-confidence and shared-value interpretation
+regressions. Python compilation and diff whitespace checks passed. The dedicated
+real-Qt setup/detail UI suite could not run in this container because the Qt
+runtime library `libEGL.so.1` is unavailable; installing system libraries was
+denied by the sandbox. No hosted matrix or packaged build was dispatched before
+this milestone.
+
+Still outstanding, and not abandoned: a complete PCSX2-resolved settings
+evaluator or editor; defaults and emulator-specific normalization; broader
+acceptance of executable/config associations, portable/redirected roots,
+refresh/manual overrides, and shared discovery behavior across every relevant
+workspace; remaining Smart PCSX2 acceptance requirements; the broader All Mods
+expansion and unified game-centric management beyond this navigation handoff;
+and all other product roadmap requirements. CodeQL/security analysis is still
+pending (the preceding discovery tranche timed out); run it after the next
+substantial code milestone, then perform hosted platform verification and
+packaged-build checks at the agreed milestone gates. No security clearance or
+full-roadmap completion is claimed here.

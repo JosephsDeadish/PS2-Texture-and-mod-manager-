@@ -8,7 +8,8 @@ from unittest.mock import patch
 
 from src.core.pcsx2_layout import (
     PCSX2_HIERARCHY, create_pcsx2_directories, discover_pcsx2,
-    find_pcsx2_config_dirs, match_pcsx2_game_settings,
+    find_pcsx2_config_dirs, interpret_pcsx2_game_settings,
+    match_pcsx2_game_settings,
 )
 
 
@@ -43,6 +44,40 @@ class Pcsx2LayoutDefaultsTests(unittest.TestCase):
             [entry["match_confidence"] for entry in matches],
             ["known_crc", "serial_only", "serial_only"],
         )
+
+    def test_game_settings_interpret_overrides_without_claiming_runtime_defaults(self):
+        game = SimpleNamespace(
+            serial="SLUS-20062",
+            detected_crcs=["1234ABCD"],
+            crcs=[],
+        )
+        discovery = {
+            "settings": {"EmuCORE": {
+                "enablefastboot": "true",
+                "renderer": "1",
+            }},
+            "game_settings": [{
+                "serial": "SLUS-20062",
+                "crc": "1234ABCD",
+                "settings": {"EmuCore": {
+                    "enablefastboot": "false",
+                    "renderer": "1",
+                    "vsync": "true",
+                }},
+            }],
+        }
+
+        result = interpret_pcsx2_game_settings(game, discovery)
+
+        interpreted = result[0]["interpretation"]["EmuCore"]
+        self.assertEqual(interpreted["enablefastboot"], {
+            "value": "false",
+            "shared_value": "true",
+            "relation": "overrides_shared",
+        })
+        self.assertEqual(interpreted["renderer"]["relation"], "matches_shared")
+        self.assertEqual(interpreted["vsync"]["relation"], "game_specific")
+        self.assertNotIn("effective", result[0])
 
     def test_discovers_multiple_existing_config_roots_without_creating_missing_ones(self):
         with tempfile.TemporaryDirectory() as temporary:

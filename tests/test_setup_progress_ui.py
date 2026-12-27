@@ -333,7 +333,10 @@ class SetupProgressUiTests(unittest.TestCase):
             )
             config_ini = root / "inis" / "PCSX2.ini"
             config_ini.parent.mkdir()
-            config_ini.write_text("[Folders]\n", encoding="utf-8")
+            config_ini.write_text(
+                "[EmuCore]\nEnableFastBoot = true\n",
+                encoding="utf-8",
+            )
             before = {path: path.read_bytes() for path in (ini, config_ini)}
 
             game = GameEntry(
@@ -355,7 +358,9 @@ class SetupProgressUiTests(unittest.TestCase):
             text = "\n".join(label.text() for label in pane._scroll.findChildren(QLabel))
             self.assertIn("PCSX2 per-game settings (read-only)", text)
             self.assertIn("CRC matches the local PCSX2 game-list identity", text)
-            self.assertIn("EnableFastBoot = false", text)
+            self.assertIn("enablefastboot = false (shared: true)", text)
+            self.assertIn("per-game override", text)
+            self.assertIn("fully resolved runtime behavior are not inferred", text)
             self.assertEqual({path: path.read_bytes() for path in before}, before)
 
     def test_all_mods_game_action_requests_existing_game_management(self):
