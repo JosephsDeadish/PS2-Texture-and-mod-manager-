@@ -59,6 +59,35 @@ class MemoryCardDiscoveryTests(unittest.TestCase):
         )
         self.assertEqual(result.directories[0].source, "standard PCSX2 installation")
 
+    def test_finds_memory_cards_in_ini_configured_external_directory(self):
+        config_root = self.root / "PCSX2 Config"
+        external = self.root / "external" / "PS2 Memory Cards"
+        external_card = self.card(external, "Mcd001.ps2")
+        ini = config_root / "inis" / "PCSX2.ini"
+        ini.parent.mkdir(parents=True)
+        ini.write_text(
+            "[Folders]\nMemoryCards = ../external/PS2 Memory Cards\n",
+            encoding="utf-8",
+        )
+
+        with patch(
+            "src.core.pcsx2_layout.find_pcsx2_config_dirs",
+            return_value=[str(config_root)],
+        ):
+            result = discover_memcards(
+                SimpleNamespace(pcsx2_path=str(config_root), memcards_path=""),
+            )
+
+        self.assertIn(str(Path(external_card).resolve()), {
+            str(Path(path).resolve()) for path in result.cards
+        })
+        self.assertIn(
+            "PCSX2-configured memory-card directory",
+            {entry.source for entry in result.directories},
+        )
+        self.assertEqual(ini.read_text(encoding="utf-8"),
+                         "[Folders]\nMemoryCards = ../external/PS2 Memory Cards\n")
+
     def test_reports_missing_and_inaccessible_directories(self):
         missing = self.root / "missing"
         inaccessible = self.root / "inaccessible"

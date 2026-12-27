@@ -194,6 +194,15 @@ def discover_memcards(config, custom_directories=()) -> MemoryCardDiscovery:
                 add(alternate, source)
             elif report_missing:
                 add(standard, source)
+            try:
+                from src.core.pcsx2_layout import discover_pcsx2
+                configured = discover_pcsx2(str(root))["paths"].get("memcards_path", "")
+                if configured and os.path.normcase(os.path.abspath(configured)) != os.path.normcase(
+                    os.path.abspath(standard if standard.is_dir() or not alternate.is_dir() else alternate)
+                ):
+                    add(configured, "PCSX2-configured memory-card directory")
+            except (ImportError, OSError, TypeError, ValueError):
+                logger.debug("Could not read PCSX2 memory-card folder settings for %s", root)
         except (OSError, TypeError, ValueError):
             return
 
