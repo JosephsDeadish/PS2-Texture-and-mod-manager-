@@ -3,11 +3,29 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from src.core.pcsx2_layout import PCSX2_HIERARCHY, create_pcsx2_directories
+from src.core.pcsx2_layout import (
+    PCSX2_HIERARCHY, create_pcsx2_directories, find_pcsx2_config_dirs,
+)
 
 
 class Pcsx2LayoutDefaultsTests(unittest.TestCase):
+    def test_discovers_multiple_existing_config_roots_without_creating_missing_ones(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            first = root / "first"
+            second = root / "second"
+            missing = root / "missing"
+            first.mkdir()
+            second.mkdir()
+            with patch("src.core.pcsx2_layout._candidate_paths",
+                       return_value=[first, first, missing, second]):
+                self.assertEqual(find_pcsx2_config_dirs(), [str(first), str(second)])
+            self.assertFalse(missing.exists())
+            self.assertEqual(list(first.iterdir()), [])
+            self.assertEqual(list(second.iterdir()), [])
+
     def test_scaffolds_modern_defaults_without_replacing_legacy_data_or_ini(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

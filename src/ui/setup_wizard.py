@@ -690,9 +690,21 @@ class SetupWizard(QDialog):
     def _auto_detect(self):
         # Try the new comprehensive detector first
         try:
-            from src.core.pcsx2_layout import auto_detect_pcsx2
+            from src.core.pcsx2_layout import auto_detect_pcsx2, find_pcsx2_config_dirs
             found = auto_detect_pcsx2()
             if found:
+                candidates = find_pcsx2_config_dirs()
+                if len(candidates) > 1:
+                    from PyQt6.QtWidgets import QInputDialog
+                    selected, accepted = QInputDialog.getItem(
+                        self, "Select PCSX2 configuration",
+                        "Multiple PCSX2 folders were found. Choose one:",
+                        candidates, candidates.index(found) if found in candidates else 0,
+                        False,
+                    )
+                    if not accepted:
+                        return
+                    found = selected
                 self._pcsx2_chooser.set_path(found)
                 self._auto_fill_from_path(found)
                 self._pcsx2_status.setText(f"✅ Found: {found}")

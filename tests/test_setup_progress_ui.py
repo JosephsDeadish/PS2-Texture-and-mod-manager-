@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication, QLabel, QLineEdit, QScrollArea
+from PyQt6.QtWidgets import QApplication, QInputDialog, QLabel, QLineEdit, QScrollArea
 
 from src.core.app_info import APP_NAME
 from src.models.mod import AppConfig
@@ -90,6 +90,21 @@ class SetupProgressUiTests(unittest.TestCase):
         self.assertTrue(wizard._back_btn.isVisible())
         self.assertTrue(wizard._skip_btn.isVisible())
         self.assertTrue(wizard._next_btn.isVisible())
+
+    def test_auto_detect_allows_selecting_or_cancelling_multiple_configurations(self):
+        wizard = self.SetupWizard(AppConfig())
+        self.addCleanup(wizard.close)
+        candidates = ["/first/PCSX2", "/second/PCSX2"]
+        with patch("src.core.pcsx2_layout.auto_detect_pcsx2", return_value=candidates[0]), \
+             patch("src.core.pcsx2_layout.find_pcsx2_config_dirs", return_value=candidates), \
+             patch.object(QInputDialog, "getItem", return_value=(candidates[1], True)) as select:
+            wizard._auto_detect()
+            self.assertEqual(wizard._pcsx2_chooser.get_path(), candidates[1])
+            self.assertEqual(select.call_args.args[3], candidates)
+
+            select.return_value = ("", False)
+            wizard._auto_detect()
+            self.assertEqual(wizard._pcsx2_chooser.get_path(), candidates[1])
 
     def test_wizard_scan_replaces_preview_and_ignores_stale_completion(self):
         wizard = self.SetupWizard(AppConfig())
