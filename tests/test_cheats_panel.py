@@ -97,10 +97,12 @@ class TestCheatsPanel(unittest.TestCase):
             panel._on_scan_results([item], "")
             self.assertTrue(panel._table.selectionModel().selectedRows())
 
-            panel.resize(840, 540)
+            panel.setMinimumSize(0, 0)
+            panel.resize(700, 540)
             self.app.processEvents()
-            self.assertTrue(panel._table.isColumnHidden(2))
-            self.assertTrue(panel._table.isColumnHidden(5))
+            self.assertLess(panel.width(), 1000, panel.size())
+            self.assertTrue(panel._table.isColumnHidden(2), panel.size())
+            self.assertTrue(panel._table.isColumnHidden(5), panel.size())
             panel.close()
             self.app.processEvents()
 

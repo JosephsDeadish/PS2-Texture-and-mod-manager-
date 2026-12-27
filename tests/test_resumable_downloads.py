@@ -15,13 +15,14 @@ from src.core.resumable_downloads import DownloadQueue
 DATA = b"abc12345" * 32768
 
 
-def wait_for(predicate, timeout=8):
+def wait_for(predicate, timeout=8, diagnostic=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
             return
         time.sleep(0.01)
-    raise AssertionError("Timed out waiting for download")
+    details = f": {diagnostic()!r}" if diagnostic else ""
+    raise AssertionError(f"Timed out waiting for download{details}")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -124,7 +125,10 @@ class ResumableDownloadTests(unittest.TestCase):
         with self.assertRaises(DownloadError):
             queue.start(entry_id, self.url + "different")
         queue.start(entry_id, self.url)
-        wait_for(lambda: queue.entries()[0]["status"] in ("completed", "failed"))
+        wait_for(
+            lambda: queue.entries()[0]["status"] in ("completed", "failed"),
+            diagnostic=queue.entries,
+        )
         entry = queue.entries()[0]
         self.assertEqual(entry["status"], "completed", entry)
         self.assertTrue(self.server.ranges[-1].startswith("bytes=65536-"))
@@ -202,8 +206,9 @@ class ResumableDownloadTests(unittest.TestCase):
         queue.replace_source(first, self.url + "&refreshed=1")
         queue.start(first)
         wait_for(lambda: next(e for e in queue.entries() if e["id"] == first)["status"] in
-                 ("completed", "failed"))
-        self.assertEqual(next(e for e in queue.entries() if e["id"] == first)["status"], "completed")
+                 ("completed", "failed"), diagnostic=queue.entries)
+        entry = next(e for e in queue.entries() if e["id"] == first)
+        self.assertEqual(entry["status"], "completed", entry)
         self.assertIsNone(self.server.ranges[-1])
         self.assertEqual(self.dest.read_bytes(), DATA)
 
@@ -262,11 +267,11 @@ class ResumableDownloadTests(unittest.TestCase):
         self.server.release.set()
         wait_for(lambda: all(
             entry["status"] == "paused" for entry in queue.entries()
-        ))
+        ), diagnostic=queue.entries)
         self.assertEqual(queue.resume_all(), 2)
         wait_for(lambda: all(
             entry["status"] == "completed" for entry in queue.entries()
-        ))
+        ), diagnostic=queue.entries)
         self.assertEqual(self.server.max_active, 1)
         self.assertEqual(self.dest.read_bytes(), DATA)
         self.assertEqual(second_dest.read_bytes(), DATA)
@@ -281,9 +286,12 @@ class ResumableDownloadTests(unittest.TestCase):
         )
         entry_id = queue.add(self.url, str(self.dest))
         queue.start(entry_id)
-        wait_for(lambda: queue.entries()[0]["status"] in ("completed", "failed"))
+        wait_for(
+            lambda: queue.entries()[0]["status"] in ("completed", "failed"),
+            diagnostic=queue.entries,
+        )
         entry = queue.entries()[0]
-        self.assertEqual(entry["status"], "completed")
+        self.assertEqual(entry["status"], "completed", entry)
         self.assertEqual(entry["retry_count"], 1)
         self.assertEqual(self.server.requests, 2)
         self.assertEqual(self.dest.read_bytes(), DATA)
@@ -306,8 +314,11 @@ class ResumableDownloadTests(unittest.TestCase):
         queue = DownloadQueue(self.store)
         entry_id = queue.add(self.url, str(self.dest))
         queue.start(entry_id)
-        wait_for(lambda: queue.entries()[0]["status"] in ("completed", "failed"))
-        self.assertEqual(queue.entries()[0]["status"], "completed")
+        wait_for(
+            lambda: queue.entries()[0]["status"] in ("completed", "failed"),
+            diagnostic=queue.entries,
+        )
+        self.assertEqual(queue.entries()[0]["status"], "completed", queue.entries()[0])
         with tempfile.TemporaryDirectory() as staged:
             copied = queue.stage_completed(entry_id, staged)
             self.assertEqual(copied.read_bytes(), DATA)
@@ -331,7 +342,10 @@ class ResumableDownloadTests(unittest.TestCase):
             label="Texture pack parts",
         )
         queue.start_group(group_id)
-        wait_for(lambda: queue.groups()[0]["status"] == "completed")
+        wait_for(
+            lambda: queue.groups()[0]["status"] == "completed",
+            diagnostic=queue.groups,
+        )
         self.assertEqual(queue.groups()[0]["received"], len(DATA) * 2)
 
         recovered = DownloadQueue(self.store)
@@ -370,15 +384,20 @@ class ResumableDownloadTests(unittest.TestCase):
         wait_for(lambda: all(
             entry["status"] in ("failed", "completed")
             for entry in queue.entries()
-        ))
+        ), diagnostic=queue.entries)
         entries = queue.groups()[0]["entries"]
-        self.assertEqual([entry["status"] for entry in entries], ["failed", "completed"])
+        self.assertEqual(
+            [entry["status"] for entry in entries], ["failed", "completed"], entries,
+        )
         completed_part = Path(entries[1]["destination"])
         self.assertTrue(completed_part.exists())
         requests_before_retry = self.server.requests
         self.server.retry_responses = 0
         queue.start(entries[0]["id"])
-        wait_for(lambda: queue.groups()[0]["status"] == "completed")
+        wait_for(
+            lambda: queue.groups()[0]["status"] == "completed",
+            diagnostic=queue.groups,
+        )
         self.assertEqual(self.server.requests, requests_before_retry + 1)
         self.assertEqual(completed_part.read_bytes(), DATA)
 
@@ -396,9 +415,12 @@ class ResumableDownloadTests(unittest.TestCase):
         self.server.release.set()
         wait_for(lambda: all(
             entry["status"] == "paused" for entry in queue.groups()[0]["entries"]
-        ))
+        ), diagnostic=queue.groups)
         queue.resume_group(group_id)
-        wait_for(lambda: queue.groups()[0]["status"] == "completed")
+        wait_for(
+            lambda: queue.groups()[0]["status"] == "completed",
+            diagnostic=queue.groups,
+        )
 
         completed = queue.groups()[0]["entries"][0]
         completed_path = Path(completed["destination"])
@@ -503,7 +525,10 @@ class ResumableDownloadTests(unittest.TestCase):
         queue = DownloadQueue(self.store)
         entry_id = queue.add(self.url, str(archive))
         queue.start(entry_id)
-        wait_for(lambda: queue.entries()[0]["status"] in ("completed", "failed"))
+        wait_for(
+            lambda: queue.entries()[0]["status"] in ("completed", "failed"),
+            diagnostic=queue.entries,
+        )
         result.reset_mock()
         _prepare_queued_install(
             result, queue, entry_id, str(archive),
@@ -526,7 +551,10 @@ class ResumableDownloadTests(unittest.TestCase):
             ],
         )
         queue.start_group(group_id)
-        wait_for(lambda: queue.groups()[0]["status"] == "completed")
+        wait_for(
+            lambda: queue.groups()[0]["status"] == "completed",
+            diagnostic=queue.groups,
+        )
         result = MagicMock()
         storage = self.root / "storage"
         storage.mkdir()
@@ -569,8 +597,11 @@ class ResumableDownloadTests(unittest.TestCase):
         self.server.etag = 'W/"weak"'
         queue, entry_id = self.pause_partial()
         queue.start(entry_id)
-        wait_for(lambda: queue.entries()[0]["status"] in ("completed", "failed"))
-        self.assertEqual(queue.entries()[0]["status"], "completed")
+        wait_for(
+            lambda: queue.entries()[0]["status"] in ("completed", "failed"),
+            diagnostic=queue.entries,
+        )
+        self.assertEqual(queue.entries()[0]["status"], "completed", queue.entries()[0])
         self.assertIsNone(self.server.ranges[-1])
         self.assertEqual(self.dest.read_bytes(), DATA)
 
@@ -596,8 +627,11 @@ class ResumableDownloadUiTests(ResumableDownloadTests):
         with patch(__name__ + ".DATA", payload.getvalue()):
             entry_id = queue.add(self.url, str(archive_path))
             queue.start(entry_id)
-            wait_for(lambda: queue.entries()[0]["status"] in ("completed", "failed"))
-        self.assertEqual(queue.entries()[0]["status"], "completed")
+            wait_for(
+                lambda: queue.entries()[0]["status"] in ("completed", "failed"),
+                diagnostic=queue.entries,
+            )
+        self.assertEqual(queue.entries()[0]["status"], "completed", queue.entries()[0])
 
         class Database:
             def __init__(self):
@@ -701,8 +735,14 @@ class ResumableDownloadUiTests(ResumableDownloadTests):
             recovered._queue_list.setCurrentCell(0, 0)
             buttons = {button.text(): button for button in recovered.findChildren(QPushButton)}
             QTest.mouseClick(buttons["Resume / Retry"], Qt.MouseButton.LeftButton)
-            wait_for(lambda: recovered._download_queue.entries()[0]["status"] in ("completed", "failed"))
-            self.assertEqual(recovered._download_queue.entries()[0]["status"], "completed")
+            wait_for(
+                lambda: recovered._download_queue.entries()[0]["status"] in ("completed", "failed"),
+                diagnostic=recovered._download_queue.entries,
+            )
+            self.assertEqual(
+                recovered._download_queue.entries()[0]["status"], "completed",
+                recovered._download_queue.entries()[0],
+            )
             self.assertEqual(self.dest.read_bytes(), DATA)
             recovered.close()
             recovered.deleteLater()

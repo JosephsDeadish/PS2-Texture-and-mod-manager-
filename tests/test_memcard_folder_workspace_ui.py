@@ -113,35 +113,38 @@ class FolderWorkspaceUiTests(unittest.TestCase):
             self.panel._saves_list.setCurrentRow(0)
 
     def test_browsing_disables_image_operations_with_explanations(self):
+        writes_supported, write_reason = self.module.folder_card_write_support(self.card)
         self.assertTrue(self.panel._card_valid)
         self.assertTrue(self.panel._folder_card)
         self.assertEqual(self.panel._selected_save().dir_name, "SAVE")
-        self.assertTrue(self.panel._export_folder_btn.isEnabled())
+        self.assertEqual(self.panel._export_folder_btn.isEnabled(), writes_supported)
         self.assertTrue(self.panel._label_btn.isEnabled())
         self.assertIn("Experimental", self.panel._info_lbl.text())
         self.assertIn("No independent guest filesystem validation", self.panel._info_lbl.text())
-        self.assertIn("Selected-save deletion", self.panel._info_lbl.text())
-        self.assertNotIn("No folder writes", self.panel._info_lbl.text())
-        self.assertTrue(self.panel._import_folder_btn.isEnabled())
-        self.assertTrue(self.panel._import_xps_btn.isEnabled())
-        self.assertTrue(self.panel._copy_filesystem_btn.isEnabled())
+        if writes_supported:
+            self.assertIn("Selected-save deletion", self.panel._info_lbl.text())
+        else:
+            self.assertIn("Folder-card transactions are unavailable", self.panel._info_lbl.text())
+        self.assertEqual(self.panel._import_folder_btn.isEnabled(), writes_supported)
+        self.assertEqual(self.panel._import_xps_btn.isEnabled(), writes_supported)
+        self.assertEqual(self.panel._copy_filesystem_btn.isEnabled(), writes_supported)
         for name in ("_import_btn", "_backup_btn", "_restore_card_btn",
                      "_export_psu_btn", "_export_btn"):
             button = getattr(self.panel, name)
             self.assertFalse(button.isEnabled(), name)
             self.assertIn("Unsupported for experimental folder cards", button.toolTip())
-        self.assertTrue(self.panel._move_filesystem_btn.isEnabled())
+        self.assertEqual(self.panel._move_filesystem_btn.isEnabled(), writes_supported)
+        if not writes_supported:
+            self.assertIn(write_reason, self.panel._info_lbl.text())
+            self.assertIn(write_reason, self.panel._import_folder_btn.toolTip())
         with patch.object(self.module, "folder_card_write_support", return_value=(False, "unsupported")):
             self.panel._update_save_actions()
-            self.assertEqual(
-                [label for label, _callback in self.panel._batch_save_menu_actions(2)],
-                ["Back Up Selected Save Folders… (2)"],
-            )
+            self.assertEqual(self.panel._batch_save_menu_actions(2), ())
         self.assertFalse(self.panel._import_folder_btn.isEnabled())
         self.assertFalse(self.panel._import_xps_btn.isEnabled())
         self.panel._update_save_actions()
-        self.assertTrue(self.panel._delete_save_btn.isEnabled())
-        self.assertTrue(self.panel._restore_save_btn.isEnabled())
+        self.assertEqual(self.panel._delete_save_btn.isEnabled(), writes_supported)
+        self.assertEqual(self.panel._restore_save_btn.isEnabled(), writes_supported)
         with patch.object(QFileDialog, "getExistingDirectory") as chooser, \
                 patch.object(QFileDialog, "getOpenFileName") as file_chooser:
             self.panel._backup_card()
@@ -149,6 +152,10 @@ class FolderWorkspaceUiTests(unittest.TestCase):
         chooser.assert_not_called()
         file_chooser.assert_not_called()
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "Folder-card import requires a verified folder-card transaction backend.",
+    )
     def test_extracted_folder_import_runs_through_worker_and_real_workspace(self):
         source_card = _folder_card(self.root, "source-card", save_name="NEWSAVE")
         export_root = self.root / "source-export"
@@ -172,6 +179,10 @@ class FolderWorkspaceUiTests(unittest.TestCase):
         self.assertIn("Verified pre-import full-card backup", results[0][1])
         self.assertIn("Recovery journal", results[0][1])
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "Folder-card import requires a verified folder-card transaction backend.",
+    )
     def test_package_import_runs_through_worker_and_native_folder_path(self):
         from tests.test_memory_card_psu import _package
 
@@ -197,6 +208,10 @@ class FolderWorkspaceUiTests(unittest.TestCase):
         )
         self.assertEqual(len(results), 1)
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "Folder-card deletion requires a verified folder-card transaction backend.",
+    )
     def test_folder_card_delete_and_individual_recovery_restore_use_worker(self):
         outcomes = []
         with patch.object(self.panel, "_confirm_batch_write", return_value=True), \
@@ -234,6 +249,10 @@ class FolderWorkspaceUiTests(unittest.TestCase):
         )
         self.assertTrue((recovery / "shared-save" / "SAVE").is_dir())
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "Folder-card deletion requires a verified folder-card transaction backend.",
+    )
     def test_selected_folder_card_batch_delete_keeps_verified_recovery_for_each_save(self):
         for name, payload in (("SECOND", b"second save"), ("THIRD", b"third save")):
             save = self.card / name
@@ -370,6 +389,10 @@ class FolderWorkspaceUiTests(unittest.TestCase):
         self.assertTrue((self.card / selected_names[2]).is_dir())
         self.assertFalse(self.panel._write_busy)
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "Folder-card export requires a verified folder-card transaction backend.",
+    )
     def test_real_single_and_batch_folder_exports_no_overwrite(self):
         original = (self.card / "SAVE" / "DATA").read_bytes()
         with patch.object(QFileDialog, "getExistingDirectory", return_value=str(self.destination)):
@@ -413,6 +436,10 @@ class FolderWorkspaceUiTests(unittest.TestCase):
         self.assertIn("inside the source", self.results[-1][2])
         self.assertFalse((self.card / "SAVE" / "SAVE").exists())
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "Folder-card export requires a verified folder-card transaction backend.",
+    )
     def test_single_export_button_runs_off_gui_thread_and_exports_only_selected_save(self):
         second = self.card / "SECOND"
         second.mkdir()
@@ -507,6 +534,10 @@ class FolderWorkspaceUiTests(unittest.TestCase):
         self.assertEqual(self.app._memcard_existing_batches, {})
         self.assertEqual((self.card / "SAVE" / "DATA").read_bytes(), b"folder save data")
 
+    @unittest.skipIf(
+        sys.platform == "darwin",
+        "Folder-card export requires a verified folder-card transaction backend.",
+    )
     def test_single_export_marks_output_if_source_changes_during_export(self):
         original = batch.export_folder_save_directory
 
@@ -591,11 +622,40 @@ class FolderWorkspaceUiTests(unittest.TestCase):
         self.assertEqual(restarted._current_card, str(card))
         self.assertTrue(restarted._card_valid)
         self.assertTrue(restarted._folder_card)
-        self.assertTrue(restarted._import_folder_btn.isEnabled())
+        supported, reason = self.module.folder_card_write_support(card)
+        self.assertEqual(restarted._import_folder_btn.isEnabled(), supported)
+        if not supported:
+            self.assertIn(reason, restarted._import_folder_btn.toolTip())
         self.assertEqual(restarted._saves_list.count(), 1)
         with patch.object(QFileDialog, "getExistingDirectory", return_value=str(card)):
             self.panel._browse_folder_card()
         self.assertEqual(self.panel._panel_state_bucket()["discovery_directories"].count(str(card)), 1)
+
+    @unittest.skipUnless(
+        sys.platform == "darwin",
+        "This refusal check applies where folder-card transactions are unsupported.",
+    )
+    def test_unsupported_folder_transactions_are_disabled_with_guidance(self):
+        before = {
+            path.relative_to(self.card).as_posix(): path.read_bytes()
+            for path in self.card.rglob("*") if path.is_file()
+        }
+        for name in (
+            "_export_folder_btn", "_copy_filesystem_btn", "_move_filesystem_btn",
+            "_delete_save_btn", "_restore_save_btn", "_folder_backup_btn",
+            "_folder_restore_btn", "_import_folder_btn", "_import_xps_btn",
+        ):
+            self.assertFalse(getattr(self.panel, name).isEnabled(), name)
+        self.assertIn("Folder-card transactions are unavailable", self.panel._info_lbl.text())
+        self.assertIn("memory-card image", self.panel._info_lbl.text())
+        self.assertIn("memory-card image", self.panel._import_folder_btn.toolTip())
+        self.panel._delete_save_btn.click()
+        self.panel._import_folder_btn.click()
+        after = {
+            path.relative_to(self.card).as_posix(): path.read_bytes()
+            for path in self.card.rglob("*") if path.is_file()
+        }
+        self.assertEqual(after, before)
 
     def test_saved_unregistered_folder_is_validated_on_restore(self):
         outside_search = self.root / "external"

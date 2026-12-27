@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -57,6 +58,11 @@ class FolderCreationQtTests(unittest.TestCase):
         with patch.object(self.module, "save_config"):
             QTimer.singleShot(0, enter_name)
             button.click()
+        if sys.platform == "darwin":
+            self.assertFalse((self.root / "Native.ps2").exists())
+            self.assertIn("unsupported on this platform", seen[0])
+            self.assertIn("memory-card image", seen[0])
+            return
         self.assertEqual((self.root / "Native.ps2" / "_pcsx2_superblock").read_bytes(), b"")
         self.assertIn("Unformatted", seen[0])
         self.assertIn("format it", seen[0])

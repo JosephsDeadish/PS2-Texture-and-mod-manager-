@@ -223,7 +223,7 @@ class DiscoverWorkspaceTests(unittest.TestCase):
                         == _catalogue_identity(entry)
                         for item in downloads._download_queue.entries()
                     ),
-                ))
+                ), downloads._download_queue.entries())
                 queued = next(
                     item for item in downloads._download_queue.entries()
                     if item["install_metadata"].get("catalogue_id")

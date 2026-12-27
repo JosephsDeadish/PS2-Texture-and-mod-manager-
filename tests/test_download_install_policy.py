@@ -20,14 +20,15 @@ def _zip_bytes(name, content):
     return payload.getvalue()
 
 
-def _wait(app, predicate, timeout=8):
+def _wait(app, predicate, timeout=8, diagnostic=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         app.processEvents()
         if predicate():
             return
         time.sleep(0.01)
-    raise AssertionError("Timed out waiting for download installation")
+    details = f": {diagnostic()!r}" if diagnostic else ""
+    raise AssertionError(f"Timed out waiting for download installation{details}")
 
 
 class _ArchiveHandler(BaseHTTPRequestHandler):
@@ -111,7 +112,7 @@ class DownloadInstallPolicyTests(unittest.TestCase):
                 return []
 
         with tempfile.TemporaryDirectory(dir=".") as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             entry = {
                 "destination": str(root / "Pack.part01.rar"),
                 "install_metadata": {
@@ -156,7 +157,7 @@ class DownloadInstallPolicyTests(unittest.TestCase):
 
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory(dir=".") as temporary:
-            root = Path(temporary).absolute()
+            root = Path(temporary).resolve()
             storage = root / "storage"
             storage.mkdir()
             self.server = ThreadingHTTPServer(("127.0.0.1", 0), _ArchiveHandler)
@@ -217,7 +218,7 @@ class DownloadInstallPolicyTests(unittest.TestCase):
                 queue.start(second)
                 _wait(app, lambda: all(
                     item["status"] == "completed" for item in queue.entries()
-                ))
+                ), diagnostic=queue.entries)
                 panel._refresh_queue()
                 table = panel._queue_list
                 for row in range(2):
@@ -246,7 +247,7 @@ class DownloadInstallPolicyTests(unittest.TestCase):
                 _wait(app, lambda: all(
                     item["install_state"] == "installed" or bool(item["install_error"])
                     for item in queue.groups()[0]["entries"]
-                ))
+                ), diagnostic=queue.groups)
                 self.assertEqual(
                     [item["install_state"] for item in queue.groups()[0]["entries"]],
                     ["installed", "installed"],
