@@ -150,6 +150,53 @@ class SetupProgressUiTests(unittest.TestCase):
             self.assertIn(str(custom / "memcards"), wizard._pcsx2_preview.text())
             self.assertEqual(list(custom.iterdir()), [])
 
+    def test_unreadable_pcsx2_config_uses_persisted_locations_with_offline_status(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "custom-pcsx2"
+            root.mkdir()
+            ini = root / "PCSX2.ini"
+            ini.write_text(
+                "[Folders]\nTextures = ../external/Texture Library\n"
+                "MemoryCards = ../detached/Cards\n"
+                "[GameList]\nPaths = ../detached/Games\n",
+                encoding="utf-8",
+            )
+            wizard = self.SetupWizard(AppConfig(pcsx2_path=str(root)))
+            self.addCleanup(wizard.close)
+            with patch("src.core.pcsx2_layout._candidate_paths", return_value=[]), \
+                 patch("src.core.pcsx2_layout._pcsx2_executable_candidates", return_value=[]):
+                wizard._auto_fill_from_path(str(root))
+                self.assertEqual(
+                    wizard._tex_chooser.get_path(),
+                    str(root.parent / "external/Texture Library"),
+                )
+                wizard._tex_chooser.set_path("/manual/texture-library")
+                ini.unlink()
+                wizard._auto_detect()
+
+            restored_config = AppConfig.from_dict(wizard.config.to_dict())
+            self.assertEqual(
+                restored_config.pcsx2_discovery_cache,
+                wizard.config.pcsx2_discovery_cache,
+            )
+            self.assertEqual(wizard._tex_chooser.get_path(), "/manual/texture-library")
+            self.assertEqual(
+                wizard._memcards_chooser.get_path(),
+                str(root.parent / "detached/Cards"),
+            )
+            self.assertIn("saved PCSX2 locations", wizard._pcsx2_status.text())
+            self.assertIn("could not be read", wizard._pcsx2_preview.text())
+            self.assertIn("currently unavailable", wizard._pcsx2_preview.text())
+            self.assertFalse((root.parent / "detached").exists())
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_unavailable_pcsx2_without_saved_discovery_is_not_misreported_as_cached(self):
+        wizard = self.SetupWizard(AppConfig(pcsx2_path="/missing/pcsx2"))
+        self.addCleanup(wizard.close)
+        wizard._auto_detect()
+        self.assertIn("has no saved discovery", wizard._pcsx2_status.text())
+        self.assertNotIn("saved PCSX2 locations", wizard._pcsx2_status.text())
+
     def test_pcsx2_path_preview_tracks_manual_corrections(self):
         wizard = self.SetupWizard(AppConfig())
         self.addCleanup(wizard.close)

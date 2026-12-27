@@ -128,6 +128,7 @@ class ConflictInfo:
 class AppConfig:
     """Application configuration."""
     pcsx2_path: str = ""
+    pcsx2_discovery_cache: dict = field(default_factory=dict)
     textures_path: str = ""
     pnach_path: str = ""
     cover_art_path: str = ""
@@ -161,6 +162,7 @@ class AppConfig:
     def to_dict(self) -> dict:
         return {
             "pcsx2_path": self.pcsx2_path,
+            "pcsx2_discovery_cache": self.pcsx2_discovery_cache,
             "textures_path": self.textures_path,
             "pnach_path": self.pnach_path,
             "cover_art_path": self.cover_art_path,
@@ -196,6 +198,8 @@ class AppConfig:
     def from_dict(cls, data: dict) -> "AppConfig":
         valid_keys = {f.name for f in cls.__dataclass_fields__.values()}
         filtered = {k: v for k, v in data.items() if k in valid_keys}
+        if not isinstance(filtered.get("pcsx2_discovery_cache", {}), dict):
+            filtered["pcsx2_discovery_cache"] = {}
         if filtered.get("download_install_mode", "download_only") not in (
             "download_only", "review", "automatic",
         ):

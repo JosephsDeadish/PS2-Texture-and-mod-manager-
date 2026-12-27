@@ -32,7 +32,7 @@ from src.ui.widgets import PathChooser
 logger = logging.getLogger(__name__)
 
 _SETUP_FIELDS = (
-    "pcsx2_path", "textures_path", "pnach_path", "cover_art_path",
+    "pcsx2_path", "pcsx2_discovery_cache", "textures_path", "pnach_path", "cover_art_path",
     "memcards_path", "cheats_path", "partial_textures_path",
     "mods_storage_path", "game_library_path",
 )
@@ -75,6 +75,7 @@ class SetupWizard(QDialog):
         self._pcsx2_config_path = ""
         self._pcsx2_detected_paths = {}
         self._pcsx2_detected_game_library = ""
+        self._pcsx2_using_cached_discovery = False
         self._build_ui()
 
     # ------------------------------------------------------------------
@@ -717,10 +718,17 @@ class SetupWizard(QDialog):
         if selected_path:
             selected = Path(selected_path)
             if not selected.is_dir() and not selected.is_file():
-                self._pcsx2_status.setText(
-                    "⚠ The selected PCSX2 location is unavailable. "
-                    "Choose an existing folder or executable, or clear the field to search known locations."
-                )
+                self._auto_fill_from_path(selected_path)
+                if self._pcsx2_using_cached_discovery:
+                    self._pcsx2_status.setText(
+                        "⚠ PCSX2 configuration is unavailable. Showing saved locations "
+                        "for this selection; paths will be checked again when refreshed."
+                    )
+                else:
+                    self._pcsx2_status.setText(
+                        "⚠ The selected PCSX2 location is unavailable and has no saved "
+                        "discovery. Choose an existing folder or clear the field to search known locations."
+                    )
                 return
             try:
                 from src.core.pcsx2_layout import auto_detect_pcsx2
@@ -736,7 +744,12 @@ class SetupWizard(QDialog):
                 return
             self._pcsx2_chooser.set_path(found)
             self._auto_fill_from_path(found)
-            self._pcsx2_status.setText(f"✅ Read PCSX2 folder settings from: {found}")
+            if self._pcsx2_using_cached_discovery:
+                self._pcsx2_status.setText(
+                    f"⚠ Showing saved PCSX2 locations; current configuration is unavailable: {found}"
+                )
+            else:
+                self._pcsx2_status.setText(f"✅ Read PCSX2 folder settings from: {found}")
             return
 
         # Try the new comprehensive detector first
@@ -758,7 +771,12 @@ class SetupWizard(QDialog):
                     found = selected
                 self._pcsx2_chooser.set_path(found)
                 self._auto_fill_from_path(found)
-                self._pcsx2_status.setText(f"✅ Found: {found}")
+                if self._pcsx2_using_cached_discovery:
+                    self._pcsx2_status.setText(
+                        f"⚠ Showing saved PCSX2 locations; current configuration is unavailable: {found}"
+                    )
+                else:
+                    self._pcsx2_status.setText(f"✅ Found: {found}")
                 return
         except Exception as exc:
             logger.warning("Auto-detecting PCSX2 failed: %s", exc)
@@ -807,6 +825,61 @@ class SetupWizard(QDialog):
                 "Please browse for the folder manually."
             )
             return
+        root = str(discovery.get("root", "") or path)
+        cache = getattr(self.config, "pcsx2_discovery_cache", {})
+        cache = cache if isinstance(cache, dict) else {}
+        cache_key = os.path.normcase(os.path.normpath(os.path.abspath(
+            os.path.expanduser(root),
+        )))
+        cached = cache.get(cache_key)
+        self._pcsx2_using_cached_discovery = (
+            not discovery.get("config_available", False) and isinstance(cached, dict)
+        )
+        if discovery.get("config_available"):
+            cached_paths = {
+                key: value for key, value in paths.items()
+                if key.endswith("_path") and isinstance(value, str)
+            }
+            cached_games = [
+                {"path": entry["path"], "recursive": bool(entry.get("recursive", False))}
+                for entry in discovery.get("game_paths", [])
+                if isinstance(entry, dict) and isinstance(entry.get("path"), str)
+            ]
+            cache = {
+                **cache,
+                cache_key: {
+                    "paths": cached_paths,
+                    "game_paths": cached_games,
+                    "config_path": discovery.get("config_path", ""),
+                },
+            }
+            self.config.pcsx2_discovery_cache = cache
+            cached = cache[cache_key]
+        elif isinstance(cached, dict):
+            cached_paths = cached.get("paths", {})
+            if isinstance(cached_paths, dict):
+                paths = {
+                    **paths,
+                    **{
+                        key: value for key, value in cached_paths.items()
+                        if key.endswith("_path") and isinstance(value, str)
+                    },
+                }
+            cached_games = cached.get("game_paths", [])
+            if isinstance(cached_games, list):
+                self._pcsx2_game_paths = [
+                    {
+                        "path": entry["path"],
+                        "recursive": bool(entry.get("recursive", False)),
+                        "available": Path(entry["path"]).is_dir(),
+                    }
+                    for entry in cached_games
+                    if isinstance(entry, dict) and isinstance(entry.get("path"), str)
+                ]
+            self._pcsx2_config_path = str(cached.get("config_path", "") or "")
+        if not self._pcsx2_using_cached_discovery:
+            self._pcsx2_game_paths = discovery.get("game_paths", [])
+            self._pcsx2_config_path = discovery.get("config_path", "")
         self._pcsx2_extra_paths = {
             key: value for key, value in paths.items()
             if key.endswith("_path") and key not in {
@@ -814,8 +887,6 @@ class SetupWizard(QDialog):
                 "cheats_path", "partial_textures_path",
             }
         }
-        self._pcsx2_game_paths = discovery.get("game_paths", [])
-        self._pcsx2_config_path = discovery.get("config_path", "")
         chooser_fields = (
             (self._tex_chooser, "textures_path"),
             (self._pnach_chooser, "pnach_path"),
@@ -855,6 +926,11 @@ class SetupWizard(QDialog):
         details = "\n".join(
             f"{label}: {path or 'Not configured'}" for label, path in paths
         )
+        if self._pcsx2_using_cached_discovery:
+            details = (
+                "Saved locations (the current PCSX2 configuration could not be read):\n"
+                + details
+            )
         if self._pcsx2_config_path:
             details = f"Configuration file: {self._pcsx2_config_path}\n\n{details}"
         if self._pcsx2_extra_paths:
