@@ -364,6 +364,66 @@ class SetupProgressUiTests(unittest.TestCase):
             self.assertIn("fully resolved runtime behavior are not inferred", text)
             self.assertEqual({path: path.read_bytes() for path in before}, before)
 
+    def test_game_detail_opens_existing_texture_browser_and_patch_workspace(self):
+        from src.core.game_library import GameEntry
+        from src.models.mod import ModInfo, ModType
+        from src.ui.library_panel import _GameDetailPane
+
+        texture = ModInfo(
+            "texture-id", "Texture pack", ModType.TEXTURE_PACK, "/texture",
+            game_id="SLUS-20062",
+        )
+        alternate_texture = ModInfo(
+            "alternate-id", "Another texture pack", ModType.TEXTURE_PACK,
+            "/alternate", game_id="SLUS-20062",
+        )
+        patch_mod = ModInfo(
+            "patch-id", "Patch", ModType.PNACH, "/patch.pnach",
+            game_id="SLUS-20062",
+        )
+        pane = _GameDetailPane(
+            SimpleNamespace(all=lambda: [texture, alternate_texture, patch_mod]), AppConfig(),
+        )
+        self.addCleanup(pane.close)
+        game = GameEntry(
+            path="/games/dark-cloud.iso", filename="dark-cloud.iso",
+            serial="SLUS-20062", title="Dark Cloud",
+            crcs=["1234ABCD"], detected_crcs=["1234ABCD"],
+        )
+        pane.show_game(game)
+        opened_textures, opened_patches = [], []
+        pane.browse_textures_requested.connect(opened_textures.append)
+        pane.manage_game_patches.connect(opened_patches.append)
+        buttons = pane._scroll.findChildren(QPushButton)
+        texture_button = next(
+            button for button in buttons if "Textures & Conflicts" in button.text()
+        )
+        patch_button = next(
+            button for button in buttons if "Cheats" in button.text()
+        )
+        self.assertTrue(texture_button.isEnabled())
+        self.assertTrue(patch_button.isEnabled())
+
+        with patch.object(
+            QInputDialog, "getItem",
+            return_value=("Texture pack [texture-id]", True),
+        ) as choose_pack:
+            QTest.mouseClick(texture_button, Qt.MouseButton.LeftButton)
+        QTest.mouseClick(patch_button, Qt.MouseButton.LeftButton)
+        self.assertTrue(choose_pack.called)
+        self.assertEqual(opened_textures, ["texture-id"])
+        self.assertEqual(opened_patches, [game])
+
+        pane.show_game(GameEntry(
+            path="/games/other.iso", filename="other.iso",
+            serial="SLES-50000", title="Other game",
+        ))
+        other_texture_button = next(
+            button for button in pane._scroll.findChildren(QPushButton)
+            if "Textures & Conflicts" in button.text()
+        )
+        self.assertFalse(other_texture_button.isEnabled())
+
     def test_all_mods_game_action_requests_existing_game_management(self):
         from src.models.mod import ModInfo, ModType
         from src.ui.library_panel import _AllModsPane

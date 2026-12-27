@@ -364,6 +364,8 @@ class _GameDetailPane(QWidget):
 
     enabled_requested = pyqtSignal(object, str, bool)
     browse_requested = pyqtSignal(str)  # emits game serial
+    browse_textures_requested = pyqtSignal(str)  # emits an existing texture-pack ID
+    manage_game_patches = pyqtSignal(object)  # emits the selected GameEntry
 
     def __init__(self, db: ModDatabase, config: AppConfig, parent=None):
         super().__init__(parent)
@@ -407,6 +409,16 @@ class _GameDetailPane(QWidget):
         layout = QVBoxLayout(container)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
+
+        serial = _serial_key(self._game.serial)
+        game_mods = [
+            mod for mod in self.db.all()
+            if serial and mod.game_id and _serial_key(mod.game_id) == serial
+        ]
+        texture_mods = sorted(
+            (mod for mod in game_mods if mod.mod_type == ModType.TEXTURE_PACK),
+            key=lambda mod: ((mod.name or mod.id).casefold(), mod.id),
+        )
 
         # ── Header ──────────────────────────────────────────────────────────
         header_row = QHBoxLayout()
@@ -456,6 +468,24 @@ class _GameDetailPane(QWidget):
             patches_btn.setEnabled(bool(self._game.crcs))
             patches_btn.clicked.connect(self._open_game_patches)
             game_actions.addWidget(patches_btn)
+
+            textures_btn = QPushButton("🎨 Textures & Conflicts")
+            textures_btn.setAccessibleName(
+                f"Browse texture collections and compare providers for {self._game.display_name}"
+            )
+            textures_btn.setToolTip(
+                "Open the existing texture browser for an installed pack linked to this game's serial. "
+                "Collection preferences and provider comparisons are managed there."
+            )
+            textures_btn.setEnabled(bool(texture_mods))
+            if not texture_mods:
+                textures_btn.setToolTip(
+                    "No installed texture pack is associated with this game's serial."
+                )
+            textures_btn.clicked.connect(
+                lambda: self._open_game_textures(texture_mods)
+            )
+            game_actions.addWidget(textures_btn)
             game_actions.addStretch()
 
         layout.addLayout(header_row)
@@ -515,13 +545,6 @@ class _GameDetailPane(QWidget):
         layout.addWidget(sep)
 
         # ── Find mods for this game ──────────────────────────────────────────
-        serial = _serial_key(self._game.serial)
-        all_mods = self.db.all()
-        game_mods = [
-            m for m in all_mods
-            if serial and m.game_id and _serial_key(m.game_id) == serial
-        ]
-
         # Detect conflicts among these mods
         mm = ModManager(self.db)
         conflicts = mm.detect_conflicts() if game_mods else []
@@ -741,6 +764,29 @@ class _GameDetailPane(QWidget):
         if not self._game:
             return
         self.manage_game_patches.emit(self._game)
+
+    def _open_game_textures(self, texture_mods):
+        if not self._game or not texture_mods:
+            return
+        if len(texture_mods) == 1:
+            self.browse_textures_requested.emit(texture_mods[0].id)
+            return
+        from PyQt6.QtWidgets import QInputDialog
+
+        labels = [
+            f"{mod.name or mod.id} [{mod.id}]"
+            for mod in texture_mods
+        ]
+        selected, accepted = QInputDialog.getItem(
+            self, "Browse Game Textures",
+            "Choose an installed texture pack to inspect. Provider comparison "
+            "will include the other available packs for the same targets.",
+            labels, 0, False,
+        )
+        if accepted and selected in labels:
+            self.browse_textures_requested.emit(
+                texture_mods[labels.index(selected)].id
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1753,6 +1799,8 @@ class LibraryPanel(BasePanel):
         self._detail = _GameDetailPane(self.db, self.config)
         self._detail.enabled_requested.connect(self._run_mod_action)
         self._detail.browse_requested.connect(self.browse_game)
+        self._detail.browse_textures_requested.connect(self._browse_mod_textures)
+        self._detail.manage_game_patches.connect(self.manage_game_patches)
 
         self._splitter.addWidget(left_widget)
         self._splitter.addWidget(self._detail)
