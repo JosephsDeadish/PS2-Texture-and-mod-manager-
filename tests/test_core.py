@@ -4851,10 +4851,12 @@ class TestSettingsDialogSaveFailures(unittest.TestCase):
                 _pcsx2_status=MagicMock(),
                 _auto_fill_from_path=MagicMock(),
             )
+            fake._pcsx2_chooser.get_path.return_value = ""
 
-            with patch("src.core.pcsx2_layout.auto_detect_pcsx2", side_effect=RuntimeError("boom")):
+            with patch("src.core.pcsx2_layout.auto_detect_pcsx2", side_effect=RuntimeError("boom")) as detect:
                 with self.assertLogs("src.ui.setup_wizard", level="WARNING") as logs:
                     SetupWizard._auto_detect(fake)
+                detect.assert_called_once_with()
 
         self.assertTrue(any("Auto-detecting PCSX2 failed" in msg for msg in logs.output))
         fake._pcsx2_status.setText.assert_called()
