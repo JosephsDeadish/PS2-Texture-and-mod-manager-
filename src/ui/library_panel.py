@@ -439,6 +439,7 @@ class _GameDetailPane(QWidget):
             )
             header_row.addWidget(serial_lbl)
 
+        layout.addLayout(header_row)
         actions_label = QLabel("Manage this game")
         actions_label.setStyleSheet("font-size: 12px; font-weight: bold; color: #a0a0d0;")
         layout.addWidget(actions_label)
@@ -452,7 +453,7 @@ class _GameDetailPane(QWidget):
             f"{len(game_mods)} serial-linked mod(s)",
             f"{sum(bool(mod.enabled) for mod in game_mods)} enabled",
             f"{len(texture_mods)} texture pack(s)",
-            f"{sum(mod.mod_type == ModType.PNACH for mod in game_mods)} cheats/patches",
+            f"{sum(mod.mod_type in (ModType.PNACH, ModType.CHEAT) for mod in game_mods)} cheats/patches",
             f"{sum(mod.mod_type == ModType.COVER_ART for mod in game_mods)} cover item(s)",
         ]
         summary = QLabel(" • ".join(summary_parts))
@@ -534,7 +535,6 @@ class _GameDetailPane(QWidget):
                 key != "all_mods" or linked_enabled,
             )
 
-        layout.addLayout(header_row)
         layout.addLayout(game_actions)
 
         # ── Identity row: serial, region, disc type, CRCs, file path ────────

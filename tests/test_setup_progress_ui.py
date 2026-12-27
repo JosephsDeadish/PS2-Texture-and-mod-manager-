@@ -392,7 +392,7 @@ class SetupProgressUiTests(unittest.TestCase):
         )
         pane.show_game(game)
         opened_textures, opened_patches = [], []
-        pane.browse_textures_requested.connect(opened_textures.append)
+        pane.browse_game_textures_requested.connect(opened_textures.append)
         pane.manage_game_patches.connect(opened_patches.append)
         buttons = pane._scroll.findChildren(QPushButton)
         texture_button = next(
@@ -404,15 +404,25 @@ class SetupProgressUiTests(unittest.TestCase):
         self.assertTrue(texture_button.isEnabled())
         self.assertTrue(patch_button.isEnabled())
 
-        with patch.object(
-            QInputDialog, "getItem",
-            return_value=("Texture pack [texture-id]", True),
-        ) as choose_pack:
-            QTest.mouseClick(texture_button, Qt.MouseButton.LeftButton)
+        QTest.mouseClick(texture_button, Qt.MouseButton.LeftButton)
         QTest.mouseClick(patch_button, Qt.MouseButton.LeftButton)
-        self.assertTrue(choose_pack.called)
-        self.assertEqual(opened_textures, ["texture-id"])
+        self.assertEqual(opened_textures, [game])
         self.assertEqual(opened_patches, [game])
+        summary = pane._scroll.findChild(QLabel, "game_mod_summary")
+        self.assertIn("2 texture pack(s)", summary.text())
+        self.assertIn("release compatibility is unverified", pane._scroll.findChild(
+            QLabel, "game_association_notice",
+        ).text())
+
+        workspace_actions = []
+        pane.workspace_requested.connect(
+            lambda action, selected: workspace_actions.append((action, selected))
+        )
+        all_mods_button = next(
+            button for button in buttons if button.text() == "📦 All Mods"
+        )
+        QTest.mouseClick(all_mods_button, Qt.MouseButton.LeftButton)
+        self.assertEqual(workspace_actions, [("all_mods", game)])
 
         pane.show_game(GameEntry(
             path="/games/other.iso", filename="other.iso",

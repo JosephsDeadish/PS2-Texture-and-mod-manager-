@@ -15,7 +15,9 @@ from PyQt6.QtTest import QSignalSpy, QTest
 from PyQt6.QtWidgets import QApplication, QMessageBox, QPushButton
 
 from src.models.mod import ModType
-from src.ui.texture_browser import TexturePackBrowserDialog, texture_provider_map
+from src.ui.texture_browser import (
+    TexturePackBrowserDialog, texture_provider_map, texture_provider_map_for_mods,
+)
 from src.ui.widgets import ModDetailsDialog
 
 
@@ -219,6 +221,44 @@ class TextureBrowserQtTests(unittest.TestCase):
                 ("b", "B", 2, "b/folder/shared.png"),
             ],
         })
+
+    def test_game_provider_map_includes_transitive_competitors_for_relevant_targets(self):
+        mods = [
+            SimpleNamespace(id=mid, name=mid.upper(), path=f"/{mid}", priority=priority)
+            for mid, priority in (("a", 2), ("b", 4), ("c", 1), ("x", 10), ("y", 9))
+        ]
+        db = SimpleNamespace(by_type=lambda _type: mods)
+        manager = SimpleNamespace(detect_conflicts=lambda _type: [
+            SimpleNamespace(mod_a_id="a", mod_b_id="b", conflicting_files=["shared.png"]),
+            SimpleNamespace(mod_a_id="b", mod_b_id="c", conflicting_files=["shared.png"]),
+            SimpleNamespace(mod_a_id="x", mod_b_id="y", conflicting_files=["unrelated.png"]),
+        ])
+        self.assertEqual(
+            texture_provider_map_for_mods(db, manager, {"a"}),
+            {"shared.png": [
+                ("b", "B", 4, "/b/shared.png"),
+                ("a", "A", 2, "/a/shared.png"),
+                ("c", "C", 1, "/c/shared.png"),
+            ]},
+        )
+
+    def test_multi_pack_scan_keeps_source_and_deployment_target_identity(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            packs = []
+            for mod_id, color in (("a", "red"), ("b", "blue")):
+                pack = root / mod_id
+                pack.mkdir()
+                self._write_png(pack / "shared.png", color)
+                packs.append((mod_id, str(pack)))
+            records, truncated = TexturePackBrowserDialog._scan(
+                tuple(packs), threading.Event(),
+            )
+            self.assertFalse(truncated)
+            self.assertEqual(
+                {(record.source_mod_id, record.conflict_key) for record in records},
+                {("a", "shared.png"), ("b", "shared.png")},
+            )
 
     def test_conflict_keys_distinguish_relative_paths_and_multiple_providers(self):
         with tempfile.TemporaryDirectory() as temp:
