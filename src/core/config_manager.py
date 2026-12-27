@@ -250,8 +250,8 @@ def detect_pcsx2_paths(pcsx2_root: str) -> dict:
     ``textures_path``, ``pnach_path``, ``cover_art_path``, ``memcards_path``,
     ``cheats_path``, ``partial_textures_path``.
     """
-    from src.core.pcsx2_layout import discover_pcsx2
-    return discover_pcsx2(pcsx2_root)["paths"]
+    from src.core.pcsx2_layout import discover_pcsx2, detect_pcsx2_subfolders
+    return discover_pcsx2(pcsx2_root)["paths"] or detect_pcsx2_subfolders(pcsx2_root)
 
 
 def auto_detect_pcsx2(selected_path: str = "") -> str:

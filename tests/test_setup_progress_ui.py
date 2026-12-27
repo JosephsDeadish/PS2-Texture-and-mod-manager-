@@ -125,6 +125,41 @@ class SetupProgressUiTests(unittest.TestCase):
         wizard._tex_chooser.set_path("/manual/texture-library")
         self.assertIn("/manual/texture-library", wizard._pcsx2_preview.text())
 
+    def test_configuration_refresh_keeps_manual_overrides_and_shows_offline_game_paths(self):
+        wizard = self.SetupWizard(AppConfig())
+        self.addCleanup(wizard.close)
+        first = {
+            "textures_path": "/external/texture-a",
+            "pnach_path": "/external/patches-a",
+            "cover_art_path": "/cloud/covers",
+            "memcards_path": "/external/cards",
+            "cheats_path": "/cloud/cheats",
+            "partial_textures_path": "/external/texture-a",
+        }
+        second = {**first, "textures_path": "/external/texture-b",
+                  "cover_art_path": "/cloud/covers-v2",
+                  "partial_textures_path": "/external/texture-b"}
+        discovery = {
+            "config_path": "/config/inis/PCSX2.ini",
+            "game_paths": [{
+                "path": "/detached-drive/PS2 Games",
+                "recursive": True,
+                "available": False,
+            }],
+        }
+        with patch("src.ui.setup_wizard.discover_pcsx2", return_value=discovery), \
+             patch("src.ui.setup_wizard.detect_pcsx2_paths", side_effect=[first, second]):
+            wizard._auto_fill_from_path("/config")
+            wizard._tex_chooser.set_path("/manual/my-textures")
+            wizard._auto_fill_from_path("/config")
+
+        self.assertEqual(wizard._tex_chooser.get_path(), "/manual/my-textures")
+        self.assertEqual(wizard._covers_chooser.get_path(), "/cloud/covers-v2")
+        self.assertEqual(wizard._game_lib_chooser.get_path(), "/detached-drive/PS2 Games")
+        self.assertIn("/detached-drive/PS2 Games", wizard._pcsx2_preview.text())
+        self.assertIn("currently unavailable", wizard._pcsx2_preview.text())
+        self.assertEqual(wizard._pcsx2_config_path, "/config/inis/PCSX2.ini")
+
     def test_editing_config_root_does_not_replace_manual_resource_paths(self):
         wizard = self.SetupWizard(AppConfig())
         self.addCleanup(wizard.close)

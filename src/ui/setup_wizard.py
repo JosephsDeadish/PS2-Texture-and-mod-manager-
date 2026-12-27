@@ -72,6 +72,7 @@ class SetupWizard(QDialog):
         self._setup_summary_lines = None
         self._pcsx2_extra_paths = {}
         self._pcsx2_game_paths = []
+        self._pcsx2_config_path = ""
         self._pcsx2_detected_paths = {}
         self._pcsx2_detected_game_library = ""
         self._build_ui()
@@ -813,6 +814,7 @@ class SetupWizard(QDialog):
             }
         }
         self._pcsx2_game_paths = discovery.get("game_paths", [])
+        self._pcsx2_config_path = discovery.get("config_path", "")
         chooser_fields = (
             (self._tex_chooser, "textures_path"),
             (self._pnach_chooser, "pnach_path"),
@@ -852,6 +854,8 @@ class SetupWizard(QDialog):
         details = "\n".join(
             f"{label}: {path or 'Not configured'}" for label, path in paths
         )
+        if self._pcsx2_config_path:
+            details = f"Configuration file: {self._pcsx2_config_path}\n\n{details}"
         if self._pcsx2_extra_paths:
             details += "\n\nOther PCSX2 folders:\n" + "\n".join(
                 f"{key.removesuffix('_path').replace('_', ' ').title()}: {path}"
