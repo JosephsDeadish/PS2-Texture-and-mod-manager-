@@ -125,7 +125,8 @@ class ResumableDownloadTests(unittest.TestCase):
             queue.start(entry_id, self.url + "different")
         queue.start(entry_id, self.url)
         wait_for(lambda: queue.entries()[0]["status"] in ("completed", "failed"))
-        self.assertEqual(queue.entries()[0]["status"], "completed")
+        entry = queue.entries()[0]
+        self.assertEqual(entry["status"], "completed", entry)
         self.assertTrue(self.server.ranges[-1].startswith("bytes=65536-"))
         self.assertEqual(self.dest.read_bytes(), DATA)
 
