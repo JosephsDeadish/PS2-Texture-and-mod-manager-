@@ -132,6 +132,64 @@ class ResumableDownloadTests(unittest.TestCase):
         self.assertEqual(other.read_bytes(), b"existing")
         self.assertTrue(queue._part(queue._entries[other_id]).exists())
 
+    def test_completed_transfer_closes_partial_before_removing_it(self):
+        self.server.hold = False
+        queue = DownloadQueue(self.store)
+        entry_id = queue.add(self.url, str(self.dest))
+        entry = queue._entries[entry_id]
+        part = queue._part(entry)
+        opened = []
+        real_fdopen = os.fdopen
+        real_unlink = Path.unlink
+
+        def capture_file(*args, **kwargs):
+            output = real_fdopen(*args, **kwargs)
+            opened.append(output)
+            return output
+
+        def checked_unlink(path, *args, **kwargs):
+            if path == part:
+                self.assertTrue(opened)
+                self.assertTrue(opened[0].closed)
+            return real_unlink(path, *args, **kwargs)
+
+        with patch("src.core.resumable_downloads.os.fdopen", side_effect=capture_file), \
+                patch.object(Path, "unlink", autospec=True, side_effect=checked_unlink):
+            queue._transfer(entry, self.url, threading.Event())
+        self.assertEqual(self.dest.read_bytes(), DATA)
+        self.assertFalse(part.exists())
+
+    def test_partial_replaced_after_close_is_not_removed(self):
+        self.server.hold = False
+        queue = DownloadQueue(self.store)
+        entry_id = queue.add(self.url, str(self.dest))
+        entry = queue._entries[entry_id]
+        part = queue._part(entry)
+        opened = []
+        replaced = []
+        real_fdopen = os.fdopen
+        real_lstat = Path.lstat
+
+        def capture_file(*args, **kwargs):
+            output = real_fdopen(*args, **kwargs)
+            opened.append(output)
+            return output
+
+        def replace_before_check(path, *args, **kwargs):
+            if path == self.dest and opened and opened[0].closed and not replaced:
+                replaced.append(True)
+                part.unlink()
+                part.write_bytes(b"external replacement")
+            return real_lstat(path, *args, **kwargs)
+
+        with patch("src.core.resumable_downloads.os.fdopen", side_effect=capture_file), \
+                patch.object(Path, "lstat", autospec=True, side_effect=replace_before_check):
+            with self.assertRaisesRegex(DownloadError, "replaced or removed"):
+                queue._transfer(entry, self.url, threading.Event())
+        self.assertTrue(replaced)
+        self.assertEqual(part.read_bytes(), b"external replacement")
+        self.assertEqual(self.dest.read_bytes(), DATA)
+
     def test_real_http_pause_restart_and_resume_without_persisting_url(self):
         _, entry_id = self.pause_partial()
         stored = self.store.read_text()

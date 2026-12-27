@@ -1139,4 +1139,6 @@ class DownloadQueue:
                     except OSError:
                         pass
                     raise DownloadError("The partial file changed during publication.") from None
-                part.unlink()
+        self._check_part(entry, published.lstat())
+        self._check_part(entry, part.lstat())
+        part.unlink()
