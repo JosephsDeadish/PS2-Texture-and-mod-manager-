@@ -367,7 +367,7 @@ class SingleSaveDeleteTests(unittest.TestCase):
         ), patch(
             "src.core.memory_card_operations.card_file_identity",
             side_effect=inspect_displaced,
-        ), self.assertRaisesRegex(MemoryCardError, "original was restored"):
+        ), self.assertRaisesRegex(MemoryCardError, "original restored"):
             delete_single_save(preview, confirm=True)
 
         self.assertTrue(displaced_identity_descriptors)

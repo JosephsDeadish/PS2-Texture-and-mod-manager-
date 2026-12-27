@@ -170,7 +170,7 @@ class BatchMoveMixin:
             )
             if was_cancelled or sip.isdeleted(self):
                 return
-            source_path, source_identity = source_capture
+            source_path, _source_kind, source_identity = source_capture
             if not self._batch_write_selection_matches(source, names):
                 raise RuntimeError("Source or selection changed; no move was attempted.")
             destination, _ = QFileDialog.getOpenFileName(
@@ -194,7 +194,7 @@ class BatchMoveMixin:
                     if (str(source_path) != preview.copy_preview.source_card_path
                             or source_identity != preview.source_identity
                             or str(target_capture[0]) != preview.copy_preview.destination_card_path
-                            or target_capture[1] != preview.destination_identity
+                            or target_capture[2] != preview.destination_identity
                             or _resolve_card(source) != source_capture
                             or _resolve_card(destination) != target_capture):
                         raise RuntimeError("A card changed during preview; no move was attempted.")
