@@ -4505,8 +4505,10 @@ macOS image-card deletion fixture. Their fixes are 9a69554 and 7b0f936,
 respectively, and are included in the passing focused run above.
 
 After those hosted targeted checks, full matrix run 52077204553 was
-dispatched at 3b97676c77cfdd33a460adb7669f3f74d4267490. It is queued
-at this recording; no full-matrix pass is claimed. Investigate and fix
-any remaining failures before declaring the baseline restored. The Smart
-PCSX2 Setup Wizard, shared configuration discovery, and all other
-unfinished roadmap items remain mandatory.
+dispatched at 3b97676c77cfdd33a460adb7669f3f74d4267490 and completed
+successfully: all 16 Windows, macOS and Ubuntu test shards passed.
+The separate focused-only download-publication job was skipped as intended
+in the full scope; its Windows and macOS jobs had passed in 52074317526.
+There are no remaining failures in this full regression run. The Smart
+PCSX2 Setup Wizard, shared configuration discovery, and all other unfinished
+roadmap items remain mandatory.
