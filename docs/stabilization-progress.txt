@@ -4628,6 +4628,9 @@ passed, including a real offscreen Qt browse/auto-detect interaction. These are
 focused checks, not a full regression or visual acceptance across platforms.
 Hosted focused run 52097069556 passed at 303bfc9e, before this change. Full
 matrix 52157824227 was dispatched at that same baseline and was in progress
-when recorded; it cannot verify this subsequent change. The remaining Smart
+when recorded; it cannot verify this subsequent change. Full matrix
+52158843681 was subsequently dispatched at 1ab5e147be818354f55517be107bc8c2f2b0bcea
+and was queued when recorded. CodeQL reported no alerts for the changes.
+The remaining Smart
 PCSX2 discovery, game-centric management, All Mods, deployment, interoperability,
 UI, packaged Windows and real PCSX2 requirements remain outstanding.
