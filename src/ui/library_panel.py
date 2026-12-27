@@ -131,6 +131,8 @@ def _save_library_config(config: AppConfig, context: str) -> None:
 
 def _pcsx2_game_cache_path(config: AppConfig) -> str:
     configured_root = getattr(config, "pcsx2_path", "") or ""
+    if not configured_root.strip():
+        return ""
     try:
         from src.core.pcsx2_layout import discover_pcsx2
         discovered = discover_pcsx2(configured_root)

@@ -880,7 +880,22 @@ class SetupWizard(QDialog):
                 for entry in discovery.get("game_paths", [])
                 if isinstance(entry, dict) and isinstance(entry.get("path"), str)
             ]
-            cached_settings = discovery.get("game_settings", [])
+            cached_settings = [
+                {
+                    **{
+                        key: entry[key] for key in ("path", "filename", "serial", "crc")
+                        if isinstance(entry.get(key), str)
+                    },
+                    "settings": {
+                        str(section): {}
+                        for section in entry.get("settings", {})
+                        if isinstance(section, str)
+                    },
+                }
+                for entry in discovery.get("game_settings", [])
+                if isinstance(entry, dict)
+                and isinstance(entry.get("settings"), dict)
+            ]
             cache = {
                 **cache,
                 cache_key: {

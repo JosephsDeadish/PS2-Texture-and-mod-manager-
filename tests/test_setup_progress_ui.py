@@ -161,6 +161,12 @@ class SetupProgressUiTests(unittest.TestCase):
                 "[GameList]\nPaths = ../detached/Games\n",
                 encoding="utf-8",
             )
+            game_settings = root / "gamesettings"
+            game_settings.mkdir()
+            (game_settings / "SLUS-20062_1234ABCD.ini").write_text(
+                "[EmuCore]\nEnableFastBoot = false\n",
+                encoding="utf-8",
+            )
             wizard = self.SetupWizard(AppConfig(pcsx2_path=str(root)))
             self.addCleanup(wizard.close)
             wizard.show()
@@ -182,6 +188,13 @@ class SetupProgressUiTests(unittest.TestCase):
                 restored_config.pcsx2_discovery_cache,
                 wizard.config.pcsx2_discovery_cache,
             )
+            cached_settings = next(iter(restored_config.pcsx2_discovery_cache.values()))[
+                "game_settings"
+            ]
+            self.assertEqual(
+                cached_settings[0]["settings"],
+                {"EmuCore": {}},
+            )
             self.assertEqual(wizard._tex_chooser.get_path(), "/manual/texture-library")
             self.assertEqual(
                 wizard._memcards_chooser.get_path(),
@@ -190,8 +203,9 @@ class SetupProgressUiTests(unittest.TestCase):
             self.assertIn("saved PCSX2 locations", wizard._pcsx2_status.text())
             self.assertIn("could not be read", wizard._pcsx2_preview.text())
             self.assertIn("currently unavailable", wizard._pcsx2_preview.text())
+            self.assertIn("SLUS-20062 — 1234ABCD", wizard._pcsx2_preview.text())
             self.assertFalse((root.parent / "detached").exists())
-            self.assertEqual(list(root.iterdir()), [])
+            self.assertTrue((game_settings / "SLUS-20062_1234ABCD.ini").is_file())
 
     def test_unavailable_pcsx2_without_saved_discovery_is_not_misreported_as_cached(self):
         wizard = self.SetupWizard(AppConfig(pcsx2_path="/missing/pcsx2"))
@@ -302,11 +316,12 @@ class SetupProgressUiTests(unittest.TestCase):
                  patch("src.core.pcsx2_layout._pcsx2_executable_candidates", return_value=[]):
                 wizard._auto_fill_from_path(str(root))
             self.assertIn("Per-game PCSX2 settings (read-only)", wizard._pcsx2_preview.text())
-            self.assertIn("SLUS-20062 — 1234ABCD (emucore)", wizard._pcsx2_preview.text())
+            self.assertIn("SLUS-20062 — 1234ABCD (EmuCore)", wizard._pcsx2_preview.text())
 
     def test_library_uses_shared_discovery_for_pcsx2_game_cache_path(self):
         from src.ui.library_panel import _pcsx2_game_cache_path
 
+        self.assertEqual(_pcsx2_game_cache_path(AppConfig()), "")
         with tempfile.TemporaryDirectory() as temporary:
             data_root = Path(temporary) / "PCSX2"
             inis = data_root / "inis"

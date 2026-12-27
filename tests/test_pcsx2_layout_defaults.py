@@ -226,14 +226,14 @@ class Pcsx2LayoutDefaultsTests(unittest.TestCase):
             self.assertEqual(result["paths"]["gamesettings_path"], str(settings_dir))
             self.assertEqual(
                 [(entry["serial"], entry["crc"]) for entry in result["game_settings"]],
-                [("SLUS-20062", "1234ABCD"), ("", "ABCDEF01")],
+                [("", "ABCDEF01"), ("SLUS-20062", "1234ABCD")],
             )
             self.assertEqual(
-                result["game_settings"][0]["settings"]["emucore"]["enablefastboot"],
+                result["game_settings"][1]["settings"]["EmuCore"]["enablefastboot"],
                 "false",
             )
             self.assertEqual(
-                result["game_settings"][0]["settings"]["gs"]["renderer"], "12",
+                result["game_settings"][1]["settings"]["GS"]["renderer"], "12",
             )
             self.assertFalse(result["game_settings_truncated"])
             self.assertEqual(

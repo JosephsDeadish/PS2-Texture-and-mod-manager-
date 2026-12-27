@@ -4650,3 +4650,30 @@ and real Qt button interaction. Secret scanning found no secrets. CodeQL
 timed out on this tranche; it did not report an alert or complete analysis, so
 security verification remains pending. All remaining Smart PCSX2 discovery
 requirements and the rest of the roadmap remain mandatory.
+
+Smart PCSX2 discovery — per-game settings index and library cache integration
+
+The shared discovery snapshot now reads PCSX2's top-level `GameSettings`
+directory from its configured `[Folders] GameSettings` path (or the PCSX2
+default), recognizes the filename forms used by `pcsx2/VMManager.cpp`
+(sanitized serial plus eight-digit CRC, or CRC-only), and parses matching INI
+files read-only. Reads are bounded to 512 files, 1 MiB per file, and 8 MiB in
+total; symlinked entries, malformed files, and unrelated names are ignored.
+The setup preview identifies each CRC/serial and its setting sections. The
+offline snapshot retains only those identifiers and section names, not setting
+values. The same shared discovery supplies the library's PCSX2 game-cache path,
+including when `pcsx2_path` points at the `inis` directory. Existing
+config-manager compatibility adapters and memory-card discovery remain intact.
+
+This is a read-only index, not a complete per-game setting editor or merged
+effective-settings evaluator. It does not associate every indexed config with a
+scanned game image automatically; CRC and serial identifiers are exposed for
+future game-centric integration. Other workspaces still need review for
+consistent discovery use.
+
+Local focused validation: 84 tests passed after the final UI/cache refinements
+across per-game INI parsing, real Qt setup previews, shared library cache
+resolution, memory-card discovery, and existing configuration suites. No full
+hosted matrix or packaged build was dispatched, consistent with milestone
+verification. CodeQL remains pending after its timeout in the preceding
+tranche. All roadmap requirements remain mandatory.
