@@ -4471,3 +4471,21 @@ supported platforms. All 8 XPS workspace tests passed locally. That module
 is now included in the targeted platform workflow, dispatched as run
 52073554469. The rest of the full matrix remains in progress; the baseline
 is not restored and the wizard and discovery work remain mandatory.
+
+Additional failures in full matrix 52073132118:
+
+* The folder batch UI test expected a backup menu item even when the folder
+  transaction backend was reported unsupported. Folder-save export uses
+  the same backend-gated backup preview, so the existing menu correctly
+  returns no actions. The test still checks both direct write handlers refuse
+  and the source card remains unchanged. This failed on Windows, macOS,
+  and Ubuntu (both Python versions).
+* The Windows notes ordering test assumed two consecutive system-clock
+  readings differ. Windows can return identical timestamps; the test now
+  controls the clock to verify descending order using distinct instants.
+
+Commit 9a69554 corrects those test fixtures and adds both affected suites
+to the targeted platform workflow. Locally, 21 batch UI and 31 notes tests
+passed. Run 52074317526 targets that commit and is pending; the last
+Windows shard of full run 52073132118 was still running when recorded.
+The earlier CodeQL scan reported no alerts; a subsequent scan timed out.
