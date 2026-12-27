@@ -694,7 +694,11 @@ class TextureBrowserQtTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=".") as temp:
             root = Path(temp)
             self._write_png(root / "lod.png", "red")
-            mod = SimpleNamespace(id="p", name="Pack", path=str(root), game_id="SLUS-12345")
+            mod = SimpleNamespace(
+                id="p", name="Pack", path=str(root), game_id="SLUS-12345",
+                release_crc="F1C71001", release_region="NTSC-U",
+                release_revision="1.00",
+            )
             claim = SimpleNamespace(
                 name="", description="", provenance="catalog / Curator",
                 source_reference="companion", entity_id="family", entity_name="",
