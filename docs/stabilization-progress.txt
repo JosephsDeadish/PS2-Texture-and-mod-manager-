@@ -4557,16 +4557,17 @@ completed; none are abandoned.
 
 Full matrix 52089192268 — setup fixture follow-up
 
-At this recording, four jobs have failed: Ubuntu Python 3.11 job
+The run completed with four failed jobs: Ubuntu Python 3.11 job
 161063683234, Ubuntu Python 3.12 job 161063683298, Windows job
 161063683306 and macOS job 161063683352. Each reports the same failure in
-test_setup_wizard_auto_detect_failure_shows_status; two other jobs are still
-running. The wizard now checks an existing selection first, but the test's
+test_setup_wizard_auto_detect_failure_shows_status. The wizard now checks an
+existing selection first, but the test's
 unconfigured MagicMock supplies a truthy non-string path, so it never reaches
 the mocked failing detector. This is a fixture problem, not a platform
 limitation. Commit c3430afc882bfad04d3f502a9792bdf8936e3b2a supplies an
 empty selection, asserts the detector was called, and includes the 39-test
 error-handling class in focused platform verification. All 39 passed locally.
-Focused run 52090740719 targets that commit and is queued. A new complete
+CodeQL reported no alerts. Focused run 52090740719 targets that commit and
+is in progress. A new complete
 matrix remains dependent on passing hosted Windows/macOS focused checks;
 the setup/discovery work and all other roadmap requirements remain mandatory.
