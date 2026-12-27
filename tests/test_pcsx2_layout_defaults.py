@@ -34,10 +34,11 @@ class Pcsx2LayoutDefaultsTests(unittest.TestCase):
             data_root = root / "config"
             ini = data_root / "inis" / "PCSX2.ini"
             ini.parent.mkdir(parents=True)
+            patches = root / "external" / "pcsx2-patches"
             ini.write_text(
                 "[Folders]\n"
                 "Textures = ../external/Texture Library\n"
-                "Patches = /mnt/games/pcsx2-patches\n"
+                f"Patches = {patches}\n"
                 "Cheats = ../external/cheats\n"
                 "MemoryCards = ../external/Memory Cards\n"
                 "Covers = ../OneDrive/Documents/PCSX2/covers\n",
@@ -48,7 +49,7 @@ class Pcsx2LayoutDefaultsTests(unittest.TestCase):
 
             self.assertEqual(paths["textures_path"], str(root / "external/Texture Library"))
             self.assertEqual(paths["partial_textures_path"], paths["textures_path"])
-            self.assertEqual(paths["pnach_path"], "/mnt/games/pcsx2-patches")
+            self.assertEqual(paths["pnach_path"], str(patches))
             self.assertEqual(paths["cheats_path"], str(root / "external/cheats"))
             self.assertEqual(paths["memcards_path"], str(root / "external/Memory Cards"))
             self.assertEqual(

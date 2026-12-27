@@ -86,7 +86,6 @@ class DownloadInstallPolicyTests(unittest.TestCase):
                 panel._download_install_mode.setCurrentIndex(
                     panel._download_install_mode.findData(mode)
                 )
-                QTest.qWait(250)
                 screenshot = os.environ.get("DOWNLOAD_SETTINGS_SCREENSHOT")
                 if screenshot and mode == "automatic":
                     scroll = panel.findChild(QScrollArea)
@@ -97,6 +96,10 @@ class DownloadInstallPolicyTests(unittest.TestCase):
                     button for button in panel.findChildren(QPushButton)
                     if button.text() == "💾 Save Settings"
                 )
+                deadline = time.monotonic() + 8
+                while not button.isEnabled() and time.monotonic() < deadline:
+                    QTest.qWait(20)
+                self.assertTrue(button.isEnabled(), panel._feedback_lbl.text())
                 QTest.mouseClick(button, Qt.MouseButton.LeftButton)
                 app.processEvents()
                 self.assertEqual(config.download_install_mode, mode)
