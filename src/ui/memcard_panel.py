@@ -461,6 +461,11 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             selected_count == 1 and item and item.data(Qt.ItemDataRole.UserRole)
         )
         busy = self._export_busy or self._write_busy
+        if hasattr(self, "_copy_all_card_btn"):
+            self._copy_all_card_btn.setEnabled(
+                self._card_valid and bool(self._all_saves) and not busy
+                and not getattr(self, "_ps1_card", False)
+            )
         if hasattr(self, "_export_mcs_btn"):
             self._export_mcs_btn.setEnabled(
                 getattr(self, "_ps1_card", False) and selected and not busy
@@ -845,6 +850,14 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         new_btn.setObjectName("primary_btn")
         new_btn.clicked.connect(self._create_card)
         card_actions.addWidget(new_btn)
+        self._copy_all_card_btn = QPushButton("Copy / Merge All Saves…")
+        self._copy_all_card_btn.setToolTip(
+            "Copy every save on this source card to a PS2 image card, independent of search "
+            "and selection. This merges into the destination, skips conflicts, preserves the "
+            "source, and keeps a verified destination backup for each copied save."
+        )
+        self._copy_all_card_btn.clicked.connect(self._copy_entire_card)
+        card_actions.addWidget(self._copy_all_card_btn)
         safety_hint = QLabel(
             "Close PCSX2 before changing saves. Save imports and copies are experimental and "
             "require a full destination-card backup."

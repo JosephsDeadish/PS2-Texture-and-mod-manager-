@@ -166,6 +166,15 @@ class FolderWorkspaceUiTests(unittest.TestCase):
             copy_action()
             copy.assert_called_once_with()
 
+    def test_copy_all_card_uses_full_source_inventory_not_filtered_selection(self):
+        self.assertTrue(self.panel._copy_all_card_btn.isEnabled())
+        with patch.object(self.panel, "_existing_batch") as existing_batch:
+            self.panel._copy_all_card_btn.click()
+            existing_batch.assert_called_once_with(
+                True, self.panel._existing_copy, allow_folder_source=True,
+                save_names=("SAVE",),
+            )
+
     @unittest.skipIf(
         sys.platform == "darwin",
         "Folder-card import requires a verified folder-card transaction backend.",

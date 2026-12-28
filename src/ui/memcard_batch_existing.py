@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox, QProgressDia
 
 from src.core.memory_card import card_file_identity, export_save_directory
 from src.core.memory_card_batch_copy import copy_batch, prepare_batch_copy
+from src.core.memory_card_copy import _resolve_card
 from src.core.memory_card_batch_delete import delete_batch, prepare_batch_delete
 from src.core.memory_card_folder import (
     export_folder_save_directory, inspect_folder_memory_card,
@@ -219,6 +220,7 @@ class ExistingBatchMixin:
     def _existing_batch(
         self, writing, action, *, single=False, folder_writes=False,
         allow_empty_folder_selection=False, allow_folder_source=False,
+        save_names=None,
     ):
         if (self._write_busy or self._export_busy or not self._card_valid
                 or not self._current_card
@@ -226,7 +228,9 @@ class ExistingBatchMixin:
                     and not folder_writes and not allow_folder_source)):
             return
         save = self._selected_save() if single else None
-        names = (save.dir_name,) if save is not None else (
+        names = (
+            (save.dir_name,) if save is not None else
+            tuple(save_names) if save_names is not None else
             () if single else tuple(self._selected_save_directories())
         )
         if not names and not allow_empty_folder_selection:
@@ -257,12 +261,20 @@ class ExistingBatchMixin:
 
     def _existing_matches(self, state, card, names, folder=False, *, single=False):
         save = self._selected_save() if single and not sip.isdeleted(self) else None
+        all_names = tuple(
+            item.dir_name for item in getattr(self, "_all_saves", ())
+        )
+        all_saves_match = bool(all_names) and names == all_names
+        selection_matches = (
+            save is not None and (save.dir_name,) == names if single
+            else tuple(item.dir_name for item in self._all_saves) == names
+            if all_saves_match else tuple(self._selected_save_directories()) == names
+        )
         return (
             not state.closed and not sip.isdeleted(self)
             and self._current_card == card and self._card_valid
             and getattr(self, "_folder_card", False) == folder
-            and ((save is not None and (save.dir_name,) == names) if single
-                 else tuple(self._selected_save_directories()) == names)
+            and selection_matches
         )
 
     def _existing_write_error(self, state, title, exc, started, cards, *, folder_card=False):
@@ -635,13 +647,27 @@ class ExistingBatchMixin:
     def _copy_selected_saves(self):
         self._existing_batch(True, self._existing_copy, allow_folder_source=True)
 
+    def _copy_entire_card(self):
+        if not self._card_valid or getattr(self, "_ps1_card", False):
+            return
+        names = tuple(item.dir_name for item in self._all_saves)
+        if not names:
+            return
+        self._existing_batch(
+            True, self._existing_copy, allow_folder_source=True, save_names=names,
+        )
+
     def _existing_copy(self, state, source, names):
         started = False
         destination = ""
         folder = getattr(self, "_folder_card", False)
+        all_source_names = tuple(item.dir_name for item in self._all_saves)
+        whole_card = bool(all_source_names) and names == all_source_names
         try:
-            source_identity = state.phase("Checking Source Card", 0,
-                                         lambda cancel, progress: _export_identity(source, folder))
+            source_identity = state.phase(
+                "Checking Source Card", 0,
+                lambda cancel, progress: _resolve_card(source)[2],
+            )
             if state.cancelled.is_set():
                 return
             destination, _ = QFileDialog.getOpenFileName(
@@ -657,7 +683,7 @@ class ExistingBatchMixin:
                 prefix=".ps2mm-batch-copy-", dir=str(Path(destination).absolute().parent),
             ) as staging:
                 def prepare(cancel, progress):
-                    if _export_identity(source, folder) != source_identity:
+                    if _resolve_card(source)[2] != source_identity:
                         raise RuntimeError("Source changed; no copy was attempted.")
                     if not Path(destination).is_file():
                         raise RuntimeError("Destination must be an image card; folder-card writes are unsupported.")
@@ -676,8 +702,10 @@ class ExistingBatchMixin:
                     raise RuntimeError("Source or selection changed during preview; no copy was attempted.")
                 conflicts = sum(item.import_preview.replaces_existing for item in preview.items)
                 if not self._confirm_batch_write(
-                    "Copy Selected Saves — Experimental",
-                    f"Copy {len(names)} selected saves from:\n{source}\nTo:\n{destination}\n\n"
+                    ("Copy / Merge All Saves — Experimental" if whole_card
+                     else "Copy Selected Saves — Experimental"),
+                    f"Copy {'all' if whole_card else 'selected'} {len(names)} saves "
+                    f"from:\n{source}\nTo:\n{destination}\n\n"
                     f"Conflicting saves to skip: {conflicts}. Existing saves will NOT be replaced.\n"
                     f"Initial free space: {preview.initial_free_bytes:,} bytes\n"
                     f"Estimated new allocation: {preview.estimated_new_bytes:,} bytes\n"
@@ -701,7 +729,7 @@ class ExistingBatchMixin:
                 self._remember_last_path("memcard_copy_card_dir", str(Path(destination).parent))
 
                 def execute(cancel, progress):
-                    if (_export_identity(source, folder) != source_identity
+                    if (_resolve_card(source)[2] != source_identity
                             or card_file_identity(destination) != preview.destination_identity):
                         raise RuntimeError("Card changed after confirmation; no copy was attempted.")
                     return copy_batch(preview, confirm=True, replace_save_names=(),
@@ -710,7 +738,11 @@ class ExistingBatchMixin:
                 started = True
                 result = state.phase("Copying Selected Saves", len(names), execute)
             if not state.closed and result is not None:
-                self._show_batch_write_result("Selected Save Copy Results", source, destination, result)
+                self._show_batch_write_result(
+                    "Whole-Card Copy / Merge Results" if whole_card
+                    else "Selected Save Copy Results",
+                    source, destination, result,
+                )
         except Exception as exc:
             self._existing_write_error(state, "Batch Save Copy Stopped", exc, started,
                                        f"{source}\n{destination}")
