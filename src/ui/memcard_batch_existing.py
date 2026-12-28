@@ -218,11 +218,12 @@ class ExistingBatchMixin:
 
     def _existing_batch(
         self, writing, action, *, single=False, folder_writes=False,
-        allow_empty_folder_selection=False,
+        allow_empty_folder_selection=False, allow_folder_source=False,
     ):
         if (self._write_busy or self._export_busy or not self._card_valid
                 or not self._current_card
-                or (writing and getattr(self, "_folder_card", False) and not folder_writes)):
+                or (writing and getattr(self, "_folder_card", False)
+                    and not folder_writes and not allow_folder_source)):
             return
         save = self._selected_save() if single else None
         names = (save.dir_name,) if save is not None else (
@@ -632,14 +633,15 @@ class ExistingBatchMixin:
             self._existing_write_error(state, "Batch Save Deletion Stopped", exc, started, card)
 
     def _copy_selected_saves(self):
-        self._existing_batch(True, self._existing_copy)
+        self._existing_batch(True, self._existing_copy, allow_folder_source=True)
 
     def _existing_copy(self, state, source, names):
         started = False
         destination = ""
+        folder = getattr(self, "_folder_card", False)
         try:
             source_identity = state.phase("Checking Source Card", 0,
-                                         lambda cancel, progress: card_file_identity(source))
+                                         lambda cancel, progress: _export_identity(source, folder))
             if state.cancelled.is_set():
                 return
             destination, _ = QFileDialog.getOpenFileName(
@@ -649,19 +651,20 @@ class ExistingBatchMixin:
             )
             if not destination or state.closed:
                 return
-            if not self._existing_matches(state, source, names):
+            if not self._existing_matches(state, source, names, folder):
                 raise RuntimeError("Source or selection changed; no copy was attempted.")
             with tempfile.TemporaryDirectory(
                 prefix=".ps2mm-batch-copy-", dir=str(Path(destination).absolute().parent),
             ) as staging:
                 def prepare(cancel, progress):
-                    if card_file_identity(source) != source_identity:
+                    if _export_identity(source, folder) != source_identity:
                         raise RuntimeError("Source changed; no copy was attempted.")
                     if not Path(destination).is_file():
                         raise RuntimeError("Destination must be an image card; folder-card writes are unsupported.")
                     target_identity = card_file_identity(destination)
                     preview = prepare_batch_copy(source, names, destination, staging)
                     if (preview.source_identity != source_identity
+                            or preview.source_kind != ("folder" if folder else "image")
                             or preview.destination_identity != target_identity):
                         raise RuntimeError("A card changed during preview; no copy was attempted.")
                     return preview
@@ -669,7 +672,7 @@ class ExistingBatchMixin:
                 preview = state.phase("Preparing Selected Save Copy", 0, prepare)
                 if state.cancelled.is_set():
                     return
-                if not self._existing_matches(state, source, names):
+                if not self._existing_matches(state, source, names, folder):
                     raise RuntimeError("Source or selection changed during preview; no copy was attempted.")
                 conflicts = sum(item.import_preview.replaces_existing for item in preview.items)
                 if not self._confirm_batch_write(
@@ -678,7 +681,12 @@ class ExistingBatchMixin:
                     f"Conflicting saves to skip: {conflicts}. Existing saves will NOT be replaced.\n"
                     f"Initial free space: {preview.initial_free_bytes:,} bytes\n"
                     f"Estimated new allocation: {preview.estimated_new_bytes:,} bytes\n"
-                    f"{preview.capacity_note}\n\nThe source is not modified. Copy these saves?",
+                    f"{preview.capacity_note}\n\n"
+                    + ("Folder-card metadata may be normalized to the PS2 image backend's "
+                       "supported representation. The folder-card source remains read-only.\n\n"
+                       if folder else "")
+                    + "Close PCSX2 first. Each attempted destination write retains a verified "
+                    "full-card backup. The batch is sequential, not atomic. Copy these saves?",
                     "\n\n".join(
                         f"{item.save_name}: "
                         + ("CONFLICT — will be skipped" if item.import_preview.replaces_existing
@@ -688,12 +696,12 @@ class ExistingBatchMixin:
                     ),
                 ):
                     return
-                if not self._existing_matches(state, source, names):
+                if not self._existing_matches(state, source, names, folder):
                     raise RuntimeError("Card or selection changed after confirmation; no copy was attempted.")
                 self._remember_last_path("memcard_copy_card_dir", str(Path(destination).parent))
 
                 def execute(cancel, progress):
-                    if (card_file_identity(source) != source_identity
+                    if (_export_identity(source, folder) != source_identity
                             or card_file_identity(destination) != preview.destination_identity):
                         raise RuntimeError("Card changed after confirmation; no copy was attempted.")
                     return copy_batch(preview, confirm=True, replace_save_names=(),

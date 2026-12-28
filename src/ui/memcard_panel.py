@@ -1844,13 +1844,14 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         if getattr(self, "_folder_card", False):
             if not self._card_valid or not self._current_card:
                 return ()
-            supported, _reason = folder_card_write_support(self._current_card)
-            if not supported:
-                return ()
         actions = (
             (f"Back Up Selected Save Folders… ({selected_count})", self._export_selected_save_folders),
         )
         if getattr(self, "_folder_card", False):
+            actions += (
+                (f"Copy Selected Saves to Image Card… ({selected_count}, Experimental)",
+                 self._copy_selected_saves),
+            )
             if self._card_valid and self._current_card:
                 supported, _reason = folder_card_write_support(self._current_card)
                 if supported:

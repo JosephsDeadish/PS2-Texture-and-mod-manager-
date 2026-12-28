@@ -139,7 +139,9 @@ class FolderWorkspaceUiTests(unittest.TestCase):
             self.assertIn(write_reason, self.panel._import_folder_btn.toolTip())
         with patch.object(self.module, "folder_card_write_support", return_value=(False, "unsupported")):
             self.panel._update_save_actions()
-            self.assertEqual(self.panel._batch_save_menu_actions(2), ())
+            labels = [label for label, _callback in self.panel._batch_save_menu_actions(2)]
+            self.assertTrue(any(label.startswith("Copy Selected Saves to Image Card") for label in labels))
+            self.assertFalse(any(label.startswith("Delete Selected Folder-Card Saves") for label in labels))
         self.assertFalse(self.panel._import_folder_btn.isEnabled())
         self.assertFalse(self.panel._import_xps_btn.isEnabled())
         self.panel._update_save_actions()
@@ -151,6 +153,18 @@ class FolderWorkspaceUiTests(unittest.TestCase):
             self.panel._export_psu()
         chooser.assert_not_called()
         file_chooser.assert_not_called()
+
+    def test_folder_source_exposes_batch_migration_without_folder_write_support(self):
+        self.assertEqual(self.panel._selected_save().dir_name, "SAVE")
+        with patch.object(self.panel, "_copy_selected_saves") as copy:
+            actions = self.panel._batch_save_menu_actions(1)
+            labels = [label for label, _callback in actions]
+            self.assertIn("Copy Selected Saves to Image Card… (1, Experimental)", labels)
+            copy_action = next(
+                callback for label, callback in actions if label.startswith("Copy Selected")
+            )
+            copy_action()
+            copy.assert_called_once_with()
 
     @unittest.skipIf(
         sys.platform == "darwin",

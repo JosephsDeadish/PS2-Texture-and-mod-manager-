@@ -1,4 +1,5 @@
 import hashlib
+import os
 import shutil
 import unittest
 import uuid
@@ -12,6 +13,8 @@ from src.core.memory_card import create_formatted_memcard
 from src.core.memory_card_backend import inspect_memory_card
 from src.core.memory_card_batch_copy import copy_batch, prepare_batch_copy
 from src.core.memory_card_copy import MemoryCardCopyError
+from src.core.memory_card_folder import inspect_folder_memory_card
+from tests.test_memory_card_folder import _superblock
 
 
 NAMES = ("BESLES-BATCH0001", "BESLES-BATCH0002")
@@ -234,6 +237,53 @@ class BatchCopyTests(unittest.TestCase):
             prepare_batch_copy(self.source, [NAMES[0], NAMES[0].lower()], self.target, self.staging)
         with self.assertRaises(MemoryCardCopyError):
             prepare_batch_copy(self.source, NAMES, self.source, self.staging)
+
+    def _folder_source(self):
+        card = self.root / "folder-source.ps2"
+        card.mkdir()
+        (card / "_pcsx2_superblock").write_bytes(_superblock())
+        save = card / "SAVE"
+        save.mkdir()
+        (save / "DATA").write_bytes(b"folder save contents" * 100)
+        for path in sorted(card.rglob("*"), key=lambda item: len(item.parts), reverse=True):
+            os.utime(path, (1_700_000_000, 1_700_000_000))
+        os.utime(card, (1_700_000_000, 1_700_000_000))
+        return card
+
+    def test_folder_source_migrates_to_image_with_verified_backup(self):
+        source = self._folder_source()
+        original = inspect_folder_memory_card(source)
+        preview = prepare_batch_copy(source, ("SAVE",), self.target, self.staging)
+        self.assertEqual(preview.source_kind, "folder")
+        self.assertEqual(preview.source_saves[0].name, "SAVE")
+        result = copy_batch(preview, confirm=True)
+        self.assertEqual([item.status for item in result.items], ["copied"], result.error)
+        self.assertTrue(Path(result.items[0].backup_path).is_file())
+        self.assertEqual({save.dir_name for save in inspect_memory_card(self.target).saves}, {"SAVE"})
+        self.assertEqual(inspect_folder_memory_card(source), original)
+
+    def test_folder_source_conflict_skips_and_external_change_aborts(self):
+        source = self._folder_source()
+        first = prepare_batch_copy(source, ("SAVE",), self.target, self.staging)
+        copied = copy_batch(first, confirm=True)
+        self.assertEqual(copied.items[0].status, "copied")
+
+        staging = self.root / "second-staging"
+        staging.mkdir()
+        conflict = prepare_batch_copy(source, ("SAVE",), self.target, staging)
+        skipped = copy_batch(conflict, confirm=True)
+        self.assertEqual(skipped.items[0].status, "skipped")
+        self.assertIn("Replacement not authorized", skipped.items[0].error)
+
+        second_target = self.root / "second-target.ps2"
+        create_formatted_memcard(str(second_target), 8)
+        staging2 = self.root / "third-staging"
+        staging2.mkdir()
+        changed = prepare_batch_copy(source, ("SAVE",), second_target, staging2)
+        (source / "SAVE" / "DATA").write_bytes(b"external change")
+        refused = copy_batch(changed, confirm=True)
+        self.assertIn(refused.stop_reason, ("changed", "failure"))
+        self.assertEqual(inspect_memory_card(second_target).saves, ())
 
 
 if __name__ == "__main__":
