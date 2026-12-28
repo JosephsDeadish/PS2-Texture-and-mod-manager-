@@ -5,6 +5,7 @@ MCS consists of the first directory frame followed by the save's data blocks.
 Cards with remapped sectors are rejected rather than exporting incorrect data.
 """
 
+import hashlib
 import os
 import stat
 from dataclasses import dataclass
@@ -29,7 +30,7 @@ class PS1Inspection:
     free_blocks: int
 
 
-def _read_card(path):
+def _read_card(path, expected_identity=None):
     try:
         with open(path, "rb") as stream:
             before = os.fstat(stream.fileno())
@@ -44,6 +45,10 @@ def _read_card(path):
             current = os.stat(path)
             if identity(current) != identity(after):
                 raise PS1CardError("Card path changed while it was read.")
+            if expected_identity is not None and (
+                *identity(after), hashlib.sha256(data).digest()
+            ) != expected_identity:
+                raise PS1CardError("Card changed after the export was selected.")
             return data
     except OSError as exc:
         raise PS1CardError(f"Could not read card: {exc}") from exc
@@ -116,9 +121,9 @@ def inspect_ps1_card(path):
     return _inspect(_read_card(path))
 
 
-def export_ps1_mcs(path, save_id, destination):
+def export_ps1_mcs(path, save_id, destination, *, expected_identity=None):
     """Export a complete save exclusively; never modify the source card."""
-    data = _read_card(path)
+    data = _read_card(path, expected_identity)
     inspection = _inspect(data)
     save = next((item for item in inspection.saves if item.dir_name == save_id), None)
     if save is None:

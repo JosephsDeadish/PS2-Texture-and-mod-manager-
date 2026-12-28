@@ -1756,7 +1756,7 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             if (self._current_card != card or self._selected_save() != save
                     or card_file_identity(card) != identity):
                 raise PS1CardError("Card or selection changed; refresh and try again.")
-            export_ps1_mcs(card, save.dir_name, path)
+            export_ps1_mcs(card, save.dir_name, path, expected_identity=identity)
             self.emit_status("PS1 save exported; existing files were not replaced.")
         except (PS1CardError, MemoryCardError, OSError) as exc:
             QMessageBox.warning(self, "PS1 Export Failed", str(exc))

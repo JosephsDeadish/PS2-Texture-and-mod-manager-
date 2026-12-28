@@ -41,7 +41,8 @@ _GROUPS = (
         "_copy_filesystem_btn", "_move_filesystem_btn", "_delete_save_btn",
     )),
     ("Export saves", (
-        "_export_psu_btn", "_export_xps_btn", "_export_cbs_btn", "_export_shown_btn",
+        "_export_psu_btn", "_export_xps_btn", "_export_cbs_btn", "_export_mcs_btn",
+        "_export_shown_btn",
     )),
     ("Import saves", (
         "_import_folder_btn", "_import_psu_btn", "_import_xps_btn",
