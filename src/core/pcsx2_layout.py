@@ -22,8 +22,11 @@ PCSX2 Folder Hierarchy
     ├── logs/               Log files (auto-created by PCSX2)
     ├── memcards/           PS2 memory card images (.ps2 / .mcd)
     ├── patches/            Additional game patches / cheat codes (alternate)
-    ├── savestates/         Save state files
-    ├── screenshots/        In-game screenshots (snaps/)
+    ├── gamesettings/      Per-game configuration files
+    ├── sstates/           Save state files (modern Qt default)
+    ├── snaps/             In-game screenshots (modern Qt default)
+    ├── savestates/        Legacy/custom save state folder
+    ├── screenshots/       Legacy/custom screenshot folder
     └── textures/           Texture replacement packs
         └── <SERIAL>/       One folder per game, named after its disc serial
             ├── replacements/   Full / partial texture replacements (PNG/DDS)
@@ -56,11 +59,25 @@ Usage::
 
 from __future__ import annotations
 
+import configparser
+import ntpath
+import os
+import re
+import shutil
 import sys
+from collections import defaultdict
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from src.models.mod import ModType
+
+_GAME_SETTINGS_FILENAME = re.compile(
+    r"(?:(?P<serial>[A-Z]{4}-\d{5})_)?(?P<crc>[0-9A-F]{8})\.ini\Z",
+    re.IGNORECASE,
+)
+_GAME_SETTINGS_FILE_LIMIT = 512
+_GAME_SETTINGS_TOTAL_BYTES_LIMIT = 8 * 1024 * 1024
+_GAME_SETTINGS_FILE_BYTES_LIMIT = 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -77,8 +94,12 @@ PCSX2_HIERARCHY: Dict[str, str] = {
     "logs": "Emulator log files",
     "memcards": "PS2 memory card images (.ps2 / .mcd)",
     "patches": "Additional game patches / cheat codes (alternate cheats folder)",
-    "savestates": "Save state files",
-    "screenshots": "In-game screenshots captured by PCSX2",
+    # Modern defaults: pcsx2/Pcsx2Config.cpp, EmuFolders::LoadConfig.
+    "gamesettings": "Per-game PCSX2 configuration files",
+    "sstates": "Save state files (modern PCSX2 default)",
+    "snaps": "In-game screenshots (modern PCSX2 default)",
+    "savestates": "Legacy/custom save state folder",
+    "screenshots": "Legacy/custom screenshot folder",
     "textures": (
         "Texture replacement packs.  "
         "Layout: textures/<SERIAL>/replacements/<file> "
@@ -495,7 +516,7 @@ def _candidate_paths() -> List[Path]:
                 "LOCALAPPDATA", str(home / "AppData" / "Local")
             )
         )
-        docs = home / "Documents"
+        docs = _windows_documents_directory(home)
         candidates += [
             appdata / "PCSX2",           # Qt PCSX2 1.7+
             local / "PCSX2",             # Some installations
@@ -531,7 +552,508 @@ def _candidate_paths() -> List[Path]:
     return candidates
 
 
-def auto_detect_pcsx2() -> str:
+def _windows_documents_directory(home: Path) -> Path:
+    """Return the redirected Documents location when Windows exposes one."""
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+        ) as key:
+            value, _kind = winreg.QueryValueEx(key, "Personal")
+        return Path(os.path.expandvars(value)).expanduser()
+    except (ImportError, OSError):
+        return home / "Documents"
+
+
+def _pcsx2_executable_candidates() -> List[Path]:
+    names = ("pcsx2-qt", "pcsx2") if sys.platform != "win32" else (
+        "pcsx2-qt.exe", "pcsx2.exe",
+    )
+    candidates = [Path(found) for name in names if (found := shutil.which(name))]
+    if sys.platform == "win32":
+        for variable in ("PROGRAMFILES", "PROGRAMFILES(X86)"):
+            base = os.environ.get(variable)
+            if base:
+                candidates.extend(Path(base) / "PCSX2" / name for name in names)
+    elif sys.platform == "darwin":
+        candidates.extend((
+            Path("/Applications/PCSX2.app/Contents/MacOS/PCSX2"),
+            Path.home() / "Applications/PCSX2.app/Contents/MacOS/PCSX2",
+        ))
+    else:
+        candidates.extend((
+            Path("/usr/bin/pcsx2-qt"),
+            Path("/usr/games/pcsx2"),
+            Path("/usr/local/bin/pcsx2-qt"),
+        ))
+    found = []
+    seen = set()
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                identity = str(candidate.resolve())
+                if identity not in seen:
+                    seen.add(identity)
+                    found.append(candidate)
+        except OSError:
+            continue
+    return found
+
+
+def _configuration_ini(root: Path) -> Optional[Path]:
+    if root.name.casefold() == "inis":
+        candidates = (root / "PCSX2.ini",)
+    else:
+        candidates = (root / "inis" / "PCSX2.ini", root / "PCSX2.ini")
+    return next((path for path in candidates if path.is_file()), None)
+
+
+def _is_portable_install(root: Path) -> bool:
+    return any((root / marker).is_file() for marker in ("portable.ini", "portable.txt"))
+
+
+def _is_install_folder(root: Path) -> bool:
+    return any((root / name).is_file() for name in (
+        "pcsx2-qt", "pcsx2", "pcsx2-qt.exe", "pcsx2.exe",
+    ))
+
+
+def _read_pcsx2_settings(
+    root: Path,
+) -> tuple[Optional[Path], Dict[str, Dict[str, str]], Dict[str, List[str]]]:
+    ini_path = _configuration_ini(root)
+    if ini_path is None:
+        return None, {}, {}
+    try:
+        with ini_path.open("rb") as stream:
+            contents = stream.read(1024 * 1024 + 1)
+        if len(contents) > 1024 * 1024:
+            return ini_path, {}, {}
+        parser = configparser.ConfigParser(interpolation=None, strict=False)
+        decoded = contents.decode("utf-8-sig")
+        parser.read_string(decoded)
+        settings = {
+            section: dict(parser.items(section, raw=True))
+            for section in parser.sections()
+        }
+        lists: Dict[str, List[str]] = defaultdict(list)
+        section_name = ""
+        for line in decoded.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", ";")):
+                continue
+            if stripped.startswith("[") and stripped.endswith("]"):
+                section_name = stripped[1:-1].strip().casefold()
+                continue
+            if section_name != "gamelist" or "=" not in stripped:
+                continue
+            key, value = stripped.split("=", 1)
+            if key.strip().casefold() in ("paths", "recursivepaths"):
+                lists[key.strip().casefold()].append(value.strip())
+        return ini_path, settings, dict(lists)
+    except (OSError, UnicodeDecodeError, configparser.Error):
+        return ini_path, {}, {}
+
+
+def _discover_game_settings(directory: str) -> tuple[List[Dict[str, object]], bool]:
+    """Read PCSX2's CRC-named per-game INI files without modifying them."""
+    try:
+        with os.scandir(directory) as entries:
+            candidates = sorted(
+                (entry for entry in entries
+                 if _GAME_SETTINGS_FILENAME.fullmatch(entry.name)
+                 and entry.is_file(follow_symlinks=False)),
+                key=lambda entry: entry.name.casefold(),
+            )
+    except OSError:
+        return [], False
+
+    truncated = len(candidates) > _GAME_SETTINGS_FILE_LIMIT
+    found: List[Dict[str, object]] = []
+    bytes_read = 0
+    for entry in candidates[:_GAME_SETTINGS_FILE_LIMIT]:
+        try:
+            size = entry.stat(follow_symlinks=False).st_size
+            if size > _GAME_SETTINGS_FILE_BYTES_LIMIT:
+                continue
+            if bytes_read + size > _GAME_SETTINGS_TOTAL_BYTES_LIMIT:
+                truncated = True
+                break
+            with open(entry.path, "rb") as stream:
+                content = stream.read(_GAME_SETTINGS_FILE_BYTES_LIMIT + 1)
+            if len(content) > _GAME_SETTINGS_FILE_BYTES_LIMIT:
+                continue
+            bytes_read += len(content)
+            parser = configparser.ConfigParser(interpolation=None, strict=False)
+            parser.read_string(content.decode("utf-8-sig"))
+        except (OSError, UnicodeDecodeError, configparser.Error):
+            continue
+
+        match = _GAME_SETTINGS_FILENAME.fullmatch(entry.name)
+        if match is None:
+            continue
+        found.append({
+            "path": entry.path,
+            "filename": entry.name,
+            "serial": (match.group("serial") or "").upper(),
+            "crc": match.group("crc").upper(),
+            "settings": {
+                section: dict(parser.items(section, raw=True))
+                for section in parser.sections()
+            },
+        })
+    return found, truncated
+
+
+def match_pcsx2_game_settings(game, entries: object) -> List[Dict[str, object]]:
+    """Associate discovered per-game INIs with a game using available identity.
+
+    A CRC from PCSX2's local game-list cache is strongest. Registry CRCs are
+    reported separately because they describe known releases, not the user's
+    actual disc. Serial-only matches are retained with an explicit warning
+    confidence rather than being presented as confirmed settings.
+    """
+    if not isinstance(entries, list):
+        return []
+
+    def serial_key(value: object) -> str:
+        if not isinstance(value, str):
+            return ""
+        normalized = value.strip().upper().replace("_", "-")
+        return normalized if re.fullmatch(r"[A-Z]{4}-\d{5}", normalized) else ""
+
+    def crc_keys(values: object) -> set[str]:
+        if not isinstance(values, (list, tuple, set)):
+            return set()
+        return {
+            value.strip().upper()
+            for value in values
+            if isinstance(value, str)
+            and re.fullmatch(r"[0-9A-Fa-f]{8}", value.strip())
+        }
+
+    game_serial = serial_key(getattr(game, "serial", ""))
+    detected_crcs = crc_keys(getattr(game, "detected_crcs", []))
+    known_crcs = crc_keys(getattr(game, "crcs", []))
+    matched = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        crc = str(entry.get("crc", "")).strip().upper()
+        if not re.fullmatch(r"[0-9A-F]{8}", crc):
+            continue
+        entry_serial = serial_key(entry.get("serial", ""))
+        if entry_serial and game_serial and entry_serial != game_serial:
+            continue
+
+        if detected_crcs:
+            if crc not in detected_crcs:
+                continue
+            confidence = "detected_crc"
+        elif crc in known_crcs:
+            confidence = "known_crc"
+        elif entry_serial and entry_serial == game_serial:
+            confidence = "serial_only"
+        else:
+            continue
+
+        settings = entry.get("settings")
+        if not isinstance(settings, dict):
+            continue
+        matched.append({**entry, "match_confidence": confidence})
+    return matched
+
+
+def interpret_pcsx2_game_settings(game, discovery: object) -> List[Dict[str, object]]:
+    """Compare each matching game INI value with the shared PCSX2 setting.
+
+    This identifies explicit overrides and values that match or are absent from
+    ``PCSX2.ini``. It deliberately does not infer PCSX2 defaults or claim the
+    emulator's fully resolved runtime configuration.
+    """
+    if not isinstance(discovery, dict):
+        return []
+    shared = discovery.get("settings", {})
+    if not isinstance(shared, dict):
+        shared = {}
+    shared_sections = {
+        str(section).casefold(): options
+        for section, options in shared.items()
+        if isinstance(options, dict)
+    }
+    interpreted = []
+    for entry in match_pcsx2_game_settings(
+        game, discovery.get("game_settings", []),
+    ):
+        details = {}
+        for section, options in entry.get("settings", {}).items():
+            if not isinstance(options, dict):
+                continue
+            shared_options = shared_sections.get(str(section).casefold(), {})
+            normalized_options = {
+                str(key).casefold(): value for key, value in shared_options.items()
+            }
+            details[section] = {}
+            for key, value in options.items():
+                shared_value = normalized_options.get(str(key).casefold())
+                relation = (
+                    "matches_shared" if shared_value == value
+                    else "overrides_shared" if shared_value is not None
+                    else "game_specific"
+                )
+                details[section][key] = {
+                    "value": value,
+                    "shared_value": shared_value,
+                    "relation": relation,
+                }
+        interpreted.append({**entry, "interpretation": details})
+    return interpreted
+
+
+def interpret_pcsx2_memory_card_assignments(game, discovery: object) -> List[Dict[str, object]]:
+    """Report explicit shared and identity-matched PCSX2 card-file assignments.
+
+    PCSX2 stores the first two card filenames in the ``MemoryCards`` settings
+    section. Relative filenames are joined to the discovered memory-card
+    directory, matching ``Pcsx2Config::FullpathToMcd``. This is read-only
+    configuration evidence; it does not establish that a card is currently
+    mounted or safe to modify.
+    """
+    if not isinstance(discovery, dict):
+        return []
+    paths = discovery.get("paths", {})
+    card_root = str(paths.get("memcards_path", "") or "") if isinstance(paths, dict) else ""
+
+    def section_options(settings):
+        if not isinstance(settings, dict):
+            return {}
+        return next(
+            (
+                options for section, options in settings.items()
+                if str(section).casefold() == "memorycards" and isinstance(options, dict)
+            ),
+            {},
+        )
+
+    def entries_for(settings, *, scope, match_confidence="", game_settings_path="",
+                    ambiguous=False, crc=""):
+        options = {
+            str(key).casefold(): value for key, value in section_options(settings).items()
+        }
+        pad_options = {
+            str(key).casefold(): value
+            for section, values in (settings.items() if isinstance(settings, dict) else ())
+            if str(section).casefold() == "pad" and isinstance(values, dict)
+            for key, value in values.items()
+        }
+        entries = []
+        slot_keys = (
+            (1, "Slot1_Filename", "Slot1_Enable", "", ""),
+            (2, "Slot2_Filename", "Slot2_Enable", "", ""),
+            (3, "Multitap1_Slot1_Filename", "Multitap1_Slot1_Enable", "Port 1", "Slot 1"),
+            (4, "Multitap1_Slot2_Filename", "Multitap1_Slot2_Enable", "Port 1", "Slot 2"),
+            (5, "Multitap1_Slot3_Filename", "Multitap1_Slot3_Enable", "Port 1", "Slot 3"),
+            (6, "Multitap2_Slot1_Filename", "Multitap2_Slot1_Enable", "Port 2", "Slot 1"),
+            (7, "Multitap2_Slot2_Filename", "Multitap2_Slot2_Enable", "Port 2", "Slot 2"),
+            (8, "Multitap2_Slot3_Filename", "Multitap2_Slot3_Enable", "Port 2", "Slot 3"),
+        )
+        for slot, filename_key, enabled_key, port, port_slot in slot_keys:
+            filename = str(options.get(filename_key.casefold(), "") or "").strip()
+            enabled_value = options.get(enabled_key.casefold())
+            enabled = (
+                str(enabled_value).strip().casefold() in {"true", "1", "yes"}
+                if enabled_value is not None
+                else None
+            )
+            if not filename and enabled_value is None:
+                continue
+            expanded = os.path.expandvars(filename).replace("\\", os.sep)
+            windows_path = bool(ntpath.splitdrive(filename)[0])
+            if not filename:
+                path = ""
+            elif windows_path and os.name != "nt":
+                path = ntpath.normpath(filename)
+            else:
+                configured = Path(expanded).expanduser()
+                if not configured.is_absolute() and card_root:
+                    configured = Path(card_root) / configured
+                path = os.path.normpath(str(configured))
+            entries.append({
+                "slot": slot,
+                "slot_label": f"Slot {slot}" if slot <= 2 else f"{port} multitap {port_slot}",
+                "filename": filename,
+                "path": path,
+                "enabled": enabled,
+                "enabled_explicit": enabled_value is not None,
+                "multitap_enabled": (
+                    str(pad_options.get(
+                        f"multitapport{1 if slot <= 5 else 2}",
+                        "",
+                    )).strip().casefold() in {"true", "1", "yes"}
+                    if slot > 2 and f"multitapport{1 if slot <= 5 else 2}" in pad_options
+                    else None
+                ),
+                "scope": scope,
+                "match_confidence": match_confidence,
+                "game_settings_path": game_settings_path,
+                "game_settings_crc": crc,
+                "ambiguous": ambiguous,
+            })
+        for port in (1, 2):
+            key = f"multitapport{port}"
+            if key not in pad_options:
+                continue
+            entries.append({
+                "slot": f"multitap{port}",
+                "slot_label": f"Port {port} multitap",
+                "filename": "",
+                "path": "",
+                "enabled": None,
+                "enabled_explicit": False,
+                "multitap_enabled": (
+                    str(pad_options[key]).strip().casefold() in {"true", "1", "yes"}
+                ),
+                "scope": scope,
+                "match_confidence": match_confidence,
+                "game_settings_path": game_settings_path,
+                "game_settings_crc": crc,
+                "ambiguous": ambiguous,
+                "is_multitap_control": True,
+            })
+        return entries
+
+    assignments = entries_for(
+        discovery.get("settings", {}), scope="shared",
+    )
+    matches = match_pcsx2_game_settings(game, discovery.get("game_settings", []))
+    ambiguous = len(matches) > 1
+    for entry in matches:
+        assignments.extend(entries_for(
+            entry.get("settings", {}),
+            scope="per_game",
+            match_confidence=str(entry.get("match_confidence", "")),
+            game_settings_path=str(entry.get("path", "") or ""),
+            ambiguous=ambiguous,
+            crc=str(entry.get("crc", "") or ""),
+        ))
+    return assignments
+
+
+def discover_pcsx2(selected_path: str = "") -> Dict[str, object]:
+    """Return a read-only snapshot of detected PCSX2 installations and paths.
+
+    A selected configuration folder takes precedence over standard roots.
+    Portable installs use their own configuration; a recognizable nonportable
+    install without local configuration uses the standard user roots instead.
+    """
+    selected = Path(selected_path).expanduser() if selected_path else None
+    executable_candidates = _pcsx2_executable_candidates()
+    install_root = None
+    selected_folder = None
+    if selected is not None:
+        try:
+            if selected.is_file():
+                install_root = selected.parent
+                executable_candidates.insert(0, selected)
+            elif (
+                selected.is_dir()
+                and _is_install_folder(selected)
+                and not _is_portable_install(selected)
+                and not _configuration_ini(selected)
+            ):
+                install_root = selected
+            else:
+                selected_folder = selected
+        except OSError:
+            selected_folder = selected
+
+    config_roots = find_pcsx2_config_dirs()
+    roots: List[Path] = []
+    if selected_folder is not None:
+        roots.append(selected_folder)
+    elif install_root is not None and (
+        _is_portable_install(install_root) or _configuration_ini(install_root)
+    ):
+        roots.append(install_root)
+    roots.extend(Path(root) for root in config_roots if Path(root) not in roots)
+    if install_root is not None and not roots:
+        roots.append(install_root)
+
+    root = roots[0] if roots else None
+    if root is None and executable_candidates:
+        executable_root = executable_candidates[0].parent
+        if _is_portable_install(executable_root) or _configuration_ini(executable_root):
+            root = executable_root
+
+    ini_path = None
+    settings: Dict[str, Dict[str, str]] = {}
+    game_paths = []
+    game_settings: List[Dict[str, object]] = []
+    game_settings_truncated = False
+    paths: Dict[str, str] = {}
+    if root is not None:
+        ini_path, settings, game_lists = _read_pcsx2_settings(root)
+        paths = detect_pcsx2_subfolders(str(root))
+        for key, value in _configured_folder_paths(root, settings).items():
+            paths[key] = value
+        paths["partial_textures_path"] = paths.get(
+            "textures_path", paths.get("partial_textures_path", ""),
+        )
+        paths["cheats_path"] = paths.get(
+            "cheats_path", paths.get("pnach_path", ""),
+        )
+        data_root = root.parent if root.name.casefold() == "inis" else root
+        game_settings_root = Path(paths.get(
+            "gamesettings_path", str(data_root / "gamesettings"),
+        ))
+        paths["gamesettings_path"] = str(game_settings_root)
+        game_settings, game_settings_truncated = _discover_game_settings(
+            str(game_settings_root),
+        )
+        seen_game_paths = set()
+        for key, recursive in (("paths", False), ("recursivepaths", True)):
+            for value in game_lists.get(key, []):
+                if not value:
+                    continue
+                path = Path(os.path.expandvars(value)).expanduser()
+                if not path.is_absolute():
+                    path = data_root / path
+                normalized = os.path.normpath(str(path))
+                identity = os.path.normcase(normalized)
+                if identity in seen_game_paths:
+                    continue
+                seen_game_paths.add(identity)
+                try:
+                    available = path.is_dir()
+                except OSError:
+                    available = False
+                game_paths.append({
+                    "path": normalized,
+                    "recursive": recursive,
+                    "available": available,
+                })
+
+    return {
+        "root": str(root) if root is not None else "",
+        "config_path": str(ini_path) if ini_path is not None else "",
+        "config_available": bool(ini_path and settings),
+        "settings": settings,
+        "paths": paths,
+        "game_cache_path": str(
+            (root.parent if root.name.casefold() == "inis" else root)
+            / "cache" / "gamelist.cache"
+        ) if root is not None else "",
+        "game_paths": game_paths,
+        "game_settings": game_settings,
+        "game_settings_truncated": game_settings_truncated,
+        "config_roots": [str(path) for path in roots],
+        "executables": [str(path) for path in executable_candidates],
+    }
+
+
+def auto_detect_pcsx2(selected_path: str = "") -> str:
     """
     Return the path of the first existing PCSX2 config directory found, or
     ``""`` if none can be found on this machine.
@@ -549,6 +1071,10 @@ def auto_detect_pcsx2() -> str:
     The candidate that contains a ``bios/``, ``textures/``, ``cheats/``, or
     ``covers/`` subdirectory is preferred over a plain-existence match.
     """
+    if selected_path:
+        discovery = discover_pcsx2(selected_path)
+        if discovery["root"]:
+            return str(discovery["root"])
     candidates = _candidate_paths()
     scored: List[tuple[int, Path]] = []
 
@@ -563,26 +1089,94 @@ def auto_detect_pcsx2() -> str:
         scored.append((score, c))
 
     if not scored:
-        return ""
+        discovery = discover_pcsx2()
+        return str(discovery["root"])
 
     # Return the candidate with the highest score (most PCSX2 sub-dirs)
     scored.sort(key=lambda x: x[0], reverse=True)
     return str(scored[0][1])
 
 
+def find_pcsx2_config_dirs() -> List[str]:
+    """Return existing standard PCSX2 configuration roots without modifying them."""
+    found = []
+    seen = set()
+    candidates = list(_candidate_paths())
+    candidates.extend(
+        executable.parent for executable in _pcsx2_executable_candidates()
+        if _is_portable_install(executable.parent) or _configuration_ini(executable.parent)
+    )
+    for candidate in candidates:
+        try:
+            if not candidate.is_dir():
+                continue
+            identity = str(candidate.resolve())
+        except OSError:
+            continue
+        if identity not in seen:
+            seen.add(identity)
+            found.append(str(candidate))
+    return found
+
+
+def _configured_folder_paths(
+    pcsx2_root: Path,
+    settings: Optional[Dict[str, Dict[str, str]]] = None,
+) -> Dict[str, str]:
+    """Read configured PCSX2 folder overrides without creating or probing targets."""
+    data_root = pcsx2_root.parent if pcsx2_root.name.casefold() == "inis" else pcsx2_root
+    if settings is None:
+        _ini_path, settings, _game_lists = _read_pcsx2_settings(pcsx2_root)
+    folders = settings.get("Folders", {})
+    if not folders:
+        return {}
+
+    configured = {
+        "textures_path": ("textures",),
+        "pnach_path": ("patches",),
+        "cover_art_path": ("covers",),
+        "memcards_path": ("memorycards",),
+        "cheats_path": ("cheats",),
+        "bios_path": ("bios",),
+        "snapshots_path": ("snapshots",),
+        "savestates_path": ("savestates",),
+        "logs_path": ("logs",),
+        "gamesettings_path": ("gamesettings",),
+        "resources_path": ("resources",),
+        "user_resources_path": ("userresources",),
+        "cache_path": ("cache",),
+        "input_profiles_path": ("inputprofiles",),
+        "videos_path": ("videos",),
+    }
+    folder_values = {key.casefold(): value.strip() for key, value in folders.items()}
+    result = {}
+    for output_key, setting_keys in configured.items():
+        value = next((folder_values.get(key, "") for key in setting_keys
+                      if folder_values.get(key, "")), "")
+        if not value:
+            continue
+        path = Path(os.path.expandvars(value)).expanduser()
+        if not path.is_absolute():
+            path = data_root / path
+        result[output_key] = os.path.normpath(str(path))
+    return result
+
+
 def detect_pcsx2_subfolders(pcsx2_root: str) -> Dict[str, str]:
     """
-    Given a PCSX2 root directory, return a dict of all relevant sub-folder
-    paths (creating fallback defaults for missing ones).
+    Given a PCSX2 root directory, return relevant folder paths.
 
     Keys returned:
         ``textures_path``, ``pnach_path``, ``cover_art_path``,
         ``memcards_path``, ``cheats_path``, ``partial_textures_path``
 
-    Missing folders are returned as their canonical expected path so the
-    caller can create them if desired.
+    Existing PCSX2.ini folder overrides take precedence. Missing or malformed
+    settings fall back to existing sub-folder inference and canonical defaults.
+    This discovery is read-only; it never creates the root or configured paths.
     """
     root = Path(pcsx2_root)
+    configured_paths = _configured_folder_paths(root)
+    folder_root = root.parent if root.name.casefold() == "inis" else root
     # Map config-attribute → list of candidate sub-folder names in priority order
     folder_candidates: Dict[str, List[str]] = {
         "textures_path":         ["textures", "Textures"],
@@ -592,21 +1186,44 @@ def detect_pcsx2_subfolders(pcsx2_root: str) -> Dict[str, str]:
         "partial_textures_path": ["textures", "Textures"],  # same root, sub-structured by serial
     }
 
+    try:
+        actual_names = {entry.name for entry in root.iterdir()}
+    except OSError:
+        actual_names = set()
+
     result: Dict[str, str] = {}
     for key, names in folder_candidates.items():
+        if key in configured_paths:
+            result[key] = configured_paths[key]
+            continue
         found = ""
         for name in names:
-            p = root / name
+            p = folder_root / name
             if p.exists():
-                found = str(p)
+                # On case-insensitive filesystems, exists() can match a
+                # differently cased name; return the directory's real spelling.
+                actual = name if name in actual_names else next(
+                    (entry for entry in sorted(actual_names)
+                     if entry.casefold() == name.casefold()),
+                    name,
+                )
+                found = str(folder_root / actual)
                 break
         if not found:
             # Use the first (canonical) name as the default even if it doesn't exist
-            found = str(root / names[0])
+            found = str(folder_root / names[0])
         result[key] = found
 
-    # cheats_path is the same folder as pnach_path — PCSX2 uses one cheats/ dir
-    result["cheats_path"] = result["pnach_path"]
+    result.update({
+        key: value for key, value in configured_paths.items()
+        if key not in result
+    })
+    result["partial_textures_path"] = configured_paths.get(
+        "textures_path", result["textures_path"],
+    )
+    result["cheats_path"] = configured_paths.get(
+        "cheats_path", result["pnach_path"],
+    )
 
     return result
 

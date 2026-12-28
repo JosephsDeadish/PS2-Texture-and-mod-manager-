@@ -37,15 +37,51 @@ import hashlib
 import logging
 import os
 import re
+import stat
+import tempfile
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
 # (processor, address, size, value) for a single enabled PNACH patch line
 PatchSignature = Tuple[str, str, str, str]
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Replace a text file only after its complete contents have been written."""
+    _atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def _atomic_write_bytes(
+    path: Path, content: bytes, before_replace: Optional[Callable[[], None]] = None
+) -> Tuple[int, int]:
+    """Replace a file only after its complete contents have been written."""
+    mode = stat.S_IMODE(path.stat().st_mode)
+    fd, temp_path = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.chmod(temp_path, mode)
+            os.fsync(stream.fileno())
+            info = os.fstat(stream.fileno())
+        if before_replace is not None:
+            before_replace()
+        os.replace(temp_path, path)
+        return info.st_dev, info.st_ino
+    except BaseException:
+        try:
+            os.unlink(temp_path)
+        except OSError as exc:
+            logger.warning("Could not remove temporary PNACH file %s: %s", temp_path, exc)
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -185,8 +221,8 @@ def _read_pnach_addresses(path: Path) -> Set[str]:
             m = _PNACH_PATCH_LINE_RE.match(line)
             if m:
                 addresses.add(m.group(1).upper())
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.warning("Could not read PNACH addresses from %s: %s", path, exc)
     return addresses
 
 
@@ -198,7 +234,8 @@ def _read_pnach_patch_set(path: Path) -> Set[PatchSignature]:
     """
     try:
         from src.core.pnach import parse_pnach
-    except Exception:
+    except Exception as exc:
+        logger.warning("Could not import PNACH parser for %s: %s", path, exc)
         return set()
     try:
         parsed = parse_pnach(str(path))
@@ -227,7 +264,8 @@ def _remove_pnach_addresses(path: Path, addresses: Set[str]) -> Tuple[int, int]:
         return 0, 0
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
+    except OSError as exc:
+        logger.warning("Could not read PNACH file %s: %s", path, exc)
         return 0, 0
 
     removed = 0
@@ -248,40 +286,107 @@ def _remove_pnach_addresses(path: Path, addresses: Set[str]) -> Tuple[int, int]:
         return 0, remaining_patches
 
     try:
-        path.write_text("\n".join(kept_lines) + ("\n" if kept_lines else ""), encoding="utf-8")
-    except OSError:
+        _atomic_write_text(
+            path, "\n".join(kept_lines) + ("\n" if kept_lines else "")
+        )
+    except OSError as exc:
+        logger.warning("Could not write PNACH file %s: %s", path, exc)
         return 0, 0
     return removed, remaining_patches
 
 
+def _is_regular_pnach_file(info: os.stat_result) -> bool:
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not (
+        getattr(info, "st_file_attributes", 0)
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    )
+
+
+def _pnach_snapshot(path: Path) -> Tuple[int, int, bytes]:
+    """Read a regular file without accepting a changed path or file identity."""
+    info = path.lstat()
+    if not _is_regular_pnach_file(info):
+        raise OSError(f"{path} is not a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags |= getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not _is_regular_pnach_file(opened) or (
+            opened.st_dev, opened.st_ino
+        ) != (info.st_dev, info.st_ino):
+            raise OSError(f"{path} changed while opening")
+        content = stream.read()
+        after = os.fstat(stream.fileno())
+    current = path.lstat()
+    if (
+        not _is_regular_pnach_file(current)
+        or not _is_regular_pnach_file(after)
+        or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+        or (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+        != (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)
+    ):
+        raise OSError(f"{path} changed while reading")
+    return info.st_dev, info.st_ino, content
+
+
+def _require_pnach_snapshot(path: Path, expected: Tuple[int, int, bytes]) -> None:
+    if _pnach_snapshot(path) != expected:
+        raise OSError(f"{path} changed since it was read")
+
+
 def _merge_pnach_files(keep_path: Path, remove_path: Path) -> Tuple[bool, str]:
-    """Merge PNACH lines from *remove_path* into *keep_path* and delete source."""
+    """Append the source and delete it, checking snapshots at mutation boundaries.
+
+    These checks do not lock out other processes; narrow races remain.
+    """
     try:
-        keep_lines = keep_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        remove_lines = remove_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        keep_snapshot = _pnach_snapshot(keep_path)
+        remove_snapshot = _pnach_snapshot(remove_path)
+        if keep_snapshot[:2] == remove_snapshot[:2]:
+            raise OSError("PNACH files refer to the same file")
     except OSError as exc:
         return False, f"Could not read PNACH files for merge: {exc}"
 
-    existing = set(keep_lines)
-    merged_lines = keep_lines
-    added = 0
-    for line in remove_lines:
-        if line not in existing:
-            merged_lines.append(line)
-            existing.add(line)
-            added += 1
+    keep_content = keep_snapshot[2]
+    remove_content = remove_snapshot[2]
+    separator = (
+        b"\n"
+        if keep_content and remove_content and not keep_content.endswith((b"\n", b"\r"))
+        else b""
+    )
+
+    merged_content = keep_content + separator + remove_content
+
+    def check_originals() -> None:
+        _require_pnach_snapshot(remove_path, remove_snapshot)
+        _require_pnach_snapshot(keep_path, keep_snapshot)
 
     try:
-        keep_path.write_text("\n".join(merged_lines) + ("\n" if merged_lines else ""), encoding="utf-8")
+        merged_identity = _atomic_write_bytes(keep_path, merged_content, check_originals)
     except OSError as exc:
         return False, f"Could not write merged PNACH file {keep_path.name}: {exc}"
 
+    merged_snapshot = (*merged_identity, merged_content)
     try:
+        _require_pnach_snapshot(keep_path, merged_snapshot)
+        _require_pnach_snapshot(remove_path, remove_snapshot)
         remove_path.unlink()
     except OSError as exc:
-        return False, f"Merged codes but could not delete {remove_path.name}: {exc}"
+        try:
+            _require_pnach_snapshot(keep_path, merged_snapshot)
+            _atomic_write_bytes(
+                keep_path, keep_content,
+                lambda: _require_pnach_snapshot(keep_path, merged_snapshot),
+            )
+        except OSError as rollback_exc:
+            return False, (
+                f"Merged codes but could not delete {remove_path.name}: {exc}. "
+                f"Could not restore {keep_path.name}: {rollback_exc}; "
+                "preserved current files; manual review both files before retrying."
+            )
+        return False, f"Could not delete {remove_path.name}: {exc}. Merge was rolled back."
 
-    return True, f"Merged {added} code line(s) into {keep_path.name} and deleted {remove_path.name}."
+    return True, f"Appended {remove_path.name} to {keep_path.name} and deleted {remove_path.name}."
 
 
 def _files_identical(p_file: Path, c_file: Path) -> bool:
@@ -289,8 +394,8 @@ def _files_identical(p_file: Path, c_file: Path) -> bool:
     try:
         if p_file.stat().st_size != c_file.stat().st_size:
             return False
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.warning("Could not compare PNACH file sizes for %s and %s: %s", p_file, c_file, exc)
     p_hash = _hash_file(p_file)
     c_hash = _hash_file(c_file)
     return bool(p_hash) and p_hash == c_hash
@@ -383,8 +488,8 @@ def resolve_pnach_conflicts(
                 crc = _crc_from_pnach_name(f)
                 if crc:
                     result[crc] = f
-        except PermissionError:
-            pass
+        except PermissionError as exc:
+            logger.warning("Could not scan PNACH directory %s: %s", directory, exc)
         return result
 
     pnach_files  = _crc_map(pnach_dir)
@@ -445,8 +550,9 @@ def resolve_pnach_conflicts(
                 ),
                 items=[p_file, c_file],
                 resolution=(
-                    "Auto-fix can merge unique code lines into cheats/ and remove "
-                    "the duplicate cheats_ws file."
+                    "Auto-fix appends the entire cheats_ws file to cheats/ and removes "
+                    "the cheats_ws file, retaining repeated lines. Review the merged "
+                    "codes afterward; repeated codes may execute more than once."
                 ),
                 can_auto_fix=True,
             ))
@@ -479,7 +585,8 @@ def resolve_cover_art_conflicts(cover_art_path: str) -> List[Conflict]:
     serial_to_files: Dict[str, List[Path]] = {}
     try:
         files = sorted(covers_dir.iterdir())
-    except PermissionError:
+    except PermissionError as exc:
+        logger.warning("Could not scan cover art directory %s: %s", covers_dir, exc)
         return conflicts
 
     for f in files:
@@ -538,7 +645,8 @@ def resolve_texture_conflicts(textures_path: str) -> List[Conflict]:
 
     try:
         serial_dirs = [d for d in sorted(tex_dir.iterdir()) if d.is_dir()]
-    except PermissionError:
+    except PermissionError as exc:
+        logger.warning("Could not scan textures directory %s: %s", tex_dir, exc)
         return conflicts
 
     for serial_dir in serial_dirs:
@@ -560,7 +668,8 @@ def resolve_texture_conflicts(textures_path: str) -> List[Conflict]:
                     digest = _hash_file(path)
                     if digest:
                         hash_map.setdefault(digest, []).append(path)
-        except PermissionError:
+        except PermissionError as exc:
+            logger.warning("Could not walk replacements directory %s: %s", replacements, exc)
             continue
 
         for digest, files in sorted(hash_map.items()):
@@ -710,11 +819,20 @@ class TextureOverwriteConflict:
 
 
 def _files_have_same_content(path_a: Path, path_b: Path, check_bytes: int = 8192) -> bool:
-    """Return True if the first *check_bytes* of both files are identical."""
+    """Return True if both files have identical contents."""
     try:
-        with open(path_a, "rb") as fa, open(path_b, "rb") as fb:
-            return fa.read(check_bytes) == fb.read(check_bytes)
-    except OSError:
+        hash_a = _hash_file(path_a)
+        hash_b = _hash_file(path_b)
+        if not hash_a or not hash_b:
+            return False
+        return hash_a == hash_b
+    except OSError as exc:
+        logger.warning(
+            "Could not compare texture file contents %s and %s: %s",
+            path_a,
+            path_b,
+            exc,
+        )
         return False
 
 
@@ -741,7 +859,8 @@ def _detect_alpha_type(path: Path) -> str:
     """
     try:
         data = path.read_bytes()
-    except OSError:
+    except OSError as exc:
+        logger.warning("Could not read texture file %s for alpha detection: %s", path, exc)
         return "unknown"
 
     if path.suffix.lower() == ".png":
@@ -766,7 +885,8 @@ def _file_size_bytes(path: Path) -> int:
     """Return the size of *path* in bytes, or 0 on error."""
     try:
         return path.stat().st_size
-    except OSError:
+    except OSError as exc:
+        logger.warning("Could not stat texture file %s: %s", path, exc)
         return 0
 
 
@@ -778,7 +898,7 @@ def _hash_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
             for chunk in iter(lambda: handle.read(chunk_size), b""):
                 hasher.update(chunk)
     except OSError as exc:
-        logger.debug("Failed to hash file %s: %s", path, exc)
+        logger.warning("Could not hash file %s: %s", path, exc)
         return ""
     return hasher.hexdigest()
 
@@ -789,19 +909,27 @@ _TEXTURE_EXTS: frozenset[str] = frozenset({
 })
 
 
+def _texture_key(name: str) -> str:
+    """Return a case-insensitive key for a texture filename."""
+    return name.casefold()
+
+
 def _scan_replacements_dir(
     replacements: Path,
 ) -> Dict[str, Path]:
     """Return a dict of {filename → Path} for all texture files under *replacements*."""
     result: Dict[str, Path] = {}
     try:
-        for dirpath, _dirs, files in os.walk(replacements):
-            for fname in files:
+        for dirpath, dirnames, files in os.walk(replacements):
+            dirnames.sort()
+            for fname in sorted(files):
                 if Path(fname).suffix.lower() in _TEXTURE_EXTS:
-                    # Key on the basename — this is what PCSX2 matches against.
-                    result.setdefault(fname, Path(dirpath) / fname)
-    except PermissionError:
-        pass
+                    # Key on a case-insensitive basename — PCSX2 filename
+                    # matching is effectively case-insensitive on the common
+                    # Windows install path, so case-only variants still clash.
+                    result.setdefault(_texture_key(fname), Path(dirpath) / fname)
+    except PermissionError as exc:
+        logger.warning("Could not scan replacements directory %s: %s", replacements, exc)
     return result
 
 
@@ -840,7 +968,8 @@ def resolve_texture_overwrite_conflicts(
             d for d in tex_dir.iterdir()
             if d.is_dir() and _is_ps2_serial(d.name)
         )
-    except PermissionError:
+    except PermissionError as exc:
+        logger.warning("Could not scan textures directory %s: %s", tex_dir, exc)
         return conflicts
 
     for serial_dir in serial_dirs:
@@ -854,7 +983,8 @@ def resolve_texture_overwrite_conflicts(
             pack_dirs = sorted(
                 d for d in replacements.iterdir() if d.is_dir()
             )
-        except PermissionError:
+        except PermissionError as exc:
+            logger.warning("Could not scan replacements directory %s: %s", replacements, exc)
             continue
 
         if len(pack_dirs) < 2:
@@ -882,7 +1012,7 @@ def resolve_texture_overwrite_conflicts(
                     path_b = map_b[tid]
                     same = _files_have_same_content(path_a, path_b)
                     conflicts.append(TextureOverwriteConflict(
-                        texture_id=tid,
+                        texture_id=path_a.name,
                         serial=serial,
                         pack_a_id=pack_a_id,
                         pack_a_path=path_a,
@@ -1129,7 +1259,7 @@ def auto_fix_conflict(conflict: Conflict) -> Tuple[bool, str]:
 
     * ``cover_art_duplicate`` – deletes all non-``.png`` duplicates (keeps the
       ``.png`` file).
-    * ``pnach_duplicate_crc`` – merges unique lines into ``cheats/`` and deletes
+    * ``pnach_duplicate_crc`` – appends the entire file into ``cheats/`` and deletes
       the duplicate ``cheats_ws/`` file.
     * ``pnach_address_clash`` – removes overlapping address lines from
       ``cheats_ws/`` so only one value is applied.

@@ -7,6 +7,7 @@ Uses only Qt primitives — no extra dependencies required.
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import Optional
 
@@ -32,6 +33,10 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import QApplication, QLabel, QSplashScreen, QWidget
 
+from src.core.app_info import APP_NAME
+
+logger = logging.getLogger(__name__)
+
 
 # ---------------------------------------------------------------------------
 # Animated splash widget
@@ -52,6 +57,7 @@ class SplashWidget(QWidget):
 
     def __init__(self):
         super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.SplashScreen)
+        self.setWindowTitle(f"{APP_NAME} - Starting")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setFixedSize(480, 320)
 
@@ -73,8 +79,10 @@ class SplashWidget(QWidget):
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )
-        except Exception:
-            pass
+            else:
+                logger.warning("Splash screen controller icon not found at %s; using fallback", p)
+        except Exception as exc:
+            logger.warning("Splash screen controller icon could not be loaded: %s", exc)
 
         # Animation timer — 30 fps
         self._timer = QTimer(self)

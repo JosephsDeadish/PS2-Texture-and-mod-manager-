@@ -39,6 +39,7 @@ a = Analysis(
         ('src',        'src'),
         # Bundle the data directory (catalogue JSON files, PNACH DB)
         ('data',       'data'),
+        ('THIRD-PARTY-NOTICES.txt', '.'),
     ],
     hiddenimports=[
         # PyQt6 modules that may not be auto-detected
@@ -58,6 +59,13 @@ a = Analysis(
         'certifi',
         'charset_normalizer',
         'idna',
+        # PS2 memory-card filesystem inspection
+        'mymc_py',
+        'mymc_py.builder',
+        'mymc_py.ps2mc',
+        'mymc_py.ps2mc_dir',
+        'mymc_py.ps2mc_ecc',
+        'mymc_py.round',
     ],
     hookspath=[],
     hooksconfig={},
