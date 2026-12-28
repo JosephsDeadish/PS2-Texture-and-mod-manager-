@@ -707,6 +707,12 @@ class ExistingBatchMixin:
             )
             if preview is None or state.closed:
                 return
+            if state.cancelled.is_set():
+                QMessageBox.information(
+                    self, "Conversion Cancelled",
+                    f"No destination was published. Recovery retained:\n{preview.recovery_directory}",
+                )
+                return
             if not self._existing_matches(state, source, names, folder):
                 raise RuntimeError(
                     f"Source selection changed. Recovery retained: {preview.recovery_directory}"

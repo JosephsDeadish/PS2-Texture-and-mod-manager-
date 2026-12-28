@@ -148,9 +148,15 @@ def convert_card(preview, *, confirm, cancel=None, progress=None):
     if not isinstance(preview, CardConversionPreview) or confirm is not True:
         raise CardConversionError("An explicitly confirmed conversion preview is required.")
     if preview.conflicts:
-        raise CardConversionError("Conflicting save IDs must be resolved before conversion.")
+        raise CardConversionError(
+            f"Conflicting save IDs must be resolved before conversion. "
+            f"Recovery retained: {preview.recovery_directory}"
+        )
     if preview.estimated_bytes > preview.free_bytes:
-        raise CardConversionError("Estimated save allocation exceeds available image capacity.")
+        raise CardConversionError(
+            f"Estimated save allocation exceeds available image capacity. "
+            f"Recovery retained: {preview.recovery_directory}"
+        )
     stage = Path(preview.recovery_directory)
     card = Path(preview.staged_card)
     dest = Path(preview.destination)
