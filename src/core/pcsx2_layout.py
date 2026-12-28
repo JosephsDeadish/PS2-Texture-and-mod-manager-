@@ -842,14 +842,38 @@ def interpret_pcsx2_memory_card_assignments(game, discovery: object) -> List[Dic
         options = {
             str(key).casefold(): value for key, value in section_options(settings).items()
         }
+        pad_options = {
+            str(key).casefold(): value
+            for section, values in (settings.items() if isinstance(settings, dict) else ())
+            if str(section).casefold() == "pad" and isinstance(values, dict)
+            for key, value in values.items()
+        }
         entries = []
-        for slot in (1, 2):
-            filename = str(options.get(f"slot{slot}_filename", "") or "").strip()
-            if not filename:
+        slot_keys = (
+            (1, "Slot1_Filename", "Slot1_Enable", "", ""),
+            (2, "Slot2_Filename", "Slot2_Enable", "", ""),
+            (3, "Multitap1_Slot1_Filename", "Multitap1_Slot1_Enable", "Port 1", "Slot 1"),
+            (4, "Multitap1_Slot2_Filename", "Multitap1_Slot2_Enable", "Port 1", "Slot 2"),
+            (5, "Multitap1_Slot3_Filename", "Multitap1_Slot3_Enable", "Port 1", "Slot 3"),
+            (6, "Multitap2_Slot1_Filename", "Multitap2_Slot1_Enable", "Port 2", "Slot 1"),
+            (7, "Multitap2_Slot2_Filename", "Multitap2_Slot2_Enable", "Port 2", "Slot 2"),
+            (8, "Multitap2_Slot3_Filename", "Multitap2_Slot3_Enable", "Port 2", "Slot 3"),
+        )
+        for slot, filename_key, enabled_key, port, port_slot in slot_keys:
+            filename = str(options.get(filename_key.casefold(), "") or "").strip()
+            enabled_value = options.get(enabled_key.casefold())
+            enabled = (
+                str(enabled_value).strip().casefold() in {"true", "1", "yes"}
+                if enabled_value is not None
+                else None
+            )
+            if not filename and enabled_value is None:
                 continue
             expanded = os.path.expandvars(filename).replace("\\", os.sep)
             windows_path = bool(ntpath.splitdrive(filename)[0])
-            if windows_path and os.name != "nt":
+            if not filename:
+                path = ""
+            elif windows_path and os.name != "nt":
                 path = ntpath.normpath(filename)
             else:
                 configured = Path(expanded).expanduser()
@@ -858,13 +882,45 @@ def interpret_pcsx2_memory_card_assignments(game, discovery: object) -> List[Dic
                 path = os.path.normpath(str(configured))
             entries.append({
                 "slot": slot,
+                "slot_label": f"Slot {slot}" if slot <= 2 else f"{port} multitap {port_slot}",
                 "filename": filename,
                 "path": path,
+                "enabled": enabled,
+                "enabled_explicit": enabled_value is not None,
+                "multitap_enabled": (
+                    str(pad_options.get(
+                        f"multitapport{1 if slot <= 5 else 2}",
+                        "",
+                    )).strip().casefold() in {"true", "1", "yes"}
+                    if slot > 2 and f"multitapport{1 if slot <= 5 else 2}" in pad_options
+                    else None
+                ),
                 "scope": scope,
                 "match_confidence": match_confidence,
                 "game_settings_path": game_settings_path,
                 "game_settings_crc": crc,
                 "ambiguous": ambiguous,
+            })
+        for port in (1, 2):
+            key = f"multitapport{port}"
+            if key not in pad_options:
+                continue
+            entries.append({
+                "slot": f"multitap{port}",
+                "slot_label": f"Port {port} multitap",
+                "filename": "",
+                "path": "",
+                "enabled": None,
+                "enabled_explicit": False,
+                "multitap_enabled": (
+                    str(pad_options[key]).strip().casefold() in {"true", "1", "yes"}
+                ),
+                "scope": scope,
+                "match_confidence": match_confidence,
+                "game_settings_path": game_settings_path,
+                "game_settings_crc": crc,
+                "ambiguous": ambiguous,
+                "is_multitap_control": True,
             })
         return entries
 

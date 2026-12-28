@@ -11,7 +11,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QHBoxLayout, QPushButton, QWidget
+from PyQt6.QtWidgets import (
+    QApplication, QCheckBox, QDialog, QHBoxLayout, QLineEdit, QMessageBox,
+    QPushButton, QWidget,
+)
 from mymc_py.builder import build_card
 
 from src.models.mod import AppConfig
@@ -231,7 +234,7 @@ class MemoryCardWorkspaceLayoutTests(unittest.TestCase):
         self.assertIn("unavailable", workspace.capacity_summary.text())
         self.assertTrue(workspace.usage_bar.isHidden())
 
-    def test_library_game_context_shows_read_only_slot_assignments_and_can_clear(self):
+    def test_library_game_context_shows_assignments_and_can_clear(self):
         game = SimpleNamespace(
             display_name="Dark Cloud · SLUS-20062", serial="SLUS-20062",
         )
@@ -252,10 +255,52 @@ class MemoryCardWorkspaceLayoutTests(unittest.TestCase):
         self.assertIn("Shared config", self.panel._game_context_lbl.text())
         self.assertIn("ambiguous match", self.panel._game_context_lbl.text())
         self.assertIn("not confirmed runtime state", self.panel._game_context_lbl.text())
+        self.assertTrue(self.panel._edit_assignments_btn.isEnabled())
         self.assertEqual(self.panel._current_card, "")
         self.panel._clear_game_context_btn.click()
         self.assertIsNone(self.panel._game_context)
         self.assertIn("No game selected", self.panel._game_context_lbl.text())
+
+    def test_assignment_editor_previews_and_confirms_shared_slot_changes(self):
+        config_root = self.root / "PCSX2"
+        ini = config_root / "inis" / "PCSX2.ini"
+        ini.parent.mkdir(parents=True)
+        original = b"; keep comment\n[MemoryCards]\nSlot1_Filename = old.ps2\n"
+        ini.write_bytes(original)
+        self.panel.config.pcsx2_path = str(config_root)
+
+        def accept_assignment_editor(dialog):
+            filename = dialog.findChild(QLineEdit)
+            self.assertIsNotNone(filename)
+            filename.setText("custom/new-card.ps2")
+            enabled = next(
+                control for control in dialog.findChildren(QCheckBox)
+                if control.accessibleName() == "Slot 1 enabled state"
+            )
+            enabled.setCheckState(Qt.CheckState.Checked)
+            return QDialog.DialogCode.Accepted
+
+        def confirm_changes(message_box):
+            self.assertEqual(message_box.defaultButton().text().replace("&", ""), "No")
+            return QMessageBox.StandardButton.Yes
+
+        with (
+            patch("PyQt6.QtWidgets.QInputDialog.getItem",
+                  return_value=("Shared configuration", True)),
+            patch.object(QDialog, "exec", accept_assignment_editor),
+            patch.object(QMessageBox, "exec", confirm_changes),
+            patch.object(QMessageBox, "information"),
+            patch.object(QMessageBox, "warning") as warning,
+        ):
+            self.panel._edit_assignments_btn.click()
+
+        warning.assert_not_called()
+        updated = ini.read_bytes()
+        self.assertIn(b"Slot1_Filename = custom/new-card.ps2", updated)
+        self.assertIn(b"Slot1_Enable = true", updated)
+        backups = list(ini.parent.glob("PCSX2.ini.ps2mm-backup-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), original)
 
     def test_save_title_is_an_offline_unverified_hint_from_embedded_serial(self):
         self.module._save_game_title.cache_clear()

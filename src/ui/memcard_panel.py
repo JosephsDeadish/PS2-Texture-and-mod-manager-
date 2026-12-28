@@ -15,7 +15,11 @@ from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSlot
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
+    QFormLayout,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -802,6 +806,14 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         self._game_context_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self._game_context_lbl.setAccessibleName("Game-specific PCSX2 memory card assignments")
         game_context_row.addWidget(self._game_context_lbl, 1)
+        self._edit_assignments_btn = QPushButton("Edit PCSX2 assignments…")
+        self._edit_assignments_btn.setAccessibleName("Edit PCSX2 memory card assignments")
+        self._edit_assignments_btn.setToolTip(
+            "Review shared or detected-release card slots and multitap assignments. "
+            "Changes require confirmation and a verified configuration backup."
+        )
+        self._edit_assignments_btn.clicked.connect(self._edit_pcsx2_card_assignments)
+        game_context_row.addWidget(self._edit_assignments_btn)
         self._clear_game_context_btn = QPushButton("Clear game")
         self._clear_game_context_btn.setAccessibleName("Clear selected game memory card context")
         self._clear_game_context_btn.clicked.connect(self.clear_game_context)
@@ -1277,7 +1289,7 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         lines = [f"From My Library: {game_name}"]
         if not self._game_assignments:
             lines.append(
-                "No explicit Slot 1/2 filename assignment was found in the selected PCSX2 configuration."
+                "No explicit card filename or enabled-slot assignment was found in the selected PCSX2 configuration."
             )
         else:
             for item in self._game_assignments:
@@ -1291,14 +1303,255 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
                     scope += " · known CRC only"
                 elif confidence == "serial_only":
                     scope += " · serial only"
+                if item.get("is_multitap_control"):
+                    state = "on" if item.get("multitap_enabled") else "off"
+                    lines.append(f"{item.get('slot_label')}: {state} ({scope})")
+                    continue
+                state = (
+                    "enabled" if item.get("enabled") is True
+                    else "disabled" if item.get("enabled") is False
+                    else "enable state inherited/default"
+                )
+                filename = item.get("path") or item.get("filename") or "no explicit filename"
+                multitap = item.get("multitap_enabled")
+                if multitap is not None:
+                    state += f"; multitap {'on' if multitap else 'off'}"
+                slot_label = item.get("slot_label") or f"Slot {item.get('slot')}"
                 lines.append(
-                    f"Slot {item.get('slot')}: {item.get('path') or item.get('filename')} ({scope})"
+                    f"{slot_label}: {filename} · {state} ({scope})"
                 )
         lines.append(
-            "Read-only config evidence, not confirmed runtime state. Close PCSX2 before any card operation."
+            "Configuration values are not confirmed runtime state. Close PCSX2 before changing settings or cards."
         )
         label.setText("\n".join(lines))
         label.setToolTip("\n".join(lines))
+
+    def _edit_pcsx2_card_assignments(self):
+        """Edit only explicit PCSX2 card settings after preview and confirmation."""
+        from src.core.pcsx2_layout import (
+            discover_pcsx2,
+            match_pcsx2_game_settings,
+        )
+        from src.core.pcsx2_memory_card_config import (
+            PCSX2CardConfigError,
+            apply_pcsx2_card_config_edit,
+            preview_pcsx2_card_config_edit,
+        )
+
+        selected = str(getattr(self.config, "pcsx2_path", "") or "")
+        if not selected or not Path(selected).exists():
+            selected = QFileDialog.getExistingDirectory(
+                self, "Select PCSX2 configuration folder",
+                str(Path.home()),
+            )
+            if not selected:
+                return
+        try:
+            discovery = discover_pcsx2(selected)
+            if not discovery.get("config_path"):
+                raise PCSX2CardConfigError(
+                    "No PCSX2 configuration file was found under that selection."
+                )
+            matches = (
+                match_pcsx2_game_settings(
+                    self._game_context, discovery.get("game_settings", [])
+                )
+                if self._game_context is not None else []
+            )
+            detected_matches = [
+                item for item in matches
+                if item.get("match_confidence") == "detected_crc"
+            ]
+            scopes = ["Shared configuration"]
+            if len(detected_matches) == 1:
+                scopes.append("Selected release (detected CRC)")
+            scope_label, accepted = QInputDialog.getItem(
+                self, "PCSX2 assignment scope",
+                "Choose which configuration to edit:",
+                scopes, 0, False,
+            )
+            if not accepted:
+                return
+            per_game = scope_label.startswith("Selected release")
+            game_entry = detected_matches[0] if per_game else None
+            target_path = str(game_entry.get("path")) if per_game else str(discovery["config_path"])
+            target_settings = (
+                game_entry.get("settings", {}) if per_game
+                else discovery.get("settings", {})
+            )
+            options_by_section = {}
+            for section, options in (target_settings or {}).items():
+                if isinstance(options, dict):
+                    options_by_section[str(section).casefold()] = {
+                        str(key).casefold(): value for key, value in options.items()
+                    }
+            shared_options = {}
+            if per_game:
+                for section, options in (discovery.get("settings", {}) or {}).items():
+                    if isinstance(options, dict):
+                        shared_options[str(section).casefold()] = {
+                            str(key).casefold(): value for key, value in options.items()
+                        }
+
+            dialog = QDialog(self)
+            dialog.setWindowTitle("PCSX2 memory-card assignments")
+            dialog.setMinimumWidth(560)
+            form = QFormLayout(dialog)
+            form.addRow(QLabel(
+                f"Target: {'per-game release settings' if per_game else 'shared settings'}\n"
+                f"{target_path}"
+            ))
+            slot_controls = []
+            slots = [
+                ("Slot 1", "Slot1"),
+                ("Slot 2", "Slot2"),
+                ("Port 1 · multitap slot 1", "Multitap1_Slot1"),
+                ("Port 1 · multitap slot 2", "Multitap1_Slot2"),
+                ("Port 1 · multitap slot 3", "Multitap1_Slot3"),
+                ("Port 2 · multitap slot 1", "Multitap2_Slot1"),
+                ("Port 2 · multitap slot 2", "Multitap2_Slot2"),
+                ("Port 2 · multitap slot 3", "Multitap2_Slot3"),
+            ]
+            for label_text, prefix in slots:
+                section = "memorycards"
+                filename_key = f"{prefix}_Filename".casefold()
+                enabled_key = f"{prefix}_Enable".casefold()
+                explicit = options_by_section.get(section, {})
+                inherited = shared_options.get(section, {})
+                filename_edit = QLineEdit()
+                filename_edit.setClearButtonEnabled(True)
+                filename_edit.setAccessibleName(f"{label_text} card file")
+                if filename_key in explicit:
+                    filename_edit.setText(str(explicit[filename_key]))
+                elif per_game and filename_key in inherited:
+                    filename_edit.setPlaceholderText(
+                        f"Inherited: {inherited[filename_key]}"
+                    )
+                else:
+                    filename_edit.setPlaceholderText("Not explicitly configured")
+                enabled = QCheckBox("Enabled")
+                enabled.setTristate(True)
+                enabled.setAccessibleName(f"{label_text} enabled state")
+                if enabled_key in explicit:
+                    enabled.setCheckState(
+                        Qt.CheckState.Checked
+                        if str(explicit[enabled_key]).casefold() in {"true", "1", "yes"}
+                        else Qt.CheckState.Unchecked
+                    )
+                elif per_game and enabled_key in inherited:
+                    enabled.setCheckState(
+                        Qt.CheckState.Checked
+                        if str(inherited[enabled_key]).casefold() in {"true", "1", "yes"}
+                        else Qt.CheckState.Unchecked
+                    )
+                else:
+                    enabled.setCheckState(Qt.CheckState.PartiallyChecked)
+                row = QWidget()
+                row_layout = QHBoxLayout(row)
+                row_layout.setContentsMargins(0, 0, 0, 0)
+                row_layout.addWidget(filename_edit, 1)
+                row_layout.addWidget(enabled)
+                form.addRow(label_text, row)
+                slot_controls.append((
+                    prefix, filename_edit, enabled,
+                    filename_edit.text(), enabled.checkState(),
+                ))
+
+            multitap_controls = []
+            for port_num in (1, 2):
+                key = f"multitapport{port_num}"
+                explicit = options_by_section.get("pad", {})
+                inherited = shared_options.get("pad", {})
+                control = QCheckBox(f"Enable multitap on port {port_num}")
+                control.setTristate(True)
+                control.setAccessibleName(f"Enable PCSX2 multitap on port {port_num}")
+                value = explicit.get(key)
+                if value is None and per_game:
+                    value = inherited.get(key)
+                control.setCheckState(
+                    Qt.CheckState.PartiallyChecked if value is None
+                    else Qt.CheckState.Checked
+                    if str(value).casefold() in {"true", "1", "yes"}
+                    else Qt.CheckState.Unchecked
+                )
+                form.addRow(control)
+                multitap_controls.append((key, control, control.checkState()))
+
+            buttons = QDialogButtonBox(
+                QDialogButtonBox.StandardButton.Ok
+                | QDialogButtonBox.StandardButton.Cancel
+            )
+            buttons.accepted.connect(dialog.accept)
+            buttons.rejected.connect(dialog.reject)
+            form.addRow(buttons)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+
+            changes = {"MemoryCards": {}, "Pad": {}}
+            for prefix, filename_edit, enabled, old_filename, old_enabled in slot_controls:
+                filename = filename_edit.text()
+                if filename != old_filename:
+                    changes["MemoryCards"][f"{prefix}_Filename"] = filename
+                if enabled.checkState() != old_enabled:
+                    if enabled.checkState() != Qt.CheckState.PartiallyChecked:
+                        changes["MemoryCards"][f"{prefix}_Enable"] = (
+                            enabled.checkState() == Qt.CheckState.Checked
+                        )
+            for key, control, old_state in multitap_controls:
+                if control.checkState() != old_state:
+                    if control.checkState() != Qt.CheckState.PartiallyChecked:
+                        changes["Pad"][f"MultitapPort{key[-1]}"] = (
+                            control.checkState() == Qt.CheckState.Checked
+                        )
+            changes = {section: values for section, values in changes.items() if values}
+            if not changes:
+                QMessageBox.information(
+                    self, "No changes", "No PCSX2 assignment values were changed."
+                )
+                return
+
+            preview = preview_pcsx2_card_config_edit(
+                discovery, changes,
+                scope="per_game" if per_game else "shared",
+                game=self._game_context if per_game else None,
+            )
+            change_lines = [
+                f"[{section}] {key} = {value}"
+                for section, key, value in preview.changes
+            ]
+            confirmation = QMessageBox(self)
+            confirmation.setIcon(QMessageBox.Icon.Warning)
+            confirmation.setWindowTitle("Confirm PCSX2 configuration change")
+            confirmation.setText(
+                "Close PCSX2 before continuing. A verified backup will be created before "
+                "the selected settings are changed."
+            )
+            confirmation.setInformativeText(
+                f"Target: {preview.config_path}\n\n" + "\n".join(change_lines)
+                + "\n\nContinue?"
+            )
+            confirmation.setStandardButtons(
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            )
+            confirmation.setDefaultButton(QMessageBox.StandardButton.No)
+            if confirmation.exec() != QMessageBox.StandardButton.Yes:
+                return
+            backup = apply_pcsx2_card_config_edit(preview, confirm=True)
+            refreshed = discover_pcsx2(selected)
+            if self._game_context is not None:
+                from src.core.pcsx2_layout import interpret_pcsx2_memory_card_assignments
+                self.set_game_context(
+                    self._game_context,
+                    interpret_pcsx2_memory_card_assignments(
+                        self._game_context, refreshed
+                    ),
+                )
+            QMessageBox.information(
+                self, "Assignments updated",
+                f"PCSX2 settings were updated and verified.\n\nBackup:\n{backup}",
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "PCSX2 assignment update failed", str(exc))
 
     def refresh(self):
         """Reload cards from configured, detected, and user-added locations."""
@@ -1366,6 +1619,8 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
             ):
                 continue
             assigned_path = assignment.get("path", "")
+            if not assigned_path:
+                continue
             if not assigned_path:
                 continue
             identity = os.path.normcase(os.path.abspath(assigned_path))

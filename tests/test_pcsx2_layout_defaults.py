@@ -162,6 +162,34 @@ class Pcsx2LayoutDefaultsTests(unittest.TestCase):
             ["shared"],
         )
 
+    def test_interprets_enabled_empty_and_multitap_assignments(self):
+        discovery = {
+            "paths": {"memcards_path": "/pcsx2/memcards"},
+            "settings": {
+                "MemoryCards": {
+                    "Slot1_Enable": "false",
+                    "Multitap1_Slot2_Filename": "../shared/extra.ps2",
+                    "Multitap1_Slot2_Enable": "true",
+                },
+                "Pad": {"MultitapPort1": "true"},
+            },
+            "game_settings": [],
+        }
+        assignments = interpret_pcsx2_memory_card_assignments(
+            SimpleNamespace(serial="", detected_crcs=[], crcs=[]), discovery,
+        )
+        self.assertEqual(
+            [item["slot"] for item in assignments], [1, 4, "multitap1"]
+        )
+        self.assertFalse(assignments[0]["enabled"])
+        self.assertEqual(assignments[0]["path"], "")
+        self.assertEqual(assignments[1]["slot_label"], "Port 1 multitap Slot 2")
+        self.assertTrue(assignments[1]["enabled"])
+        self.assertTrue(assignments[1]["multitap_enabled"])
+        self.assertEqual(assignments[1]["path"], "/pcsx2/shared/extra.ps2")
+        self.assertTrue(assignments[2]["is_multitap_control"])
+        self.assertTrue(assignments[2]["multitap_enabled"])
+
     def test_game_cache_compatibility_api_uses_shared_inis_root_resolution(self):
         from src.core.game_library import pcsx2_game_cache_path
 
