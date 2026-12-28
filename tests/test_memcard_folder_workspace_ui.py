@@ -15,7 +15,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QThread, QTimer, Qt
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
+from PyQt6.QtWidgets import QApplication, QFileDialog, QInputDialog, QListWidget, QMessageBox
 
 from src.core.memory_card import create_formatted_memcard, discover_memcards
 from src.core.memory_card_folder import export_folder_save_directory, inspect_folder_memory_card
@@ -166,6 +166,22 @@ class FolderWorkspaceUiTests(unittest.TestCase):
             )
             copy_action()
             copy.assert_called_once_with()
+
+    def test_folder_source_picker_supports_multiple_validated_cards(self):
+        first = _folder_card(self.root, "first-source", "FIRST")
+        second = _folder_card(self.root, "second-source", "SECOND")
+
+        def choose():
+            dialog = self.app.activeModalWidget()
+            listing = dialog.findChild(QListWidget)
+            self.assertEqual(listing.count(), 2)
+            listing.item(0).setSelected(True)
+            listing.item(1).setSelected(True)
+            dialog.accept()
+
+        QTimer.singleShot(0, choose)
+        selected = self.panel._select_folder_card_sources(exclude=(self.card,))
+        self.assertEqual(set(selected), {str(first.resolve()), str(second.resolve())})
 
     def test_copy_all_card_uses_full_source_inventory_not_filtered_selection(self):
         self.assertTrue(self.panel._copy_all_card_btn.isEnabled())

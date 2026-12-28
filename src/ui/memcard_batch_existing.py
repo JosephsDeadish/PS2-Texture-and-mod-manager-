@@ -18,9 +18,13 @@ from threading import Event
 
 from PyQt6 import sip
 from PyQt6.QtCore import QEvent, QEventLoop, QObject, Qt, pyqtSlot
-from PyQt6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox, QProgressDialog
+from PyQt6.QtWidgets import (
+    QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QFileDialog,
+    QInputDialog, QLabel, QListWidget, QListWidgetItem, QMessageBox,
+    QProgressDialog, QPushButton, QVBoxLayout,
+)
 
-from src.core.memory_card import card_file_identity, export_save_directory
+from src.core.memory_card import card_file_identity, discover_memcards, export_save_directory
 from src.core.memory_card_batch_copy import copy_batch, prepare_batch_copy
 from src.core.memory_card_copy import _resolve_card
 from src.core.memory_card_conversion import (
@@ -684,21 +688,32 @@ class ExistingBatchMixin:
                 return
             if destination_kind == "Existing formatted PCSX2 folder card":
                 return self._convert_image_to_folder(state, source, names)
+            modes = (
+                "Selected card only",
+                "Selected card and additional image cards",
+                "Selected card and additional PCSX2 folder cards",
+                "Selected card and additional image and folder cards",
+            )
             mode, accepted = QInputDialog.getItem(
                 self, "New Image Card", "Sources:",
-                ("Selected card only", "Selected card and additional image cards"), 0, False,
+                modes, 0, False,
             )
             if not accepted or state.closed:
                 return
             sources = [source]
-            if mode == "Selected card and additional image cards":
+            if mode in (modes[1], modes[3]):
                 extra, _ = QFileDialog.getOpenFileNames(
                     self, "Select Additional Image Cards", self.config.memcards_path or "",
                     "PS2 Images (*.ps2 *.mcd *.mc2 *.bin);;All Files (*)",
                 )
-                if not extra or state.closed:
+                if state.closed:
                     return
                 sources.extend(extra)
+            if mode in (modes[2], modes[3]):
+                extra_folders = self._select_folder_card_sources(exclude=(source,))
+                if extra_folders is None or state.closed:
+                    return
+                sources.extend(extra_folders)
             capacity, accepted = QInputDialog.getItem(
                 self, "New Image Card", "Destination capacity:",
                 ("8 MiB", "16 MiB", "32 MiB", "64 MiB"), 0, False,
@@ -791,6 +806,80 @@ class ExistingBatchMixin:
                 state, "Card Conversion Stopped", exc, False,
                 preview.recovery_directory if preview else source,
             )
+
+    def _select_folder_card_sources(self, *, exclude=()):
+        """Select multiple validated folder-card sources without enabling writes."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Select Additional PCSX2 Folder Cards")
+        dialog.setMinimumWidth(560)
+        layout = QVBoxLayout(dialog)
+        instructions = QLabel(
+            "Choose formatted PCSX2 folder cards to include as read-only sources. "
+            "Duplicate save IDs across cards block conversion."
+        )
+        instructions.setWordWrap(True)
+        layout.addWidget(instructions)
+        cards = QListWidget(dialog)
+        cards.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        cards.setAccessibleName("Additional validated folder-card sources")
+        layout.addWidget(cards, 1)
+        excluded = {str(Path(path).expanduser().absolute()).casefold() for path in exclude}
+        listed = set()
+
+        def add_card(path):
+            try:
+                candidate = Path(path).expanduser().absolute()
+                if not candidate.is_dir():
+                    return False
+                inspection = inspect_folder_memory_card(candidate)
+                resolved = inspection.path
+                key = str(Path(resolved).absolute()).casefold()
+                if key in excluded or key in listed:
+                    return False
+                item = QListWidgetItem(
+                    f"{candidate.name} · {len(inspection.saves)} saves · "
+                    f"{inspection.physical_capacity_bytes // (1024 * 1024)} MiB\n{resolved}"
+                )
+                item.setData(Qt.ItemDataRole.UserRole, resolved)
+                item.setToolTip(resolved)
+                cards.addItem(item)
+                listed.add(key)
+                return True
+            except (OSError, ValueError, FolderMemoryCardError):
+                return False
+
+        try:
+            for path in discover_memcards(self.config).cards:
+                if Path(path).is_dir():
+                    add_card(path)
+        except (OSError, ValueError):
+            logger.debug("Could not list discovered folder cards", exc_info=True)
+
+        browse_button = QPushButton("Browse and Add Folder Card…")
+        layout.addWidget(browse_button)
+
+        def browse():
+            path = QFileDialog.getExistingDirectory(
+                dialog, "Add Formatted PCSX2 Folder Card",
+                self.config.memcards_path or "",
+            )
+            if path and not add_card(path):
+                QMessageBox.information(
+                    dialog, "Folder Card Not Added",
+                    "The folder is invalid, unsupported, already listed, or is the source card.",
+                )
+
+        browse_button.clicked.connect(browse)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=dialog,
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return tuple(item.data(Qt.ItemDataRole.UserRole) for item in cards.selectedItems())
 
     def _convert_image_to_folder(self, state, source, names):
         preview = None

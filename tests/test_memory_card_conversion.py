@@ -101,6 +101,61 @@ class CardConversionTests(unittest.TestCase):
         self.assertEqual([item.dir_name for item in inspect_memory_card(target).saves], ["SAVE"])
         self.assertEqual((save / "DATA").read_bytes(), b"folder save")
 
+    def test_multiple_folder_sources_merge_into_one_image_without_modifying_sources(self):
+        sources = []
+        source_hashes = []
+        for index, name in enumerate(("FIRST", "SECOND")):
+            source = self.root / f"folder-{index}"
+            source.mkdir()
+            (source / "_pcsx2_superblock").write_bytes(_superblock())
+            save = source / name
+            save.mkdir()
+            (save / "DATA").write_bytes((name.encode()) * 100)
+            for path in (save / "DATA", save, source / "_pcsx2_superblock", source):
+                os.utime(path, (1_700_000_000, 1_700_000_000))
+            sources.append(source)
+            source_hashes.append(hashlib.sha256(
+                (source / "_pcsx2_superblock").read_bytes()
+                + (save / "DATA").read_bytes()
+            ).digest())
+
+        target = self.root / "multi-folder-image.ps2"
+        preview = prepare_card_conversion(tuple(sources), target, 8)
+        self.assertEqual([item.kind for item in preview.sources], ["folder", "folder"])
+        self.assertEqual(preview.conflicts, ())
+        convert_card(preview, confirm=True)
+
+        self.assertEqual(
+            {save.dir_name for save in inspect_memory_card(target).saves},
+            {"FIRST", "SECOND"},
+        )
+        self.assertEqual(source_hashes, [
+            hashlib.sha256(
+                (source / "_pcsx2_superblock").read_bytes()
+                + (source / name / "DATA").read_bytes()
+            ).digest()
+            for source, name in zip(sources, ("FIRST", "SECOND"))
+        ])
+
+        duplicates = []
+        for index in range(2):
+            source = self.root / f"duplicate-folder-{index}"
+            source.mkdir()
+            (source / "_pcsx2_superblock").write_bytes(_superblock())
+            save = source / "DUPLICATE"
+            save.mkdir()
+            (save / "DATA").write_bytes(bytes([index]) * 16)
+            for path in (save / "DATA", save, source / "_pcsx2_superblock", source):
+                os.utime(path, (1_700_000_000, 1_700_000_000))
+            duplicates.append(source)
+        blocked = prepare_card_conversion(
+            tuple(duplicates), self.root / "duplicate-merge.ps2", 8,
+        )
+        self.assertEqual(blocked.conflicts, ("duplicate",))
+        with self.assertRaises(CardConversionError):
+            convert_card(blocked, confirm=True)
+        self.assertFalse((self.root / "duplicate-merge.ps2").exists())
+
     def test_image_saves_import_into_formatted_folder_card_with_verified_backups(self):
         source = self.card("image-source", "NEWSAVE")
         source_bytes = hashlib.sha256(source.read_bytes()).digest()
