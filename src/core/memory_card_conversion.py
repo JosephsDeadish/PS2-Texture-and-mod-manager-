@@ -9,12 +9,17 @@ from pathlib import Path
 
 from .folder_card_fs_transaction import (
     FolderCardTransactionError, _LinuxBackend, _WindowsBackend, _validate_name,
+    folder_card_write_support,
 )
-from .memory_card import card_file_identity, create_formatted_memcard
+from .memory_card import card_file_identity, create_formatted_memcard, export_save_directory
 from .memory_card_backend import inspect_memory_card
 from .memory_card_batch_copy import _contents, copy_batch, prepare_batch_copy
 from .memory_card_copy import _resolve_card
 from .memory_card_folder import inspect_folder_memory_card
+from .memory_card_folder_backup import preview_folder_card_backup
+from .memory_card_folder_import import (
+    import_folder_save, preview_folder_save_import,
+)
 from .memory_card_operations import _save_snapshots
 
 
@@ -44,6 +49,47 @@ class CardConversionPreview:
     conflicts: tuple[str, ...]
     estimated_bytes: int
     free_bytes: int
+
+
+@dataclass(frozen=True)
+class ImageToFolderItemPreview:
+    save_name: str
+    exported_path: str
+    source_identity: object
+    import_preview: object
+
+
+@dataclass(frozen=True)
+class ImageToFolderPreview:
+    source: str
+    source_identity: object
+    destination: str
+    destination_snapshot: object
+    destination_save_names: tuple[str, ...]
+    recovery_directory: str
+    items: tuple[ImageToFolderItemPreview, ...]
+    conflicts: tuple[str, ...]
+    estimated_bytes: int
+    free_bytes: int
+    write_support_notice: str
+
+
+@dataclass(frozen=True)
+class ImageToFolderItemResult:
+    item: ImageToFolderItemPreview
+    status: str
+    verified_backup: str | None = None
+    recovery_directory: str | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class ImageToFolderResult:
+    items: tuple[ImageToFolderItemResult, ...]
+    outcome: str
+    recovery_directory: str
+    stop_reason: str | None = None
+    error: str | None = None
 
 
 def _backend():
@@ -227,3 +273,207 @@ def convert_card(preview, *, confirm, cancel=None, progress=None):
         raise CardConversionError(
             f"{exc}\nInspect destination {dest} and retained recovery directory {stage} before retrying."
         ) from exc
+
+
+def prepare_image_to_folder(source_path, destination_path, *, cancel=None, progress=None):
+    """Preview save-level reconstruction into an existing formatted folder card.
+
+    The folder-card structure is supplied and formatted by PCSX2. This
+    operation never fabricates a superblock or replaces the destination card.
+    """
+    source, source_kind, source_identity = _resolve_card(source_path)
+    if source_kind != "image":
+        raise CardConversionError("Image-to-folder conversion requires a PS2 image source.")
+    destination, destination_kind, _destination_identity = _resolve_card(destination_path)
+    if destination_kind != "folder":
+        raise CardConversionError("Choose an existing, formatted PCSX2 folder card.")
+    if not callable(progress) and progress is not None:
+        raise TypeError("progress must be callable or None.")
+    supported, notice = folder_card_write_support(destination)
+    if not supported:
+        raise CardConversionError(notice)
+    source_inspection = inspect_memory_card(source)
+    save_names = tuple(save.dir_name for save in source_inspection.saves)
+    if not save_names:
+        raise CardConversionError("The source image contains no saves to convert.")
+    def report(index, count, save_name, message):
+        if progress:
+            progress((save_name, "Preparing", message), index, count)
+
+    destination_snapshot = preview_folder_card_backup(
+        destination,
+        progress=lambda done, total, name: report(0, len(save_names), "Destination", name),
+        cancel=cancel,
+    )
+    destination_inspection = inspect_folder_memory_card(destination)
+    if preview_folder_card_backup(destination, cancel=cancel) != destination_snapshot:
+        raise CardConversionError("Destination folder card changed during inspection.")
+    if card_file_identity(source) != source_identity:
+        raise CardConversionError("Source image changed while conversion was prepared.")
+
+    stage = None
+    try:
+        stage = Path(tempfile.mkdtemp(
+            prefix=".ps2mm-image-to-folder-", dir=str(Path(destination).parent),
+        ))
+        exports = stage / "exports"
+        exports.mkdir()
+        items = []
+        for index, name in enumerate(save_names):
+            if cancel and cancel():
+                raise CardConversionError("Conversion preview cancelled.")
+            if card_file_identity(source) != source_identity:
+                raise CardConversionError("Source image changed during conversion preview.")
+            exported = export_save_directory(
+                source, name, str(exports), cancel=cancel,
+                progress=lambda done, total, message: report(index, len(save_names), name, message),
+            )
+            import_preview = preview_folder_save_import(
+                exported, destination, cancel=cancel,
+                progress=lambda done, total, message: report(index, len(save_names), name, message),
+            )
+            if card_file_identity(source) != source_identity:
+                raise CardConversionError("Source image changed during conversion preview.")
+            items.append(ImageToFolderItemPreview(
+                name, exported, import_preview.source_identity, import_preview,
+            ))
+            report(index + 1, len(save_names), name, "Save preview verified.")
+        if card_file_identity(source) != source_identity:
+            raise CardConversionError("Source image changed after conversion preview.")
+        if preview_folder_card_backup(destination, cancel=cancel) != destination_snapshot:
+            raise CardConversionError("Destination folder card changed during conversion preview.")
+        conflicts = tuple(
+            item.save_name for item in items if item.import_preview.conflicts
+        )
+        return ImageToFolderPreview(
+            str(source), source_identity, str(destination), destination_snapshot,
+            tuple(item.name for item in destination_inspection.saves), str(stage),
+            tuple(items), conflicts,
+            sum(
+                item.import_preview.estimated_size_bytes
+                for item in items if not item.import_preview.conflicts
+            ),
+            min(item.import_preview.free_bytes for item in items),
+            notice,
+        )
+    except Exception as exc:
+        raise CardConversionError(
+            f"{exc}\nRecovery directory retained: {stage or '(none created)'}"
+        ) from exc
+
+
+def convert_image_to_folder(
+    preview: ImageToFolderPreview, *, confirm, skip_save_names=(),
+    cancel=None, progress=None,
+):
+    """Import selected image saves sequentially with a verified card backup per save."""
+    if not isinstance(preview, ImageToFolderPreview) or confirm is not True:
+        raise CardConversionError("An explicitly confirmed conversion preview is required.")
+    if not callable(progress) and progress is not None:
+        raise TypeError("progress must be callable or None.")
+    if not callable(cancel) and cancel is not None:
+        raise TypeError("cancel must be callable or None.")
+    try:
+        skipped = tuple(skip_save_names)
+    except TypeError as exc:
+        raise TypeError("skip_save_names must be an iterable of save IDs.") from exc
+    names = tuple(item.save_name for item in preview.items)
+    if len(set(skipped)) != len(skipped) or any(name not in names for name in skipped):
+        raise CardConversionError("Skip selection contains an unknown or duplicate save ID.")
+    unresolved = set(preview.conflicts) - set(skipped)
+    if unresolved:
+        raise CardConversionError(
+            "Resolve destination save conflicts by explicitly skipping them: "
+            + ", ".join(sorted(unresolved))
+        )
+    stage = Path(preview.recovery_directory)
+    if card_file_identity(preview.source) != preview.source_identity:
+        raise CardConversionError(f"Source changed after preview. Recovery retained: {stage}")
+    if preview_folder_card_backup(preview.destination) != preview.destination_snapshot:
+        raise CardConversionError(f"Destination changed after preview. Recovery retained: {stage}")
+
+    results = []
+    expected_names = set(preview.destination_save_names)
+    expected_snapshot = preview.destination_snapshot
+    stop_reason = None
+    error = None
+    outcome = "completed"
+    for index, item in enumerate(preview.items):
+        if cancel is not None and cancel():
+            stop_reason = "cancelled"
+            outcome = "cancelled"
+            break
+        if item.save_name in skipped:
+            results.append(ImageToFolderItemResult(item, "skipped", error="Skipped by user."))
+            if progress:
+                progress(
+                    (item.save_name, "Skipped", "Conflict left unchanged."),
+                    index + 1, len(preview.items),
+                )
+            continue
+        imported = None
+        mutation_started = False
+        try:
+            if card_file_identity(preview.source) != preview.source_identity:
+                raise CardConversionError("Source image changed; remaining imports stopped.")
+            if preview_folder_card_backup(preview.destination) != expected_snapshot:
+                raise CardConversionError("Destination changed outside this conversion.")
+            current = preview_folder_save_import(
+                item.exported_path, preview.destination, cancel=cancel,
+            )
+            if (
+                current.source_identity != item.source_identity
+                or current.conflicts
+                or item.import_preview.conflicts
+            ):
+                raise CardConversionError(
+                    "Save or destination changed after preview; no import was attempted."
+                )
+
+            def report(_done, _total, message):
+                if progress:
+                    progress((item.save_name, "Working", message), index, len(preview.items))
+
+            mutation_started = True
+            imported = import_folder_save(
+                current, progress=report, cancel=cancel,
+            )
+            expected_names.add(item.save_name)
+            actual_snapshot = preview_folder_card_backup(preview.destination)
+            actual_inspection = inspect_folder_memory_card(preview.destination)
+            actual_names = {save.name for save in actual_inspection.saves}
+            if actual_names != expected_names:
+                raise CardConversionError(
+                    "Destination save set differs from the verified conversion results."
+                )
+            # Each importer publishes one new save and protects all existing
+            # saves; retain the new identity as the baseline for the next item.
+            expected_snapshot = actual_snapshot
+            if progress:
+                progress(
+                    (item.save_name, "Imported", f"Verified backup: {imported.verified_backup}"),
+                    index + 1, len(preview.items),
+                )
+        except Exception as exc:
+            results.append(ImageToFolderItemResult(
+                item, "uncertain" if mutation_started else "failed",
+                imported.verified_backup if imported else None,
+                imported.recovery_directory if imported else None,
+                str(exc),
+            ))
+            stop_reason = "write_or_verification_failure" if mutation_started else "preflight_failure"
+            outcome = (
+                "uncertain" if mutation_started
+                else "partial" if any(result.status == "imported" for result in results)
+                else "failed"
+            )
+            error = str(exc)
+            if progress:
+                progress((item.save_name, "Stopped", str(exc)), index + 1, len(preview.items))
+            break
+        results.append(ImageToFolderItemResult(
+            item, "imported", imported.verified_backup, imported.recovery_directory,
+        ))
+    if outcome == "completed" and any(item.status == "skipped" for item in results):
+        outcome = "partial"
+    return ImageToFolderResult(tuple(results), outcome, str(stage), stop_reason, error)

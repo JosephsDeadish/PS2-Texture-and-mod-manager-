@@ -11,12 +11,14 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QPoint, QTimer
-from PyQt6.QtWidgets import QApplication, QFileDialog, QMenu, QMessageBox
+from PyQt6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMenu, QMessageBox
 from mymc_py.builder import build_card
 
+from src.core.memory_card_folder import inspect_folder_memory_card
 from src.models.mod import AppConfig
 from src.ui import memcard_batch_existing as batch
 from tests.test_memcard_psu_ui import _load_real_memcard_panel
+from tests.test_memory_card_folder import _superblock
 
 
 class BatchSaveUiTests(unittest.TestCase):
@@ -311,7 +313,8 @@ class BatchWriteUiTests(unittest.TestCase):
         destination = self.root / "resized.ps2"
         self.respond(QMessageBox.StandardButton.Yes)
         with patch.object(QInputDialog, "getItem", side_effect=[
-                ("Selected card only", True), ("8 MiB", True)]), \
+                ("New PS2 image card", True), ("Selected card only", True),
+                ("8 MiB", True)]), \
                 patch.object(QFileDialog, "getSaveFileName", return_value=(str(destination), "")), \
                 patch.object(QMessageBox, "information") as notice:
             self.panel._convert_card_btn.click()
@@ -322,6 +325,33 @@ class BatchWriteUiTests(unittest.TestCase):
                          set(self.names))
         self.assertEqual(self.card.read_bytes(), self.original_card)
         self.assertTrue(notice.called)
+
+    @unittest.skipIf(sys.platform == "darwin", "Folder-card writes need a verified backend.")
+    def test_convert_action_imports_into_formatted_folder_card_with_explicit_confirmation(self):
+        destination = self.root / "folder-card"
+        destination.mkdir()
+        (destination / "_pcsx2_superblock").write_bytes(_superblock())
+        self.respond(QMessageBox.StandardButton.Yes)
+
+        with patch.object(
+            QInputDialog, "getItem",
+            return_value=("Existing formatted PCSX2 folder card", True),
+        ), patch.object(
+            QFileDialog, "getExistingDirectory", return_value=str(destination),
+        ):
+            self.panel._convert_card_btn.click()
+
+        self.assertEqual(len(self.errors), 1)
+        self.assertIn("Conversion outcome: completed", self.errors[-1][0][1])
+        self.assertEqual(self.prompts[-1][2], QMessageBox.StandardButton.No)
+        self.assertIn("Existing save IDs are explicitly skipped", self.prompts[-1][0])
+        self.assertIn("Close PCSX2 before continuing", self.prompts[-1][0])
+        self.assertEqual(
+            {save.name for save in inspect_folder_memory_card(destination).saves},
+            set(self.names),
+        )
+        self.assertIn("Verified backup:", self.errors[-1][0][1])
+        self.assertFalse(self.panel._write_busy)
 
     def test_delete_decline_defaults_to_no_and_writes_nothing(self):
         self.respond(self.module.QMessageBox.StandardButton.No)

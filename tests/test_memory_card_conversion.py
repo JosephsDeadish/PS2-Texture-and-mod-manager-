@@ -8,9 +8,12 @@ from mymc_py.builder import build_card
 
 from src.core.memory_card_backend import inspect_memory_card
 from src.core.memory_card_conversion import (
-    CardConversionError, convert_card, prepare_card_conversion,
+    CardConversionError, convert_card, convert_image_to_folder,
+    prepare_card_conversion, prepare_image_to_folder,
 )
+from src.core.memory_card_folder import inspect_folder_memory_card
 from tests.test_memory_card_folder import _superblock
+from tests.test_memory_card_folder_import import _folder_card
 
 
 class CardConversionTests(unittest.TestCase):
@@ -97,3 +100,68 @@ class CardConversionTests(unittest.TestCase):
         convert_card(preview, confirm=True)
         self.assertEqual([item.dir_name for item in inspect_memory_card(target).saves], ["SAVE"])
         self.assertEqual((save / "DATA").read_bytes(), b"folder save")
+
+    def test_image_saves_import_into_formatted_folder_card_with_verified_backups(self):
+        source = self.card("image-source", "NEWSAVE")
+        source_bytes = hashlib.sha256(source.read_bytes()).digest()
+        destination = self.root / "folder-destination"
+        destination.mkdir()
+        (destination / "_pcsx2_superblock").write_bytes(_superblock())
+
+        preview = prepare_image_to_folder(source, destination)
+        self.assertEqual(preview.conflicts, ())
+        self.assertEqual(preview.items[0].save_name, "NEWSAVE")
+        self.assertFalse((destination / "NEWSAVE").exists())
+
+        result = convert_image_to_folder(preview, confirm=True)
+
+        self.assertEqual(result.outcome, "completed")
+        self.assertEqual([item.status for item in result.items], ["imported"])
+        self.assertTrue(Path(result.items[0].verified_backup, "manifest.json").is_file())
+        self.assertTrue(Path(result.items[0].recovery_directory, "result.json").is_file())
+        folder_save = next(
+            save for save in inspect_folder_memory_card(destination).saves
+            if save.name == "NEWSAVE"
+        )
+        self.assertEqual(folder_save.files[0].size_bytes, 2100)
+        self.assertEqual(
+            hashlib.sha256(source.read_bytes()).digest(), source_bytes,
+        )
+
+    def test_folder_conversion_requires_explicit_conflict_skip_and_preserves_existing_save(self):
+        source = self.card("image-source", "NEWSAVE")
+        destination = _folder_card(
+            self.root, "folder-destination", {"NEWSAVE": b"existing save"},
+        )
+        existing = (destination / "NEWSAVE" / "DATA.BIN").read_bytes()
+        preview = prepare_image_to_folder(source, destination)
+        self.assertEqual(preview.conflicts, ("NEWSAVE",))
+        with self.assertRaisesRegex(CardConversionError, "explicitly skipping"):
+            convert_image_to_folder(preview, confirm=True)
+
+        result = convert_image_to_folder(
+            preview, confirm=True, skip_save_names=preview.conflicts,
+        )
+
+        self.assertEqual(result.outcome, "partial")
+        self.assertEqual([item.status for item in result.items], ["skipped"])
+        self.assertEqual((destination / "NEWSAVE" / "DATA.BIN").read_bytes(), existing)
+
+    def test_folder_conversion_cancellation_and_changed_destination_fail_closed(self):
+        source = self.card("image-source", "NEWSAVE")
+        destination = self.root / "folder-destination"
+        destination.mkdir()
+        (destination / "_pcsx2_superblock").write_bytes(_superblock())
+        preview = prepare_image_to_folder(source, destination)
+
+        cancelled = convert_image_to_folder(
+            preview, confirm=True, cancel=lambda: True,
+        )
+        self.assertEqual(cancelled.outcome, "cancelled")
+        self.assertFalse((destination / "NEWSAVE").exists())
+
+        changed_preview = prepare_image_to_folder(source, destination)
+        (destination / "external-change").write_bytes(b"unexpected")
+        with self.assertRaisesRegex(CardConversionError, "Destination changed"):
+            convert_image_to_folder(changed_preview, confirm=True)
+        self.assertFalse((destination / "NEWSAVE").exists())

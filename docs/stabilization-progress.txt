@@ -4818,3 +4818,42 @@ pending (the preceding discovery tranche timed out); run it after the next
 substantial code milestone, then perform hosted platform verification and
 packaged-build checks at the agreed milestone gates. No security clearance or
 full-roadmap completion is claimed here.
+
+Memory Cards & Saves — image saves to an existing PCSX2 folder card
+--------------------------------------------------------------------
+The existing Convert / Resize action now offers image-card save conversion
+into an already formatted PCSX2 folder card. It deliberately does not generate
+a superblock or publish a new folder-card tree: the destination's PCSX2-created
+structure is validated by the existing folder-card inspector. Source saves
+are exported with their metadata sidecar, reviewed for conflicts/capacity, and
+imported sequentially through the existing transactional folder-save importer.
+Conflicting IDs require an explicit skip; no destination save is replaced.
+Each attempted import rechecks source and destination state, creates a verified
+folder-card backup and recovery journal, and verifies the published save.
+The source image is never modified. The operation retains staging and is
+explicitly non-atomic; cancellation and errors require inspection of all
+reported recovery paths. Linux or local NTFS folder-card write safeguards and
+the close-PCSX2 warning still apply.
+
+No independent PCSX2-produced folder-card fixture or guest/emulator
+interoperability acceptance is claimed for this reconstruction path. Capacity
+is estimated and rechecked for each save; no reservation or all-or-nothing
+batch guarantee is claimed. Remaining Memory Cards & Saves work includes
+multi-folder-source conversion selection, remaining PS2 conversions and batch
+operations, PS1 import/write management, MAX export, PSV/PWS and other
+specification-backed formats with independent fixtures, safe shared/per-game
+PCSX2 card assignment editing including multitap, memory-card interoperability,
+and winner-only deployment/application-wide usability milestones.
+
+Focused local validation: all seven tests in the existing card-conversion core
+module passed across the complete run and an isolated rerun of its corrected
+test-fixture import. The three new image-to-folder core regressions passed
+together (success with backup/recovery verification, explicit conflict skip,
+cancellation and changed-destination refusal). Two real offscreen Qt
+interactions passed: image-to-folder import with default-No confirmation and
+the existing new-image flow. The Qt runtime used the repository-declared
+PyQt6/mymc dependencies and a temporary extraction of the system EGL library.
+Hosted matrices and packaged builds remain deferred until a substantial
+acceptance milestone. Post-commit CodeQL/security analysis is pending; the
+preceding discovery tranche's timed-out run is not a result or security
+clearance.

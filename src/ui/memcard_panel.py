@@ -862,10 +862,10 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         )
         self._copy_all_card_btn.clicked.connect(self._copy_entire_card)
         card_actions.addWidget(self._copy_all_card_btn)
-        self._convert_card_btn = QPushButton("Convert / Resize to New Image…")
+        self._convert_card_btn = QPushButton("Convert / Resize Card…")
         self._convert_card_btn.setToolTip(
-            "Create a new image from this card, optionally merging additional image cards. "
-            "Sources remain untouched; duplicate save IDs block conversion."
+            "Create a new image card or import image-card saves into an existing formatted "
+            "PCSX2 folder card. Sources remain untouched; conflicts are skipped, never replaced."
         )
         self._convert_card_btn.clicked.connect(self._convert_cards)
         card_actions.addWidget(self._convert_card_btn)
@@ -1901,9 +1901,9 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         if folder_card:
             safeguard = (
                 "\n\nClose PCSX2 first. Keep the verified raw save, extracted backup, "
-                "root-index backup and recovery record. Cancellation stops before the "
-                "filesystem transaction begins. Inspect retained recovery data after "
-                "any failed or interrupted operation."
+                "root-index backup and recovery record. Cancellation is checked between saves "
+                "and during staging; allow an active transaction to finish or roll back. "
+                "Inspect retained recovery data after any failed or interrupted operation."
             )
         else:
             safeguard = (

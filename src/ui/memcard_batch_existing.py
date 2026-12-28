@@ -23,7 +23,10 @@ from PyQt6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
 from src.core.memory_card import card_file_identity, export_save_directory
 from src.core.memory_card_batch_copy import copy_batch, prepare_batch_copy
 from src.core.memory_card_copy import _resolve_card
-from src.core.memory_card_conversion import convert_card, prepare_card_conversion
+from src.core.memory_card_conversion import (
+    convert_card, convert_image_to_folder, prepare_card_conversion,
+    prepare_image_to_folder,
+)
 from src.core.memory_card_batch_delete import delete_batch, prepare_batch_delete
 from src.core.memory_card_folder import (
     export_folder_save_directory, inspect_folder_memory_card,
@@ -669,6 +672,18 @@ class ExistingBatchMixin:
         folder = getattr(self, "_folder_card", False)
         preview = None
         try:
+            destinations = (
+                ("New PS2 image card",) if folder
+                else ("New PS2 image card", "Existing formatted PCSX2 folder card")
+            )
+            destination_kind, accepted = QInputDialog.getItem(
+                self, "Convert Memory Card", "Destination:",
+                destinations, 0, False,
+            )
+            if not accepted or state.closed:
+                return
+            if destination_kind == "Existing formatted PCSX2 folder card":
+                return self._convert_image_to_folder(state, source, names)
             mode, accepted = QInputDialog.getItem(
                 self, "New Image Card", "Sources:",
                 ("Selected card only", "Selected card and additional image cards"), 0, False,
@@ -775,6 +790,114 @@ class ExistingBatchMixin:
             self._existing_write_error(
                 state, "Card Conversion Stopped", exc, False,
                 preview.recovery_directory if preview else source,
+            )
+
+    def _convert_image_to_folder(self, state, source, names):
+        preview = None
+        try:
+            destination = QFileDialog.getExistingDirectory(
+                self, "Choose Formatted PCSX2 Folder Card",
+                self.config.memcards_path or "",
+            )
+            if not destination or state.closed:
+                return
+            if not self._existing_matches(state, source, names, False):
+                raise RuntimeError("Source selection changed; conversion was not prepared.")
+            preview = state.phase(
+                "Preparing Image-to-Folder Conversion", len(names),
+                lambda cancel, progress: prepare_image_to_folder(
+                    source, destination, cancel=cancel, progress=progress,
+                ),
+            )
+            if preview is None or state.closed:
+                return
+            if state.cancelled.is_set():
+                QMessageBox.information(
+                    self, "Conversion Cancelled",
+                    f"No saves were imported. Recovery retained:\n{preview.recovery_directory}",
+                )
+                return
+            if not self._existing_matches(state, source, names, False):
+                raise RuntimeError(
+                    f"Source selection changed. Recovery retained: {preview.recovery_directory}"
+                )
+            details = []
+            for item in preview.items:
+                status = (
+                    "will be skipped; existing destination save is never replaced"
+                    if item.save_name in preview.conflicts else "ready"
+                )
+                details.append(f"{item.save_name}: {status}")
+                details.extend(
+                    f"  Metadata: {warning}"
+                    for warning in item.import_preview.metadata_warnings
+                )
+            blocked = preview.estimated_bytes > preview.free_bytes
+            summary = (
+                f"Import {len(preview.items) - len(preview.conflicts)} save(s) from:\n"
+                f"{preview.source}\n\nInto this existing formatted PCSX2 folder card:\n"
+                f"{preview.destination}\n\n"
+                f"Estimated allocation: {preview.estimated_bytes:,} bytes\n"
+                f"Currently available: {preview.free_bytes:,} bytes\n"
+                "Capacity is an estimate, not a reservation; each save is revalidated. "
+                "Existing save IDs are explicitly skipped, never replaced. The source image "
+                "is preserved. This is save-level reconstruction, not a byte-identical card "
+                "clone. Each imported save gets a verified card backup and recovery journal; "
+                "the batch is sequential and may be partial if interrupted. "
+                f"\n\n{preview.write_support_notice}\n\n"
+                "Close PCSX2 before continuing. Keep all recovery data. Continue?"
+            )
+            if blocked:
+                QMessageBox.warning(
+                    self, "Conversion Blocked", summary + "\n\n" + "\n".join(details),
+                )
+                return
+            if not self._confirm_batch_write(
+                "Import Image Saves to Folder Card — Experimental",
+                summary, "\n".join(details), folder_card=True,
+            ):
+                return
+            if not self._existing_matches(state, source, names, False):
+                raise RuntimeError(
+                    f"Source selection changed. Recovery retained: {preview.recovery_directory}"
+                )
+            result = state.phase(
+                "Importing Saves to Folder Card", len(preview.items),
+                lambda cancel, progress: convert_image_to_folder(
+                    preview, confirm=True, skip_save_names=preview.conflicts,
+                    cancel=cancel, progress=progress,
+                ),
+            )
+            if result is None or state.closed:
+                return
+            result_lines = [
+                f"{item.item.save_name}: {item.status}"
+                + (f"\n  Verified backup: {item.verified_backup}" if item.verified_backup else "")
+                + (f"\n  Recovery: {item.recovery_directory}" if item.recovery_directory else "")
+                + (f"\n  {item.error}" if item.error else "")
+                for item in result.items
+            ]
+            message = (
+                f"Conversion outcome: {result.outcome}\n\n"
+                + "\n".join(result_lines)
+                + f"\n\nStaged source exports retained:\n{result.recovery_directory}"
+            )
+            if result.outcome in ("uncertain", "cancelled", "partial"):
+                message += (
+                    "\n\nThe operation was not an all-or-nothing batch. Inspect the folder "
+                    "card and every listed backup/recovery directory before retrying."
+                )
+            self._show_card_result(
+                "Image-to-Folder Conversion", message,
+                failed=result.outcome in ("uncertain", "cancelled", "partial"),
+            )
+            if result.outcome == "completed":
+                self.emit_status("Imported image-card saves into a folder card.")
+        except Exception as exc:
+            self._existing_write_error(
+                state, "Image-to-Folder Conversion Stopped", exc,
+                bool(preview), preview.recovery_directory if preview else source,
+                folder_card=True,
             )
 
     def _existing_copy(self, state, source, names):
