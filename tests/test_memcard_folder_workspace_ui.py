@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -168,6 +169,12 @@ class FolderWorkspaceUiTests(unittest.TestCase):
 
     def test_copy_all_card_uses_full_source_inventory_not_filtered_selection(self):
         self.assertTrue(self.panel._copy_all_card_btn.isEnabled())
+        self.panel._search_edit.setText("no match")
+        self.panel._on_save_filter_changed()
+        self.assertEqual(self.panel._selected_save_directories(), ())
+        self.assertTrue(self.panel._existing_matches(
+            SimpleNamespace(closed=False), str(self.card), ("SAVE",), folder=True,
+        ))
         with patch.object(self.panel, "_existing_batch") as existing_batch:
             self.panel._copy_all_card_btn.click()
             existing_batch.assert_called_once_with(
