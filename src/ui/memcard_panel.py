@@ -466,6 +466,10 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
                 self._card_valid and bool(self._all_saves) and not busy
                 and not getattr(self, "_ps1_card", False)
             )
+        if hasattr(self, "_convert_card_btn"):
+            self._convert_card_btn.setEnabled(
+                self._card_valid and not busy and not getattr(self, "_ps1_card", False)
+            )
         if hasattr(self, "_export_mcs_btn"):
             self._export_mcs_btn.setEnabled(
                 getattr(self, "_ps1_card", False) and selected and not busy
@@ -858,6 +862,13 @@ class MemoryCardPanel(ExistingBatchMixin, BatchMoveMixin, BasePanel):
         )
         self._copy_all_card_btn.clicked.connect(self._copy_entire_card)
         card_actions.addWidget(self._copy_all_card_btn)
+        self._convert_card_btn = QPushButton("Convert / Resize to New Image…")
+        self._convert_card_btn.setToolTip(
+            "Create a new image from this card, optionally merging additional image cards. "
+            "Sources remain untouched; duplicate save IDs block conversion."
+        )
+        self._convert_card_btn.clicked.connect(self._convert_cards)
+        card_actions.addWidget(self._convert_card_btn)
         safety_hint = QLabel(
             "Close PCSX2 before changing saves. Save imports and copies are experimental and "
             "require a full destination-card backup."

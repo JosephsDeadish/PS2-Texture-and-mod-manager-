@@ -304,6 +304,25 @@ class BatchWriteUiTests(unittest.TestCase):
         build_card(str(saves), str(destination), size_mb=8)
         return destination
 
+    def test_create_new_image_has_default_no_and_verified_saves(self):
+        from PyQt6.QtWidgets import QInputDialog
+        from src.core.memory_card_backend import inspect_memory_card
+
+        destination = self.root / "resized.ps2"
+        self.respond(QMessageBox.StandardButton.Yes)
+        with patch.object(QInputDialog, "getItem", side_effect=[
+                ("Selected card only", True), ("8 MiB", True)]), \
+                patch.object(QFileDialog, "getSaveFileName", return_value=(str(destination), "")), \
+                patch.object(QMessageBox, "information") as notice:
+            self.panel._convert_card_btn.click()
+        self.assertEqual(self.errors, [])
+        self.assertEqual(self.prompts[-1][2], QMessageBox.StandardButton.No)
+        self.assertIn("Estimated new allocation", self.prompts[-1][0])
+        self.assertEqual({save.dir_name for save in inspect_memory_card(destination).saves},
+                         set(self.names))
+        self.assertEqual(self.card.read_bytes(), self.original_card)
+        self.assertTrue(notice.called)
+
     def test_delete_decline_defaults_to_no_and_writes_nothing(self):
         self.respond(self.module.QMessageBox.StandardButton.No)
         with patch.object(batch, "delete_batch") as deleter:

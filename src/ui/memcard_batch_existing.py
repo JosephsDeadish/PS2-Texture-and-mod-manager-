@@ -18,11 +18,12 @@ from threading import Event
 
 from PyQt6 import sip
 from PyQt6.QtCore import QEvent, QEventLoop, QObject, Qt, pyqtSlot
-from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox, QProgressDialog
+from PyQt6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox, QProgressDialog
 
 from src.core.memory_card import card_file_identity, export_save_directory
 from src.core.memory_card_batch_copy import copy_batch, prepare_batch_copy
 from src.core.memory_card_copy import _resolve_card
+from src.core.memory_card_conversion import convert_card, prepare_card_conversion
 from src.core.memory_card_batch_delete import delete_batch, prepare_batch_delete
 from src.core.memory_card_folder import (
     export_folder_save_directory, inspect_folder_memory_card,
@@ -656,6 +657,119 @@ class ExistingBatchMixin:
         self._existing_batch(
             True, self._existing_copy, allow_folder_source=True, save_names=names,
         )
+
+    def _convert_cards(self):
+        names = tuple(item.dir_name for item in self._all_saves)
+        self._existing_batch(
+            True, self._convert_to_image, allow_folder_source=True,
+            allow_empty_folder_selection=True, save_names=names,
+        )
+
+    def _convert_to_image(self, state, source, names):
+        folder = getattr(self, "_folder_card", False)
+        preview = None
+        try:
+            mode, accepted = QInputDialog.getItem(
+                self, "New Image Card", "Sources:",
+                ("Selected card only", "Selected card and additional image cards"), 0, False,
+            )
+            if not accepted or state.closed:
+                return
+            sources = [source]
+            if mode == "Selected card and additional image cards":
+                extra, _ = QFileDialog.getOpenFileNames(
+                    self, "Select Additional Image Cards", self.config.memcards_path or "",
+                    "PS2 Images (*.ps2 *.mcd *.mc2 *.bin);;All Files (*)",
+                )
+                if not extra or state.closed:
+                    return
+                sources.extend(extra)
+            capacity, accepted = QInputDialog.getItem(
+                self, "New Image Card", "Destination capacity:",
+                ("8 MiB", "16 MiB", "32 MiB", "64 MiB"), 0, False,
+            )
+            if not accepted or state.closed:
+                return
+            size = int(capacity.split()[0])
+            destination, _ = QFileDialog.getSaveFileName(
+                self, "Create New Image Card", self.config.memcards_path or "",
+                "PS2 Image (*.ps2);;All Files (*)",
+            )
+            if not destination or state.closed:
+                return
+            if not self._existing_matches(state, source, names, folder):
+                raise RuntimeError("Source selection changed; conversion was not prepared.")
+            preview = state.phase(
+                "Preparing Card Conversion", 0,
+                lambda cancel, progress: prepare_card_conversion(
+                    tuple(sources), destination, size, cancel=cancel,
+                ),
+            )
+            if preview is None or state.closed:
+                return
+            if not self._existing_matches(state, source, names, folder):
+                raise RuntimeError(
+                    f"Source selection changed. Recovery retained: {preview.recovery_directory}"
+                )
+            details = "\n\n".join(
+                f"{item.path}\nSaves: {', '.join(item.names) or '(none)'}"
+                for item in preview.sources
+            )
+            details += "\n\nDuplicate save IDs: " + (", ".join(preview.conflicts) or "none")
+            for item in preview.sources:
+                if item.batch:
+                    for save in item.batch.items:
+                        if save.import_preview.metadata_warnings:
+                            details += (f"\n{save.save_name}: "
+                                        + "; ".join(save.import_preview.metadata_warnings))
+            blocked = bool(preview.conflicts or preview.estimated_bytes > preview.free_bytes)
+            summary = (
+                f"Create a new {size} MiB image at:\n{preview.destination}\n\n"
+                f"Estimated new allocation: {preview.estimated_bytes:,} bytes\n"
+                f"Available image allocation: {preview.free_bytes:,} bytes\n"
+                "Estimates are not reservations. Duplicate IDs or insufficient estimated "
+                "capacity block conversion. Some metadata may be unavailable.\n\n"
+                f"Recovery directory: {preview.recovery_directory}\n"
+                "Sources are not modified. Close PCSX2 first. Existing destinations are never "
+                "replaced. The operation retains staging and per-write backups; cancellation "
+                "stops between saves. This is save-level reconstruction, not a byte-identical "
+                "card clone. Continue?"
+            )
+            if blocked:
+                QMessageBox.warning(
+                    self, "Conversion Blocked",
+                    summary + "\n\n" + details,
+                )
+                return
+            if not self._confirm_batch_write("Create New Image — Experimental", summary, details):
+                QMessageBox.information(
+                    self, "Conversion Cancelled",
+                    f"No destination was published. Recovery retained:\n{preview.recovery_directory}",
+                )
+                return
+            if not self._existing_matches(state, source, names, folder):
+                raise RuntimeError(
+                    f"Source selection changed. Recovery retained: {preview.recovery_directory}"
+                )
+            result = state.phase(
+                "Creating Image Card", sum(len(item.names) for item in preview.sources),
+                lambda cancel, progress: convert_card(
+                    preview, confirm=True, cancel=cancel, progress=progress,
+                ),
+            )
+            if result and not state.closed:
+                QMessageBox.information(
+                    self, "Image Card Created",
+                    f"Verified image created:\n{result}\n\n"
+                    f"Recovery and backups retained:\n{preview.recovery_directory}\n\n"
+                    "Verify compatibility in PCSX2 before relying on this image.",
+                )
+                self.emit_status("Created a verified new image card.")
+        except Exception as exc:
+            self._existing_write_error(
+                state, "Card Conversion Stopped", exc, False,
+                preview.recovery_directory if preview else source,
+            )
 
     def _existing_copy(self, state, source, names):
         started = False
