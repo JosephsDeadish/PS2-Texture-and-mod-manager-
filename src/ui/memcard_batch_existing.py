@@ -706,7 +706,7 @@ class ExistingBatchMixin:
                     self, "Select Additional Image Cards", self.config.memcards_path or "",
                     "PS2 Images (*.ps2 *.mcd *.mc2 *.bin);;All Files (*)",
                 )
-                if state.closed:
+                if not extra or state.closed:
                     return
                 sources.extend(extra)
             if mode in (modes[2], modes[3]):
@@ -879,7 +879,8 @@ class ExistingBatchMixin:
         layout.addWidget(buttons)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return None
-        return tuple(item.data(Qt.ItemDataRole.UserRole) for item in cards.selectedItems())
+        selected = tuple(item.data(Qt.ItemDataRole.UserRole) for item in cards.selectedItems())
+        return selected or None
 
     def _convert_image_to_folder(self, state, source, names):
         preview = None

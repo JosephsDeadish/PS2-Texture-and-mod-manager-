@@ -183,6 +183,10 @@ class FolderWorkspaceUiTests(unittest.TestCase):
         selected = self.panel._select_folder_card_sources(exclude=(self.card,))
         self.assertEqual(set(selected), {str(first.resolve()), str(second.resolve())})
 
+    def test_folder_source_picker_requires_an_explicit_selection(self):
+        QTimer.singleShot(0, lambda: self.app.activeModalWidget().accept())
+        self.assertIsNone(self.panel._select_folder_card_sources(exclude=(self.card,)))
+
     def test_copy_all_card_uses_full_source_inventory_not_filtered_selection(self):
         self.assertTrue(self.panel._copy_all_card_btn.isEnabled())
         self.panel._search_edit.setText("no match")
