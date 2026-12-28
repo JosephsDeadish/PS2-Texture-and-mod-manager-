@@ -4854,6 +4854,7 @@ interactions passed: image-to-folder import with default-No confirmation and
 the existing new-image flow. The Qt runtime used the repository-declared
 PyQt6/mymc dependencies and a temporary extraction of the system EGL library.
 Hosted matrices and packaged builds remain deferred until a substantial
-acceptance milestone. Post-commit CodeQL/security analysis is pending; the
-preceding discovery tranche's timed-out run is not a result or security
-clearance.
+acceptance milestone. Post-commit CodeQL on this increment completed with zero
+Python or Actions alerts. The preceding discovery tranche's timed-out run
+remains historical and is not a result; this focused scan is not full-roadmap
+security clearance.
